@@ -12486,6 +12486,7 @@ double TableStatistics::EstimateDistinctRows(
   // caller key order.
   std::ranges::sort(seen);
   std::vector<bool> dropped(seen.size(), false);
+  std::vector<bool> ndv_consumed(seen.size(), false);
   std::vector<double> counts;
   counts.reserve(seen.size() + out_of_range);
   if (extended_stats_ != nullptr && seen.size() >= 2) {
@@ -12533,6 +12534,7 @@ double TableStatistics::EstimateDistinctRows(
       }
       for (const size_t i : best_indices) {
         dropped[i] = true;
+        ndv_consumed[i] = true;
       }
       counts.push_back(best_ndv);
     }
@@ -12545,13 +12547,32 @@ double TableStatistics::EstimateDistinctRows(
     // transitive cross-join chains (e.g. ss_item_sk -> i_item_sk -> i_category)
     // collapse cleanly.
   }
+  struct FdRule {
+    std::vector<size_t> det;
+    size_t dep{0};
+  };
+  std::vector<FdRule> rules;
+  FlatHashMap<size_t, uint8_t> closure;
+  auto expand_closure = [&](const auto& seed_fn) {
+    closure.clear();
+    seed_fn(&closure);
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const FdRule& r : rules) {
+        if (closure.contains(r.dep)) {
+          continue;
+        }
+        if (std::ranges::all_of(
+                r.det, [&](size_t d) { return closure.contains(d); })) {
+          closure.emplace(r.dep, uint8_t{1});
+          changed = true;
+        }
+      }
+    }
+  };
   if (seen.size() >= 2 &&
       (extended_stats_ != nullptr || functional_deps_ != nullptr)) {
-    struct FdRule {
-      std::vector<size_t> det;
-      size_t dep{0};
-    };
-    std::vector<FdRule> rules;
     if (extended_stats_ != nullptr) {
       for (const ExtendedStatEntry& entry : *extended_stats_) {
         const auto* mc = std::get_if<MultiColStats>(&entry.payload);
@@ -12594,39 +12615,122 @@ double TableStatistics::EstimateDistinctRows(
       for (size_t i = 0; i < seen.size(); ++i) {
         order[i] = seen.size() - 1 - i;
       }
-      FlatHashMap<size_t, uint8_t> closure;
       closure.reserve(seen.size() + rules.size());
       for (const size_t i : order) {
         if (dropped[i]) {
           continue;
         }
-        closure.clear();
-        for (size_t j = 0; j < seen.size(); ++j) {
-          if (j != i && !dropped[j]) {
-            closure.emplace(seen[j], uint8_t{1});
-          }
-        }
-        bool changed = true;
-        while (changed && !closure.contains(seen[i])) {
-          changed = false;
-          for (const FdRule& r : rules) {
-            if (closure.contains(r.dep)) {
-              continue;
-            }
-            if (std::ranges::all_of(
-                    r.det, [&](size_t d) { return closure.contains(d); })) {
-              closure.emplace(r.dep, uint8_t{1});
-              changed = true;
-              if (r.dep == seen[i]) {
-                break;
-              }
+        expand_closure([&](FlatHashMap<size_t, uint8_t>* out) {
+          for (size_t j = 0; j < seen.size(); ++j) {
+            if (j != i && !dropped[j]) {
+              out->emplace(seen[j], uint8_t{1});
             }
           }
-        }
+        });
         if (closure.contains(seen[i])) {
           dropped[i] = true;
         }
       }
+    }
+  }
+  if (index_stats_ != nullptr && seen.size() >= 2) {
+    // Consume measured composite-index HLL prefix NDVs after explicit
+    // MultiColStats and FD elimination.
+    for (;;) {
+      std::vector<size_t> best_indices;
+      size_t best_uncovered = 0;
+      double best_ndv = 0.0;
+      bool best_is_full_unique = false;
+      for (const IndexStats& idx : *index_stats_) {
+        if (idx.kind != IndexStatKind::kLsm) {
+          continue;
+        }
+        const size_t max_p =
+            std::min(idx.prefix_ndv.size(), idx.key_cols.size());
+        if (max_p < 2) {
+          continue;
+        }
+        for (size_t p = max_p; p >= 2; --p) {
+          const uint64_t pndv = idx.prefix_ndv[p - 1];
+          if (pndv == 0) {
+            continue;
+          }
+          std::vector<size_t> idxs;
+          idxs.reserve(p);
+          size_t uncovered = 0;
+          bool has_fd_dropped = false;
+          bool ok = true;
+          for (size_t k = 0; k < p; ++k) {
+            const uint16_t c = idx.key_cols[k];
+            size_t found = seen.size();
+            for (size_t i = 0; i < seen.size(); ++i) {
+              if (!ndv_consumed[i] && seen[i] == c) {
+                found = i;
+                break;
+              }
+            }
+            if (found >= seen.size() ||
+                std::ranges::find(idxs, found) != idxs.end()) {
+              ok = false;
+              break;
+            }
+            if (dropped[found]) {
+              has_fd_dropped = true;
+            } else {
+              ++uncovered;
+            }
+            idxs.push_back(found);
+          }
+          if (!ok || uncovered < 2) {
+            continue;
+          }
+          if (has_fd_dropped) {
+            if (rules.empty()) {
+              continue;
+            }
+            expand_closure([&](FlatHashMap<size_t, uint8_t>* out) {
+              for (const size_t i : idxs) {
+                if (!dropped[i]) {
+                  out->emplace(seen[i], uint8_t{1});
+                }
+              }
+            });
+            const bool all_determined =
+                std::ranges::all_of(idxs, [&](size_t i) {
+                  return !dropped[i] || closure.contains(seen[i]);
+                });
+            if (!all_determined) {
+              continue;
+            }
+          }
+          const bool is_full_unique =
+              idx.is_unique && idx.key_cols.size() == idx.prefix_ndv.size() &&
+              p == idx.key_cols.size();
+          if (uncovered > best_uncovered ||
+              (uncovered == best_uncovered &&
+               (idxs.size() > best_indices.size() ||
+                (idxs.size() == best_indices.size() && is_full_unique &&
+                 !best_is_full_unique)))) {
+            best_indices = std::move(idxs);
+            best_uncovered = uncovered;
+            best_ndv = std::clamp(Dbl(pndv), 1.0, rows);
+            best_is_full_unique = is_full_unique;
+          }
+          break;
+        }
+      }
+      if (best_indices.empty()) {
+        break;
+      }
+      for (const size_t i : best_indices) {
+        dropped[i] = true;
+        ndv_consumed[i] = true;
+      }
+      counts.push_back(best_ndv);
+    }
+    if (out_of_range == 0 && counts.size() == 1 &&
+        std::ranges::all_of(dropped, [](bool d) { return d; })) {
+      return counts[0];
     }
   }
   bool any_measured = !counts.empty();
@@ -15369,17 +15473,21 @@ Status PopulatePhysicalIndexAndSynopsisStats(
       kcolls.push_back(static_cast<uint8_t>(idx.sc_.KeyCollation(k)));
     }
     is.prefix_ndv.reserve(klen);
+    is.key_cols.reserve(klen);
     bool all_non_null = true;
+    bool track_key_cols = true;
     for (size_t k = 0; k < klen; ++k) {
       const slot_t kc = idx.sc_.key_[k];
       if (kc >= col_count) {
         is.prefix_ndv.clear();
+        is.key_cols.clear();
         break;
       }
       if ((*cols)[kc].NullCount() > 0) {
         all_non_null = false;
       }
       uint64_t ndv = 0;
+      bool has_measured_joint = (k == 0);
       if (k == 0) {
         ndv = U64((*cols)[kc].Distinct());
       } else if (spec != nullptr && k < spec->keys.size()) {
@@ -15388,18 +15496,27 @@ Status PopulatePhysicalIndexAndSynopsisStats(
         ndv = (block_sampled && block_scale > 1.0)
                   ? U64(ScaleCount(raw_est, std::sqrt(block_scale)))
                   : U64(raw_est);
+        has_measured_joint = (raw_est > 0);
       } else if (row_sample != nullptr) {
         ndv = EstimatePrefixNdvFromSample(*row_sample, col_count, idx.sc_.key_,
                                           kcolls, k + 1, row_count);
+        has_measured_joint = (ndv > 0);
       }
       if (idx.IsUnique() && k + 1 == idx.sc_.key_.size() && all_non_null) {
         ndv = row_count;
+        has_measured_joint = true;
       }
       const uint64_t floor_ndv = k > 0 ? is.prefix_ndv[k - 1] : 0ULL;
       const uint64_t col_ndv =
           std::min<uint64_t>(U64((*cols)[kc].Distinct()), row_count);
       ndv = std::clamp<uint64_t>(std::max(ndv, col_ndv), floor_ndv, row_count);
       is.prefix_ndv.push_back(ndv);
+      if (track_key_cols && has_measured_joint && !(*cols)[kc].Unmeasured() &&
+          kcolls[k] == (*cols)[kc].CollationId()) {
+        is.key_cols.push_back(kc);
+      } else {
+        track_key_cols = false;
+      }
     }
     is.has_clustering_stats = true;
     is.leaf_page_count =
@@ -20527,7 +20644,8 @@ size_t TableStatistics::EstimatedMemoryBytes() const noexcept {
     for (const IndexStats& idx : *index_stats_) {
       total =
           SatAddSize(total, idx.index_name.capacity() +
-                                (idx.prefix_ndv.capacity() * sizeof(uint64_t)));
+                                (idx.prefix_ndv.capacity() * sizeof(uint64_t)) +
+                                (idx.key_cols.capacity() * sizeof(uint16_t)));
     }
   }
   if (extended_stats_ != nullptr) {

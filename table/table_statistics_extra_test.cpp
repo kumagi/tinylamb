@@ -8240,4 +8240,187 @@ TEST(StatsV9CollectionTest,
   EXPECT_NEAR(tfd.EstimateDistinctRows({0, 2}), 50.0, 1.0);
 }
 
+TEST(StatsV9CollectionTest, EstimateDistinctRowsUsesCompositeIndexPrefixNdv) {
+  const Schema sc("pfx_ndv", {Column("a", ValueType::kInt64),
+                              Column("b", ValueType::kInt64),
+                              Column("c", ValueType::kInt64)});
+  TableStatistics ts(sc);
+  ts.Assign(10000,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 100, {}, {},
+                                       {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 100, {}, {},
+                                       {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10, {}, {},
+                                       {}, {}, 0.0)},
+            1, true);
+  IndexStats idx_ab{
+      .index_name = "idx_ab",
+      .kind = IndexStatKind::kLsm,
+      .root_pid = 7,
+      .prefix_ndv = {100, 150},
+      .key_cols = {0, 1},
+  };
+  IndexStats idx_ab_no_cols = idx_ab;
+  idx_ab_no_cols.key_cols.clear();
+  EXPECT_EQ(idx_ab, idx_ab_no_cols);
+
+  ts.SetIndexStats({idx_ab});
+
+  EXPECT_DOUBLE_EQ(ts.EstimateDistinctRows({0, 1}), 150.0);
+  EXPECT_DOUBLE_EQ(ts.EstimateDistinctRows({1, 0}), 150.0);
+  EXPECT_NEAR(ts.EstimateDistinctRows({1, 2}), 100.0 * std::sqrt(10.0), 1e-6);
+  EXPECT_NEAR(ts.EstimateDistinctRows({0, 1, 2}), 150.0 * std::sqrt(10.0),
+              1e-6);
+
+  // User-declared MultiColStats NDV takes priority over composite index prefix.
+  TableStatistics with_ext = ts;
+  with_ext.SetExtendedStats({ExtendedStatEntry{
+      .user_declared = true,
+      .stat_name = "es_ab",
+      .cols = {0, 1},
+      .payload = MultiColStats{
+          .has_ndv = true,
+          .ndv_subsets = {MultiColNdvSubset{.col_mask = 0x03U, .ndv = 123}},
+      },
+  }});
+  EXPECT_DOUBLE_EQ(with_ext.EstimateDistinctRows({0, 1}), 123.0);
+
+  // With FD 0 -> 1, a 2-col index (0, 1) does not override single-col {0},
+  // while a 3-col index (0, 1, 2) still matches {0, 1, 2}.
+  TableStatistics with_fd = ts;
+  with_fd.SetFunctionalDepsForTesting({{{0}, 1, 1.0}});
+  EXPECT_DOUBLE_EQ(with_fd.EstimateDistinctRows({0, 1}), 100.0);
+  with_fd.SetIndexStats({IndexStats{
+      .index_name = "idx_abc",
+      .kind = IndexStatKind::kLsm,
+      .root_pid = 8,
+      .prefix_ndv = {100, 100, 300},
+      .key_cols = {0, 1, 2},
+  }});
+  EXPECT_DOUBLE_EQ(with_fd.EstimateDistinctRows({0, 1, 2}), 300.0);
+
+  // External-determinant FD: {0} -> 1 with idx_bcd on (1, 2, 3) must NOT
+  // swallow FD-dropped column 1 into prefix_ndv and double-count it against 0.
+  const Schema sc4(
+      "pfx_fd_ext",
+      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  TableStatistics ext_fd(sc4);
+  ext_fd.Assign(100000,
+                {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 1000,
+                                           {}, {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 1000,
+                                           {}, {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 1, {},
+                                           {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 1, {},
+                                           {}, {}, {}, 0.0)},
+                1, true);
+  ext_fd.SetFunctionalDepsForTesting({{{0}, 1, 1.0}});
+  ext_fd.SetIndexStats({IndexStats{
+      .index_name = "idx_bcd",
+      .kind = IndexStatKind::kLsm,
+      .root_pid = 9,
+      .prefix_ndv = {1000, 1000, 1000},
+      .key_cols = {1, 2, 3},
+  }});
+  EXPECT_DOUBLE_EQ(ext_fd.EstimateDistinctRows({0, 1, 2, 3}), 1000.0);
+
+  // Shorter valid prefix (2, 3) is still usable when longer prefix (2, 3, 1)
+  // includes an externally determined FD-dropped column.
+  ext_fd.SetIndexStats({IndexStats{
+      .index_name = "idx_cdb",
+      .kind = IndexStatKind::kLsm,
+      .root_pid = 10,
+      .prefix_ndv = {1, 5, 1000},
+      .key_cols = {2, 3, 1},
+  }});
+  EXPECT_NEAR(ext_fd.EstimateDistinctRows({0, 1, 2, 3}),
+              1000.0 * std::sqrt(5.0), 1e-6);
+
+  // Compound FD {0, 3} -> 1 with idx_012 on (0, 1, 2) must be rejected because
+  // determinant 3 is outside the index prefix.
+  ext_fd.SetFunctionalDepsForTesting({{{0, 3}, 1, 1.0}});
+  ext_fd.SetIndexStats({IndexStats{
+      .index_name = "idx_012",
+      .kind = IndexStatKind::kLsm,
+      .root_pid = 11,
+      .prefix_ndv = {1000, 1000, 9999},
+      .key_cols = {0, 1, 2},
+  }});
+  EXPECT_DOUBLE_EQ(ext_fd.EstimateDistinctRows({0, 1, 2, 3}), 1000.0);
+
+  // Truncated unique index key_cols (key_cols.size() < prefix_ndv.size()) must
+  // not beat a truly full unique index on equal prefix length.
+  TableStatistics tie_ts(sc);
+  tie_ts.Assign(10000,
+                {ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 100, {},
+                                           {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 100, {},
+                                           {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10, {},
+                                           {}, {}, {}, 0.0)},
+                1, true);
+  tie_ts.SetIndexStats({IndexStats{
+                            .index_name = "a_trunc_uniq",
+                            .kind = IndexStatKind::kLsm,
+                            .is_unique = true,
+                            .root_pid = 12,
+                            .prefix_ndv = {100, 150, 10000},
+                            .key_cols = {0, 1},
+                        },
+                        IndexStats{
+                            .index_name = "b_full_uniq",
+                            .kind = IndexStatKind::kLsm,
+                            .is_unique = true,
+                            .root_pid = 13,
+                            .prefix_ndv = {100, 222},
+                            .key_cols = {0, 1},
+                        }});
+  EXPECT_DOUBLE_EQ(tie_ts.EstimateDistinctRows({0, 1}), 222.0);
+
+  // End-to-end TableStatistics::Update populates key_cols and
+  // EstimateDistinctRows consumes the full-table HLL prefix_ndv.
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "pfx_ndv_e2e_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  const Schema e2e_sc(
+      "t",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, e2e_sc));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "t", IndexSchema("idx_ab", {1, 2}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "t"));
+    for (int64_t i = 0; i < 3000; ++i) {
+      const int64_t a = i % 100;
+      const int64_t b = (a * 3 + ((i / 100) % 2)) % 100;
+      ASSERT_SUCCESS(
+          t2.Insert(ctx.txn_, Row({Value(i), Value(a), Value(b)})).GetStatus());
+    }
+    TableStatistics measured(e2e_sc);
+    ASSERT_SUCCESS(measured.Update(ctx.txn_, t2));
+    ASSERT_NE(measured.Indexes(), nullptr);
+    bool found_idx = false;
+    for (const IndexStats& is : *measured.Indexes()) {
+      if (is.index_name == "idx_ab") {
+        EXPECT_EQ(is.key_cols, (std::vector<uint16_t>{1U, 2U}));
+        ASSERT_EQ(is.prefix_ndv.size(), 2U);
+        EXPECT_NEAR(static_cast<double>(is.prefix_ndv[1]), 200.0, 20.0);
+        EXPECT_DOUBLE_EQ(measured.EstimateDistinctRows({1, 2}),
+                         static_cast<double>(is.prefix_ndv[1]));
+        EXPECT_DOUBLE_EQ(measured.EstimateDistinctRows({2, 1}),
+                         static_cast<double>(is.prefix_ndv[1]));
+        found_idx = true;
+      }
+    }
+    EXPECT_TRUE(found_idx);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
