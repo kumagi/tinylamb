@@ -6551,4 +6551,391 @@ TEST(OocTilePrimitivesTest,
   EXPECT_TRUE(out.Col(0).is_heterogeneous);
 }
 
+TEST(RecursivePartitionerTest,
+     TileSwcScatterMatchesReferenceAcrossOffsetsAndCounts) {
+  TempDirGuard dir("ooc_part_tile_swc");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(4ULL << 20, 4ULL << 20));
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+
+  struct CaseCfg {
+    uint32_t level_offset;
+    uint32_t fanout_bits;
+  };
+  const std::vector<CaseCfg> configs = {
+      {0, 4}, {0, 6}, {6, 4}, {6, 6}, {10, 4}, {10, 6}, {12, 6}, {13, 4},
+  };
+  const std::vector<uint32_t> counts = {0, 1, 15, 16, 17, 1025};
+
+  struct alignas(ooc::SwcPolicy::kCacheLineBytes) SwcLine {
+    std::array<uint32_t, SwcScatterDesc::kLineSlots> values{};
+  };
+
+  for (const CaseCfg& cfg : configs) {
+    const uint32_t fanout = uint32_t{1} << cfg.fanout_bits;
+    const bool within_16 =
+        cfg.level_offset <= HashSpec::kRadixBits - cfg.fanout_bits;
+    const uint32_t shift =
+        within_16
+            ? static_cast<uint32_t>(64U - cfg.level_offset - cfg.fanout_bits)
+            : 0U;
+
+    for (const uint32_t count : counts) {
+      for (const bool use_sel : {false, true}) {
+        const uint32_t backing_rows = use_sel ? (count * 2U + 5U) : count;
+        TileView tile;
+        if (backing_rows > 0) {
+          TileBuilder builder;
+          builder.ResetUntyped(arena, 1, backing_rows);
+          for (uint32_t i = 0; i < backing_rows; ++i) {
+            ASSERT_SUCCESS(
+                builder.AppendRow(Row({Value(static_cast<int64_t>(i))})));
+          }
+          ASSERT_SUCCESS(builder.Finish(&tile));
+        }
+
+        std::vector<uint32_t> sel;
+        uint32_t empty_sel_sentinel = 0;
+        if (use_sel) {
+          if (count > 0) {
+            sel.resize(count);
+            for (uint32_t i = 0; i < count; ++i) {
+              sel[i] = backing_rows - 1U - (i * 2U);
+            }
+            tile.SetSelection(sel.data(), count);
+          } else {
+            tile.SetSelection(&empty_sel_sentinel, 0);
+          }
+        }
+
+        std::vector<uint64_t> hashes(count);
+        for (uint32_t i = 0; i < count; ++i) {
+          hashes[i] = SplitMix64(uint64_t{i} * 131U + cfg.level_offset * 17U +
+                                 cfg.fanout_bits);
+        }
+
+        RecursivePartitioner part(
+            RecursivePartitioner::Options{
+                .spill_store = &store,
+                .memory_budget_bytes = 4ULL << 20,
+                .grant = &grant,
+                .force_spill = true,
+                .fixed_root_fanout_bits = cfg.fanout_bits,
+                .initial_bit_offset = cfg.level_offset,
+            },
+            [](const TileView&, uint64_t*) {});
+        ASSERT_SUCCESS(part.AddTile(tile, hashes));
+        PartitionLeafSet leaves;
+        ASSERT_SUCCESS(part.Finalize(&leaves));
+
+        std::vector<std::vector<int64_t>> actual(fanout);
+        for (size_t li = 0; li < leaves.leaves.size(); ++li) {
+          const PartitionLeaf& leaf = leaves.leaves[li];
+          ASSERT_TRUE(leaf.has_root_bucket);
+          ASSERT_LT(leaf.root_bucket, fanout);
+          ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+              &store, leaf, [&](TileView&& out_tile) -> Status {
+                for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+                  actual[leaf.root_bucket].push_back(
+                      out_tile.RowAt(r)[0].AsInt64());
+                }
+                return Status::kSuccess;
+              }));
+          leaves.DropLeaf(li);
+        }
+
+        std::vector<uint32_t> bucket_ids(count);
+        std::vector<uint32_t> phys_rows(count);
+        for (uint32_t i = 0; i < count; ++i) {
+          bucket_ids[i] = RecursivePartitioner::RadixBucketAtOffset(
+              hashes[i], cfg.level_offset, cfg.fanout_bits);
+          phys_rows[i] = use_sel ? sel[i] : i;
+        }
+        std::vector<size_t> ref_counts(fanout + 1, 0);
+        std::vector<size_t> ref_cursor(fanout + 1, 0);
+        std::vector<uint32_t> ref_scattered(count);
+        (void)ooc::ScatterRowIndicesWithSwc(
+            fanout, bucket_ids, phys_rows, &grant, ref_counts.data(),
+            ref_cursor.data(), ref_scattered.data());
+        std::vector<std::vector<int64_t>> expected(fanout);
+        for (uint32_t b = 0; b < fanout; ++b) {
+          for (size_t k = ref_counts[b]; k < ref_counts[b + 1]; ++k) {
+            expected[b].push_back(static_cast<int64_t>(ref_scattered[k]));
+          }
+        }
+
+        EXPECT_EQ(actual, expected)
+            << "offset=" << cfg.level_offset << " bits=" << cfg.fanout_bits
+            << " count=" << count << " sel=" << use_sel;
+
+        if (within_16) {
+          std::vector<uint32_t> c0_counts(fanout + 1, 0);
+          std::vector<uint32_t> c0_cursors(fanout, 0);
+          std::vector<uint32_t> c0_swc_counts(fanout, 0);
+          std::vector<uint32_t> c0_scattered(count);
+          std::vector<SwcLine> swc_lines(fanout);
+          const SwcScatterDesc desc{
+              .hashes = hashes.data(),
+              .phys_rows = (use_sel && count > 0) ? sel.data() : nullptr,
+              .bloom_words = nullptr,
+              .bloom_mask = 0,
+              .counts = c0_counts.data(),
+              .cursors = c0_cursors.data(),
+              .scattered_out = c0_scattered.data(),
+              .swc_lines = swc_lines[0].values.data(),
+              .swc_counts = c0_swc_counts.data(),
+              .out_rejected = nullptr,
+              .count = count,
+              .fanout_bits = cfg.fanout_bits,
+              .bit_offset = shift,
+          };
+          const size_t c0_kept = ScatterRowIndicesTierC0(desc);
+          EXPECT_EQ(c0_kept, count);
+          EXPECT_EQ(c0_scattered, ref_scattered);
+
+          const auto kernel = JitSwcScatterStage::SelectKernel(false, use_sel);
+          if (const auto jit = JitSwcScatterStage::Lookup(kernel)) {
+            std::vector<uint32_t> j_counts(fanout + 1, 0);
+            std::vector<uint32_t> j_cursors(fanout, 0);
+            std::vector<uint32_t> j_swc_counts(fanout, 0);
+            std::vector<uint32_t> j_scattered(count);
+            std::vector<SwcLine> j_lines(fanout);
+            SwcScatterDesc j_desc = desc;
+            j_desc.counts = j_counts.data();
+            j_desc.cursors = j_cursors.data();
+            j_desc.scattered_out = j_scattered.data();
+            j_desc.swc_lines = j_lines[0].values.data();
+            j_desc.swc_counts = j_swc_counts.data();
+            EXPECT_EQ(jit->Scatter(j_desc), count);
+            EXPECT_EQ(j_counts, c0_counts);
+            EXPECT_EQ(j_scattered, c0_scattered);
+          }
+        }
+
+        EXPECT_EQ(grant.UsedBytes(), 0U);
+        EXPECT_EQ(store.Stats().live_segments, 0U);
+        arena.Reset();
+      }
+    }
+  }
+}
+
+TEST(RecursivePartitionerTest,
+     TileSwcScatterAllSameBucketSkewAndMultiLevelSpill) {
+  TempDirGuard dir("ooc_part_tile_swc_skew_multi");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(4ULL << 20, 4ULL << 20));
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+
+  constexpr uint32_t kSkewRows = 1025;
+  TileBuilder skew_builder;
+  skew_builder.ResetUntyped(arena, 2, kSkewRows);
+  const std::string pad(128, 'K');
+  for (uint32_t i = 0; i < kSkewRows; ++i) {
+    ASSERT_SUCCESS(skew_builder.AppendRow(
+        Row({Value(static_cast<int64_t>(i)), Value(std::string(pad))})));
+  }
+  TileView skew_tile;
+  ASSERT_SUCCESS(skew_builder.Finish(&skew_tile));
+  std::vector<uint64_t> same_hashes(kSkewRows, 0xABCD000000000000ULL);
+
+  RecursivePartitioner skew_part(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = 64ULL << 10,
+          .grant = &grant,
+          .max_depth = 8,
+          .force_spill = true,
+          .fixed_root_fanout_bits = 6,
+      },
+      [](const TileView& t, uint64_t* out) {
+        std::fill_n(out, t.Size(), 0xABCD000000000000ULL);
+      });
+  ASSERT_SUCCESS(skew_part.AddTile(skew_tile, same_hashes));
+  PartitionLeafSet skew_leaves;
+  ASSERT_SUCCESS(skew_part.Finalize(&skew_leaves));
+  EXPECT_GT(skew_part.SkewFallbackCount(), 0U);
+
+  std::vector<int64_t> skew_ids;
+  for (size_t li = 0; li < skew_leaves.leaves.size(); ++li) {
+    ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+        &store, skew_leaves.leaves[li], [&](TileView&& out_tile) -> Status {
+          for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+            skew_ids.push_back(out_tile.RowAt(r)[0].AsInt64());
+          }
+          return Status::kSuccess;
+        }));
+    skew_leaves.DropLeaf(li);
+  }
+  ASSERT_EQ(skew_ids.size(), kSkewRows);
+  for (uint32_t i = 0; i < kSkewRows; ++i) {
+    EXPECT_EQ(skew_ids[i], static_cast<int64_t>(i));
+  }
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+
+  // Force depth >= 2 with fanout_bits = 6 so depth 2 uses level_offset = 12
+  // (12 + 6 = 18 > 16), exercising the MixHashWithDepth fallback after JIT SWC.
+  // Bits [58..63] and [52..57] split 2 ways at depths 0 and 1 (50% shrink each,
+  // avoiding skew fallback), while distinct lower bits spread at depth 2.
+  constexpr uint32_t kMultiRows = 2048;
+  TileBuilder multi_builder;
+  multi_builder.ResetUntyped(arena, 2, kMultiRows);
+  const std::string wide_pad(512, 'M');
+  for (uint32_t i = 0; i < kMultiRows; ++i) {
+    ASSERT_SUCCESS(multi_builder.AppendRow(
+        Row({Value(static_cast<int64_t>(i)), Value(std::string(wide_pad))})));
+  }
+  TileView multi_tile;
+  ASSERT_SUCCESS(multi_builder.Finish(&multi_tile));
+  auto multi_hash_of = [](uint64_t id) noexcept -> uint64_t {
+    const uint64_t base = SplitMix64(id) & 0x000FFFFFFFFFFFFFULL;
+    const uint64_t d0 = id & 1ULL;
+    const uint64_t d1 = (id >> 1U) & 1ULL;
+    return base | (d0 << 58U) | (d1 << 52U);
+  };
+  std::vector<uint64_t> multi_hashes(kMultiRows);
+  for (uint32_t i = 0; i < kMultiRows; ++i) {
+    multi_hashes[i] = multi_hash_of(i);
+  }
+
+  RecursivePartitioner multi_part(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = 64ULL << 10,
+          .grant = &grant,
+          .max_depth = 8,
+          .force_spill = true,
+          .fixed_root_fanout_bits = 6,
+      },
+      [&multi_hash_of](const TileView& t, uint64_t* out) {
+        for (uint32_t r = 0; r < t.Size(); ++r) {
+          out[r] =
+              multi_hash_of(static_cast<uint64_t>(t.RowAt(r)[0].AsInt64()));
+        }
+      });
+  ASSERT_SUCCESS(multi_part.AddTile(multi_tile, multi_hashes));
+  PartitionLeafSet multi_leaves;
+  ASSERT_SUCCESS(multi_part.Finalize(&multi_leaves));
+  EXPECT_GE(multi_part.MaxObservedDepth(), 2U);
+  EXPECT_EQ(multi_part.SkewFallbackCount(), 0U);
+
+  std::vector<bool> seen(kMultiRows, false);
+  uint32_t recovered = 0;
+  for (size_t li = 0; li < multi_leaves.leaves.size(); ++li) {
+    ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+        &store, multi_leaves.leaves[li], [&](TileView&& out_tile) -> Status {
+          for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+            const int64_t id = out_tile.RowAt(r)[0].AsInt64();
+            if (id >= 0 && id < static_cast<int64_t>(kMultiRows) &&
+                !seen[static_cast<size_t>(id)]) {
+              seen[static_cast<size_t>(id)] = true;
+              ++recovered;
+            }
+          }
+          return Status::kSuccess;
+        }));
+    multi_leaves.DropLeaf(li);
+  }
+  EXPECT_EQ(recovered, kMultiRows);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+}
+
+TEST(RecursivePartitionerTest, TileSwcScatterTightGrantFallsBackWithoutLeak) {
+  TempDirGuard dir("ooc_part_tile_swc_tight");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  constexpr uint32_t kFanoutBits = 6;
+  constexpr uint32_t kFanout = uint32_t{1} << kFanoutBits;
+  constexpr uint32_t kRows = 1025;
+  constexpr size_t kGrantTotal = 32ULL << 10;
+  constexpr size_t kAvail = 16ULL << 10;
+  // After writer I/O reservation (64 * 128B = 8192B), 8192B remain: enough for
+  // `scattered_out` (4100B) but 4B short of `swc_lines` (4096B), so
+  // `SwcPolicy::TryReserve` declines SWC staging and falls back cleanly.
+  constexpr size_t kSiblingHeld = kGrantTotal - kAvail;
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(kGrantTotal, kGrantTotal));
+  ASSERT_TRUE(grant.TryConsume(kSiblingHeld));
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+
+  TileBuilder builder;
+  builder.ResetUntyped(arena, 1, kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    ASSERT_SUCCESS(builder.AppendRow(Row({Value(static_cast<int64_t>(i))})));
+  }
+  TileView tile;
+  ASSERT_SUCCESS(builder.Finish(&tile));
+  std::vector<uint64_t> hashes(kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    hashes[i] = SplitMix64(uint64_t{i} + 99U);
+  }
+
+  RecursivePartitioner part(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = 4ULL << 20,
+          .grant = &grant,
+          .force_spill = true,
+          .fixed_root_fanout_bits = kFanoutBits,
+      },
+      [](const TileView&, uint64_t*) {});
+  ASSERT_SUCCESS(part.AddTile(tile, hashes));
+  PartitionLeafSet leaves;
+  ASSERT_SUCCESS(part.Finalize(&leaves));
+
+  std::vector<std::vector<int64_t>> actual(kFanout);
+  for (size_t li = 0; li < leaves.leaves.size(); ++li) {
+    const PartitionLeaf& leaf = leaves.leaves[li];
+    ASSERT_TRUE(leaf.has_root_bucket);
+    ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+        &store, leaf, [&](TileView&& out_tile) -> Status {
+          for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+            actual[leaf.root_bucket].push_back(out_tile.RowAt(r)[0].AsInt64());
+          }
+          return Status::kSuccess;
+        }));
+    leaves.DropLeaf(li);
+  }
+
+  std::vector<uint32_t> bucket_ids(kRows);
+  std::vector<uint32_t> phys_rows(kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    bucket_ids[i] =
+        RecursivePartitioner::RadixBucketAtOffset(hashes[i], 0, kFanoutBits);
+    phys_rows[i] = i;
+  }
+  std::vector<size_t> ref_counts(kFanout + 1, 0);
+  std::vector<size_t> ref_cursor(kFanout + 1, 0);
+  std::vector<uint32_t> ref_scattered(kRows);
+  (void)ooc::ScatterRowIndicesWithSwc(kFanout, bucket_ids, phys_rows, nullptr,
+                                      ref_counts.data(), ref_cursor.data(),
+                                      ref_scattered.data());
+  std::vector<std::vector<int64_t>> expected(kFanout);
+  for (uint32_t b = 0; b < kFanout; ++b) {
+    for (size_t k = ref_counts[b]; k < ref_counts[b + 1]; ++k) {
+      expected[b].push_back(static_cast<int64_t>(ref_scattered[k]));
+    }
+  }
+
+  EXPECT_EQ(actual, expected);
+  EXPECT_EQ(grant.UsedBytes(), kSiblingHeld);
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+  grant.ReleaseConsumed(kSiblingHeld);
+}
+
 }  // namespace tinylamb

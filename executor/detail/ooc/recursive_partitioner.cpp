@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <ranges>
 #include <span>
 #include <utility>
@@ -15,6 +16,8 @@
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/swc_buffer.hpp"
+#include "expression/jit.hpp"
+#include "expression/tier_c0.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
 
@@ -25,6 +28,13 @@ constexpr size_t kPartitionWriteBatchRows = 128;
 constexpr size_t kPartitionWriteBatchBytes = 16ULL << 10;
 constexpr size_t kPeakReportStepBytes = size_t{64} << 10;
 constexpr size_t kMaxSwcFanout = ooc::kMaxSwcRadixFanout;
+
+struct alignas(ooc::SwcPolicy::kCacheLineBytes) SwcScatterLine {
+  std::array<uint32_t, SwcScatterDesc::kLineSlots> values{};
+};
+static_assert(sizeof(SwcScatterLine) == ooc::SwcPolicy::kCacheLineBytes);
+static_assert(alignof(SwcScatterLine) == ooc::SwcPolicy::kCacheLineBytes);
+static_assert(kMaxSwcFanout == SwcScatterDesc::kMaxFanout);
 
 uint64_t MixHashWithDepth(uint64_t hash, uint64_t depth) noexcept {
   return SplitMix64Finalizer(hash ^ (depth * 0x9e3779b97f4a7c15ULL));
@@ -622,24 +632,11 @@ Status RecursivePartitioner::ScatterTileToBuckets(
           return has_sel ? base_sel[r] : r;
         };
 
-        auto scatter_range = [&](uint32_t begin, uint32_t end,
-                                 uint32_t* bucket_ids, uint32_t* phys_rows,
-                                 uint32_t* scattered, size_t* counts,
-                                 size_t* cursor) -> Status {
-          const uint32_t cnt_total = end - begin;
-          for (uint32_t i = 0; i < cnt_total; ++i) {
-            bucket_ids[i] =
-                RadixBucketAtOffset(hashes[begin + i], bit_offset, fanout_bits);
-            phys_rows[i] = mapped_row(begin + i);
-          }
-          (void)ooc::ScatterRowIndicesWithSwc(
-              fanout, std::span<const uint32_t>(bucket_ids, cnt_total),
-              std::span<const uint32_t>(phys_rows, cnt_total), options_.grant,
-              counts, cursor, scattered);
-
+        auto emit_buckets = [&](const uint32_t* scattered,
+                                auto count_at) -> Status {
           for (size_t b = 0; b < fanout; ++b) {
-            const size_t b_begin = counts[b];
-            const size_t b_end = counts[b + 1];
+            const size_t b_begin = count_at(b);
+            const size_t b_end = count_at(b + 1);
             if (b_begin == b_end) {
               continue;
             }
@@ -665,6 +662,88 @@ Status RecursivePartitioner::ScatterTileToBuckets(
             bw.row_count += cnt;
           }
           return Status::kSuccess;
+        };
+
+        // L8b/L23: Use JitSwcScatterStage only within K14's 16-bit radix slice
+        // [48..63]; deeper offsets remix via MixHashWithDepth in
+        // RadixBucketAtOffset and fall back to ScatterRowIndicesWithSwc.
+        const bool jit_swc_eligible =
+            n >= ooc::kSwcRadixMinRows &&
+            fanout_bits >= SwcScatterDesc::kMinFanoutBits &&
+            fanout_bits <= SwcScatterDesc::kMaxFanoutBits &&
+            bit_offset <= HashSpec::kRadixBits - fanout_bits;
+        if (jit_swc_eligible) {
+          std::optional<QueryMemoryGrant::LocalBatchCache> out_cache;
+          std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
+          const size_t out_bytes =
+              SaturatedMul(static_cast<size_t>(n), sizeof(uint32_t));
+          const bool out_reserved =
+              options_.grant == nullptr ||
+              (out_cache.emplace(options_.grant, /*refill_bytes=*/0),
+               out_cache->Reserve(out_bytes));
+          if (!out_reserved) {
+            out_cache.reset();
+          }
+          if (out_reserved && ooc::SwcPolicy::TryReserve(
+                                  1, fanout, options_.grant, &swc_cache)) {
+            const bool has_phys = has_sel && base_sel != nullptr;
+            const auto kernel =
+                JitSwcScatterStage::SelectKernel(/*has_bloom=*/false, has_phys);
+            if (const auto jit = JitSwcScatterStage::Acquire(kernel)) {
+              std::unique_ptr<SwcScatterLine[]> swc_lines(
+                  new (std::nothrow) SwcScatterLine[fanout]);
+              if (swc_lines != nullptr &&
+                  (reinterpret_cast<uintptr_t>(swc_lines.get()) &
+                   (ooc::SwcPolicy::kCacheLineBytes - 1U)) == 0U) {
+                std::vector<uint32_t> scattered_vec(n);
+                std::array<uint32_t, kMaxSwcFanout + 1> counts_u32{};
+                std::array<uint32_t, kMaxSwcFanout> cursors_u32{};
+                std::array<uint32_t, kMaxSwcFanout> swc_counts_u32{};
+                const uint32_t shift =
+                    static_cast<uint32_t>(64U - bit_offset - fanout_bits);
+                const SwcScatterDesc desc{
+                    .hashes = hashes.data(),
+                    .phys_rows = has_phys ? base_sel : nullptr,
+                    .bloom_words = nullptr,
+                    .bloom_mask = 0,
+                    .counts = counts_u32.data(),
+                    .cursors = cursors_u32.data(),
+                    .scattered_out = scattered_vec.data(),
+                    .swc_lines = swc_lines[0].values.data(),
+                    .swc_counts = swc_counts_u32.data(),
+                    .out_rejected = nullptr,
+                    .count = n,
+                    .fanout_bits = fanout_bits,
+                    .bit_offset = shift,
+                };
+                (void)jit->Scatter(desc);
+                swc_lines.reset();
+                swc_cache.reset();
+                return emit_buckets(
+                    scattered_vec.data(),
+                    [&](size_t b) noexcept -> size_t { return counts_u32[b]; });
+              }
+            }
+          }
+        }
+
+        auto scatter_range = [&](uint32_t begin, uint32_t end,
+                                 uint32_t* bucket_ids, uint32_t* phys_rows,
+                                 uint32_t* scattered, size_t* counts,
+                                 size_t* cursor) -> Status {
+          const uint32_t cnt_total = end - begin;
+          for (uint32_t i = 0; i < cnt_total; ++i) {
+            bucket_ids[i] =
+                RadixBucketAtOffset(hashes[begin + i], bit_offset, fanout_bits);
+            phys_rows[i] = mapped_row(begin + i);
+          }
+          (void)ooc::ScatterRowIndicesWithSwc(
+              fanout, std::span<const uint32_t>(bucket_ids, cnt_total),
+              std::span<const uint32_t>(phys_rows, cnt_total), options_.grant,
+              counts, cursor, scattered);
+          return emit_buckets(scattered, [&](size_t b) noexcept -> size_t {
+            return counts[b];
+          });
         };
 
         constexpr uint32_t kStackChunk = 64;
