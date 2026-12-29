@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -23550,27 +23551,38 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           buckets.resize(num_active);
           static_assert(kMaxRadixParts == SwcScatterDesc::kMaxFanout);
           // L8b/L23: Acquire the LambSSA-compiled 64B SWC identity scatter
-          // kernel once on the coordinator thread before parallel scatter.
+          // kernel lazily only after a worker passes every scatter precondition
+          // (including SwcPolicy::TryReserve and alignment) so we never compile
+          // a kernel that executes zero times.
           const bool swc_jit_enabled =
               JitInt64Kernels::Available() &&
               !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
               StageEvalEnabled();
-          const bool any_swc_eligible =
-              std::ranges::any_of(active_indices, [&](size_t wi) noexcept {
-                return workers_[wi]->compact_->Size() >= ooc::kSwcRadixMinRows;
-              });
+          const auto swc_part_bits =
+              static_cast<unsigned>(std::countr_zero(num_parts));
+          const bool swc_fanout_ok =
+              swc_part_bits >= SwcScatterDesc::kMinFanoutBits &&
+              swc_part_bits <= SwcScatterDesc::kMaxFanoutBits &&
+              swc_part_bits <= HashSpec::kRadixBits &&
+              num_parts == (size_t{1} << swc_part_bits);
+          std::once_flag swc_jit_once;
           std::optional<JitSwcScatterStage> swc_jit;
-          if (swc_jit_enabled && any_swc_eligible &&
-              !ctx->grant.SpillRequested()) {
-            swc_jit = JitSwcScatterStage::Acquire(
-                JitSwcScatterStage::Kernel::kIdentity);
-          }
+          auto acquire_swc_jit = [&]() noexcept -> const JitSwcScatterStage* {
+            if (!swc_jit_enabled || !swc_fanout_ok ||
+                ctx->grant.SpillRequested()) {
+              return nullptr;
+            }
+            std::call_once(swc_jit_once, [&]() noexcept {
+              swc_jit = JitSwcScatterStage::Acquire(
+                  JitSwcScatterStage::Kernel::kIdentity);
+            });
+            return swc_jit.has_value() ? &*swc_jit : nullptr;
+          };
           auto scatter = [&](size_t ai, const CompactState& src, auto is_unique,
                              bool all_non_unique = false) -> Status {
             auto& dst = buckets[ai];
             const auto n = src.Size();
-            const auto part_bits =
-                static_cast<unsigned>(std::countr_zero(num_parts));
+            const auto part_bits = swc_part_bits;
             auto part = [&](size_t g) -> size_t {
               if (is_unique(g)) return num_parts;
               return HashSpec::Radix(src.key_hashes[g], part_bits);
@@ -23585,14 +23597,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             auto try_jit_scatter = [&](bool compute_offsets) -> bool {
               // Level offset is 0, so `part_bits` lies inside K14's 16-bit
               // radix slice [48..63] without `MixHashWithDepth` remixing.
-              if (!swc_jit.has_value() || n < ooc::kSwcRadixMinRows ||
+              if (!swc_jit_enabled || !swc_fanout_ok ||
+                  n < ooc::kSwcRadixMinRows ||
                   n > std::numeric_limits<uint32_t>::max() ||
-                  src.key_hashes.size() < n ||
-                  part_bits < SwcScatterDesc::kMinFanoutBits ||
-                  part_bits > SwcScatterDesc::kMaxFanoutBits ||
-                  part_bits > HashSpec::kRadixBits ||
-                  num_parts != (size_t{1} << part_bits) ||
-                  ctx->grant.SpillRequested()) {
+                  src.key_hashes.size() < n || ctx->grant.SpillRequested()) {
                 return false;
               }
               if (!compute_offsets &&
@@ -23610,6 +23618,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                       swc_lines{};
               if ((reinterpret_cast<uintptr_t>(swc_lines.data()) &
                    (ooc::SwcPolicy::kCacheLineBytes - 1U)) != 0U) {
+                return false;
+              }
+              const JitSwcScatterStage* jit = acquire_swc_jit();
+              if (jit == nullptr) {
                 return false;
               }
               std::array<uint32_t, SwcScatterDesc::kMaxFanout + 1> counts32{};
@@ -23630,7 +23642,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   .fanout_bits = part_bits,
                   .bit_offset = static_cast<uint32_t>(64U - part_bits),
               };
-              const size_t kept = swc_jit->Scatter(desc);
+              const size_t kept = jit->Scatter(desc);
               (void)kept;
               assert(kept == n);
               if (compute_offsets) {
@@ -23645,8 +23657,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
               return true;
             };
-            if (all_non_unique && !need_extra_meta && swc_jit.has_value() &&
-                n >= ooc::kSwcRadixMinRows) {
+            if (all_non_unique && !need_extra_meta && swc_jit_enabled &&
+                swc_fanout_ok && n >= ooc::kSwcRadixMinRows) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
               dst.gids = std::make_unique_for_overwrite<uint32_t[]>(n);
               if (try_jit_scatter(/*compute_offsets=*/true)) {
@@ -23693,7 +23705,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               dst.gids = std::make_unique_for_overwrite<uint32_t[]>(n);
             }
             bool scattered_with_swc = false;
-            if (swc_jit.has_value() && n >= ooc::kSwcRadixMinRows) {
+            if (swc_jit_enabled && swc_fanout_ok &&
+                n >= ooc::kSwcRadixMinRows) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
               scattered_with_swc = try_jit_scatter(/*compute_offsets=*/false);
               if (scattered_with_swc) {
