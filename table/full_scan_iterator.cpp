@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -208,6 +209,74 @@ struct FastIntFilter {
   }
 };
 
+constexpr uint64_t kRfOrderRefreshStride = 16;
+
+struct RuntimeFilterOrderKey {
+  uint8_t tier{4};
+  uint32_t pass_rate_micros{0};
+  uint8_t non_dense{1};
+  uint8_t orig_idx{0};
+  bool operator<(const RuntimeFilterOrderKey& o) const noexcept {
+    if (tier != o.tier) return tier < o.tier;
+    if (pass_rate_micros != o.pass_rate_micros) {
+      return pass_rate_micros < o.pass_rate_micros;
+    }
+    if (non_dense != o.non_dense) return non_dense < o.non_dense;
+    return orig_idx < o.orig_idx;
+  }
+};
+
+// Strict weak ordering over immutable snapshot keys (safe under concurrent
+// ObservedPassRate()/IsDynamicallyBypassed() updates from scan workers).
+[[nodiscard]] RuntimeFilterOrderKey ComputeRuntimeFilterOrderKey(
+    const RuntimeFilterGroup* grp, size_t orig_idx) noexcept {
+  RuntimeFilterOrderKey key;
+  key.orig_idx = static_cast<uint8_t>(orig_idx);
+  if (grp == nullptr) {
+    key.tier = 4;
+    return key;
+  }
+  if (grp->RejectsAll()) {
+    key.tier = 0;
+    return key;
+  }
+  if (grp->IsDynamicallyBypassed()) {
+    key.tier = 3;
+    return key;
+  }
+  key.non_dense = grp->has_dense_bits() ? 0U : 1U;
+  const double rate = grp->ObservedPassRate();
+  if (rate >= 0.0) {
+    key.tier = 1;
+    const double clamped = std::clamp(rate, 0.0, 1.0);
+    key.pass_rate_micros = static_cast<uint32_t>(std::llround(clamped * 1e6));
+  } else {
+    key.tier = 2;
+  }
+  return key;
+}
+
+template <size_t MaxN, typename FilterVec>
+void ComputeRuntimeFilterOrder(const FilterVec& filters,
+                               std::array<uint8_t, MaxN>* out_order) noexcept {
+  const size_t n = std::min(filters.size(), MaxN);
+  std::array<RuntimeFilterOrderKey, MaxN> keys{};
+  for (size_t i = 0; i < n; ++i) {
+    keys[i] = ComputeRuntimeFilterOrderKey(filters[i].group, i);
+    (*out_order)[i] = static_cast<uint8_t>(i);
+  }
+  for (size_t i = 1; i < n; ++i) {
+    const uint8_t cur_idx = (*out_order)[i];
+    const RuntimeFilterOrderKey cur_key = keys[cur_idx];
+    size_t j = i;
+    while (j > 0 && cur_key < keys[(*out_order)[j - 1]]) {
+      (*out_order)[j] = (*out_order)[j - 1];
+      --j;
+    }
+    (*out_order)[j] = cur_idx;
+  }
+}
+
 bool RangeAlwaysSatisfies(BinaryOperation op, int64_t lo, int64_t hi,
                           int64_t c) noexcept {
   switch (op) {
@@ -304,6 +373,41 @@ struct LSTableLazyTransient {
 };
 
 struct FullScanInternal {
+  template <size_t MaxN, typename FilterVec>
+  [[nodiscard]] static std::span<const uint8_t> RefreshRfOrder(
+      const FilterVec& filters,
+      FullScanIterator::RuntimeFilterOrderState<MaxN>* state) noexcept {
+    const size_t n = filters.size();
+    if (n < 2U || n > MaxN) {
+      return {};
+    }
+    const bool init = (state->count != n);
+    const bool reeval =
+        init || ((++state->batches & (kRfOrderRefreshStride - 1U)) == 0U);
+    if (reeval) {
+      ComputeRuntimeFilterOrder<MaxN>(filters, &state->order);
+      state->count = n;
+      if (init) {
+        state->batches = 0;
+      }
+    }
+    return std::span<const uint8_t>(state->order.data(), n);
+  }
+
+  template <size_t MaxN, typename FilterVec>
+  static void ResetAndComputeRfOrder(
+      const FilterVec& filters,
+      FullScanIterator::RuntimeFilterOrderState<MaxN>* state) noexcept {
+    const size_t n = filters.size();
+    state->batches = 0;
+    if (n < 2U || n > MaxN) {
+      state->count = 0;
+      return;
+    }
+    ComputeRuntimeFilterOrder<MaxN>(filters, &state->order);
+    state->count = n;
+  }
+
   static void InitScan(FullScanIterator& it, bool typed_batches_only) {
     StatusOr<TableLease> lease = it.table_->AcquireLease(it.txn_->ID());
     if (!lease.HasValue()) {
@@ -512,19 +616,73 @@ struct FullScanInternal {
 
   static bool LSTableZoneMapsPass(const FullScanIterator& it,
                                   const LSTablePageBlock& blk) {
-    std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8> extra_zm{};
-    const size_t n = it.FillExtraZoneMaps(&extra_zm);
-    return blk.MatchesZoneMaps(it.peek_compares_, it.runtime_filter_,
-                               it.key_column_, std::span{extra_zm.data(), n});
+    if (blk.row_count == 0) {
+      return false;
+    }
+    if (it.peek_compares_ != nullptr && !it.peek_compares_->empty() &&
+        !blk.MatchesZoneMaps(it.peek_compares_, nullptr, std::nullopt, {})) {
+      return false;
+    }
+    const uint64_t remaining = blk.row_count > it.lstable_row_cursor_
+                                   ? (blk.row_count - it.lstable_row_cursor_)
+                                   : 0U;
+    const auto check_rf = [&](slot_t col_id,
+                              const RuntimeFilterGroup* rf) -> bool {
+      if (rf == nullptr) {
+        return true;
+      }
+      if (rf->RejectsAll()) {
+        return false;
+      }
+      if (!blk.columns.Contains(col_id)) {
+        return true;
+      }
+      const LSTableColumnBlock& col = blk.columns[col_id];
+      const bool is_signed_int =
+          (col.type == ValueType::kInt64 || col.type == ValueType::kDate ||
+           col.type == ValueType::kTime) &&
+          !col.is_unsigned;
+      if (col.type == ValueType::kNull || (is_signed_int && !col.has_min_max)) {
+        rf->RecordSampleRejectedBatch(remaining);
+        return false;
+      }
+      if (rf->IsDynamicallyBypassed()) {
+        return true;
+      }
+      if (is_signed_int && rf->RejectRange(col.min_int, col.max_int)) {
+        rf->RecordSampleRejectedBatch(remaining);
+        return false;
+      }
+      return true;
+    };
+    if (it.key_column_.has_value() &&
+        !check_rf(*it.key_column_, it.runtime_filter_)) {
+      return false;
+    }
+    const auto extra_order =
+        RefreshRfOrder(it.extra_runtime_filters_, &it.extra_rf_order_);
+    for (size_t i = 0; i < it.extra_runtime_filters_.size(); ++i) {
+      const auto& erf =
+          it.extra_runtime_filters_[extra_order.empty() ? i : extra_order[i]];
+      if (!check_rf(erf.column, erf.group)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   static bool StubZoneMapsPass(const FullScanIterator& it,
                                const TlcsFile& tlcs) {
     std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8> extra_zm{};
-    const size_t n = it.FillExtraZoneMaps(&extra_zm);
+    const size_t n = it.FillExtraZoneMaps(&extra_zm, /*skip_bypassed=*/true);
+    const RuntimeFilterGroup* prim_rf = it.runtime_filter_;
+    if (prim_rf != nullptr && !prim_rf->RejectsAll() &&
+        prim_rf->IsDynamicallyBypassed()) {
+      prim_rf = nullptr;
+    }
     return tlcs.BlockMatchesZoneMaps(
-        it.stub_block_idx_, it.peek_compares_, it.runtime_filter_,
-        it.key_column_, it.varchar_peek_compares_,
+        it.stub_block_idx_, it.peek_compares_, prim_rf, it.key_column_,
+        it.varchar_peek_compares_,
         it.table_ != nullptr ? &it.table_->GetSchema() : nullptr,
         std::span{extra_zm.data(), n});
   }
@@ -794,13 +952,25 @@ StatusOr<bool> FullScanIterator::PassesPeekFilters(std::string_view row) {
 
 StatusOr<bool> FullScanIterator::PassesExtraRuntimeFilters(
     std::string_view row) {
-  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
+  const auto order = FullScanInternal::RefreshRfOrder(extra_runtime_filters_,
+                                                      &extra_rf_order_);
+  for (size_t i = 0; i < extra_runtime_filters_.size(); ++i) {
+    const ExtraRuntimeFilter& filter =
+        extra_runtime_filters_[order.empty() ? i : order[i]];
+    if (filter.group == nullptr) {
+      continue;
+    }
+    if (filter.group->RejectsAll()) {
+      ++filter.pending_rejected;
+      return false;
+    }
     ASSIGN_OR_RETURN(
         std::optional<int64_t>, value,
         Row::TryPeekInteger(
             row.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
             table_->GetSchema(), filter.column));
-    if (!value || filter.group->Reject(*value)) {
+    if (!value || (!filter.group->IsDynamicallyBypassed() &&
+                   filter.group->Reject(*value))) {
       ++filter.pending_rejected;
       return false;
     }
@@ -914,22 +1084,31 @@ std::optional<std::string_view> FullScanIterator::NextVisibleImage() {
         bool keep = true;
         if ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
             key_column_.has_value()) {
-          if (!key_peek_built_) {
-            key_peek_plan_ = BuildPeek(*key_column_);
-            key_peek_built_ = true;
-          }
-          auto peeked = FullScanInternal::ResolvePeekedInt(
-              table_->GetSchema(), key_peek_plan_, *key_column_, *row);
-          if (!peeked.HasValue()) {
-            FullScanInternal::FailRowScan(*this, peeked.GetStatus());
-            return std::nullopt;
-          }
-          const std::optional<int64_t> key = peeked.Value();
-          keep = key &&
-                 !(runtime_filter_ != nullptr ? runtime_filter_->Reject(*key)
-                                              : !key_filter_->contains(*key));
-          if (!keep && runtime_filter_ != nullptr) {
+          if (runtime_filter_ != nullptr && runtime_filter_->RejectsAll()) {
+            keep = false;
             ++pending_rf_rejected_;
+          } else {
+            if (!key_peek_built_) {
+              key_peek_plan_ = BuildPeek(*key_column_);
+              key_peek_built_ = true;
+            }
+            auto peeked = FullScanInternal::ResolvePeekedInt(
+                table_->GetSchema(), key_peek_plan_, *key_column_, *row);
+            if (!peeked.HasValue()) {
+              FullScanInternal::FailRowScan(*this, peeked.GetStatus());
+              return std::nullopt;
+            }
+            const std::optional<int64_t> key = peeked.Value();
+            if (runtime_filter_ != nullptr) {
+              keep = key.has_value() &&
+                     (runtime_filter_->IsDynamicallyBypassed() ||
+                      !runtime_filter_->Reject(*key));
+              if (!keep) {
+                ++pending_rf_rejected_;
+              }
+            } else {
+              keep = key.has_value() && key_filter_->contains(*key);
+            }
           }
         }
         if (keep) {
@@ -1299,9 +1478,45 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
         const size_t stride = batch->stride, start_count = count;
         const bool has_rf = (runtime_filter_ != nullptr &&
                              key_column_.has_value() && *key_column_ < ncols);
-        const FastIntFilter main_rf(has_rf ? runtime_filter_ : nullptr);
+        const bool main_rf_rejects_all =
+            has_rf && runtime_filter_->RejectsAll();
+        const bool main_rf_bypassed = has_rf && !main_rf_rejects_all &&
+                                      runtime_filter_->IsDynamicallyBypassed();
+        const bool main_rf_active =
+            has_rf && !main_rf_rejects_all && !main_rf_bypassed;
+        const FastIntFilter main_rf(main_rf_active ? runtime_filter_ : nullptr);
         const size_t rf_off =
-            has_rf ? (sizeof(slot_t) + (sizeof(uint64_t) * (*key_column_))) : 0;
+            main_rf_active
+                ? (sizeof(slot_t) + (sizeof(uint64_t) * (*key_column_)))
+                : 0;
+        struct ActiveExtraRf {
+          size_t off{0};
+          FastIntFilter filter{nullptr};
+          const ExtraRuntimeFilter* entry{nullptr};
+          bool rejects_all{false};
+        };
+        std::array<ActiveExtraRf, kMaxExtraRuntimeFilters> active_extras{};
+        size_t n_active_extras = 0;
+        const auto extra_order = FullScanInternal::RefreshRfOrder(
+            extra_runtime_filters_, &extra_rf_order_);
+        for (size_t i = 0; i < extra_runtime_filters_.size() &&
+                           n_active_extras < active_extras.size();
+             ++i) {
+          const ExtraRuntimeFilter& erf =
+              extra_runtime_filters_[extra_order.empty() ? i : extra_order[i]];
+          if (erf.group == nullptr) {
+            continue;
+          }
+          const bool rej_all = erf.group->RejectsAll();
+          if (!rej_all && erf.group->IsDynamicallyBypassed()) {
+            continue;
+          }
+          active_extras[n_active_extras++] = {
+              .off = sizeof(slot_t) + (sizeof(uint64_t) * erf.column),
+              .filter = FastIntFilter(rej_all ? nullptr : erf.group),
+              .entry = &erf,
+              .rejects_all = rej_all};
+        }
         constexpr slot_t kNullFlag = slot_t{1} << 15;
         const size_t min_bytes = sizeof(slot_t) + (sizeof(uint64_t) * ncols);
         int64_t* const cells_data = batch->cells.data();
@@ -1326,17 +1541,17 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
             std::memcpy(&bits, row_base + off, sizeof(bits));
             return static_cast<int64_t>(TINYLAMB_BSWAP64(bits));
           };
-          if (has_rf && !main_rf.Matches(load_i64(rf_off))) {
+          if (main_rf_rejects_all ||
+              (main_rf_active && !main_rf.Matches(load_i64(rf_off)))) {
             ++local_rf_rejected;
             ++pos_.slot;
             continue;
           }
           bool extra_rej = false;
-          for (const ExtraRuntimeFilter& erf : extra_runtime_filters_) {
-            const size_t e_off =
-                sizeof(slot_t) + (sizeof(uint64_t) * erf.column);
-            if (!FastIntFilter(erf.group).Matches(load_i64(e_off))) {
-              ++erf.pending_rejected;
+          for (size_t ei = 0; ei < n_active_extras; ++ei) {
+            const ActiveExtraRf& ae = active_extras[ei];
+            if (ae.rejects_all || !ae.filter.Matches(load_i64(ae.off))) {
+              ++ae.entry->pending_rejected;
               extra_rej = true;
               break;
             }
@@ -1568,11 +1783,14 @@ void FullScanIterator::AddExtraRuntimeFilter(const RuntimeFilterGroup* group,
                                              slot_t column, ValueType type) {
   const RuntimeFilterGroup* accepted =
       AcceptsColumn(group, std::optional<slot_t>(column), type);
-  if (accepted == nullptr || extra_runtime_filters_.size() >= 7) {
+  if (accepted == nullptr ||
+      extra_runtime_filters_.size() >= kMaxExtraRuntimeFilters) {
     return;
   }
   extra_runtime_filters_.push_back(
       ExtraRuntimeFilter{.group = accepted, .column = column});
+  FullScanInternal::ResetAndComputeRfOrder(extra_runtime_filters_,
+                                           &extra_rf_order_);
   RefreshLSTableStoreForFilterColumns();
   ReseekWithRuntimeFilters();
 }
@@ -1632,7 +1850,7 @@ FullScanIterator::GetMaterializeTelemetry() noexcept {
 void FullScanIterator::AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
                                                slot_t column) {
   if (group == nullptr || (!group->HasStringFilter() && !group->RejectsAll()) ||
-      varchar_runtime_filters_.size() >= 7) {
+      varchar_runtime_filters_.size() >= kMaxVarcharRuntimeFilters) {
     return;
   }
   const Schema& schema = table_->GetSchema();
@@ -1641,6 +1859,8 @@ void FullScanIterator::AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
     return;
   }
   varchar_runtime_filters_.push_back({.group = group, .column = column});
+  FullScanInternal::ResetAndComputeRfOrder(varchar_runtime_filters_,
+                                           &varchar_rf_order_);
   RefreshLSTableStoreForFilterColumns();
   ClearLSTableMatchCache();
   if (EnforcesVarcharRuntimeFilters()) {
@@ -1663,7 +1883,7 @@ void FullScanIterator::AddCompositeRuntimeFilter(
     const std::vector<uint8_t>& case_insensitive) {
   if (group == nullptr || (!group->HasStringFilter() && !group->RejectsAll()) ||
       columns.size() < 2 || columns.size() != case_insensitive.size() ||
-      composite_runtime_filters_.size() >= 7) {
+      composite_runtime_filters_.size() >= kMaxCompositeRuntimeFilters) {
     return;
   }
   const Schema& schema = table_->GetSchema();
@@ -1680,6 +1900,8 @@ void FullScanIterator::AddCompositeRuntimeFilter(
     }
   }
   composite_runtime_filters_.push_back({group, columns, case_insensitive});
+  FullScanInternal::ResetAndComputeRfOrder(composite_runtime_filters_,
+                                           &composite_rf_order_);
   RefreshLSTableStoreForFilterColumns();
   ClearLSTableMatchCache();
   if (EnforcesCompositeRuntimeFilters()) {
@@ -1894,14 +2116,22 @@ const LSTablePageBlock* FullScanIterator::CurrentLSTableBlock() const noexcept {
 }
 
 size_t FullScanIterator::FillExtraZoneMaps(
-    std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8>* out)
-    const noexcept {
-  const size_t n_extra = std::min(extra_runtime_filters_.size(), out->size());
-  for (size_t ei = 0; ei < n_extra; ++ei) {
-    (*out)[ei] = {extra_runtime_filters_[ei].column,
-                  extra_runtime_filters_[ei].group};
+    std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8>* out,
+    bool skip_bypassed) const noexcept {
+  const auto extra_order = FullScanInternal::RefreshRfOrder(
+      extra_runtime_filters_, &extra_rf_order_);
+  size_t n_out = 0;
+  for (size_t ei = 0; ei < extra_runtime_filters_.size() && n_out < out->size();
+       ++ei) {
+    const ExtraRuntimeFilter& erf =
+        extra_runtime_filters_[extra_order.empty() ? ei : extra_order[ei]];
+    if (skip_bypassed && erf.group != nullptr && !erf.group->RejectsAll() &&
+        erf.group->IsDynamicallyBypassed()) {
+      continue;
+    }
+    (*out)[n_out++] = {erf.column, erf.group};
   }
-  return n_extra;
+  return n_out;
 }
 
 template <typename ColResolver>
@@ -1909,48 +2139,95 @@ bool FullScanIterator::MatchColumnarRow(
     uint32_t row, ColResolver&& resolve_col) const noexcept {
   if ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
       key_column_.has_value()) {
+    if (runtime_filter_ != nullptr && runtime_filter_->RejectsAll()) {
+      ++pending_rf_rejected_;
+      return false;
+    }
     const auto* col = resolve_col(*key_column_);
     if (col == nullptr || col->IsNull(row) ||
         (col->type != ValueType::kInt64 && col->type != ValueType::kDate &&
          col->type != ValueType::kTime)) {
       return false;
     }
-    const int64_t key = col->IntAt(row);
-    if (runtime_filter_ != nullptr ? runtime_filter_->Reject(key)
-                                   : !key_filter_->contains(key)) {
-      if (runtime_filter_ != nullptr) {
+    if (runtime_filter_ != nullptr) {
+      if (!runtime_filter_->IsDynamicallyBypassed() &&
+          runtime_filter_->Reject(col->IntAt(row))) {
         ++pending_rf_rejected_;
+        return false;
       }
+    } else if (!key_filter_->contains(col->IntAt(row))) {
       return false;
     }
   }
-  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
+  const auto extra_order = FullScanInternal::RefreshRfOrder(
+      extra_runtime_filters_, &extra_rf_order_);
+  for (size_t ei = 0; ei < extra_runtime_filters_.size(); ++ei) {
+    const ExtraRuntimeFilter& filter =
+        extra_runtime_filters_[extra_order.empty() ? ei : extra_order[ei]];
+    if (filter.group == nullptr) {
+      continue;
+    }
+    if (filter.group->RejectsAll()) {
+      ++filter.pending_rejected;
+      return false;
+    }
     const auto* col = resolve_col(filter.column);
     if (col == nullptr || col->IsNull(row) ||
         (col->type != ValueType::kInt64 && col->type != ValueType::kDate &&
          col->type != ValueType::kTime) ||
-        filter.group->Reject(col->IntAt(row))) {
+        (!filter.group->IsDynamicallyBypassed() &&
+         filter.group->Reject(col->IntAt(row)))) {
       ++filter.pending_rejected;
       return false;
     }
   }
-  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+  const auto vf_order = FullScanInternal::RefreshRfOrder(
+      varchar_runtime_filters_, &varchar_rf_order_);
+  for (size_t vfi = 0; vfi < varchar_runtime_filters_.size(); ++vfi) {
+    const ExtraRuntimeFilter& vf =
+        varchar_runtime_filters_[vf_order.empty() ? vfi : vf_order[vfi]];
     if (lstable_store_ != nullptr && !lstable_store_->HasColumn(vf.column)) {
       continue;
+    }
+    if (vf.group->RejectsAll()) {
+      ++vf.pending_rejected;
+      return false;
     }
     const auto* col = resolve_col(vf.column);
     if (col == nullptr || col->IsNull(row) ||
         col->type != ValueType::kVarChar ||
-        vf.group->RejectString(col->VarcharAt(row))) {
+        (!vf.group->IsDynamicallyBypassed() &&
+         vf.group->RejectString(col->VarcharAt(row)))) {
       ++vf.pending_rejected;
       return false;
     }
   }
-  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+  const auto cf_order = FullScanInternal::RefreshRfOrder(
+      composite_runtime_filters_, &composite_rf_order_);
+  for (size_t cfi = 0; cfi < composite_runtime_filters_.size(); ++cfi) {
+    const CompositeRuntimeFilter& cf =
+        composite_runtime_filters_[cf_order.empty() ? cfi : cf_order[cfi]];
     if (lstable_store_ != nullptr &&
         !std::ranges::all_of(cf.columns, [&](slot_t col) {
           return lstable_store_->HasColumn(col);
         })) {
+      continue;
+    }
+    if (cf.group->RejectsAll()) {
+      ++cf.pending_rejected;
+      return false;
+    }
+    if (cf.group->IsDynamicallyBypassed()) {
+      for (const slot_t c : cf.columns) {
+        const auto* col = resolve_col(c);
+        if (col == nullptr || col->IsNull(row) ||
+            (col->type != ValueType::kInt64 && col->type != ValueType::kDate &&
+             col->type != ValueType::kTime &&
+             col->type != ValueType::kVarChar)) {
+          ++cf.pending_rejected;
+          return false;
+        }
+      }
       continue;
     }
     bool oom_fail_open = false;
@@ -2513,6 +2790,9 @@ FullScanIterator::LSTableSliceFilterResult FullScanIterator::FilterLSTableSlice(
     }
     const LSTableColumnBlock* col = resolve_int_col(col_idx);
     if (col == nullptr) {
+      if (grp != nullptr && before > 0) {
+        grp->RecordSampleRejectedBatch(before);
+      }
       if (count_invalid_or_null) {
         *pending_rejected += before;
       }
@@ -2542,6 +2822,9 @@ FullScanIterator::LSTableSliceFilterResult FullScanIterator::FilterLSTableSlice(
         *pending_rejected += before - non_null;
       }
       if (non_null == 0) {
+        if (grp != nullptr && before > 0) {
+          grp->RecordSampleRejectedBatch(before);
+        }
         return false;
       }
     }
@@ -2573,26 +2856,60 @@ FullScanIterator::LSTableSliceFilterResult FullScanIterator::FilterLSTableSlice(
       return LSTableSliceFilterResult::kSelection;
     }
   }
-  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
+  const auto extra_order = FullScanInternal::RefreshRfOrder(
+      extra_runtime_filters_, &extra_rf_order_);
+  for (size_t efi = 0; efi < extra_runtime_filters_.size(); ++efi) {
+    const ExtraRuntimeFilter& filter =
+        extra_runtime_filters_[extra_order.empty() ? efi : extra_order[efi]];
+    if (filter.group == nullptr) {
+      continue;
+    }
     if (!apply_int_rf(filter.column, filter.group, nullptr,
                       &filter.pending_rejected,
                       /*count_invalid_or_null=*/true)) {
       return LSTableSliceFilterResult::kSelection;
     }
   }
-  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+  const auto vf_order = FullScanInternal::RefreshRfOrder(
+      varchar_runtime_filters_, &varchar_rf_order_);
+  for (size_t vfi = 0; vfi < varchar_runtime_filters_.size(); ++vfi) {
+    const ExtraRuntimeFilter& vf =
+        varchar_runtime_filters_[vf_order.empty() ? vfi : vf_order[vfi]];
     if (lstable_store_ != nullptr && !lstable_store_->HasColumn(vf.column)) {
       continue;
     }
     const size_t before = first ? slice_len : out_sel->size();
     const LSTableColumnBlock* col = resolve_any_col(vf.column);
-    if (col == nullptr || col->type != ValueType::kVarChar ||
-        vf.group->RejectsAll()) {
+    if (vf.group->RejectsAll()) {
       vf.pending_rejected += before;
       out_sel->clear();
+      first = false;
+      return LSTableSliceFilterResult::kSelection;
+    }
+    if (col == nullptr || col->type != ValueType::kVarChar) {
+      if (col != nullptr && col->type == ValueType::kNull && before > 0) {
+        vf.group->RecordSampleRejectedBatch(before);
+      }
+      vf.pending_rejected += before;
+      out_sel->clear();
+      first = false;
       return LSTableSliceFilterResult::kSelection;
     }
     const uint8_t* nulls = col->has_null ? (col->Nulls().data() + r0) : nullptr;
+    if (vf.group->IsDynamicallyBypassed()) {
+      if (nulls != nullptr) {
+        FilterSelIndices(slice_len, first, out_sel,
+                         [nulls](size_t r) noexcept { return nulls[r] == 0U; });
+        vf.pending_rejected += before - out_sel->size();
+        if (out_sel->empty()) {
+          if (before > 0) {
+            vf.group->RecordSampleRejectedBatch(before);
+          }
+          return LSTableSliceFilterResult::kSelection;
+        }
+      }
+      continue;
+    }
     if (col->dict != nullptr && col->dict->active && col->is_const_code) {
       if (vf.group->RejectString(col->dict->StringEntryAt(col->const_code))) {
         vf.pending_rejected += before;
@@ -2660,7 +2977,11 @@ FullScanIterator::LSTableSliceFilterResult FullScanIterator::FilterLSTableSlice(
       return LSTableSliceFilterResult::kSelection;
     }
   }
-  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+  const auto cf_order = FullScanInternal::RefreshRfOrder(
+      composite_runtime_filters_, &composite_rf_order_);
+  for (size_t cfi = 0; cfi < composite_runtime_filters_.size(); ++cfi) {
+    const CompositeRuntimeFilter& cf =
+        composite_runtime_filters_[cf_order.empty() ? cfi : cf_order[cfi]];
     if (lstable_store_ != nullptr &&
         !std::ranges::all_of(cf.columns, [&](slot_t c) {
           return lstable_store_->HasColumn(c);
@@ -2668,15 +2989,55 @@ FullScanIterator::LSTableSliceFilterResult FullScanIterator::FilterLSTableSlice(
       continue;
     }
     const size_t before = first ? slice_len : out_sel->size();
+    if (cf.group->RejectsAll()) {
+      cf.pending_rejected += before;
+      out_sel->clear();
+      first = false;
+      return LSTableSliceFilterResult::kSelection;
+    }
+    bool any_null_col = false;
+    bool any_nullable = false;
     const bool all_types_ok = std::ranges::all_of(cf.columns, [&](slot_t c) {
       const LSTableColumnBlock* col = resolve_any_col(c);
+      if (col != nullptr && col->type == ValueType::kNull) {
+        any_null_col = true;
+      }
+      if (col != nullptr && col->has_null) {
+        any_nullable = true;
+      }
       return col != nullptr && (IsLSTableIntFilterType(col->type) ||
                                 col->type == ValueType::kVarChar);
     });
     if (!all_types_ok) {
+      if (any_null_col && before > 0) {
+        cf.group->RecordSampleRejectedBatch(before);
+      }
       cf.pending_rejected += before;
       out_sel->clear();
+      first = false;
       return LSTableSliceFilterResult::kSelection;
+    }
+    if (cf.group->IsDynamicallyBypassed()) {
+      if (any_nullable) {
+        FilterSelIndices(slice_len, first, out_sel, [&](size_t r) noexcept {
+          const uint32_t row = r0 + static_cast<uint32_t>(r);
+          for (const slot_t c : cf.columns) {
+            const LSTableColumnBlock* col = resolve_any_col(c);
+            if (col == nullptr || col->IsNull(row)) {
+              return false;
+            }
+          }
+          return true;
+        });
+        cf.pending_rejected += before - out_sel->size();
+        if (out_sel->empty()) {
+          if (before > 0) {
+            cf.group->RecordSampleRejectedBatch(before);
+          }
+          return LSTableSliceFilterResult::kSelection;
+        }
+      }
+      continue;
     }
     uint64_t rejected = 0;
     FilterSelIndices(slice_len, first, out_sel, [&](size_t r) noexcept {
@@ -3633,15 +3994,28 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
   auto run_runtime_filter = [&](slot_t col_idx, const RuntimeFilterGroup* rf,
                                 const std::unordered_set<int64_t>* kf) {
     const size_t before = initialized ? stub_match_rows_.size() : initial_count;
-    const auto* col_ptr = (rf != nullptr && rf->RejectsAll())
-                              ? nullptr
-                              : resolve_stub_col(col_idx, false);
+    const bool rejects_all = (rf != nullptr && rf->RejectsAll());
+    const bool bypassed =
+        (rf != nullptr && !rejects_all && rf->IsDynamicallyBypassed());
+    const auto* col_ptr =
+        rejects_all ? nullptr : resolve_stub_col(col_idx, false);
     if (col_ptr == nullptr) {
       stub_match_rows_.clear();
       if (rf != nullptr && before > 0) {
         rf->RecordRejected(before);
       }
       return false;
+    }
+    if (bypassed) {
+      if (col_ptr->has_null) {
+        apply_pred(
+            [col_ptr](uint32_t r) noexcept { return !col_ptr->IsNull(r); });
+        if (before > stub_match_rows_.size()) {
+          rf->RecordRejected(before - stub_match_rows_.size());
+        }
+        return !stub_match_rows_.empty();
+      }
+      return !initialized || !stub_match_rows_.empty();
     }
     const FastIntFilter filter(rf, kf);
     run_col_pred(*col_ptr,
@@ -3656,8 +4030,8 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
     slot_t col{0};
     const RuntimeFilterGroup* rf{nullptr};
     const std::unordered_set<int64_t>* kf{nullptr};
-    bool selective{false}, rejects_all{false}, dense{false};
-    size_t distinct_keys{std::numeric_limits<size_t>::max()};
+    RuntimeFilterOrderKey key{};
+    bool selective{false};
   };
   std::array<IntFilterEntry, 16> int_filters{};
   size_t n_int_filters = 0;
@@ -3666,20 +4040,17 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
     if (n_int_filters >= int_filters.size()) {
       return false;
     }
-    const bool rej = rf != nullptr && rf->RejectsAll();
-    const bool dense = rf != nullptr && rf->has_dense_bits();
+    RuntimeFilterOrderKey key = ComputeRuntimeFilterOrderKey(rf, n_int_filters);
+    if (rf == nullptr && kf != nullptr) {
+      key.tier = 2U;
+      key.non_dense = 1U;
+    }
+    const bool selective =
+        key.tier == 0U ||
+        (rf != nullptr && key.tier < 3U &&
+         (rf->has_dense_bits() || rf->IsInlineBlockedBloom()));
     int_filters[n_int_filters++] = {
-        .col = col,
-        .rf = rf,
-        .kf = kf,
-        .selective =
-            rf != nullptr && (rej || dense || rf->IsInlineBlockedBloom()),
-        .rejects_all = rej,
-        .dense = dense,
-        .distinct_keys =
-            rej ? 0
-                : (rf != nullptr ? rf->DistinctKeys()
-                                 : std::numeric_limits<size_t>::max())};
+        .col = col, .rf = rf, .kf = kf, .key = key, .selective = selective};
     return true;
   };
   if (key_column_.has_value() &&
@@ -3693,11 +4064,15 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
     }
     ++extra_absorbed;
   }
-  std::sort(int_filters.begin(), int_filters.begin() + n_int_filters,
-            [](const IntFilterEntry& a, const IntFilterEntry& b) noexcept {
-              return std::tie(b.rejects_all, a.distinct_keys, b.dense) <
-                     std::tie(a.rejects_all, b.distinct_keys, a.dense);
-            });
+  for (size_t i = 1; i < n_int_filters; ++i) {
+    const IntFilterEntry cur = int_filters[i];
+    size_t j = i;
+    while (j > 0 && cur.key < int_filters[j - 1].key) {
+      int_filters[j] = int_filters[j - 1];
+      --j;
+    }
+    int_filters[j] = cur;
+  }
   const auto run_int_pass = [&](bool want_selective) {
     return std::ranges::all_of(std::span{int_filters.data(), n_int_filters},
                                [&](const IntFilterEntry& f) {
@@ -3752,11 +4127,32 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
     }
     return !stub_match_rows_.empty();
   };
-  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+  const auto vf_order = FullScanInternal::RefreshRfOrder(
+      varchar_runtime_filters_, &varchar_rf_order_);
+  for (size_t vfi = 0; vfi < varchar_runtime_filters_.size(); ++vfi) {
+    const ExtraRuntimeFilter& vf =
+        varchar_runtime_filters_[vf_order.empty() ? vfi : vf_order[vfi]];
+    const size_t before = initialized ? stub_match_rows_.size() : initial_count;
+    if (vf.group->RejectsAll()) {
+      stub_match_rows_.clear();
+      if (before > 0) {
+        vf.group->RecordRejected(before);
+      }
+      return;
+    }
     const auto* col_ptr = resolve_stub_col(vf.column, true);
     if (col_ptr == nullptr) {
       stub_match_rows_.clear();
       return;
+    }
+    if (vf.group->IsDynamicallyBypassed()) {
+      if (col_ptr->has_null &&
+          !apply_counted(vf.group, [&](uint32_t r) noexcept {
+            return !col_ptr->IsNull(r);
+          })) {
+        return;
+      }
+      continue;
     }
     if (!apply_counted(vf.group, [&](uint32_t r) noexcept {
           return !col_ptr->IsNull(r) &&
@@ -3765,10 +4161,25 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
       return;
     }
   }
-  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+  const auto cf_order = FullScanInternal::RefreshRfOrder(
+      composite_runtime_filters_, &composite_rf_order_);
+  for (size_t cfi = 0; cfi < composite_runtime_filters_.size(); ++cfi) {
+    const CompositeRuntimeFilter& cf =
+        composite_runtime_filters_[cf_order.empty() ? cfi : cf_order[cfi]];
     const size_t before = initialized ? stub_match_rows_.size() : initial_count;
+    if (cf.group->RejectsAll()) {
+      stub_match_rows_.clear();
+      if (before > 0) {
+        cf.group->RecordRejected(before);
+      }
+      return;
+    }
+    bool any_nullable = false;
     if (!std::ranges::all_of(cf.columns, [&](slot_t c) {
           const auto* col = stub_cache_->ColumnPtr(c);
+          if (col != nullptr && col->has_null) {
+            any_nullable = true;
+          }
           return col != nullptr && (col->type == ValueType::kInt64 ||
                                     col->type == ValueType::kDate ||
                                     col->type == ValueType::kTime ||
@@ -3779,6 +4190,20 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
         cf.group->RecordRejected(before);
       }
       return;
+    }
+    if (cf.group->IsDynamicallyBypassed()) {
+      if (any_nullable && !apply_counted(cf.group, [&](uint32_t r) noexcept {
+            for (const slot_t c : cf.columns) {
+              const auto* col = stub_cache_->ColumnPtr(c);
+              if (col == nullptr || col->IsNull(r)) {
+                return false;
+              }
+            }
+            return true;
+          })) {
+        return;
+      }
+      continue;
     }
     if (!apply_counted(cf.group, [&](uint32_t r) noexcept {
           bool oom_fail_open = false;
