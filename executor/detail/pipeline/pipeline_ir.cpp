@@ -6408,14 +6408,18 @@ Status PipelineRunner::AutoWirePartitionChains(
       }
       build_stages.push_back(*b_opt);
     }
+    const bool forced_spill =
+        ctx_->grant.SpillRequested() ||
+        ProcessMemoryBudget::Global().AlwaysSpillEnabled();
     // Fail closed if any stage outside this chain waits on an absorbed build
     // stage's publication. Intra-chain waits between absorbed OocHashBuildSinks
-    // are optional dynamic-filter dependencies disabled inside the chain.
+    // are optional dynamic-filter dependencies disabled inside the chain; only
+    // drop them when spill is forced/requested so resident runs keep scan RF
+    // pushdown.
     for (size_t b_i : build_stages) {
       for (size_t r = 0; r < stages_.size(); ++r) {
-        if (r == p || build_set.contains(r) || stages_[r].layout == nullptr) {
-          continue;
-        }
+        if (r == p || stages_[r].layout == nullptr) continue;
+        if (forced_spill && build_set.contains(r)) continue;
         for (const auto& pub : stages_[r].layout->publications) {
           if (pub.writer == b_i) return std::nullopt;
         }
@@ -6587,13 +6591,16 @@ Status PipelineRunner::AutoWirePartitionChains(
           std::max(cand[i]->State()->spec.estimated_build_bytes, b_obs);
       est_ws = sat_add_bytes(est_ws, b_bytes);
     }
+    // A root join chain streams its probe input rather than buffering it; only
+    // count probe rows toward working-set pressure when a downstream blocking
+    // sink is absorbed.
     const size_t outer_probe_est =
         cand.back()->State()->spec.estimated_probe_rows * size_t{32};
     const size_t p_bytes =
         down_part.has_value()
             ? std::max<size_t>(down_part->estimated_working_set_bytes,
                                outer_probe_est)
-            : outer_probe_est;
+            : 0;
     est_ws = sat_add_bytes(est_ws, p_bytes);
 
     return JoinChainPlan{

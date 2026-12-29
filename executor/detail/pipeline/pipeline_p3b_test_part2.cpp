@@ -24961,6 +24961,144 @@ TEST(PipelineP3bTest, A4L12HashJoinChainAutoWireGuardsAndParity) {
     EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used)
         << sql;
   }
+
+  // Resident root multi-join chains must not treat streaming probe rows as
+  // buffered working-set pressure, and intra-chain publication dependencies
+  // must fail closed unless spill is forced/requested.
+  auto run_pub_and_probe_guard =
+      [&](bool with_agg, bool with_intra_pub, size_t est_build_bytes,
+          size_t est_probe_rows, size_t budget_bytes, bool always_spill,
+          std::string* explain_out) {
+        OocHashJoinSpec sp0;
+        sp0.left_cols = {0};
+        sp0.right_cols = {0};
+        sp0.left_schema = a_s;
+        sp0.right_schema = b_s;
+        sp0.kind = JoinKind::kInner;
+        sp0.estimated_build_bytes = est_build_bytes;
+        sp0.estimated_probe_rows = 240U;
+        OocHashJoinSpec sp1;
+        sp1.left_cols = {0};
+        sp1.right_cols = {0};
+        sp1.left_schema = ab_s;
+        sp1.right_schema = c_s;
+        sp1.kind = JoinKind::kInner;
+        sp1.estimated_build_bytes = est_build_bytes;
+        sp1.estimated_probe_rows = est_probe_rows;
+        auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+        auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+        const LambHashBuild b0_id{9001};
+        jc0->publication = OocHashJoinContext::Publication{b0_id, 0};
+        auto src_a = std::make_shared<RowVectorSource>(rows_a);
+        auto src_b = std::make_shared<RowVectorSource>(rows_b);
+        auto src_c = std::make_shared<RowVectorSource>(rows_c);
+        auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+            jc0, src_a, std::vector<std::shared_ptr<PipelineOperator>>{}, "J0",
+            b0_id.Ready());
+        auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+            jc1, p0, std::vector<std::shared_ptr<PipelineOperator>>{}, "J1");
+        PipelineGraph g;
+        g.requested_dop = 1;
+        // Acquire a limited grant so !always_spill exercises budget gating.
+        g.estimated_grant_bytes = budget_bytes;
+        g.stages.push_back(PipelineStage{
+            .id = 0,
+            .name = "B0",
+            .source = src_b,
+            .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+            .ready_after = 0,
+            .completion = b0_id.Done(),
+        });
+        g.stages.push_back(PipelineStage{
+            .id = 1,
+            .name = "B1",
+            .source = src_c,
+            .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+            .ready_after = 0,
+        });
+        std::shared_ptr<PipelineSink> sink;
+        if (with_agg) {
+          sink = std::make_shared<OocGroupAggSink>(
+              abc_s, std::vector<Expression>{ColumnValueExp("k")},
+              std::vector<Expression>{
+                  AggregateExpressionExp(AggregationType::kCount, nullptr)},
+              agg_out_s, "GroupAgg");
+          g.output_schema = agg_out_s;
+        } else {
+          g.output_schema = abc_s;
+        }
+        g.stages.push_back(PipelineStage{
+            .id = 2,
+            .name = "P",
+            .source = p1,
+            .sink = std::move(sink),
+            .ready_after = 2,
+        });
+        if (with_intra_pub) {
+          g.RequirePublication(0, src_c.get());
+        }
+        auto ro = db->BeginReadOnlyContext();
+        TestKnobsGuard guard(budget_bytes, always_spill);
+        PipelineExecutor exec(&ro, std::move(g));
+        auto out = DrainExecutor(&exec);
+        EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+        if (explain_out != nullptr) *explain_out = exec.ExplainPipeline();
+        EXPECT_EQ(ro.Abort(), Status::kSuccess);
+        return sorted_rows(std::move(out));
+      };
+
+  {
+    std::string exp_root_probe;
+    std::string exp_root_pos;
+    const auto got = run_pub_and_probe_guard(
+        /*with_agg=*/false, /*with_intra_pub=*/false,
+        /*est_build_bytes=*/size_t{64} << 10, /*est_probe_rows=*/400000U,
+        /*budget_bytes=*/size_t{4} << 20, /*always_spill=*/false,
+        &exp_root_probe);
+    const auto pos = run_pub_and_probe_guard(
+        /*with_agg=*/false, /*with_intra_pub=*/false,
+        /*est_build_bytes=*/size_t{256} << 10, /*est_probe_rows=*/240U,
+        /*budget_bytes=*/size_t{128} << 10, /*always_spill=*/false,
+        &exp_root_pos);
+    EXPECT_FALSE(got.empty());
+    EXPECT_EQ(pos, got);
+    EXPECT_EQ(exp_root_probe.find("JoinPartitionChain("), std::string::npos)
+        << exp_root_probe;
+    EXPECT_NE(exp_root_pos.find("JoinPartitionChain(stages=[0,1,2]"),
+              std::string::npos)
+        << exp_root_pos;
+  }
+  {
+    std::string exp_pub_resident;
+    std::string exp_pub_pos;
+    std::string exp_pub_spill;
+    const auto ref = run_pub_and_probe_guard(
+        /*with_agg=*/true, /*with_intra_pub=*/true,
+        /*est_build_bytes=*/size_t{256} << 10, /*est_probe_rows=*/240U,
+        /*budget_bytes=*/size_t{128} << 10, /*always_spill=*/false,
+        &exp_pub_resident);
+    const auto no_pub = run_pub_and_probe_guard(
+        /*with_agg=*/true, /*with_intra_pub=*/false,
+        /*est_build_bytes=*/size_t{256} << 10, /*est_probe_rows=*/240U,
+        /*budget_bytes=*/size_t{128} << 10, /*always_spill=*/false,
+        &exp_pub_pos);
+    const auto spilled = run_pub_and_probe_guard(
+        /*with_agg=*/true, /*with_intra_pub=*/true,
+        /*est_build_bytes=*/size_t{256} << 10, /*est_probe_rows=*/240U,
+        /*budget_bytes=*/size_t{128} << 10, /*always_spill=*/true,
+        &exp_pub_spill);
+    EXPECT_EQ(no_pub, ref);
+    EXPECT_EQ(spilled, ref);
+    EXPECT_EQ(exp_pub_resident.find("JoinPartitionChain(stages=[0,1,2]"),
+              std::string::npos)
+        << exp_pub_resident;
+    EXPECT_NE(exp_pub_pos.find("JoinPartitionChain(stages=[0,1,2]"),
+              std::string::npos)
+        << exp_pub_pos;
+    EXPECT_NE(exp_pub_spill.find("JoinPartitionChain(stages=[0,1,2]"),
+              std::string::npos)
+        << exp_pub_spill;
+  }
 }
 
 TEST(PipelineP3bTest, P03LikeFusedStageRunsNativeAndReportsCompileMs) {
