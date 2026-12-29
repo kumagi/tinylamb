@@ -10904,5 +10904,292 @@ TEST(PipelineP3aTest, FlatPairsL25L26L8aAmacSerialCollisionsNullAndParity) {
   EXPECT_EQ(j_jit, j_nojit);
 }
 
+TEST(PipelineP3aTest, GraceSwcScatterParityBloomSelectionEmptyAndTightGrant) {
+  struct SelectedTileSource final : public PipelineSource {
+    explicit SelectedTileSource(std::vector<DataChunk> chunks)
+        : chunks_(std::move(chunks)) {}
+    Status Open(PipelineContext*) override {
+      idx_ = 0;
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                            size_t) override {
+      if (idx_ >= chunks_.size()) {
+        out->Reset();
+        return false;
+      }
+      TileView base;
+      RETURN_IF_FAIL(TileViewFromDataChunk(chunks_[idx_++], arena, &base));
+      sel_.clear();
+      const uint32_t n = base.Size();
+      // Keep odd rows (still >= kSwcRadixMinRows) so TileView carries a
+      // non-null Selection() into Grace PrepareGracePartitions.
+      sel_.reserve((n + 1U) / 2U);
+      for (uint32_t r = 1; r < n; r += 2) {
+        sel_.push_back(r);
+      }
+      if (!sel_.empty()) {
+        base.SetSelection(sel_.data(), static_cast<uint32_t>(sel_.size()));
+      } else {
+        base.SetSelection(sel_.data(), 0U);
+      }
+      *out = std::move(base);
+      return true;
+    }
+    std::string Describe() const override { return "SelectedTileSource"; }
+
+    std::vector<DataChunk> chunks_;
+    std::vector<uint32_t> sel_;
+    size_t idx_{0};
+  };
+
+  auto run_join =
+      [&](JoinKind kind, const std::vector<int64_t>& build_keys,
+          const std::vector<int64_t>& probe_keys, bool with_selection,
+          bool dynamic_filter, size_t op_budget_bytes, size_t grant_bytes,
+          size_t* out_rejected, size_t* out_probe_rows, bool* out_saw_bloom,
+          bool* out_spilled = nullptr,
+          std::string* out_desc =
+              nullptr) -> std::vector<std::tuple<int64_t, int64_t, int64_t>> {
+    constexpr int64_t kNullSentinel = std::numeric_limits<int64_t>::min();
+    OpBudgetOverrideGuard budget_guard(op_budget_bytes);
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+    QueryMemoryCoordinator coordinator(nullptr);
+    auto grant_or = coordinator.AcquireGrant(grant_bytes);
+    EXPECT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+    if (!grant_or.HasValue()) return {};
+    PipelineContext ctx(nullptr, grant_or.MoveValue(), 1);
+    const Schema schema(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    OocHashJoinSpec spec;
+    spec.left_cols = spec.right_cols = {0};
+    spec.left_schema = spec.right_schema = schema;
+    spec.kind = kind;
+    spec.dynamic_filter = dynamic_filter;
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    OocHashBuildSink build(jc);
+    OocQueryScope scope(&ctx.ooc_metrics);
+    EXPECT_TRUE(build.Init(&ctx, 1).ok());
+    constexpr size_t kChunkRows = 512;
+    for (size_t off = 0; off < build_keys.size(); off += kChunkRows) {
+      DataChunk chunk(schema);
+      const size_t end = std::min(build_keys.size(), off + kChunkRows);
+      for (size_t i = off; i < end; ++i) {
+        const int64_t k = build_keys[i];
+        chunk.Append(Row({k == kNullSentinel ? Value() : Value(k),
+                          Value(static_cast<int64_t>(i))}));
+      }
+      if (with_selection) {
+        TileArena build_arena = MakePipelineWireArena();
+        TileView tile;
+        EXPECT_TRUE(TileViewFromDataChunk(chunk, build_arena, &tile).ok());
+        std::vector<uint32_t> sel;
+        sel.reserve(tile.Size());
+        for (uint32_t r = 0; r < tile.Size(); ++r) sel.push_back(r);
+        tile.SetSelection(sel.data(), static_cast<uint32_t>(sel.size()));
+        EXPECT_TRUE(build.ConsumeTile(&ctx, 0, tile).ok());
+      } else {
+        EXPECT_TRUE(TestConsumeChunk(build, &ctx, 0, chunk).ok());
+      }
+    }
+    EXPECT_TRUE(build.Combine(&ctx).ok());
+    EXPECT_TRUE(build.Finalize(&ctx).HasValue());
+    if (out_saw_bloom != nullptr) {
+      *out_saw_bloom = jc->grace_bloom.words != nullptr;
+    }
+    if (out_spilled != nullptr) {
+      *out_spilled = jc->spilled;
+    }
+    if (out_desc != nullptr) {
+      *out_desc = jc->dynamic_filter_description;
+    }
+
+    std::vector<DataChunk> probe_chunks;
+    for (size_t off = 0; off < probe_keys.size(); off += kChunkRows) {
+      DataChunk chunk(schema);
+      const size_t end = std::min(probe_keys.size(), off + kChunkRows);
+      for (size_t i = off; i < end; ++i) {
+        const int64_t k = probe_keys[i];
+        chunk.Append(Row({k == kNullSentinel ? Value() : Value(k),
+                          Value(static_cast<int64_t>(i))}));
+      }
+      probe_chunks.push_back(std::move(chunk));
+    }
+    std::shared_ptr<PipelineSource> probe_src =
+        with_selection
+            ? std::shared_ptr<PipelineSource>(
+                  std::make_shared<SelectedTileSource>(std::move(probe_chunks)))
+            : MakeTestTileSource(std::move(probe_chunks), "GraceSwcProbe");
+    OocAdaptiveHashProbeSource probe(jc, probe_src, {});
+    EXPECT_TRUE(probe.Open(&ctx).ok());
+    DataChunk output;
+    std::vector<std::tuple<int64_t, int64_t, int64_t>> rows;
+    for (;;) {
+      auto more_or = TestNextChunk(probe, &ctx, &output, 128);
+      EXPECT_TRUE(more_or.HasValue()) << more_or.GetStatus();
+      if (!more_or.HasValue() || !more_or.Value()) break;
+      for (size_t r = 0; r < output.Size(); ++r) {
+        const Row row = output.RowAt(r);
+        const int64_t lk = row[0].IsNull() ? kNullSentinel : row[0].AsInt64();
+        const int64_t lv = row[1].IsNull() ? kNullSentinel : row[1].AsInt64();
+        const int64_t rv = (row.Count() > 3 && !row[3].IsNull())
+                               ? row[3].AsInt64()
+                               : kNullSentinel;
+        rows.emplace_back(lk, lv, rv);
+      }
+    }
+    if (out_rejected != nullptr) {
+      *out_rejected = jc->probe_stats.dynamic_filter_rejected;
+    }
+    if (out_probe_rows != nullptr) {
+      *out_probe_rows = jc->probe_stats.dynamic_filter_probe_rows;
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    std::ranges::sort(rows);
+    return rows;
+  };
+
+  constexpr int64_t kNull = std::numeric_limits<int64_t>::min();
+  std::vector<int64_t> build_keys;
+  build_keys.reserve(1024);
+  for (int64_t i = 0; i < 640; ++i) build_keys.push_back(i % 16);
+  for (int64_t i = 0; i < 256; ++i) build_keys.push_back(42);
+  for (int64_t i = 0; i < 128; ++i) build_keys.push_back(kNull);
+  std::vector<int64_t> probe_keys;
+  probe_keys.reserve(1536);
+  for (int64_t i = 0; i < 1024; ++i) probe_keys.push_back(10000 + i);
+  for (int64_t i = 0; i < 256; ++i) probe_keys.push_back(i % 20);
+  for (int64_t i = 0; i < 128; ++i) probe_keys.push_back(42);
+  for (int64_t i = 0; i < 128; ++i) probe_keys.push_back(kNull);
+  std::vector<int64_t> miss_keys;
+  miss_keys.reserve(512);
+  for (int64_t i = 0; i < 512; ++i) miss_keys.push_back(1'000'000 + i);
+  // Multi-level recursion stress: 2048 rows sharing keys under a tight 64 KiB
+  // operator budget forces Grace repartitioning beyond the 16-bit slice.
+  std::vector<int64_t> deep_build(2048, 7);
+  std::vector<int64_t> deep_probe(2048, 7);
+
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_spill([&mb] { mb.SetTestAlwaysSpill(false); });
+  mb.SetTestAlwaysSpill(true);
+
+  const std::array<JoinKind, 6> kinds = {
+      JoinKind::kInner,     JoinKind::kLeftOuter, JoinKind::kRightOuter,
+      JoinKind::kFullOuter, JoinKind::kSemi,      JoinKind::kAnti,
+  };
+  for (const JoinKind kind : kinds) {
+    for (const bool with_sel : {false, true}) {
+      size_t jit_rej = 0, ast_rej = 0, jit_pr = 0, ast_pr = 0;
+      bool jit_bloom = false, ast_bloom = false;
+      bool jit_spilled = false, ast_spilled = false;
+      std::string jit_desc, ast_desc;
+      std::vector<std::tuple<int64_t, int64_t, int64_t>> jit_rows, ast_rows;
+      {
+        const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+        jit_rows = run_join(kind, build_keys, probe_keys, with_sel, true,
+                            size_t{2} << 20, size_t{16} << 20, &jit_rej,
+                            &jit_pr, &jit_bloom, &jit_spilled, &jit_desc);
+      }
+      {
+        const ScopedEnvVar nojit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+        const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+        ast_rows = run_join(kind, build_keys, probe_keys, with_sel, true,
+                            size_t{2} << 20, size_t{16} << 20, &ast_rej,
+                            &ast_pr, &ast_bloom, &ast_spilled, &ast_desc);
+      }
+      EXPECT_TRUE(jit_spilled)
+          << "kind=" << static_cast<int>(kind) << " sel=" << with_sel;
+      EXPECT_TRUE(ast_spilled)
+          << "kind=" << static_cast<int>(kind) << " sel=" << with_sel;
+      EXPECT_EQ(jit_rows, ast_rows)
+          << "kind=" << static_cast<int>(kind) << " sel=" << with_sel;
+      EXPECT_EQ(jit_bloom, ast_bloom)
+          << "kind=" << static_cast<int>(kind) << " sel=" << with_sel
+          << " jit_spilled=" << jit_spilled << " ast_spilled=" << ast_spilled
+          << " jit_desc=" << jit_desc << " ast_desc=" << ast_desc
+          << " jit_rej=" << jit_rej << " ast_rej=" << ast_rej;
+      EXPECT_EQ(jit_rej, ast_rej)
+          << "kind=" << static_cast<int>(kind) << " sel=" << with_sel;
+      EXPECT_EQ(jit_pr, ast_pr);
+      if (jit_bloom) {
+        EXPECT_GT(jit_rej, 0U);
+      }
+    }
+  }
+
+  // Empty build / empty probe / 100%-Bloom-miss probe parity.
+  for (const bool empty_build : {true, false}) {
+    const auto& bk = empty_build ? std::vector<int64_t>{} : build_keys;
+    const auto& pk = empty_build ? probe_keys : miss_keys;
+    size_t jit_rej = 0, ast_rej = 0;
+    std::vector<std::tuple<int64_t, int64_t, int64_t>> jit_rows, ast_rows;
+    {
+      const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+      jit_rows =
+          run_join(JoinKind::kInner, bk, pk, false, true, size_t{2} << 20,
+                   size_t{16} << 20, &jit_rej, nullptr, nullptr);
+    }
+    {
+      const ScopedEnvVar nojit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+      const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+      ast_rows =
+          run_join(JoinKind::kInner, bk, pk, false, true, size_t{2} << 20,
+                   size_t{16} << 20, &ast_rej, nullptr, nullptr);
+    }
+    EXPECT_TRUE(jit_rows.empty());
+    EXPECT_EQ(jit_rows, ast_rows);
+    EXPECT_EQ(jit_rej, ast_rej);
+  }
+  {
+    size_t jit_rej = 0, ast_rej = 0;
+    std::vector<std::tuple<int64_t, int64_t, int64_t>> jit_rows, ast_rows;
+    {
+      const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+      jit_rows = run_join(JoinKind::kInner, build_keys, {}, false, true,
+                          size_t{2} << 20, size_t{16} << 20, &jit_rej, nullptr,
+                          nullptr);
+    }
+    {
+      const ScopedEnvVar nojit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+      const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+      ast_rows = run_join(JoinKind::kInner, build_keys, {}, false, true,
+                          size_t{2} << 20, size_t{16} << 20, &ast_rej, nullptr,
+                          nullptr);
+    }
+    EXPECT_TRUE(jit_rows.empty());
+    EXPECT_EQ(jit_rows, ast_rows);
+    EXPECT_EQ(jit_rej, ast_rej);
+  }
+
+  // Tight grant + deep skew (exercises MixHashWithDepth fallback safely).
+  {
+    size_t jit_rej = 0, ast_rej = 0;
+    std::vector<std::tuple<int64_t, int64_t, int64_t>> jit_rows, ast_rows;
+    {
+      const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+      jit_rows = run_join(JoinKind::kSemi, deep_build, deep_probe, false, false,
+                          size_t{64} << 10, size_t{8} << 20, &jit_rej, nullptr,
+                          nullptr);
+    }
+    {
+      const ScopedEnvVar nojit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+      const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+      ast_rows = run_join(JoinKind::kSemi, deep_build, deep_probe, false, false,
+                          size_t{64} << 10, size_t{8} << 20, &ast_rej, nullptr,
+                          nullptr);
+    }
+    EXPECT_EQ(jit_rows, ast_rows);
+    EXPECT_EQ(jit_rows.size(), deep_probe.size());
+    EXPECT_EQ(jit_rej, 0U);
+  }
+
+  if (JitInt64Kernels::Available()) {
+    using K = JitSwcScatterStage::Kernel;
+    EXPECT_TRUE(JitSwcScatterStage::Lookup(K::kIdentity).has_value());
+    EXPECT_TRUE(JitSwcScatterStage::Lookup(K::kPhysRows).has_value());
+    EXPECT_TRUE(JitSwcScatterStage::Lookup(K::kBloomIdentity).has_value());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

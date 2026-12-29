@@ -46,6 +46,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/tier_c0.hpp"
 #include "expression/unary_expression.hpp"
@@ -5532,6 +5533,114 @@ size_t SerialWriterBuf(const OocHashJoinContext& jc, size_t budget,
       GraceSerialIoBufferBytesFor(budget, jc.serial_io_buf_bytes));
 }
 
+struct SwcJitCache {
+  std::array<std::optional<JitSwcScatterStage>,
+             JitSwcScatterStage::kKernelCount>
+      kernels{};
+  bool enabled{JitInt64Kernels::Available() &&
+               !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+               StageEvalEnabled()};
+
+  [[nodiscard]] const JitSwcScatterStage* Get(
+      JitSwcScatterStage::Kernel k) noexcept {
+    if (!enabled) return nullptr;
+    const auto idx = static_cast<size_t>(k);
+    if (!kernels[idx].has_value()) {
+      kernels[idx] = JitSwcScatterStage::Acquire(k);
+    }
+    return kernels[idx].has_value() ? &*kernels[idx] : nullptr;
+  }
+};
+
+struct GraceSwcScatterInput {
+  std::span<const uint64_t> hashes{};
+  uint64_t level_offset{0};
+  uint32_t fanout_bits{0};
+  const GraceBloom* bloom{nullptr};
+  uint64_t* out_rejected{nullptr};
+  SwcJitCache* jit_cache{nullptr};
+};
+
+// L8b/L23: Runs the LambSSA-compiled 64B SWC scatter kernel when eligible and
+// budget-approved via `SwcPolicy::TryReserve`. Falls back (returns false) for
+// `level_offset + fanout_bits > HashSpec::kRadixBits` (where
+// `RecursivePartitioner::RadixBucketAtOffset` remixes via `MixHashWithDepth`),
+// `fanout_bits` outside `[1, 6]`, tiny tiles, disabled/unavailable JIT, or
+// grant pressure.
+[[nodiscard]] bool TryScatterWithSwcJit(const TileView& tile, uint32_t begin,
+                                        uint32_t end, size_t fanout,
+                                        const GraceSwcScatterInput& swc,
+                                        QueryMemoryGrant* grant,
+                                        uint32_t* phys_rows,
+                                        uint32_t* scattered, size_t* counts,
+                                        size_t* kept_out) noexcept {
+  const uint32_t span_n = end - begin;
+  const bool has_bloom = swc.bloom != nullptr && swc.bloom->words != nullptr;
+  if (swc.jit_cache == nullptr || !swc.jit_cache->enabled ||
+      span_n < ooc::kSwcRadixMinRows || swc.hashes.size() < end ||
+      swc.fanout_bits < SwcScatterDesc::kMinFanoutBits ||
+      swc.fanout_bits > SwcScatterDesc::kMaxFanoutBits ||
+      swc.level_offset > HashSpec::kRadixBits - swc.fanout_bits ||
+      fanout != (size_t{1} << swc.fanout_bits)) {
+    return false;
+  }
+  if (has_bloom &&
+      (swc.bloom->count == 0 || !std::has_single_bit(swc.bloom->count))) {
+    return false;
+  }
+  std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
+  if (!ooc::SwcPolicy::TryReserve(1, fanout, grant, &swc_cache)) {
+    return false;
+  }
+  const bool has_sel = (tile.Selection().data() != nullptr) || (begin > 0);
+  const auto kernel = JitSwcScatterStage::SelectKernel(has_bloom, has_sel);
+  const JitSwcScatterStage* jit = swc.jit_cache->Get(kernel);
+  if (jit == nullptr) {
+    return false;
+  }
+  alignas(64) std::array<uint32_t, SwcScatterDesc::kMaxFanout *
+                                       SwcScatterDesc::kLineSlots>
+      swc_lines{};
+  if ((reinterpret_cast<uintptr_t>(swc_lines.data()) & 63U) != 0U) {
+    return false;
+  }
+  if (has_sel) {
+    for (uint32_t i = 0; i < span_n; ++i) {
+      phys_rows[i] = tile.MapRow(begin + i);
+    }
+  }
+  std::array<uint32_t, SwcScatterDesc::kMaxFanout + 1> counts32{};
+  std::array<uint32_t, SwcScatterDesc::kMaxFanout> cursors32{};
+  std::array<uint32_t, SwcScatterDesc::kMaxFanout> swc_counts{};
+  uint32_t rejected32 = 0;
+  const SwcScatterDesc desc{
+      .hashes = swc.hashes.data() + begin,
+      .phys_rows = has_sel ? phys_rows : nullptr,
+      .bloom_words = has_bloom ? swc.bloom->words.get() : nullptr,
+      .bloom_mask =
+          has_bloom ? static_cast<uint64_t>(swc.bloom->count - 1) : 0ULL,
+      .counts = counts32.data(),
+      .cursors = cursors32.data(),
+      .scattered_out = scattered,
+      .swc_lines = swc_lines.data(),
+      .swc_counts = swc_counts.data(),
+      .out_rejected = has_bloom ? &rejected32 : nullptr,
+      .count = span_n,
+      .fanout_bits = swc.fanout_bits,
+      .bit_offset =
+          static_cast<uint32_t>(64U - swc.level_offset - swc.fanout_bits),
+  };
+  const size_t kept = jit->Scatter(desc);
+  if (has_bloom && swc.out_rejected != nullptr) {
+    *swc.out_rejected += rejected32;
+  }
+  for (size_t b = 0; b <= fanout; ++b) {
+    counts[b] = counts32[b];
+  }
+  *kept_out = kept;
+  return true;
+}
+
 struct GraceBucketRef {
   GraceBucketRef(std::vector<WriterPtr>* w, std::vector<GraceRowBatch>* c,
                  std::vector<size_t>* bb, std::vector<uint64_t>* rc,
@@ -5626,17 +5735,19 @@ struct GraceBucketRef {
   }
 
   // F3 (L23 + L8b): Direct columnar TileView spill using 64-byte Software Write
-  // Combining radix scatter (`ScatterRowIndicesWithSwc`) and zero-copy
-  // selection-based `WriteTile` per bucket without Row conversion.
+  // Combining radix scatter (`JitSwcScatterStage::Scatter` with clean fallback
+  // to `ScatterRowIndicesWithSwc`) and zero-copy selection-based `WriteTile`
+  // per bucket without Row conversion.
   Status AppendTile(PipelineContext* ctx, BatchCache* cache,
-                    const TileView& tile, std::span<const uint32_t> bucket_ids,
+                    const TileView& tile, const GraceSwcScatterInput& swc,
                     size_t max_frame) const {
+    if (swc.out_rejected != nullptr) *swc.out_rejected = 0;
     const uint32_t n = tile.Size();
     if (n == 0) return Status::kSuccess;
     const size_t fanout = writers->size();
-    if (fanout == 0 || bucket_ids.size() < n) {
+    if (fanout == 0 || swc.hashes.size() < n) {
       return StatusError(Sc::kInvalidArgument,
-                         "invalid fanout or bucket_ids in Grace AppendTile");
+                         "invalid fanout or hashes in Grace AppendTile");
     }
     QueryMemoryGrant* grant = ctx != nullptr ? &ctx->grant : nullptr;
     const size_t per_row_base =
@@ -5647,18 +5758,41 @@ struct GraceBucketRef {
             static_cast<size_t>(n) * (sizeof(Row) + sizeof(RowPosition)));
     const size_t frame_cap = max_frame > 0 ? std::max<size_t>(4096, max_frame)
                                            : kGraceWriteBatchBytes;
+    const bool has_bloom = swc.bloom != nullptr && swc.bloom->words != nullptr;
+    const bool bloom_pow2 = has_bloom && swc.bloom->count > 0 &&
+                            std::has_single_bit(swc.bloom->count);
 
     auto emit_range = [&](uint32_t begin, uint32_t end, uint32_t* phys_rows,
-                          uint32_t* scattered, size_t* counts,
-                          size_t* cursor) -> Status {
-      const uint32_t span_n = end - begin;
-      for (uint32_t i = 0; i < span_n; ++i) {
-        phys_rows[i] = tile.MapRow(begin + i);
+                          uint32_t* scattered, uint32_t* bucket_ids,
+                          size_t* counts, size_t* cursor) -> Status {
+      size_t kept = 0;
+      if (!TryScatterWithSwcJit(tile, begin, end, fanout, swc, grant, phys_rows,
+                                scattered, counts, &kept)) {
+        const uint32_t span_n = end - begin;
+        uint64_t rejected = 0;
+        for (uint32_t i = 0; i < span_n; ++i) {
+          phys_rows[i] = tile.MapRow(begin + i);
+          const uint64_t h = swc.hashes[begin + i];
+          if (bloom_pow2) {
+            const uint64_t mask = BlockedBloomRuntimeFilter::WordMask(h);
+            if ((swc.bloom->words[(h >> 32U) & (swc.bloom->count - 1)] &
+                 mask) != mask) {
+              bucket_ids[i] = ooc::kSwcSkipBucket;
+              ++rejected;
+              continue;
+            }
+          }
+          bucket_ids[i] = RecursivePartitioner::RadixBucketAtOffset(
+              h, swc.level_offset, swc.fanout_bits);
+        }
+        if (bloom_pow2 && swc.out_rejected != nullptr) {
+          *swc.out_rejected += rejected;
+        }
+        kept = ooc::ScatterRowIndicesWithSwc(
+            fanout, std::span<const uint32_t>(bucket_ids, span_n),
+            std::span<const uint32_t>(phys_rows, span_n), grant, counts, cursor,
+            scattered);
       }
-      const size_t kept = ooc::ScatterRowIndicesWithSwc(
-          fanout, bucket_ids.subspan(begin, span_n),
-          std::span<const uint32_t>(phys_rows, span_n), grant, counts, cursor,
-          scattered);
       if (kept == 0) return Status::kSuccess;
       for (size_t b = 0; b < fanout; ++b) {
         const size_t b_begin = counts[b];
@@ -5686,20 +5820,24 @@ struct GraceBucketRef {
       std::array<size_t, ooc::kMaxSwcRadixFanout + 1> cursor_arr{};
       std::array<uint32_t, kDefaultVectorSize> phys_arr{};
       std::array<uint32_t, kDefaultVectorSize> scattered_arr{};
+      std::array<uint32_t, kDefaultVectorSize> bucket_arr{};
       return emit_range(0, n, phys_arr.data(), scattered_arr.data(),
-                        counts_arr.data(), cursor_arr.data());
+                        bucket_arr.data(), counts_arr.data(),
+                        cursor_arr.data());
     }
 
     std::vector<size_t> counts_vec;
     std::vector<size_t> cursor_vec;
     std::vector<uint32_t> phys_vec;
     std::vector<uint32_t> scattered_vec;
+    std::vector<uint32_t> bucket_vec;
     const Status alloc_st = RunAllocSafe(
         [&]() {
           counts_vec.resize(fanout + 1);
           cursor_vec.resize(fanout + 1);
           phys_vec.resize(n);
           scattered_vec.resize(n);
+          bucket_vec.resize(n);
         },
         "Grace AppendTile scratch alloc failed");
     if (!alloc_st.ok()) {
@@ -5709,19 +5847,20 @@ struct GraceBucketRef {
         std::array<size_t, ooc::kMaxSwcRadixFanout + 1> cursor_arr{};
         std::array<uint32_t, kStackChunk> phys_arr{};
         std::array<uint32_t, kStackChunk> scattered_arr{};
+        std::array<uint32_t, kStackChunk> bucket_arr{};
         for (uint32_t begin = 0; begin < n; begin += kStackChunk) {
           RETURN_IF_FAIL(PollCancel(ctx, begin));
           const uint32_t end = std::min<uint32_t>(n, begin + kStackChunk);
           RETURN_IF_FAIL(emit_range(begin, end, phys_arr.data(),
-                                    scattered_arr.data(), counts_arr.data(),
-                                    cursor_arr.data()));
+                                    scattered_arr.data(), bucket_arr.data(),
+                                    counts_arr.data(), cursor_arr.data()));
         }
         return Status::kSuccess;
       }
       return alloc_st;
     }
     return emit_range(0, n, phys_vec.data(), scattered_vec.data(),
-                      counts_vec.data(), cursor_vec.data());
+                      bucket_vec.data(), counts_vec.data(), cursor_vec.data());
   }
 
   Status FinishBuckets(const PipelineContext* ctx, BatchCache* cache,
@@ -11679,36 +11818,36 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
     RETURN_IF_FAIL(ctx->CheckCancelled());
     const uint32_t n = input.Size();
     std::vector<uint64_t> hashes;
-    std::vector<uint32_t> bucket_ids;
     std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
-    std::array<uint32_t, kDefaultVectorSize> stack_buckets{};
     uint64_t* hptr = stack_hashes.data();
-    uint32_t* bptr = stack_buckets.data();
     if (n > kDefaultVectorSize) {
-      RETURN_IF_FAIL(RunAllocSafe(
-          [&]() {
-            hashes.resize(n);
-            bucket_ids.resize(n);
-          },
-          "Grace worker columnar spill hash alloc failed"));
+      RETURN_IF_FAIL(
+          RunAllocSafe([&]() { hashes.resize(n); },
+                       "Grace worker columnar spill hash alloc failed"));
       hptr = hashes.data();
-      bptr = bucket_ids.data();
     }
     ComputeJoinTilePartitionHashes(
         input, bcols, NullSafePtr(jc.spec, jc.any_null_safe), jc.any_null_safe,
         &w->key_scratch, hptr, &w->build_key_ci, &w->build_has_null_key);
     auto& bloom = w->grace_bloom;
     const uint32_t fbits = jc.root_fanout_bits;
-    for (uint32_t r = 0; r < n; ++r) {
-      const uint64_t h = hptr[r];
-      if (bloom.words) {
-        bloom.words[(h >> 32U) & (bloom.count - 1)] |=
+    if (bloom.words) {
+      const size_t mask_idx = bloom.count - 1;
+      for (uint32_t r = 0; r < n; ++r) {
+        const uint64_t h = hptr[r];
+        bloom.words[(h >> 32U) & mask_idx] |=
             BlockedBloomRuntimeFilter::WordMask(h);
       }
-      bptr[r] = RecursivePartitioner::RadixBucket(h, 0, fbits);
     }
+    SwcJitCache swc_jit;
     RETURN_IF_FAIL(gb.AppendTile(
-        ctx, w->grant_cache.get(), input, std::span<const uint32_t>(bptr, n),
+        ctx, w->grant_cache.get(), input,
+        GraceSwcScatterInput{
+            .hashes = std::span<const uint64_t>(hptr, n),
+            .level_offset = 0,
+            .fanout_bits = fbits,
+            .jit_cache = &swc_jit,
+        },
         GraceWriteBatchBytesFor(w->budget_bytes, w->bucket_writers.size())));
     w->build_total_rows += n;
     const size_t per_row_base =
@@ -12317,38 +12456,37 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
     auto& jc = *join_ctx_;
     const uint32_t n = input.Size();
     std::vector<uint64_t> hashes;
-    std::vector<uint32_t> bucket_ids;
     std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
-    std::array<uint32_t, kDefaultVectorSize> stack_buckets{};
     uint64_t* hptr = stack_hashes.data();
-    uint32_t* bptr = stack_buckets.data();
     if (n > kDefaultVectorSize) {
-      RETURN_IF_FAIL(RunAllocSafe(
-          [&]() {
-            hashes.resize(n);
-            bucket_ids.resize(n);
-          },
-          "Grace serial columnar spill hash alloc failed"));
+      RETURN_IF_FAIL(
+          RunAllocSafe([&]() { hashes.resize(n); },
+                       "Grace serial columnar spill hash alloc failed"));
       hptr = hashes.data();
-      bptr = bucket_ids.data();
     }
     ComputeJoinTilePartitionHashes(input, build_cols, ns, jc.any_null_safe,
                                    &key_scratch_, hptr, &jc.build_key_ci,
                                    &jc.build_has_null_key);
     auto& bloom = jc.grace_bloom;
     const uint32_t fbits = jc.root_fanout_bits;
-    for (uint32_t r = 0; r < n; ++r) {
-      const uint64_t h = hptr[r];
-      if (bloom.words) {
-        bloom.words[(h >> 32U) & (bloom.count - 1)] |=
+    if (bloom.words) {
+      const size_t mask_idx = bloom.count - 1;
+      for (uint32_t r = 0; r < n; ++r) {
+        const uint64_t h = hptr[r];
+        bloom.words[(h >> 32U) & mask_idx] |=
             BlockedBloomRuntimeFilter::WordMask(h);
       }
-      bptr[r] = RecursivePartitioner::RadixBucket(h, 0, fbits);
     }
     const size_t budget = ActiveBudget(jc, ctx, serial_budget);
+    SwcJitCache swc_jit;
     RETURN_IF_FAIL(
         gb.AppendTile(ctx, spill_grant_cache_.get(), input,
-                      std::span<const uint32_t>(bptr, n),
+                      GraceSwcScatterInput{
+                          .hashes = std::span<const uint64_t>(hptr, n),
+                          .level_offset = 0,
+                          .fanout_bits = fbits,
+                          .jit_cache = &swc_jit,
+                      },
                       GraceWriteBatchBytesFor(budget, bucket_writers_.size())));
     jc.build_total_rows += n;
     const size_t per_row_base =
@@ -14567,14 +14705,13 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   TileArena batch_arena = MakePipelineWireArena();
   TileView batch;
   std::vector<uint64_t> hashes;
-  std::vector<uint32_t> bucket_ids;
   std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
-  std::array<uint32_t, kDefaultVectorSize> stack_buckets{};
   const auto& pcols = ProbeCols(jc.spec);
   const auto* ns = NullSafePtr(jc.spec, jc.any_null_safe);
   const bool use_bloom = jc.finalized && jc.grace_bloom.words != nullptr;
   const uint32_t fbits = jc.root_fanout_bits;
   const bool tag_probe_order = jc.spec.preserve_probe_order;
+  SwcJitCache swc_jit;
   int64_t next_probe_ord = 0;
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
@@ -14584,40 +14721,22 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
     }
     const uint32_t n = batch.Size();
     uint64_t* hptr = stack_hashes.data();
-    uint32_t* bptr = stack_buckets.data();
     if (n > kDefaultVectorSize) {
-      RETURN_IF_FAIL(RunAllocSafe(
-          [&]() {
-            hashes.resize(n);
-            bucket_ids.resize(n);
-          },
-          "Grace probe partition hash alloc failed"));
+      RETURN_IF_FAIL(RunAllocSafe([&]() { hashes.resize(n); },
+                                  "Grace probe partition hash alloc failed"));
       hptr = hashes.data();
-      bptr = bucket_ids.data();
     }
     ComputeJoinTilePartitionHashes(batch, pcols, ns, jc.any_null_safe,
                                    &key_scratch_, hptr, nullptr, nullptr);
-    if (use_bloom) {
-      const auto& filter = jc.grace_bloom;
-      const size_t mask_idx = filter.count - 1;
-      uint64_t rejected = 0;
-      for (uint32_t r = 0; r < n; ++r) {
-        const uint64_t h = hptr[r];
-        const uint64_t mask = BlockedBloomRuntimeFilter::WordMask(h);
-        if ((filter.words[(h >> 32U) & mask_idx] & mask) != mask) {
-          bptr[r] = ooc::kSwcSkipBucket;
-          ++rejected;
-        } else {
-          bptr[r] = RecursivePartitioner::RadixBucket(h, 0, fbits);
-        }
-      }
-      jc.probe_stats.dynamic_filter_probe_rows += n;
-      jc.probe_stats.dynamic_filter_rejected += rejected;
-    } else {
-      for (uint32_t r = 0; r < n; ++r) {
-        bptr[r] = RecursivePartitioner::RadixBucket(hptr[r], 0, fbits);
-      }
-    }
+    uint64_t rejected = 0;
+    const GraceSwcScatterInput swc_input{
+        .hashes = std::span<const uint64_t>(hptr, n),
+        .level_offset = 0,
+        .fanout_bits = fbits,
+        .bloom = use_bloom ? &jc.grace_bloom : nullptr,
+        .out_rejected = use_bloom ? &rejected : nullptr,
+        .jit_cache = &swc_jit,
+    };
     if (tag_probe_order) {
       TileView base = batch;
       if (base.HasSelection()) {
@@ -14654,12 +14773,15 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
           },
           "Grace ordered probe tag alloc failed"));
       next_probe_ord += static_cast<int64_t>(n);
-      RETURN_IF_FAIL(gb.Ref().AppendTile(ctx, cache, tagged_batch,
-                                         std::span<const uint32_t>(bptr, n),
+      RETURN_IF_FAIL(gb.Ref().AppendTile(ctx, cache, tagged_batch, swc_input,
                                          gb.batch_cap));
     } else {
-      RETURN_IF_FAIL(gb.Ref().AppendTile(
-          ctx, cache, batch, std::span<const uint32_t>(bptr, n), gb.batch_cap));
+      RETURN_IF_FAIL(
+          gb.Ref().AppendTile(ctx, cache, batch, swc_input, gb.batch_cap));
+    }
+    if (use_bloom) {
+      jc.probe_stats.dynamic_filter_probe_rows += n;
+      jc.probe_stats.dynamic_filter_rejected += rejected;
     }
   }
   ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
@@ -14932,6 +15054,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   size_t wbuf = 16384;
   const uint32_t fbits = RecursivePartitioner::ComputeFanoutBits(budget, &wbuf);
   const size_t fanout = size_t{1} << fbits;
+  SwcJitCache swc_jit;
   auto partition_side = [&](std::span<const SpillSegmentId> src_segs,
                             const Slots& cols, BucketVec* out) -> Status {
     return RunAllocSafeWithRollback(
@@ -14964,30 +15087,25 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
               const uint32_t n = c.Size();
               if (n == 0) continue;
               std::vector<uint64_t> hashes;
-              std::vector<uint32_t> bucket_ids;
               std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
-              std::array<uint32_t, kDefaultVectorSize> stack_buckets{};
               uint64_t* hptr = stack_hashes.data();
-              uint32_t* bptr = stack_buckets.data();
               if (n > kDefaultVectorSize) {
-                RETURN_IF_FAIL(RunAllocSafe(
-                    [&]() {
-                      hashes.resize(n);
-                      bucket_ids.resize(n);
-                    },
-                    "Grace repartition hash alloc failed"));
+                RETURN_IF_FAIL(
+                    RunAllocSafe([&]() { hashes.resize(n); },
+                                 "Grace repartition hash alloc failed"));
                 hptr = hashes.data();
-                bptr = bucket_ids.data();
               }
               ComputeJoinTilePartitionHashes(c, cols, ns,
                                              join_ctx_->any_null_safe, &key,
                                              hptr, nullptr, nullptr);
-              for (uint32_t r = 0; r < n; ++r) {
-                bptr[r] = RecursivePartitioner::RadixBucketAtOffset(
-                    hptr[r], pair.bit_offset, fbits);
-              }
               RETURN_IF_FAIL(gb.Ref().AppendTile(
-                  ctx, cache, c, std::span<const uint32_t>(bptr, n),
+                  ctx, cache, c,
+                  GraceSwcScatterInput{
+                      .hashes = std::span<const uint64_t>(hptr, n),
+                      .level_offset = pair.bit_offset,
+                      .fanout_bits = fbits,
+                      .jit_cache = &swc_jit,
+                  },
                   gb.batch_cap));
             }
           }
