@@ -1562,6 +1562,8 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
       const SsaValueId hpr = b.EndIf(ih_s, std::array{hr})[0];
       const SsaValueId his_nr =
           b.And(f_has_sel, b.ICmp(SsaCmpPred::kEq, hpr, c_null_row));
+      auto ih_hn =
+          b.BeginIf("u128.hn", f_has_nulls, std::array{SsaType::Bool()});
       auto ih_hn0 = b.BeginIf("u128.n0", his_nr, std::array{SsaType::Bool()});
       b.BeginElse(ih_hn0, std::array{b.ConstBool(true)});
       const auto hn0 = b.EndIf(
@@ -1570,10 +1572,12 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
                                hpr, 1, /*maybe_absent=*/true)});
       auto ih_hn1 = b.BeginIf("u128.n1", hn0[0], std::array{SsaType::Bool()});
       b.BeginElse(ih_hn1, std::array{b.ConstBool(true)});
-      const auto his_null = b.EndIf(
+      const auto hn1 = b.EndIf(
           ih_hn1,
           std::array{b.LoadBit(ld_ptr(offsetof(HtTupleU128Desc, null1), a_in),
                                hpr, 1, /*maybe_absent=*/true)});
+      b.BeginElse(ih_hn, std::array{hn1[0]});
+      const auto his_null = b.EndIf(ih_hn, std::array{his_nr});
       auto ih_hh = b.BeginIf("u128.hh", his_null[0],
                              std::array{SsaType::U32(), SsaType::I64()},
                              SsaBranchHint::kUnlikely);
