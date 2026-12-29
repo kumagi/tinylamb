@@ -12841,10 +12841,15 @@ Alts ImplAggregation(const RuleArgs& a) {
       (ChildDeliversGroupKeyOrder(a.m, ResolveChildGroup(a.m, ch, a.le, 0), ch,
                                   gkeys, &stream_dfsa_proven, &a.ctx) &&
        lowering_admission::CanLowerStreamAggTargets(targets, gkeys, csc))) {
-    // `OocStreamGroupAggSource` executes serially, so do not scale its CPU
-    // cost by `agg_dfac`.
+    // Only grouped `StreamAggregatePlan` lowers to serial
+    // `OocStreamGroupAggSource`; ungrouped global `StreamAggregatePlan` lowers
+    // to parallel `OocGroupAggSink`, so keep scaling its CPU cost by
+    // `agg_dfac`.
+    const double stream_dfac = gkeys.empty() ? agg_dfac : 1.0;
     const double scost =
-        (rows * 0.8 * row_unit) + state_codec + partial_decode + carg;
+        (((rows * 0.8 * row_unit) + state_codec + partial_decode) *
+         stream_dfac) +
+        carg;
     Alt salt =
         MkAlt(make_shared<StreamAggregatePlan>(in, pl, stream_dfsa_proven),
               scost, emit_rows);
