@@ -37,6 +37,7 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
@@ -23566,6 +23567,631 @@ TEST(HighProgramTest, L1bCutsDynamicFilterGroupedVsGroupedEquiInnerJoin) {
   }
 
   ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest, StageInputGuardsPropagateExactBoundsAndFrameLiterals) {
+  using Op = BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const Schema out_schema("out", {Column("x", ValueType::kInt64),
+                                  Column("ls", ValueType::kVarChar)});
+
+  auto make_map_stage = [&](HighProgram::Tail code) {
+    auto prog =
+        LambEditor(std::move(code), {}, LambBinding::kReusable).Finish();
+    EXPECT_TRUE(prog.Valid()) << prog.GetStatus();
+    auto map_stage = prog.Instructions().back().ProjectionStage();
+    EXPECT_TRUE(map_stage != nullptr);
+    return map_stage;
+  };
+  auto make_probe_map = [&](size_t src, const char* col_name,
+                            Expression rhs_expr) {
+    LambOp map;
+    map.op = HighOp::kMap;
+    map.schema = out_schema;
+    map.columns = {{"x", BinaryExpressionExp(ColumnValueExp(col_name), Op::kAdd,
+                                             std::move(rhs_expr))},
+                   {"ls", FunctionCallExp("sha256", {ColumnValueExp("t.s")})}};
+    map.inputs = {{src, {}, {}}};
+    return map;
+  };
+  auto make_values = [&](std::vector<Row> rows) {
+    LambOp src;
+    src.op = HighOp::kValues;
+    src.schema = schema;
+    src.attrs = std::make_shared<const std::vector<Row>>(std::move(rows));
+    return src;
+  };
+  auto make_filter = [&](size_t src, Expression pred) {
+    LambOp flt;
+    flt.op = HighOp::kFilter;
+    flt.schema = schema;
+    flt.predicate = std::move(pred);
+    flt.inputs = {{src, {}, {}}};
+    return flt;
+  };
+  auto range_pred = [](const char* col, int64_t lo, int64_t hi) {
+    return BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(col), Op::kGreaterThanEquals,
+                            ConstantValueExp(Value(lo))),
+        Op::kAnd,
+        BinaryExpressionExp(ColumnValueExp(col), Op::kLessThanEquals,
+                            ConstantValueExp(Value(hi))));
+  };
+
+  // Bounded [0, 100] + kFrameSlot(10) proves overflow-free -> no Cut-4 split.
+  {
+    HighProgram::Tail code;
+    code.push_back(make_values(
+        {Row({Value(int64_t{5}), Value(int64_t{7}), Value("Hi")})}));
+    code.push_back(make_filter(0, range_pred("t.a", 0, 100)));
+    code.push_back(
+        make_probe_map(1, "t.a", ConstantValueExp(Value(int64_t{10}))));
+    const auto st = make_map_stage(std::move(code));
+    ASSERT_TRUE(st);
+    ASSERT_EQ(st->tile_calls.size(), 1U);
+    EXPECT_EQ(st->stage_program.regions.size(), 1U);
+  }
+
+  // True overflow ([0, 100] + INT64_MAX) still triggers Cut-4 split.
+  {
+    HighProgram::Tail code;
+    code.push_back(make_values(
+        {Row({Value(int64_t{5}), Value(int64_t{7}), Value("Hi")})}));
+    code.push_back(make_filter(0, range_pred("t.a", 0, 100)));
+    code.push_back(make_probe_map(
+        1, "t.a",
+        ConstantValueExp(Value(std::numeric_limits<int64_t>::max()))));
+    const auto st = make_map_stage(std::move(code));
+    ASSERT_TRUE(st);
+    ASSERT_EQ(st->stage_program.regions.size(), 2U);
+    EXPECT_EQ(st->stage_program.regions[1].entry_cut,
+              StageProgram::CutReason::kExternalOrBarrier);
+  }
+
+  // Exact equality filter (t.a = 7) propagates via ZoneMap into downstream map.
+  {
+    HighProgram::Tail code;
+    code.push_back(make_values(
+        {Row({Value(int64_t{7}), Value(int64_t{1}), Value("Abc")})}));
+    code.push_back(make_filter(
+        0, BinaryExpressionExp(ColumnValueExp("t.a"), Op::kEquals,
+                               ConstantValueExp(Value(int64_t{7})))));
+    code.push_back(
+        make_probe_map(1, "t.a", ConstantValueExp(Value(int64_t{10}))));
+    const auto st = make_map_stage(std::move(code));
+    ASSERT_TRUE(st);
+    EXPECT_EQ(st->stage_program.regions.size(), 1U);
+  }
+
+  // Constant kMap assignment propagates exact bounds to downstream map.
+  {
+    HighProgram::Tail code;
+    code.push_back(make_values(
+        {Row({Value(int64_t{0}), Value(int64_t{0}), Value("Abc")})}));
+    LambOp cmap;
+    cmap.op = HighOp::kMap;
+    cmap.schema = schema;
+    cmap.columns = {{"a", ConstantValueExp(Value(int64_t{42}))},
+                    {"b", ColumnValueExp("t.b")},
+                    {"s", ColumnValueExp("t.s")}};
+    cmap.inputs = {{0, {}, {}}};
+    code.push_back(std::move(cmap));
+    code.push_back(
+        make_probe_map(1, "t.a", ConstantValueExp(Value(int64_t{10}))));
+    const auto st = make_map_stage(std::move(code));
+    ASSERT_TRUE(st);
+    EXPECT_EQ(st->stage_program.regions.size(), 1U);
+  }
+
+  // Unbounded column (NULL row with no filter) keeps Cut-4 split.
+  {
+    HighProgram::Tail code;
+    code.push_back(
+        make_values({Row({Value(), Value(int64_t{0}), Value("A")})}));
+    code.push_back(
+        make_probe_map(0, "t.a", ConstantValueExp(Value(int64_t{10}))));
+    const auto st = make_map_stage(std::move(code));
+    ASSERT_TRUE(st);
+    ASSERT_EQ(st->stage_program.regions.size(), 2U);
+    EXPECT_EQ(st->stage_program.regions[1].entry_cut,
+              StageProgram::CutReason::kExternalOrBarrier);
+  }
+
+  // kValues with a NULL and bounded non-NULL rows still supplies ZoneMap range.
+  {
+    HighProgram::Tail code;
+    code.push_back(make_values(
+        {Row({Value(), Value(int64_t{1}), Value("A")}),
+         Row({Value(int64_t{10}), Value(int64_t{2}), Value("B")}),
+         Row({Value(int64_t{20}), Value(int64_t{3}), Value("C")})}));
+    code.push_back(
+        make_probe_map(0, "t.a", ConstantValueExp(Value(int64_t{10}))));
+    const auto st = make_map_stage(std::move(code));
+    ASSERT_TRUE(st);
+    EXPECT_EQ(st->stage_program.regions.size(), 1U);
+  }
+
+  // INNER JOIN propagates exact bounds from both sides.
+  {
+    const Schema lsc(
+        "l", {Column("k", ValueType::kInt64), Column("la", ValueType::kInt64),
+              Column("s", ValueType::kVarChar)});
+    const Schema rsc(
+        "r", {Column("k", ValueType::kInt64), Column("rb", ValueType::kInt64)});
+    HighProgram::Tail code;
+    LambOp lval;
+    lval.op = HighOp::kValues;
+    lval.schema = lsc;
+    lval.attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+        Row({Value(int64_t{1}), Value(int64_t{5}), Value("X")})});
+    code.push_back(std::move(lval));
+    LambOp rval;
+    rval.op = HighOp::kValues;
+    rval.schema = rsc;
+    rval.attrs = std::make_shared<const std::vector<Row>>(
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{6})})});
+    code.push_back(std::move(rval));
+    LambOp join;
+    join.op = HighOp::kJoin;
+    join.schema = lsc + rsc;
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("l", "k")};
+    hj->right_keys = {ColumnName("r", "k")};
+    join.attrs = hj;
+    join.inputs = {{0, {}, {}}, {1, {}, {}}};
+    code.push_back(std::move(join));
+    LambOp map;
+    map.op = HighOp::kMap;
+    map.schema = out_schema;
+    map.columns = {{"x", BinaryExpressionExp(ColumnValueExp("l.la"), Op::kAdd,
+                                             ColumnValueExp("r.rb"))},
+                   {"ls", FunctionCallExp("sha256", {ColumnValueExp("l.s")})}};
+    map.inputs = {{2, {}, {}}};
+    code.push_back(std::move(map));
+    const auto st = make_map_stage(std::move(code));
+    ASSERT_TRUE(st);
+    EXPECT_EQ(st->stage_program.regions.size(), 1U);
+  }
+}
+
+TEST(HighProgramTest,
+     StageInputGuardsNeverTrustOuterJoinNullableSidesOrNullProducingMaps) {
+  using Op = BinaryOperation;
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("la", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("rb", ValueType::kInt64)});
+  const Schema out_schema("out", {Column("x", ValueType::kInt64),
+                                  Column("ls", ValueType::kVarChar)});
+
+  auto run_join_probe = [&](JoinKind kind, const char* probe_col) {
+    HighProgram::Tail code;
+    LambOp lval;
+    lval.op = HighOp::kValues;
+    lval.schema = lsc;
+    lval.attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+        Row({Value(int64_t{1}), Value(int64_t{5}), Value("X")})});
+    code.push_back(std::move(lval));
+    LambOp rval;
+    rval.op = HighOp::kValues;
+    rval.schema = rsc;
+    rval.attrs = std::make_shared<const std::vector<Row>>(
+        std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{6})})});
+    code.push_back(std::move(rval));
+    LambOp join;
+    join.op = HighOp::kJoin;
+    join.schema = lsc + rsc;
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = kind;
+    hj->left_keys = {ColumnName("l", "k")};
+    hj->right_keys = {ColumnName("r", "k")};
+    join.attrs = hj;
+    join.inputs = {{0, {}, {}}, {1, {}, {}}};
+    code.push_back(std::move(join));
+    LambOp map;
+    map.op = HighOp::kMap;
+    map.schema = out_schema;
+    map.columns = {
+        {"x", BinaryExpressionExp(ColumnValueExp(probe_col), Op::kAdd,
+                                  ConstantValueExp(Value(int64_t{10})))},
+        {"ls", FunctionCallExp("sha256", {ColumnValueExp("l.s")})}};
+    map.inputs = {{2, {}, {}}};
+    code.push_back(std::move(map));
+    auto prog =
+        LambEditor(std::move(code), {}, LambBinding::kReusable).Finish();
+    EXPECT_TRUE(prog.Valid()) << prog.GetStatus();
+    auto st = prog.Instructions().back().ProjectionStage();
+    EXPECT_TRUE(st != nullptr);
+    return st ? st->stage_program.regions.size() : size_t{0};
+  };
+
+  // LEFT JOIN: left preserved, right nullable (must split).
+  EXPECT_EQ(run_join_probe(JoinKind::kLeftOuter, "l.la"), 1U);
+  EXPECT_EQ(run_join_probe(JoinKind::kLeftOuter, "r.rb"), 2U);
+  // RIGHT JOIN: left nullable (must split), right preserved.
+  EXPECT_EQ(run_join_probe(JoinKind::kRightOuter, "l.la"), 2U);
+  EXPECT_EQ(run_join_probe(JoinKind::kRightOuter, "r.rb"), 1U);
+  // FULL JOIN: both sides nullable (must split).
+  EXPECT_EQ(run_join_probe(JoinKind::kFullOuter, "l.la"), 2U);
+  EXPECT_EQ(run_join_probe(JoinKind::kFullOuter, "r.rb"), 2U);
+  // SINGLE JOIN: left preserved, right nullable (must split).
+  EXPECT_EQ(run_join_probe(JoinKind::kSingle, "l.la"), 1U);
+  EXPECT_EQ(run_join_probe(JoinKind::kSingle, "r.rb"), 2U);
+
+  // NULL-producing kMap expressions (CASE without ELSE, SAFE_CAST, CAST)
+  // must never propagate bounds or not_null downstream.
+  auto run_map_probe = [&](Expression produced_expr) {
+    HighProgram::Tail code;
+    LambOp val;
+    val.op = HighOp::kValues;
+    val.schema = lsc;
+    val.attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+        Row({Value(int64_t{1}), Value(int64_t{5}), Value("X")})});
+    code.push_back(std::move(val));
+    LambOp prod;
+    prod.op = HighOp::kMap;
+    prod.schema = lsc;
+    prod.columns = {{"k", std::move(produced_expr)},
+                    {"la", ColumnValueExp("l.la")},
+                    {"s", ColumnValueExp("l.s")}};
+    prod.inputs = {{0, {}, {}}};
+    code.push_back(std::move(prod));
+    LambOp probe;
+    probe.op = HighOp::kMap;
+    probe.schema = out_schema;
+    probe.columns = {
+        {"x", BinaryExpressionExp(ColumnValueExp("l.k"), Op::kAdd,
+                                  ConstantValueExp(Value(int64_t{10})))},
+        {"ls", FunctionCallExp("sha256", {ColumnValueExp("l.s")})}};
+    probe.inputs = {{1, {}, {}}};
+    code.push_back(std::move(probe));
+    auto prog =
+        LambEditor(std::move(code), {}, LambBinding::kReusable).Finish();
+    EXPECT_TRUE(prog.Valid()) << prog.GetStatus();
+    auto st = prog.Instructions().back().ProjectionStage();
+    EXPECT_TRUE(st != nullptr);
+    return st ? st->stage_program.regions.size() : size_t{0};
+  };
+
+  auto case_no_else = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("l.la"), Op::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{10}))),
+        ConstantValueExp(Value(int64_t{1}))}},
+      nullptr);
+  EXPECT_EQ(run_map_probe(std::move(case_no_else)), 2U);
+  EXPECT_EQ(
+      run_map_probe(CastExpressionExp(ColumnValueExp("l.la"), "INT64", true)),
+      2U);
+  EXPECT_EQ(
+      run_map_probe(CastExpressionExp(ColumnValueExp("l.la"), "INT64", false)),
+      2U);
+}
+
+TEST(HighProgramTest,
+     StageInputGuardsRejectsParameterSlotCollatedAndSignedZeroDrift) {
+  using Op = BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("s", ValueType::kVarChar)});
+  const Schema out_schema("out", {Column("x", ValueType::kInt64),
+                                  Column("ls", ValueType::kVarChar)});
+
+  auto make_probe_regions = [&](HighProgram::Tail code) {
+    auto prog =
+        LambEditor(std::move(code), {}, LambBinding::kReusable).Finish();
+    EXPECT_TRUE(prog.Valid()) << prog.GetStatus();
+    auto st = prog.Instructions().back().ProjectionStage();
+    EXPECT_TRUE(st != nullptr);
+    return st ? st->stage_program.regions.size() : size_t{0};
+  };
+
+  // ParameterSlot bounds in kFilter must never populate ZoneMap.
+  {
+    HighProgram::Tail code;
+    LambOp val;
+    val.op = HighOp::kValues;
+    val.schema = schema;
+    val.attrs = std::make_shared<const std::vector<Row>>(
+        std::vector<Row>{Row({Value(), Value(1.0), Value("A")})});
+    code.push_back(std::move(val));
+    LambOp flt;
+    flt.op = HighOp::kFilter;
+    flt.schema = schema;
+    flt.predicate = BinaryExpressionExp(
+        BinaryExpressionExp(
+            ColumnValueExp("t.a"), Op::kGreaterThanEquals,
+            std::make_shared<ParameterSlot>(0, Value(int64_t{0}))),
+        Op::kAnd,
+        BinaryExpressionExp(
+            ColumnValueExp("t.a"), Op::kLessThanEquals,
+            std::make_shared<ParameterSlot>(1, Value(int64_t{100}))));
+    flt.inputs = {{0, {}, {}}};
+    code.push_back(std::move(flt));
+    LambOp map;
+    map.op = HighOp::kMap;
+    map.schema = out_schema;
+    map.columns = {
+        {"x", BinaryExpressionExp(ColumnValueExp("t.a"), Op::kAdd,
+                                  ConstantValueExp(Value(int64_t{10})))},
+        {"ls", FunctionCallExp("sha256", {ColumnValueExp("t.s")})}};
+    map.inputs = {{1, {}, {}}};
+    code.push_back(std::move(map));
+    EXPECT_EQ(make_probe_regions(std::move(code)), 2U);
+  }
+
+  // ParameterSlot operand in kMap must never populate frame_literals.
+  {
+    HighProgram::Tail code;
+    LambOp val;
+    val.op = HighOp::kValues;
+    val.schema = schema;
+    val.attrs = std::make_shared<const std::vector<Row>>(
+        std::vector<Row>{Row({Value(int64_t{5}), Value(1.0), Value("A")})});
+    code.push_back(std::move(val));
+    LambOp map;
+    map.op = HighOp::kMap;
+    map.schema = out_schema;
+    map.columns = {{"x", BinaryExpressionExp(ColumnValueExp("t.a"), Op::kAdd,
+                                             std::make_shared<ParameterSlot>(
+                                                 0, Value(int64_t{10})))},
+                   {"ls", FunctionCallExp("sha256", {ColumnValueExp("t.s")})}};
+    map.inputs = {{0, {}, {}}};
+    code.push_back(std::move(map));
+    EXPECT_EQ(make_probe_regions(std::move(code)), 2U);
+  }
+
+  // ParameterSlot assignment in kMap must never propagate constant bounds.
+  {
+    HighProgram::Tail code;
+    LambOp val;
+    val.op = HighOp::kValues;
+    val.schema = schema;
+    val.attrs = std::make_shared<const std::vector<Row>>(
+        std::vector<Row>{Row({Value(int64_t{5}), Value(1.0), Value("A")})});
+    code.push_back(std::move(val));
+    LambOp cmap;
+    cmap.op = HighOp::kMap;
+    cmap.schema = schema;
+    cmap.columns = {
+        {"a", std::make_shared<ParameterSlot>(0, Value(int64_t{42}))},
+        {"d", ColumnValueExp("t.d")},
+        {"s", ColumnValueExp("t.s")}};
+    cmap.inputs = {{0, {}, {}}};
+    code.push_back(std::move(cmap));
+    LambOp map;
+    map.op = HighOp::kMap;
+    map.schema = out_schema;
+    map.columns = {
+        {"x", BinaryExpressionExp(ColumnValueExp("t.a"), Op::kAdd,
+                                  ConstantValueExp(Value(int64_t{10})))},
+        {"ls", FunctionCallExp("sha256", {ColumnValueExp("t.s")})}};
+    map.inputs = {{1, {}, {}}};
+    code.push_back(std::move(map));
+    EXPECT_EQ(make_probe_regions(std::move(code)), 2U);
+  }
+
+  // und:ci equality must never produce casing drift or fabricate bounds.
+  {
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema ci_schema("t", {Column("a", ValueType::kInt64),
+                                 Column("d", ValueType::kDouble), ci_col});
+    HighProgram::Tail code;
+    LambOp val;
+    val.op = HighOp::kValues;
+    val.schema = ci_schema;
+    val.attrs = std::make_shared<const std::vector<Row>>(
+        std::vector<Row>{Row({Value(), Value(1.0), Value("ABC")}),
+                         Row({Value(), Value(2.0), Value("Abc")}),
+                         Row({Value(), Value(3.0), Value("xyz")})});
+    code.push_back(std::move(val));
+    LambOp flt;
+    flt.op = HighOp::kFilter;
+    flt.schema = ci_schema;
+    flt.predicate = BinaryExpressionExp(ColumnValueExp("t.s"), Op::kEquals,
+                                        ConstantValueExp(Value("abc")));
+    flt.inputs = {{0, {}, {}}};
+    code.push_back(std::move(flt));
+    LambOp map;
+    map.op = HighOp::kMap;
+    map.schema = out_schema;
+    map.columns = {
+        {"x", BinaryExpressionExp(ColumnValueExp("t.a"), Op::kAdd,
+                                  ConstantValueExp(Value(int64_t{10})))},
+        {"ls", FunctionCallExp("sha256", {ColumnValueExp("t.s")})}};
+    map.inputs = {{1, {}, {}}};
+    code.push_back(std::move(map));
+    EXPECT_EQ(make_probe_regions(std::move(code)), 2U);
+  }
+
+  // DOUBLE -0.0 equality must preserve both -0.0 and +0.0 rows and signbits.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create("s11_negzero_" + RandomString()));
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    auto ctx = db->BeginReadOnlyContext();
+    HighProgram::Tail code;
+    LambOp val;
+    val.op = HighOp::kValues;
+    val.schema = schema;
+    val.attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+        Row({Value(int64_t{1}), Value(-0.0), Value("neg")}),
+        Row({Value(int64_t{2}), Value(0.0), Value("pos")}),
+        Row({Value(int64_t{3}), Value(std::numeric_limits<double>::quiet_NaN()),
+             Value("nan")}),
+        Row({Value(int64_t{4}), Value(1.5), Value("fin")})});
+    code.push_back(std::move(val));
+    LambOp flt;
+    flt.op = HighOp::kFilter;
+    flt.schema = schema;
+    flt.predicate = BinaryExpressionExp(ColumnValueExp("t.d"), Op::kEquals,
+                                        ConstantValueExp(Value(-0.0)));
+    flt.inputs = {{0, {}, {}}};
+    code.push_back(std::move(flt));
+    auto prog =
+        LambEditor(std::move(code), {}, LambBinding::kReusable).Finish();
+    ASSERT_SUCCESS(prog.GetStatus());
+    HighQuery query{std::move(prog), {}, {}};
+    PipelineGraph graph;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    std::vector<Row> rows;
+    while (exec.NextBatch(&batch) > 0) {
+      for (size_t i = 0; i < batch.Size(); ++i) rows.push_back(batch.RowAt(i));
+    }
+    ASSERT_SUCCESS(exec.GetStatus());
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_TRUE(std::signbit(rows[0][1].value.double_value));
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+    EXPECT_FALSE(std::signbit(rows[1][1].value.double_value));
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+}
+
+TEST(HighProgramTest, StageInputGuardsEndToEndParityWithNullsAndOuterJoins) {
+  using Op = BinaryOperation;
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("s11_e2e_parity_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tl, db->CreateTable(w, lsc));
+    ASSIGN_OR_ASSERT_FAIL(Table, tr, db->CreateTable(w, rsc));
+    ASSERT_SUCCESS(
+        tl.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tl.Insert(w.txn_, Row({Value(int64_t{2}), Value(int64_t{20})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tr.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{100})}))
+            .GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tl, db->GetTable(ro, "l"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tr, db->GetTable(ro, "r"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_l,
+                        ro.GetStats("l"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_r,
+                        ro.GetStats("r"));
+  Plan lscan = std::make_shared<FullScanPlan>(tl, *st_l);
+  Plan rscan = std::make_shared<FullScanPlan>(tr, *st_r);
+  auto lj = std::make_shared<ProductPlan>(
+      lscan, std::vector<ColumnName>{ColumnName("l", "k")}, rscan,
+      std::vector<ColumnName>{ColumnName("r", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kLeftOuter);
+  const std::vector<NamedExpression> outs{
+      {"lk", ColumnValueExp("l.k")},
+      {"rv_plus", BinaryExpressionExp(ColumnValueExp("r.v"), Op::kAdd,
+                                      ConstantValueExp(Value(int64_t{5})))},
+      {"rv_is_null",
+       UnaryExpressionExp(ColumnValueExp("r.v"), UnaryOperation::kIsNull)},
+      {"case_val",
+       CaseExpressionExp(
+           {{BinaryExpressionExp(ColumnValueExp("r.v"), Op::kGreaterThan,
+                                 ConstantValueExp(Value(int64_t{50}))),
+             ConstantValueExp(Value(int64_t{1}))}},
+           nullptr)}};
+  auto proj = std::make_shared<ProjectionPlan>(lj, outs);
+  HighProgram prog = ImportHigh(proj);
+  ASSERT_SUCCESS(prog.GetStatus());
+
+  HighQuery query{std::move(prog), {}, {}};
+  PipelineGraph graph;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ro, &graph));
+  PipelineExecutor exec(&ro, std::move(graph));
+  DataChunk batch;
+  std::vector<Row> rows;
+  while (exec.NextBatch(&batch) > 0) {
+    for (size_t i = 0; i < batch.Size(); ++i) rows.push_back(batch.RowAt(i));
+  }
+  ASSERT_SUCCESS(exec.GetStatus());
+  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+    return a[0].value.int_value < b[0].value.int_value;
+  });
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[0][1], Value(int64_t{105}));
+  EXPECT_EQ(rows[0][2], Value(int64_t{0}));
+  EXPECT_EQ(rows[0][3], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+  EXPECT_TRUE(rows[1][1].IsNull());
+  EXPECT_EQ(rows[1][2], Value(int64_t{1}));
+  EXPECT_TRUE(rows[1][3].IsNull());
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest, StageInputGuardsFusedFilterUsesPreFilterFacts) {
+  using Op = BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  const Schema out_schema("out", {Column("ls", ValueType::kVarChar)});
+
+  auto build_fused = [&](std::vector<Row> rows) {
+    HighProgram::Tail code;
+    LambOp val;
+    val.op = HighOp::kValues;
+    val.schema = schema;
+    val.attrs = std::make_shared<const std::vector<Row>>(std::move(rows));
+    code.push_back(std::move(val));
+    LambOp flt;
+    flt.op = HighOp::kFilter;
+    flt.schema = schema;
+    flt.predicate = BinaryExpressionExp(
+        BinaryExpressionExp(
+            BinaryExpressionExp(ColumnValueExp("t.a"), Op::kAdd,
+                                ConstantValueExp(Value(int64_t{10}))),
+            Op::kGreaterThan, ConstantValueExp(Value(int64_t{0}))),
+        Op::kAnd,
+        BinaryExpressionExp(ColumnValueExp("t.a"), Op::kEquals,
+                            ConstantValueExp(Value(int64_t{5}))));
+    flt.inputs = {{0, {}, {}}};
+    code.push_back(std::move(flt));
+    LambOp map;
+    map.op = HighOp::kMap;
+    map.schema = out_schema;
+    map.columns = {{"ls", FunctionCallExp("lower", {ColumnValueExp("t.s")})}};
+    map.inputs = {{1, {}, {}}};
+    code.push_back(std::move(map));
+    auto prog =
+        LambEditor(std::move(code), {}, LambBinding::kReusable).Finish();
+    EXPECT_TRUE(prog.Valid()) << prog.GetStatus();
+    auto st = prog.Instructions().back().ProjectionStage();
+    EXPECT_TRUE(st != nullptr);
+    return st;
+  };
+
+  // Pre-filter rows include INT64_MAX: fused kFilter MUST NOT assume its own
+  // trailing `t.a = 5` conjunct before evaluating `t.a + 10 > 0`.
+  const auto overflow_st = build_fused(
+      {Row({Value(std::numeric_limits<int64_t>::max()), Value("A")}),
+       Row({Value(int64_t{5}), Value("B")})});
+  ASSERT_TRUE(overflow_st);
+  ASSERT_TRUE(overflow_st->HasFusedFilter());
+  ASSERT_EQ(overflow_st->stage_program.regions.size(), 2U);
+  EXPECT_EQ(overflow_st->stage_program.regions[1].entry_cut,
+            StageProgram::CutReason::kExternalOrBarrier);
+
+  // When pre-filter rows are all safely bounded [5, 6], no Cut-4 split occurs.
+  const auto safe_st = build_fused({Row({Value(int64_t{5}), Value("A")}),
+                                    Row({Value(int64_t{6}), Value("B")})});
+  ASSERT_TRUE(safe_st);
+  ASSERT_TRUE(safe_st->HasFusedFilter());
+  EXPECT_EQ(safe_st->stage_program.regions.size(), 1U);
 }
 
 }  // namespace
