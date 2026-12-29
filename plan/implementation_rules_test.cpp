@@ -5847,6 +5847,68 @@ TEST_F(ImplementationRulesTest, HashJoinAllowBuildSideFlipContract) {
       }
     }
   }
+
+  // DF inner equi-join without residual permits L1a build-side flip (stale RF
+  // bindings are detached on flip); with a residual predicate, it stays false.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_tbl, ctx.GetTable("dim"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl,
+                          ctx.GetTable("fact"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, dim_st,
+                          ctx.GetStats("dim"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_st,
+                          ctx.GetStats("fact"));
+    const Plan dim_scan = std::make_shared<FullScanPlan>(*dim_tbl, *dim_st);
+    const Plan fact_scan = std::make_shared<FullScanPlan>(*fact_tbl, *fact_st);
+    Memo df_memo;
+    const GroupId df_root = df_memo.Build({"dim", "fact"});
+    const GroupId gl = df_memo.EnsureGroup({"dim"});
+    const GroupId gr = df_memo.EnsureGroup({"fact"});
+    const std::vector<BestPlan> df_ch{
+        BestPlan{.plan = dim_scan, .estimated_rows = 5.0, .group = gl},
+        BestPlan{.plan = fact_scan, .estimated_rows = 40'000.0, .group = gr}};
+    RuleContext df_ctx;
+    df_ctx.operator_memory_budget_bytes = size_t{1} << 30;
+    const Expression df_eq =
+        BinaryExpressionExp(ColumnValueExp("dim.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("fact.k"));
+    const auto df_alts =
+        hj->Apply(df_memo, df_root,
+                  LogicalExpression{.operation = LogicalOperator::kJoin,
+                                    .children = {gl, gr},
+                                    .predicate = df_eq,
+                                    .join_type = 0},
+                  df_ch, PhysicalProperties{}, df_ctx);
+    ASSERT_FALSE(df_alts.empty());
+    const auto* df_pp =
+        dynamic_cast<const ProductPlan*>(df_alts.front().plan.get());
+    ASSERT_NE(df_pp, nullptr);
+    EXPECT_TRUE(df_pp->PrefersDynamicFilter());
+    EXPECT_TRUE(df_pp->AllowBuildSideFlip());
+
+    const Expression df_eq_res = BinaryExpressionExp(
+        df_eq, BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp("dim.k"), BinaryOperation::kLessThan,
+                            ColumnValueExp("fact.k")));
+    const auto df_res_alts =
+        hj->Apply(df_memo, df_root,
+                  LogicalExpression{.operation = LogicalOperator::kJoin,
+                                    .children = {gl, gr},
+                                    .predicate = df_eq_res,
+                                    .join_type = 0},
+                  df_ch, PhysicalProperties{}, df_ctx);
+    ASSERT_FALSE(df_res_alts.empty());
+    const PlanBase* res_node = df_res_alts.front().plan.get();
+    if (const auto* sel = dynamic_cast<const SelectionPlan*>(res_node)) {
+      res_node = sel->Src().get();
+    }
+    const auto* df_res_pp = dynamic_cast<const ProductPlan*>(res_node);
+    ASSERT_NE(df_res_pp, nullptr);
+    EXPECT_TRUE(df_res_pp->PrefersDynamicFilter());
+    EXPECT_FALSE(df_res_pp->AllowBuildSideFlip());
+    ASSERT_SUCCESS(ctx.Abort());
+  }
 }
 
 TEST_F(ImplementationRulesTest,
@@ -13470,8 +13532,8 @@ TEST_F(ImplementationRulesTest,
   EXPECT_DOUBLE_EQ(anchor_alt(agg_inter, 2).local_cost, rows * 0.25);
 
   // Two HashJoin build-side consumers allow fanout unless one enables
-  // `allow_build_side_flip`, implicit dynamic-filter flip, `semi_reduction`,
-  // or `surrogate_dim_spec`.
+  // `allow_build_side_flip`, `semi_reduction`, or `surrogate_dim_spec`.
+  // `dynamic_filter` alone does not override `allow_build_side_flip = false`.
   const Schema d1_sc(
       "d1", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
              Column("y", ValueType::kInt64)});
@@ -13522,6 +13584,13 @@ TEST_F(ImplementationRulesTest,
   EXPECT_DOUBLE_EQ(
       anchor_alt(
           pair_joins(make_build_join(d1, "d1", "c1", false, true, false),
+                     make_build_join(d2, "d2", "c2", false, false, false)),
+          2)
+          .local_cost,
+      rows * 0.25);
+  EXPECT_DOUBLE_EQ(
+      anchor_alt(
+          pair_joins(make_build_join(d1, "d1", "c1", true, true, false),
                      make_build_join(d2, "d2", "c2", false, false, false)),
           2)
               .local_cost +

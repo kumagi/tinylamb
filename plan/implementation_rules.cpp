@@ -9917,11 +9917,16 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                                          ((rr - kept) * per_build_row)) *
                                         hj_dfac));
     }
+    // `ooc_hash_join_sink.cpp` safely detaches stale RF bindings on L1a flip,
+    // so DF inner equi-joins without residuals may flip build/probe sides.
+    // `HighProgram::BindBlockingStages` honors this plan flag directly.
     const bool allow_build_side_flip =
         kind == JK::kInner && !eq.lcols.empty() && !any_ns &&
-        safe_guards.empty() && (!residual || wrap_inner_res) &&
-        !pp->HasExplicitBuildSide() && !pp->PrefersDynamicFilter() &&
-        !pp->PrefersSemiReduction() && !pp->PrefersBatchNestedLoop();
+        safe_guards.empty() &&
+        (pp->PrefersDynamicFilter() ? !residual
+                                    : (!residual || wrap_inner_res)) &&
+        !pp->HasPinnedBuildSide() && !pp->PrefersSemiReduction() &&
+        !pp->PrefersBatchNestedLoop();
     pp->SetAllowBuildSideFlip(allow_build_side_flip);
     ProductPlan* raw_pp = pp.get();
     Plan p =
@@ -14630,12 +14635,8 @@ bool IsSharedCteFanoutDisallowed(const Plan& root, const PlanBase* producer,
         const bool build_left = jk != JK::kSingle &&
                                 !(jk == JK::kMark && pp->MarkNullAware()) &&
                                 pp->BuildLeft();
-        const bool implicit_flip =
-            jk == JK::kInner && pp->PrefersDynamicFilter() &&
-            !pp->ResidualNote() && !pp->PrefersSemiReduction() &&
-            !rg::any_of(pp->KeyNullSafe(), std::identity{});
-        const bool allow_flip = (jk != JK::kSingle && jk != JK::kMark) &&
-                                (pp->AllowBuildSideFlip() || implicit_flip);
+        const bool allow_flip =
+            (jk != JK::kSingle && jk != JK::kMark) && pp->AllowBuildSideFlip();
         const bool build_disallowed = pp->PrefersSemiReduction() ||
                                       allow_flip ||
                                       surrogate_dim_joins.contains(pp);
