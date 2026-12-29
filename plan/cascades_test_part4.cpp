@@ -46,6 +46,7 @@
 #include "plan/sample_plan.hpp"
 #include "plan/search/order_fsm.hpp"
 #include "plan/selection_plan.hpp"
+#include "plan/set_operation_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -15238,6 +15239,409 @@ TEST(CascadesTest, LogicalPropertiesOuterMarkSingleAndAggregationGaps) {
             (std::unordered_set<std::string>{"l.id"}));
   EXPECT_EQ(expr_gb_ck.functional_dependencies[0].dependent,
             (std::unordered_set<std::string>{"cnt"}));
+}
+
+TEST(CascadesTest, SetOpCandidateChildPropsRequestsOrderedChildren) {
+  auto db = Database::Create("setop_ord_cands_" + RandomString()).MoveValue();
+  const Schema s1(
+      "t1", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema s2(
+      "t2", {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, t1, db->CreateTable(tx, s1));
+    ASSIGN_OR_ASSERT_FAIL(Table, t2, db->CreateTable(tx, s2));
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "t1", IndexSchema("idx_t1_ab", {0, 1}, {})));
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "t2", IndexSchema("idx_t2_cd", {0, 1}, {})));
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "t1", IndexSchema("idx_t1_ba", {1, 0}, {})));
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "t2", IndexSchema("idx_t2_dc", {1, 0}, {})));
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(
+          t1.Insert(tx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+      ASSERT_SUCCESS(
+          t2.Insert(tx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "t1"));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "t2"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t1, tx.GetTable("t1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t2, tx.GetTable("t2"));
+  auto st1 = std::make_shared<TableStatistics>(s1);
+  st1->Assign(
+      10000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0, 0, false, true)},
+      t1->LayoutGeneration(), true);
+  auto st2 = std::make_shared<TableStatistics>(s2);
+  st2->Assign(
+      10000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0, 0, false, true)},
+      t2->LayoutGeneration(), true);
+
+  const RuleSet empty_rules;
+  const ImplementationRuleSet& impl = DefaultImplementationRules();
+  RuleContext ctx;
+  ctx.tables = {{"t1", t1}, {"t2", t2}};
+  ctx.statistics = {{"t1", st1}, {"t2", st2}};
+  ctx.implementation_rules = &impl;
+
+  for (const LogicalOperator op :
+       {LogicalOperator::kUnion, LogicalOperator::kIntersect,
+        LogicalOperator::kIntersectAll, LogicalOperator::kExcept,
+        LogicalOperator::kExceptAll}) {
+    for (const bool req_reversed : {false, true}) {
+      Memo memo;
+      (void)memo.Build({"t1", "t2"});
+      memo.SetTableSchemas({{"t1", s1}, {"t2", s2}});
+      const GroupId g1 = memo.EnsureGroup({"t1"});
+      const GroupId g2 = memo.EnsureGroup({"t2"});
+      const GroupId root = memo.EnsureDerivedGroup({"t1", "t2"}, "setop_root");
+      ASSERT_TRUE(memo.AddExpression(
+          root,
+          LogicalExpression{
+              .operation = op, .children = {g1, g2}, .output_schema = s1}));
+
+      RuleContext run_ctx = ctx;
+      PhysicalProperties req;
+      if (req_reversed) {
+        req.ordering = {ColumnName("t1", "b"), ColumnName("t1", "a")};
+        req.sort_ascending = {true, true};
+        req.sort_nulls_first = {true, true};
+        req.ordering_required = true;
+      } else {
+        // Force hash spill so streaming natural-order SetOp wins on cost.
+        run_ctx.operator_memory_budget_bytes = 4096;
+      }
+
+      SearchEngine eng(std::move(memo), empty_rules);
+      const auto best = eng.Optimize(root, req, impl, run_ctx);
+
+      ASSERT_TRUE(best.has_value()) << static_cast<int>(op);
+      const auto* sp = dynamic_cast<const SetOperationPlan*>(best->plan.get());
+      ASSERT_NE(sp, nullptr) << static_cast<int>(op);
+      EXPECT_EQ(sp->OrderKeys().size(), 2U)
+          << static_cast<int>(op) << " reversed=" << req_reversed;
+      EXPECT_EQ(
+          sp->OrderKeys()[0].expression->AsColumnValue().GetColumnName().name,
+          req_reversed ? "b" : "a");
+    }
+  }
+}
+
+TEST(CascadesTest, WindowCandidateChildPropsInspectsAllTargetsAndCaps) {
+  auto db = Database::Create("win_multi_cands_" + RandomString()).MoveValue();
+  std::vector<Column> cols;
+  cols.reserve(10);
+  for (int i = 0; i < 10; ++i) {
+    cols.emplace_back("c" + std::to_string(i), ValueType::kInt64);
+  }
+  const Schema sc("t", cols);
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(
+          db->CreateIndex(tx, "t",
+                          IndexSchema("idx_c" + std::to_string(i),
+                                      {static_cast<slot_t>(i)}, {})));
+    }
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "t", IndexSchema("idx_c2_c3", {2, 3}, {})));
+    ASSERT_SUCCESS(
+        tbl.Insert(tx.txn_,
+                   Row({Value(int64_t{0}), Value(int64_t{1}), Value(int64_t{2}),
+                        Value(int64_t{3}), Value(int64_t{4}), Value(int64_t{5}),
+                        Value(int64_t{6}), Value(int64_t{7}), Value(int64_t{8}),
+                        Value(int64_t{9})}))
+            .GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable("t"));
+  const RuleSet empty_rules;
+
+  auto run_case = [&](std::vector<NamedExpression> targets) {
+    Memo memo;
+    const GroupId g_scan = memo.Build({"t"});
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId g_win = memo.EnsureDerivedGroup({"t"}, "win_multi");
+    EXPECT_TRUE(memo.AddExpression(
+        g_win, LogicalExpression{.operation = LogicalOperator::kWindow,
+                                 .children = {g_scan},
+                                 .target_list = std::move(targets)}));
+    std::vector<std::vector<std::string>> seen_orders;
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "rec_scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties& req,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          std::vector<std::string> ord;
+          ord.reserve(req.ordering.size());
+          for (const ColumnName& cn : req.ordering) {
+            ord.push_back(cn.name);
+          }
+          seen_orders.push_back(std::move(ord));
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 1.0,
+              .estimated_rows = 1.0,
+              .cost_breakdown = {.cpu = 1.0}}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "rec_win", Pattern::Op(LogicalOperator::kWindow, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& ch, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = ch[0].plan,
+                                  .local_cost = 1.0,
+                                  .estimated_rows = 1.0,
+                                  .cost_breakdown = {.cpu = 1.0}}};
+        },
+        LogicalOperator::kWindow));
+
+    RuleContext ctx;
+    ctx.tables = {{"t", tbl}};
+    ctx.implementation_rules = &impl;
+    SearchEngine eng(std::move(memo), empty_rules);
+    const auto best = eng.Optimize(g_win, PhysicalProperties{}, impl, ctx);
+    EXPECT_TRUE(best.has_value());
+    return seen_orders;
+  };
+
+  // Non-window target_list[0] must not suppress window target_list[1].
+  const auto seen_second = run_case(
+      {NamedExpression("passthru", ColumnValueExp(ColumnName("t", "c0"))),
+       NamedExpression(
+           "rn1", WindowFunctionCallExp(
+                      "row_number", {}, {ColumnValueExp(ColumnName("t", "c2"))},
+                      {WindowOrderTerm{ColumnValueExp(ColumnName("t", "c3")),
+                                       true, true}}))});
+  EXPECT_TRUE(std::ranges::any_of(seen_second, [](const auto& ord) {
+    return ord == std::vector<std::string>{"c2", "c3"};
+  }));
+
+  // Ten distinct window specs must be capped at kMaxOrderCands (8 total).
+  std::vector<NamedExpression> ten_targets;
+  ten_targets.reserve(10);
+  for (int i = 0; i < 10; ++i) {
+    const std::string col = "c" + std::to_string(i);
+    ten_targets.emplace_back(
+        "rn" + std::to_string(i),
+        WindowFunctionCallExp("row_number", {},
+                              {ColumnValueExp(ColumnName("t", col))}, {}));
+  }
+  const auto seen_capped = run_case(std::move(ten_targets));
+  std::vector<std::vector<std::string>> unique_orders = seen_capped;
+  std::ranges::sort(unique_orders);
+  const auto dup = std::ranges::unique(unique_orders);
+  unique_orders.erase(dup.begin(), dup.end());
+  EXPECT_LE(unique_orders.size(), 8U);
+  EXPECT_GT(unique_orders.size(), 2U);
+}
+
+TEST(CascadesTest, EnforcerPrefixBranchAndBoundMatchesExhaustive) {
+  auto db = Database::Create("enf_pfx_bnb_" + RandomString()).MoveValue();
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+    ASSERT_SUCCESS(db->CreateIndex(tx, "t", IndexSchema("idx_t_a", {0}, {})));
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(i / 4), Value(i % 4)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "t"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable("t"));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(
+      5000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 5000, 0, 100, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kInt64, 5000, 0, 5000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0, 0, false, true)},
+      tbl->LayoutGeneration(), true);
+
+  const RuleSet empty_rules;
+  const ImplementationRuleSet& impl = DefaultImplementationRules();
+  RuleContext ctx;
+  ctx.tables = {{"t", tbl}};
+  ctx.statistics = {{"t", st}};
+  ctx.implementation_rules = &impl;
+
+  for (const size_t lim : {std::numeric_limits<size_t>::max(), size_t{5}}) {
+    auto solve = [&](bool bnb) {
+      Memo memo;
+      const GroupId root = memo.Build({"t"});
+      memo.SetTableSchemas({{"t", sc}});
+      PhysicalProperties req;
+      req.ordering = {ColumnName("t", "a"), ColumnName("t", "b")};
+      req.sort_ascending = {true, true};
+      req.sort_nulls_first = {true, true};
+      req.ordering_required = true;
+      req.limit_hint = lim;
+      SearchEngine eng(std::move(memo), empty_rules);
+      eng.SetBranchAndBoundForTest(bnb);
+      return eng.Optimize(root, req, impl, ctx);
+    };
+
+    const auto exhaust = solve(false);
+    const auto bounded = solve(true);
+
+    ASSERT_TRUE(exhaust.has_value());
+    ASSERT_TRUE(bounded.has_value());
+    EXPECT_EQ(bounded->plan->NodeKind(), exhaust->plan->NodeKind());
+    EXPECT_NEAR(bounded->cost, exhaust->cost, 1e-9);
+    EXPECT_NEAR(bounded->startup_cost, exhaust->startup_cost, 1e-9);
+  }
+}
+
+TEST(CascadesTest, GroupBestReverseIndexInvalidatesOnlyTargetGroup) {
+  const Schema sc("t", {Column("a", ValueType::kInt64)});
+  Memo memo;
+  (void)memo.Build({"k", "m", "t"});
+  const GroupId g_keep = memo.EnsureGroup({"k"});
+  const GroupId g_inv = memo.EnsureGroup({"m"});
+  const GroupId g_trig = memo.EnsureGroup({"t"});
+  const GroupId root = memo.EnsureDerivedGroup({"k", "m", "t"}, "rev_root");
+  const GroupId g_km = memo.EnsureDerivedGroup({"k", "m"}, "rev_km");
+  const GroupId g_mt = memo.EnsureDerivedGroup({"m", "t"}, "rev_mt");
+  const GroupId g_fast_t = memo.EnsureDerivedGroup({"t"}, "rev_fast_t");
+  ASSERT_TRUE(memo.AddExpression(
+      g_fast_t, LogicalExpression{.operation = LogicalOperator::kValues,
+                                  .output_schema = sc}));
+  ASSERT_TRUE(memo.AddExpression(
+      g_km, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {g_keep, g_inv}}));
+  ASSERT_TRUE(memo.AddExpression(
+      g_mt, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {g_inv, g_trig}}));
+  // Expression 0 (larger left_rels = 2) runs first, caching best_[g_keep],
+  // best_[g_inv], and best_[g_km]. Expression 1 explores g_trig second,
+  // mutating g_inv and invalidating g_inv/g_km/root without touching g_keep.
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {g_km, g_fast_t}}));
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {g_keep, g_mt}}));
+
+  RuleSet rules;
+  rules.Add(Rule(
+      "improve_inv", Pattern::Op(LogicalOperator::kScan, {}),
+      [&](const Bindings&, Memo& m, GroupId g, const LogicalExpression&) {
+        if (g == g_trig) {
+          m.AddExpression(
+              g_inv, LogicalExpression{.operation = LogicalOperator::kValues,
+                                       .output_schema = sc});
+        }
+      }));
+
+  size_t keep_scan_calls = 0;
+  ImplementationRuleSet impl;
+  impl.Add(ImplementationRule(
+      "impl_scan", Pattern::Op(LogicalOperator::kScan, {}),
+      [&](GroupId g, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>&, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        if (g == g_keep) {
+          ++keep_scan_calls;
+        }
+        const double cost = (g == g_inv) ? 100.0 : 5.0;
+        return {PlanAlternative{
+            .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+            .local_cost = cost,
+            .estimated_rows = 10.0,
+            .cost_breakdown = {.seq_io = cost}}};
+      },
+      LogicalOperator::kScan));
+  impl.Add(ImplementationRule(
+      "impl_values", Pattern::Op(LogicalOperator::kValues, {}),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>&, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        return {PlanAlternative{
+            .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+            .local_cost = 1.0,
+            .estimated_rows = 10.0,
+            .cost_breakdown = {.cpu = 1.0}}};
+      },
+      LogicalOperator::kValues));
+  impl.Add(ImplementationRule(
+      "impl_join",
+      Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>& ch, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        return {PlanAlternative{.plan = ch[0].plan,
+                                .local_cost = 1.0,
+                                .estimated_rows = 10.0,
+                                .cost_breakdown = {.cpu = 1.0}}};
+      },
+      LogicalOperator::kJoin));
+
+  SearchEngine eng(std::move(memo), rules);
+  RuleContext ctx;
+  ctx.implementation_rules = &impl;
+  const auto best = eng.Optimize(root, PhysicalProperties{}, impl, ctx);
+
+  ASSERT_TRUE(best.has_value());
+  // g_keep(5) + g_inv(1) + g_km_join(1) + g_fast_t(1) + root_join(1) = 9.
+  EXPECT_DOUBLE_EQ(best->cost, 9.0);
+  // Reverse index invalidation leaves unrelated g_keep cached (evaluated once).
+  EXPECT_EQ(keep_scan_calls, 1U);
+}
+
+TEST(CascadesTest, ApplyRulePromiseOrdersMatViewBeforeExpensiveRules) {
+  Memo memo;
+  (void)memo.Build({"a", "b"});
+  const GroupId ga = memo.EnsureGroup({"a"});
+  const GroupId gb = memo.EnsureGroup({"b"});
+  const GroupId g_semi = memo.EnsureDerivedGroup({"a", "b"}, "promise_semi");
+  ASSERT_TRUE(memo.AddExpression(
+      g_semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {ga, gb}}));
+
+  std::vector<std::string> order;
+  RuleSet rules;
+  for (const char* name :
+       {"join_enumeration", "or_to_union", "custom_first", "custom_second",
+        "unique_semi_to_inner", "matview_match"}) {
+    rules.Add(Rule(name, Pattern::Any(),
+                   [&order, g_semi, name](const Bindings&, Memo&, GroupId g,
+                                          const LogicalExpression& e) {
+                     if (e.operation == LogicalOperator::kSemiJoin &&
+                         g == g_semi) {
+                       order.emplace_back(name);
+                     }
+                   },
+                   {LogicalOperator::kSemiJoin}));
+  }
+
+  SearchEngine eng(std::move(memo), rules);
+  eng.ExploreForTest(g_semi);
+
+  EXPECT_EQ(order, (std::vector<std::string>{
+                       "matview_match", "unique_semi_to_inner", "custom_first",
+                       "custom_second", "or_to_union", "join_enumeration"}));
 }
 
 }  // namespace tinylamb::cascades
