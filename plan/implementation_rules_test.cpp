@@ -7347,8 +7347,106 @@ TEST_F(ImplementationRulesTest,
     EXPECT_LT(g_stream1->local_cost, g_hash1->local_cost);
     EXPECT_LT(g_stream8->local_cost, g_stream1->local_cost);
     EXPECT_LT(g_stream8->local_cost, g_hash8->local_cost);
+    EXPECT_DOUBLE_EQ(g_stream8->cost_breakdown.spill_io, 0.0);
+    EXPECT_DOUBLE_EQ(g_stream8->cost_breakdown.startup,
+                     g_stream8->cost_breakdown.total);
     EXPECT_NEAR(g_stream8->local_cost / g_stream1->local_cost,
                 g_hash8->local_cost / g_hash1->local_cost, 1e-9);
+
+    // Spilling ungrouped global COUNT(DISTINCT v) must charge agg_spill on
+    // single-phase StreamAggregatePlan (same OocGroupAggSink as HashAggregate),
+    // so two-phase StreamAggregatePlan(DistinctPlan) wins; grouped
+    // StreamAggregatePlan stays spill_io == 0.0 and startup == 0.0.
+    {
+      const Schema cd_sc("cd_t", {Column("v", ValueType::kInt64)});
+      Table cd_tbl(cd_sc, 1);
+      TableStatistics cd_st(cd_sc);
+      cd_st.Assign(
+          1'000'000,
+          {ColumnStats::FromRawParts(ValueType::kInt64, 1'000'000, 0, 1'000'000,
+                                     {}, {}, {}, {}, 0.0, 0.0, 0.0, 8.0)},
+          0, true);
+      const Plan cd_leaf = std::make_shared<FullScanPlan>(cd_tbl, cd_st);
+      const Plan cd_ordered = std::make_shared<SortPlan>(
+          cd_leaf, std::vector<SortKey>{SortKey{
+                       .expression = ColumnValueExp(ColumnName("cd_t", "v")),
+                       .ascending = true,
+                       .nulls_first = true}});
+      Memo cd_memo;
+      const GroupId cd_g = cd_memo.Build({"cd_t"});
+      RuleContext cd_rctx;
+      cd_rctx.effective_dop = 8;
+      cd_rctx.operator_memory_budget_bytes = size_t{32} << 20;
+
+      LogicalExpression cd_le{
+          .operation = LogicalOperator::kAggregation,
+          .children = {cd_g},
+          .target_list = {NamedExpression(
+              "cd",
+              AggregateExpressionExp(AggregationType::kCount,
+                                     ColumnValueExp(ColumnName("cd_t", "v")),
+                                     /*distinct=*/true))}};
+      const std::vector<BestPlan> cd_ch{BestPlan{
+          .plan = cd_leaf, .estimated_rows = 1'000'000.0, .group = cd_g}};
+      const auto cd_alts = FindRule("aggregation")
+                               .Apply(cd_memo, cd_g, cd_le, cd_ch,
+                                      PhysicalProperties{}, cd_rctx);
+      const PlanAlternative* cd_hash = nullptr;
+      const PlanAlternative* cd_stream_single = nullptr;
+      const PlanAlternative* cd_stream_twophase = nullptr;
+      for (const auto& alt : cd_alts) {
+        const auto* ap = dynamic_cast<const AggregationPlan*>(alt.plan.get());
+        if (ap == nullptr) continue;
+        if (ap->Strategy() == AggregationStrategy::kHash) {
+          cd_hash = &alt;
+        } else if (ap->Strategy() == AggregationStrategy::kStream) {
+          if (ap->Child() && ap->Child()->NodeKind() == PlanKind::kDistinct) {
+            cd_stream_twophase = &alt;
+          } else {
+            cd_stream_single = &alt;
+          }
+        }
+      }
+      ASSERT_NE(cd_hash, nullptr);
+      ASSERT_NE(cd_stream_single, nullptr);
+      ASSERT_NE(cd_stream_twophase, nullptr);
+      EXPECT_GT(cd_hash->cost_breakdown.spill_io, 0.0);
+      EXPECT_DOUBLE_EQ(cd_stream_single->cost_breakdown.spill_io,
+                       cd_hash->cost_breakdown.spill_io);
+      EXPECT_DOUBLE_EQ(cd_stream_single->cost_breakdown.startup,
+                       cd_stream_single->local_cost);
+      EXPECT_DOUBLE_EQ(cd_stream_single->cost_breakdown.total,
+                       cd_stream_single->local_cost);
+      EXPECT_DOUBLE_EQ(cd_stream_single->local_cost,
+                       cd_stream_single->cost_breakdown.cpu +
+                           cd_stream_single->cost_breakdown.spill_io);
+      EXPECT_LT(cd_stream_twophase->local_cost, cd_stream_single->local_cost);
+      EXPECT_LT(cd_stream_twophase->local_cost, cd_hash->local_cost);
+
+      const Expression cd_gk = ColumnValueExp(ColumnName("cd_t", "v"));
+      LogicalExpression grp_spill_le{
+          .operation = LogicalOperator::kAggregation,
+          .children = {cd_g},
+          .target_list = {
+              NamedExpression("v", cd_gk),
+              NamedExpression(
+                  "c", AggregateExpressionExp(AggregationType::kCount, cd_gk))},
+          .grouping_sets = {cd_gk}};
+      const std::vector<BestPlan> cd_ord_ch{BestPlan{
+          .plan = cd_ordered, .estimated_rows = 1'000'000.0, .group = cd_g}};
+      const auto grp_alts = FindRule("aggregation")
+                                .Apply(cd_memo, cd_g, grp_spill_le, cd_ord_ch,
+                                       PhysicalProperties{}, cd_rctx);
+      const PlanAlternative* grp_hash =
+          find_agg(grp_alts, AggregationStrategy::kHash);
+      const PlanAlternative* grp_stream =
+          find_agg(grp_alts, AggregationStrategy::kStream);
+      ASSERT_NE(grp_hash, nullptr);
+      ASSERT_NE(grp_stream, nullptr);
+      EXPECT_GT(grp_hash->cost_breakdown.spill_io, 0.0);
+      EXPECT_DOUBLE_EQ(grp_stream->cost_breakdown.spill_io, 0.0);
+      EXPECT_DOUBLE_EQ(grp_stream->cost_breakdown.startup, 0.0);
+    }
 
     LogicalExpression dist_le{.operation = LogicalOperator::kDistinct,
                               .children = {g}};

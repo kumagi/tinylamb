@@ -12843,18 +12843,22 @@ Alts ImplAggregation(const RuleArgs& a) {
        lowering_admission::CanLowerStreamAggTargets(targets, gkeys, csc))) {
     // Only grouped `StreamAggregatePlan` lowers to serial
     // `OocStreamGroupAggSource`; ungrouped global `StreamAggregatePlan` lowers
-    // to parallel `OocGroupAggSink`, so keep scaling its CPU cost by
-    // `agg_dfac`.
+    // to parallel, spilling `OocGroupAggSink`, so keep scaling its CPU cost by
+    // `agg_dfac` and charging `agg_spill`.
     const double stream_dfac = gkeys.empty() ? agg_dfac : 1.0;
-    const double scost =
+    const double stream_spill = gkeys.empty() ? agg_spill : 0.0;
+    const double scpu =
         (((rows * 0.8 * row_unit) + state_codec + partial_decode) *
          stream_dfac) +
         carg;
+    const double scost = scpu + stream_spill;
     Alt salt =
         MkAlt(make_shared<StreamAggregatePlan>(in, pl, stream_dfsa_proven),
               scost, emit_rows);
-    salt.cost_breakdown = {
-        .startup = gkeys.empty() ? scost : 0.0, .total = scost, .cpu = scost};
+    salt.cost_breakdown = {.startup = gkeys.empty() ? scost : 0.0,
+                           .total = scost,
+                           .cpu = scpu,
+                           .spill_io = stream_spill};
     alts.push_back(std::move(salt));
   }
   // Exact one-entry MIN/MAX index endpoint probe inside Cascades (absorbs
