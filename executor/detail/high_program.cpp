@@ -1518,9 +1518,10 @@ std::optional<LambTileCall> LambProjectionStage::MatchTileCall(
 }
 
 namespace {
-LambProjectionStage MatchProjection(std::span<const NamedExpression> columns,
-                                    const Schema& schema,
-                                    const LambOp* logical = nullptr) {
+LambProjectionStage MatchProjection(
+    std::span<const NamedExpression> columns, const Schema& schema,
+    const LambOp* logical = nullptr,
+    std::vector<std::optional<LambLiteralFrame>>* out_frames = nullptr) {
   LambProjectionStage stage;
   std::vector<LambProjectionStage::Bound> bindings;
   bool complete = true;
@@ -1543,14 +1544,17 @@ LambProjectionStage MatchProjection(std::span<const NamedExpression> columns,
     for (const auto& binding : bindings) maps.push_back(&binding);
     if (auto dag = LambProjectionStage::Merge(maps)) {
       stage.items.push_back(std::move(dag->stage));
+      if (out_frames) out_frames->push_back(std::move(dag->literals));
       for (const auto& binding : bindings)
         stage.result_slots.push_back(binding.stage.output);
       stage.stage_program = stage.BuildStageProgram();
       return stage;
     }
   }
-  for (auto& binding : bindings)
+  for (auto& binding : bindings) {
     stage.items.push_back(std::move(binding.stage));
+    if (out_frames) out_frames->push_back(std::move(binding.literals));
+  }
   if (!stage.items.empty() || !stage.tile_calls.empty())
     stage.stage_program = stage.BuildStageProgram();
   return stage;
@@ -5499,18 +5503,6 @@ void HighProgram::BindPartitionChains() {
 void HighProgram::BindBlockingStages() {
   for (size_t i = 0; i < nodes_.size(); ++i) {
     auto& node = nodes_[i];
-    if (const auto& join = node.Join();
-        join != nullptr && !join->allow_build_side_flip &&
-        join->dynamic_filter && join->kind == JoinKind::kInner &&
-        !join->lookup && !join->nested_loop && !join->semi_reduction &&
-        join->safe_key_guards.empty() && !node.predicate &&
-        node.inputs.size() == 2 && !node.inputs[0].keys.empty() &&
-        node.inputs[0].keys.size() == node.inputs[1].keys.size() &&
-        std::ranges::none_of(join->null_safe, [](bool safe) { return safe; })) {
-      auto updated = std::make_shared<HighJoin>(*join);
-      updated->allow_build_side_flip = true;
-      node.attrs = std::move(updated);
-    }
     node.singleton_identity = node.inputs.size() == 1 &&
                               Cardinality(node.inputs.front().producer)
                                       .upper_bound.value_or(SIZE_MAX) <= 1 &&
@@ -5522,6 +5514,573 @@ void HighProgram::BindBlockingStages() {
     BindPartitionChains();
   }
 }
+
+namespace {
+// Exact, non-estimate per-column facts derived strictly from schema constraints
+// (base scans), immutable kValues, and proven row-filtering predicates (never
+// TableStatistics or ParameterSlots).
+struct ExactColFact {
+  bool not_null{false};
+  bool has_int{false};
+  ValueType int_type{ValueType::kInt64};
+  int64_t int_lo{INT64_MIN};
+  int64_t int_hi{INT64_MAX};
+  bool has_dbl_lo{false};
+  bool has_dbl_hi{false};
+  double dbl_lo{0.0};
+  double dbl_hi{0.0};
+
+  [[nodiscard]] bool HasDoubleRange() const noexcept {
+    return has_dbl_lo && has_dbl_hi && std::isfinite(dbl_lo) &&
+           std::isfinite(dbl_hi) && dbl_lo <= dbl_hi;
+  }
+
+  void IntersectInt(ValueType type, int64_t lo, int64_t hi) noexcept {
+    if (!has_int) {
+      has_int = true;
+      int_type = type;
+      int_lo = lo;
+      int_hi = hi;
+      return;
+    }
+    if (int_type != type) return;
+    int_lo = std::max(int_lo, lo);
+    int_hi = std::min(int_hi, hi);
+  }
+
+  void IntersectDoubleLo(double v) noexcept {
+    if (!std::isfinite(v)) return;
+    // SQL treats -0.0 == +0.0; widen zero endpoints to preserve signed zero.
+    const double lo = v == 0.0 ? -0.0 : v;
+    if (!has_dbl_lo || lo > dbl_lo) {
+      has_dbl_lo = true;
+      dbl_lo = lo;
+    }
+  }
+
+  void IntersectDoubleHi(double v) noexcept {
+    if (!std::isfinite(v)) return;
+    const double hi = v == 0.0 ? 0.0 : v;
+    if (!has_dbl_hi || hi < dbl_hi) {
+      has_dbl_hi = true;
+      dbl_hi = hi;
+    }
+  }
+
+  void ClearBounds() noexcept {
+    has_int = false;
+    int_lo = INT64_MIN;
+    int_hi = INT64_MAX;
+    has_dbl_lo = false;
+    has_dbl_hi = false;
+    dbl_lo = 0.0;
+    dbl_hi = 0.0;
+  }
+};
+
+[[nodiscard]] bool AcceptsExactIntBound(const Column& col) noexcept {
+  const ValueType t = col.Type();
+  return (t == ValueType::kInt64 && !col.IsUnsigned() && !col.IsBool()) ||
+         t == ValueType::kDate;
+}
+
+[[nodiscard]] bool IsStrictNullComparison(BinaryOperation op) noexcept {
+  switch (op) {
+    case BinaryOperation::kEquals:
+    case BinaryOperation::kNotEquals:
+    case BinaryOperation::kLessThan:
+    case BinaryOperation::kLessThanEquals:
+    case BinaryOperation::kGreaterThan:
+    case BinaryOperation::kGreaterThanEquals:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void ApplyPredicateExactFacts(const Expression& pred, const Schema& schema,
+                              std::vector<ExactColFact>& facts) {
+  if (!pred || facts.size() != schema.ColumnCount()) return;
+  for (const Expression& c : SplitConjuncts(pred)) {
+    if (!c) continue;
+    if (c->Type() == TypeTag::kUnaryExp) {
+      const auto& un = c->AsUnaryExpression();
+      if (un.Op() == UnaryOperation::kIsNotNull) {
+        if (const auto slot =
+                high_detail::ResolveColumnExprOffset(schema, un.Child());
+            slot && *slot < facts.size()) {
+          facts[*slot].not_null = true;
+        }
+      }
+      continue;
+    }
+    if (c->Type() != TypeTag::kBinaryExp) continue;
+    const auto& bin = c->AsBinaryExpression();
+    if (!IsStrictNullComparison(bin.Op())) continue;
+    if (const auto lslot =
+            high_detail::ResolveColumnExprOffset(schema, bin.Left());
+        lslot && *lslot < facts.size()) {
+      facts[*lslot].not_null = true;
+    }
+    if (const auto rslot =
+            high_detail::ResolveColumnExprOffset(schema, bin.Right());
+        rslot && *rslot < facts.size()) {
+      facts[*rslot].not_null = true;
+    }
+    // ParameterSlots can be rebound across executions; never bake their bounds.
+    if (ContainsParameterSlot(c)) continue;
+    const bool reversed =
+        bin.Left() && bin.Left()->Type() == TypeTag::kConstantValue;
+    const auto& col_e = reversed ? bin.Right() : bin.Left();
+    const auto& lit_e = reversed ? bin.Left() : bin.Right();
+    if (!col_e || col_e->Type() != TypeTag::kColumnValue || !lit_e ||
+        lit_e->Type() != TypeTag::kConstantValue) {
+      continue;
+    }
+    const auto slot = high_detail::ResolveColumnExprOffset(schema, col_e);
+    if (!slot || *slot >= facts.size()) continue;
+    const Column& col = schema.GetColumn(*slot);
+    const Value& val = lit_e->AsConstantValue().GetValue();
+    if (val.IsNull() || col.Type() != val.type ||
+        col.IsUnsigned() != val.IsUnsigned()) {
+      continue;
+    }
+    BinaryOperation op = bin.Op();
+    if (reversed) {
+      if (op == BinaryOperation::kGreaterThan)
+        op = BinaryOperation::kLessThan;
+      else if (op == BinaryOperation::kGreaterThanEquals)
+        op = BinaryOperation::kLessThanEquals;
+      else if (op == BinaryOperation::kLessThan)
+        op = BinaryOperation::kGreaterThan;
+      else if (op == BinaryOperation::kLessThanEquals)
+        op = BinaryOperation::kGreaterThanEquals;
+    }
+    if (AcceptsExactIntBound(col)) {
+      const int64_t v = val.value.int_value;
+      switch (op) {
+        case BinaryOperation::kEquals:
+          facts[*slot].IntersectInt(col.Type(), v, v);
+          break;
+        case BinaryOperation::kGreaterThan:
+          if (v < INT64_MAX)
+            facts[*slot].IntersectInt(col.Type(), v + 1, INT64_MAX);
+          break;
+        case BinaryOperation::kGreaterThanEquals:
+          facts[*slot].IntersectInt(col.Type(), v, INT64_MAX);
+          break;
+        case BinaryOperation::kLessThan:
+          if (v > INT64_MIN)
+            facts[*slot].IntersectInt(col.Type(), INT64_MIN, v - 1);
+          break;
+        case BinaryOperation::kLessThanEquals:
+          facts[*slot].IntersectInt(col.Type(), INT64_MIN, v);
+          break;
+        default:
+          break;
+      }
+    } else if (col.Type() == ValueType::kDouble &&
+               std::isfinite(val.value.double_value)) {
+      const double d = val.value.double_value;
+      switch (op) {
+        case BinaryOperation::kEquals:
+          facts[*slot].IntersectDoubleLo(d);
+          facts[*slot].IntersectDoubleHi(d);
+          break;
+        case BinaryOperation::kGreaterThan:
+        case BinaryOperation::kGreaterThanEquals:
+          facts[*slot].IntersectDoubleLo(d);
+          break;
+        case BinaryOperation::kLessThan:
+        case BinaryOperation::kLessThanEquals:
+          facts[*slot].IntersectDoubleHi(d);
+          break;
+        default:
+          break;
+      }
+    }
+  }
+}
+
+[[nodiscard]] bool ExprSafeForFrameLiterals(const Expression& expr,
+                                            const Schema& schema) {
+  if (!expr || ContainsParameterSlot(expr)) return false;
+  return !ExpressionMayProduceCollation(
+      expr, Collation::kCaseInsensitive, [&](const ColumnName& cn) {
+        const auto off = high_detail::ResolveColumnOffset(schema, cn);
+        return !off || schema.GetColumn(*off).GetCollation() != 0;
+      });
+}
+
+[[nodiscard]] std::span<const int64_t> SafeFrameLiterals(
+    const LambScalar& prog, const LambLiteralFrame& frame) noexcept {
+  if (prog.num_frame_slots == 0 || frame.words.size() < prog.num_frame_slots) {
+    return {};
+  }
+  for (const auto& inst : prog.code) {
+    if (inst.kind != LambScalar::Kind::kFrameSlot) continue;
+    if (inst.lhs >= prog.num_frame_slots) return {};
+    if (inst.type == ValueType::kDouble) {
+      const double d = std::bit_cast<double>(frame.words[inst.lhs]);
+      if (!std::isfinite(d) || (d == 0.0 && std::signbit(d))) return {};
+    }
+  }
+  return std::span<const int64_t>(frame.words.data(), prog.num_frame_slots);
+}
+
+[[nodiscard]] std::vector<std::vector<ExactColFact>> PropagateExactColFacts(
+    std::span<const LambOp> nodes) {
+  std::vector<std::vector<ExactColFact>> facts(nodes.size());
+  auto copy_with_compat = [](const Schema& dst_schema, size_t dst_c,
+                             const Schema& src_schema, size_t src_c,
+                             const ExactColFact& src_fact) -> ExactColFact {
+    ExactColFact out = src_fact;
+    if (dst_schema.GetColumn(dst_c).Type() !=
+            src_schema.GetColumn(src_c).Type() ||
+        dst_schema.GetColumn(dst_c).IsUnsigned() !=
+            src_schema.GetColumn(src_c).IsUnsigned() ||
+        dst_schema.GetColumn(dst_c).IsBool() !=
+            src_schema.GetColumn(src_c).IsBool()) {
+      out.ClearBounds();
+    }
+    return out;
+  };
+  auto copy_projection = [&](size_t dst_idx, size_t src_idx,
+                             const LambOp& node) {
+    const auto& src_facts = facts[src_idx];
+    const auto& src_schema = nodes[src_idx].schema;
+    auto& cur = facts[dst_idx];
+    if (!node.projection.empty() &&
+        node.projection.size() == node.schema.ColumnCount()) {
+      for (size_t c = 0; c < node.projection.size(); ++c) {
+        const size_t src_c = node.projection[c];
+        if (src_c < src_facts.size() && src_c < src_schema.ColumnCount()) {
+          cur[c] = copy_with_compat(node.schema, c, src_schema, src_c,
+                                    src_facts[src_c]);
+        }
+      }
+      return true;
+    }
+    if (node.schema.ColumnCount() == src_facts.size() &&
+        node.schema.ColumnCount() == src_schema.ColumnCount()) {
+      for (size_t c = 0; c < src_facts.size(); ++c) {
+        cur[c] = copy_with_compat(node.schema, c, src_schema, c, src_facts[c]);
+      }
+      return true;
+    }
+    return false;
+  };
+
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto& n = nodes[i];
+    auto& cur = facts[i];
+    cur.resize(n.schema.ColumnCount());
+    switch (n.op) {
+      case HighOp::kScan:
+      case HighOp::kVectorScan:
+      case HighOp::kIndexScan:
+      case HighOp::kIndexOnlyScan: {
+        for (size_t c = 0; c < n.schema.ColumnCount(); ++c) {
+          cur[c].not_null = n.schema.GetColumn(c).IsNotNull();
+        }
+        if (n.op == HighOp::kIndexScan || n.op == HighOp::kIndexOnlyScan) {
+          const auto& scan = n.Scan();
+          if (scan && scan->where && !scan->lock_rows && !scan->projection &&
+              scan->select.empty() && scan->schema == n.schema) {
+            ApplyPredicateExactFacts(scan->where, n.schema, cur);
+          }
+        }
+        break;
+      }
+      case HighOp::kValues: {
+        const auto vals = n.Values();
+        if (!vals || vals->empty()) break;
+        const size_t width = n.schema.ColumnCount();
+        bool shape_ok = true;
+        for (const auto& row : *vals) {
+          if (row.Count() != width) {
+            shape_ok = false;
+            break;
+          }
+        }
+        if (!shape_ok) break;
+        for (size_t c = 0; c < width; ++c) {
+          const Column& col = n.schema.GetColumn(c);
+          bool any_null = false;
+          bool saw_non_null = false;
+          bool int_ok = AcceptsExactIntBound(col);
+          bool dbl_ok = col.Type() == ValueType::kDouble;
+          int64_t int_lo = INT64_MAX;
+          int64_t int_hi = INT64_MIN;
+          double dbl_lo = 0.0;
+          double dbl_hi = 0.0;
+          for (const auto& row : *vals) {
+            const Value& v = row[c];
+            if (v.IsNull()) {
+              any_null = true;
+              continue;
+            }
+            if (int_ok && (v.type != col.Type() || v.IsUnsigned())) {
+              int_ok = false;
+            }
+            if (dbl_ok && (v.type != ValueType::kDouble ||
+                           !std::isfinite(v.value.double_value))) {
+              dbl_ok = false;
+            }
+            if (int_ok) {
+              int_lo = std::min(int_lo, v.value.int_value);
+              int_hi = std::max(int_hi, v.value.int_value);
+            } else if (dbl_ok) {
+              const double d = v.value.double_value;
+              const double lo = d == 0.0 ? -0.0 : d;
+              const double hi = d == 0.0 ? 0.0 : d;
+              if (!saw_non_null || lo < dbl_lo) dbl_lo = lo;
+              if (!saw_non_null || hi > dbl_hi) dbl_hi = hi;
+            }
+            saw_non_null = true;
+          }
+          cur[c].not_null = !any_null;
+          if (saw_non_null && int_ok && int_lo <= int_hi) {
+            cur[c].IntersectInt(col.Type(), int_lo, int_hi);
+          } else if (saw_non_null && dbl_ok && dbl_lo <= dbl_hi) {
+            cur[c].has_dbl_lo = true;
+            cur[c].has_dbl_hi = true;
+            cur[c].dbl_lo = dbl_lo;
+            cur[c].dbl_hi = dbl_hi;
+          }
+        }
+        break;
+      }
+      case HighOp::kFilter: {
+        if (n.inputs.size() != 1 || n.inputs[0].producer >= i) break;
+        const size_t src = n.inputs[0].producer;
+        if (nodes[src].schema.ColumnCount() == n.schema.ColumnCount()) {
+          for (size_t c = 0; c < n.schema.ColumnCount(); ++c) {
+            cur[c] = copy_with_compat(n.schema, c, nodes[src].schema, c,
+                                      facts[src][c]);
+          }
+        }
+        if (n.predicate) {
+          ApplyPredicateExactFacts(n.predicate, n.schema, cur);
+        }
+        break;
+      }
+      case HighOp::kMap: {
+        if (n.inputs.size() != 1 || n.inputs[0].producer >= i) break;
+        const size_t src = n.inputs[0].producer;
+        if (!n.projection.empty() &&
+            n.projection.size() == n.schema.ColumnCount()) {
+          (void)copy_projection(i, src, n);
+          break;
+        }
+        if (n.columns.size() != n.schema.ColumnCount()) break;
+        const auto& src_facts = facts[src];
+        const auto& src_schema = nodes[src].schema;
+        for (size_t c = 0; c < n.columns.size(); ++c) {
+          const Expression& expr = n.columns[c].expression;
+          if (!expr) continue;
+          if (expr->Type() == TypeTag::kColumnValue) {
+            if (const auto slot =
+                    high_detail::ResolveColumnExprOffset(src_schema, expr);
+                slot && *slot < src_facts.size() &&
+                *slot < src_schema.ColumnCount()) {
+              cur[c] = copy_with_compat(n.schema, c, src_schema, *slot,
+                                        src_facts[*slot]);
+            }
+          } else if (expr->Type() == TypeTag::kConstantValue) {
+            if (dynamic_cast<const ParameterSlot*>(expr.get()) != nullptr) {
+              continue;
+            }
+            const Value& v = expr->AsConstantValue().GetValue();
+            if (v.IsNull()) continue;
+            cur[c].not_null = true;
+            const Column& out_col = n.schema.GetColumn(c);
+            if (AcceptsExactIntBound(out_col) && v.type == out_col.Type() &&
+                !v.IsUnsigned()) {
+              cur[c].IntersectInt(out_col.Type(), v.value.int_value,
+                                  v.value.int_value);
+            } else if (out_col.Type() == ValueType::kDouble &&
+                       v.type == ValueType::kDouble &&
+                       std::isfinite(v.value.double_value)) {
+              cur[c].IntersectDoubleLo(v.value.double_value);
+              cur[c].IntersectDoubleHi(v.value.double_value);
+            }
+          } else if (expr->Type() == TypeTag::kUnaryExp) {
+            const UnaryOperation op = expr->AsUnaryExpression().Op();
+            if (op == UnaryOperation::kIsNull ||
+                op == UnaryOperation::kIsNotNull ||
+                op == UnaryOperation::kIsTrue ||
+                op == UnaryOperation::kIsNotTrue ||
+                op == UnaryOperation::kIsFalse ||
+                op == UnaryOperation::kIsNotFalse) {
+              cur[c].not_null = true;
+            }
+          } else if (expr->Type() == TypeTag::kBinaryExp) {
+            const BinaryOperation op = expr->AsBinaryExpression().Op();
+            if (op == BinaryOperation::kIsDistinctFrom ||
+                op == BinaryOperation::kIsNotDistinctFrom) {
+              cur[c].not_null = true;
+            }
+          }
+        }
+        break;
+      }
+      case HighOp::kAlias:
+      case HighOp::kSlice:
+      case HighOp::kOrder:
+      case HighOp::kIncrementalSort:
+      case HighOp::kTopN:
+      case HighOp::kDistinct:
+      case HighOp::kUniqueAdjacent:
+      case HighOp::kSkipScanDistinct: {
+        if (n.inputs.size() == 1 && n.inputs[0].producer < i) {
+          (void)copy_projection(i, n.inputs[0].producer, n);
+        }
+        break;
+      }
+      case HighOp::kReduce: {
+        if (n.inputs.size() != 1 || n.inputs[0].producer >= i) break;
+        const auto reduce = n.ReduceSpec();
+        if (!reduce || reduce->case_insensitive ||
+            reduce->groups.size() + reduce->outputs.size() !=
+                n.schema.ColumnCount()) {
+          break;
+        }
+        const size_t src = n.inputs[0].producer;
+        const auto& src_facts = facts[src];
+        const auto& src_schema = nodes[src].schema;
+        for (size_t c = 0; c < reduce->groups.size(); ++c) {
+          if (const auto slot = high_detail::ResolveColumnExprOffset(
+                  src_schema, reduce->groups[c].expression);
+              slot && *slot < src_facts.size() &&
+              *slot < src_schema.ColumnCount()) {
+            cur[c] = copy_with_compat(n.schema, c, src_schema, *slot,
+                                      src_facts[*slot]);
+          }
+        }
+        break;
+      }
+      case HighOp::kSet: {
+        if (n.inputs.empty() || !n.Set()) break;
+        using enum SetOperationKind;
+        const SetOperationKind kind = n.Set()->operation;
+        for (size_t slot = 0; slot < n.schema.ColumnCount(); ++slot) {
+          const Column& out_col = n.schema.GetColumn(slot);
+          bool domain_ok = true;
+          for (const auto& edge : n.inputs) {
+            if (edge.producer >= i ||
+                slot >= nodes[edge.producer].schema.ColumnCount() ||
+                !high_detail::SameSetDomain(
+                    nodes[edge.producer].schema.GetColumn(slot), out_col)) {
+              domain_ok = false;
+              break;
+            }
+          }
+          if (!domain_ok) continue;
+          if (kind == kExcept || kind == kExceptAll) {
+            cur[slot] = facts[n.inputs[0].producer][slot];
+            continue;
+          }
+          const bool is_union = (kind == kUnion || kind == kUnionAll);
+          bool merged_not_null = is_union;
+          bool int_ok = true;
+          bool has_int = false;
+          ValueType int_type = ValueType::kInt64;
+          int64_t int_lo = 0;
+          int64_t int_hi = 0;
+          bool dbl_ok = true;
+          bool has_dbl = false;
+          double dbl_lo = 0.0;
+          double dbl_hi = 0.0;
+          for (const auto& edge : n.inputs) {
+            const ExactColFact& sf = facts[edge.producer][slot];
+            merged_not_null = is_union ? (merged_not_null && sf.not_null)
+                                       : (merged_not_null || sf.not_null);
+            if (!sf.has_int) {
+              if (is_union) int_ok = false;
+            } else if (!has_int) {
+              has_int = true;
+              int_type = sf.int_type;
+              int_lo = sf.int_lo;
+              int_hi = sf.int_hi;
+            } else if (int_type != sf.int_type) {
+              int_ok = false;
+            } else if (is_union) {
+              int_lo = std::min(int_lo, sf.int_lo);
+              int_hi = std::max(int_hi, sf.int_hi);
+            } else {
+              int_lo = std::max(int_lo, sf.int_lo);
+              int_hi = std::min(int_hi, sf.int_hi);
+            }
+            if (!sf.HasDoubleRange()) {
+              if (is_union) dbl_ok = false;
+            } else if (!has_dbl) {
+              has_dbl = true;
+              dbl_lo = sf.dbl_lo;
+              dbl_hi = sf.dbl_hi;
+            } else if (is_union) {
+              dbl_lo = std::min(dbl_lo, sf.dbl_lo);
+              dbl_hi = std::max(dbl_hi, sf.dbl_hi);
+            } else {
+              dbl_lo = std::max(dbl_lo, sf.dbl_lo);
+              dbl_hi = std::min(dbl_hi, sf.dbl_hi);
+            }
+          }
+          cur[slot].not_null = merged_not_null;
+          if (int_ok && has_int && int_lo <= int_hi) {
+            cur[slot].IntersectInt(int_type, int_lo, int_hi);
+          }
+          if (dbl_ok && has_dbl && dbl_lo <= dbl_hi) {
+            cur[slot].has_dbl_lo = true;
+            cur[slot].has_dbl_hi = true;
+            cur[slot].dbl_lo = dbl_lo;
+            cur[slot].dbl_hi = dbl_hi;
+          }
+        }
+        break;
+      }
+      case HighOp::kJoin:
+      case HighOp::kMergeJoin:
+      case HighOp::kBandJoin:
+      case HighOp::kLateMaterializationJoin: {
+        if (n.inputs.size() != 2 || !n.Join()) break;
+        const size_t lsrc = n.inputs[0].producer;
+        const size_t rsrc = n.inputs[1].producer;
+        if (lsrc >= i || rsrc >= i) break;
+        const size_t lwidth = nodes[lsrc].schema.ColumnCount();
+        const size_t rwidth = nodes[rsrc].schema.ColumnCount();
+        if (n.Join()->OutputsLeftOnly()) {
+          if (n.schema.ColumnCount() == lwidth) cur = facts[lsrc];
+          break;
+        }
+        if (n.Join()->kind == JoinKind::kMark) {
+          if (n.schema.ColumnCount() == lwidth + 1) {
+            std::copy_n(facts[lsrc].begin(), lwidth, cur.begin());
+          }
+          break;
+        }
+        if (n.schema.ColumnCount() != lwidth + rwidth) break;
+        const JoinKind kind = n.Join()->kind;
+        if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter ||
+            kind == JoinKind::kSingle) {
+          std::copy_n(facts[lsrc].begin(), lwidth, cur.begin());
+        }
+        if (kind == JoinKind::kInner || kind == JoinKind::kRightOuter) {
+          std::copy_n(facts[rsrc].begin(), rwidth,
+                      cur.begin() + static_cast<std::ptrdiff_t>(lwidth));
+        }
+        if (kind == JoinKind::kInner && n.predicate) {
+          ApplyPredicateExactFacts(n.predicate, n.schema, cur);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return facts;
+}
+}  // namespace
 
 void HighProgram::BindScalarStages(const LambEditor* edit) {
   passes_.stage_opt_regions = 0;
@@ -5557,33 +6116,30 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         static_cast<double>(*out_rows) / static_cast<double>(*in_rows);
     return Estimate<double>(std::clamp(ratio, 0.0, 1.0));
   };
-  auto is_base_scan_schema = [&](size_t idx) noexcept {
-    for (size_t steps = 0; steps < nodes_.size() && idx < nodes_.size();
-         ++steps) {
-      const auto& cur = nodes_[idx];
-      if (cur.op == HighOp::kScan || cur.op == HighOp::kVectorScan ||
-          cur.op == HighOp::kIndexScan || cur.op == HighOp::kIndexOnlyScan) {
-        return true;
-      }
-      if ((cur.op == HighOp::kFilter ||
-           (cur.op == HighOp::kAlias && cur.shared_cte == 0 &&
-            cur.projection.empty())) &&
-          cur.inputs.size() == 1 && cur.inputs.front().producer < idx &&
-          cur.schema.ColumnCount() ==
-              nodes_[cur.inputs.front().producer].schema.ColumnCount()) {
-        idx = cur.inputs.front().producer;
-        continue;
-      }
-      return false;
-    }
-    return false;
-  };
+  const std::vector<std::vector<ExactColFact>> node_facts =
+      PropagateExactColFacts(nodes_);
+  std::vector<std::optional<LambLiteralFrame>> filter_frames(nodes_.size());
   auto plan_stage =
       [&](StageProgram& sp, const LambProjectionStage::Item* filter_item,
+          const LambLiteralFrame* filter_frame,
           std::span<const LambProjectionStage::Item> proj_items,
+          std::span<const std::optional<LambLiteralFrame>> proj_frames,
           const Schema& schema, size_t schema_node_idx,
           std::optional<size_t> filter_node_idx, size_t out_count) {
-        const bool trust_not_null = is_base_scan_schema(schema_node_idx);
+        const std::span<const ExactColFact> proj_src_facts =
+            schema_node_idx < node_facts.size()
+                ? node_facts[schema_node_idx]
+                : std::span<const ExactColFact>{};
+        std::span<const ExactColFact> filter_src_facts{};
+        if (filter_node_idx && *filter_node_idx < nodes_.size() &&
+            nodes_[*filter_node_idx].inputs.size() == 1) {
+          const size_t pre_filter_idx =
+              nodes_[*filter_node_idx].inputs.front().producer;
+          if (pre_filter_idx < node_facts.size() &&
+              node_facts[pre_filter_idx].size() == schema.ColumnCount()) {
+            filter_src_facts = node_facts[pre_filter_idx];
+          }
+        }
         std::vector<const LambScalar*> frames;
         frames.reserve((filter_item ? 1U : 0U) + proj_items.size());
         if (filter_item) frames.push_back(&filter_item->program);
@@ -5591,23 +6147,62 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         std::vector<StageOptResult> analyses;
         analyses.reserve(frames.size());
         std::vector<Proven<bool>> not_null_guards;
+        std::vector<ZoneMap> zm_storage;
+        std::vector<Guard<const ZoneMap*>> zm_guards;
         for (size_t fi = 0; fi < frames.size(); ++fi) {
           const bool is_filter = filter_item != nullptr && fi == 0;
-          const auto& item =
-              is_filter ? *filter_item
-                        : proj_items[fi - (filter_item != nullptr ? 1U : 0U)];
+          const std::span<const ExactColFact> src_facts =
+              is_filter ? filter_src_facts : proj_src_facts;
+          const size_t pi = fi - (filter_item != nullptr ? 1U : 0U);
+          const auto& item = is_filter ? *filter_item : proj_items[pi];
           StageOptOptions opt;
           opt.root_true_only = is_filter;
           opt.input_columns = item.inputs;
           StageInputGuards guards;
-          if (trust_not_null && !item.inputs.empty()) {
+          if (!item.inputs.empty()) {
             not_null_guards.clear();
+            zm_storage.clear();
+            zm_guards.clear();
             not_null_guards.reserve(item.inputs.size());
+            zm_storage.reserve(item.inputs.size());
+            zm_guards.reserve(item.inputs.size());
+            bool any_zm = false;
             for (const size_t col : item.inputs) {
-              not_null_guards.emplace_back(col < schema.ColumnCount() &&
-                                           schema.GetColumn(col).IsNotNull());
+              const ExactColFact fact =
+                  col < src_facts.size() ? src_facts[col] : ExactColFact{};
+              not_null_guards.emplace_back(fact.not_null);
+              if (fact.has_int && fact.int_lo <= fact.int_hi) {
+                ZoneMap zm;
+                if (fact.int_type == ValueType::kDate) {
+                  zm.AddDateRange(fact.int_lo, fact.int_hi, 1);
+                } else {
+                  zm.AddIntRange(fact.int_lo, fact.int_hi, 1);
+                }
+                if (!fact.not_null) zm.AddNull();
+                zm_storage.push_back(std::move(zm));
+                zm_guards.emplace_back(&zm_storage.back());
+                any_zm = true;
+              } else if (fact.HasDoubleRange()) {
+                ZoneMap zm;
+                zm.AddDoubleRange(fact.dbl_lo, fact.dbl_hi, true, false, 1);
+                if (!fact.not_null) zm.AddNull();
+                zm_storage.push_back(std::move(zm));
+                zm_guards.emplace_back(&zm_storage.back());
+                any_zm = true;
+              } else {
+                zm_guards.emplace_back(nullptr);
+              }
             }
             guards.not_null = not_null_guards;
+            if (any_zm) guards.zone_maps = zm_guards;
+          }
+          const LambLiteralFrame* frame_ptr =
+              is_filter ? filter_frame
+                        : (pi < proj_frames.size() && proj_frames[pi]
+                               ? &*proj_frames[pi]
+                               : nullptr);
+          if (frame_ptr != nullptr) {
+            guards.frame_literals = SafeFrameLiterals(*frames[fi], *frame_ptr);
           }
           analyses.push_back(AnalyzeLambScalar(*frames[fi], opt, guards));
           passes_.stage_opt_unchecked += analyses.back().stats.unchecked_proven;
@@ -5631,10 +6226,31 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
       if (prior && prior->masked_call) continue;
       if (prior) node.attrs = std::monostate{};
       const auto& schema = nodes_[node.inputs.front().producer].schema;
-      auto projection = MatchProjection(node.columns, schema, &node);
+      std::vector<std::optional<LambLiteralFrame>> proj_frames;
+      auto projection =
+          MatchProjection(node.columns, schema, &node, &proj_frames);
       if (!projection.items.empty() || !projection.tile_calls.empty()) {
         auto stage =
             std::make_shared<LambProjectionStage>(std::move(projection));
+        for (size_t ii = 0; ii < stage->items.size() && ii < proj_frames.size();
+             ++ii) {
+          bool safe = true;
+          if (!stage->result_slots.empty()) {
+            for (const size_t s : stage->result_slots) {
+              if (s >= node.columns.size() ||
+                  !ExprSafeForFrameLiterals(node.columns[s].expression,
+                                            schema)) {
+                safe = false;
+                break;
+              }
+            }
+          } else {
+            const size_t s = stage->items[ii].output;
+            safe = s < node.columns.size() &&
+                   ExprSafeForFrameLiterals(node.columns[s].expression, schema);
+          }
+          if (!safe) proj_frames[ii].reset();
+        }
         size_t src = node.inputs.front().producer;
         bool chain_single = true;
         while (src < nodes_.size() &&
@@ -5675,10 +6291,14 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
             .covers_input = CoversProjection(*stage, node, schema),
         };
         const LambProjectionStage::Item* fused_filter = nullptr;
+        const LambLiteralFrame* fused_filter_frame = nullptr;
         std::optional<size_t> fused_filter_idx;
         if (CanFuseStageEdge(prod_desc, cons_desc)) {
           fused_filter = filter.FilterStage()->predicate.get();
           fused_filter_idx = src;
+          if (src < filter_frames.size() && filter_frames[src]) {
+            fused_filter_frame = &*filter_frames[src];
+          }
         }
         std::vector<StageProgram::Passthrough> passthrough;
         size_t next_out = 0;
@@ -5696,7 +6316,8 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         }
         stage->stage_program =
             stage->BuildStageProgram(fused_filter, passthrough);
-        plan_stage(stage->stage_program, fused_filter, stage->items, schema,
+        plan_stage(stage->stage_program, fused_filter, fused_filter_frame,
+                   stage->items, proj_frames, schema,
                    node.inputs.front().producer, fused_filter_idx,
                    stage->OutputCount());
         node.attrs = LambStage{node.inputs.front().Rows(), std::move(stage)};
@@ -5705,9 +6326,15 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
     if (edit && node.op == HighOp::kFilter && !node.predicate_enforced &&
         node.inputs.size() == 1) {
       const auto& schema = nodes_[node.inputs.front().producer].schema;
-      if (auto filter = LambFilterStage::Match(node.predicate, schema)) {
-        plan_stage(filter->stage_program, filter->predicate.get(), {}, schema,
-                   node.inputs.front().producer, node_idx, 1U);
+      LambLiteralFrame ff;
+      if (auto filter = LambFilterStage::Match(node.predicate, schema, &ff)) {
+        const LambLiteralFrame* ff_ptr = nullptr;
+        if (ExprSafeForFrameLiterals(node.predicate, schema)) {
+          filter_frames[node_idx] = std::move(ff);
+          ff_ptr = &*filter_frames[node_idx];
+        }
+        plan_stage(filter->stage_program, filter->predicate.get(), ff_ptr, {},
+                   {}, schema, node.inputs.front().producer, node_idx, 1U);
         node.attrs = LambStage{node.inputs.front().Rows(), std::move(*filter)};
       }
     }

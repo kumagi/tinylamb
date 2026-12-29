@@ -2,8 +2,10 @@
 #ifndef TINYLAMB_EXPRESSION_JIT_HPP
 #define TINYLAMB_EXPRESSION_JIT_HPP
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
@@ -403,6 +405,12 @@ class JitInt64Kernels {
     bool (*alloc_exact_sums)(void* ctx, size_t count,
                              ExactF64Sum** out) noexcept {nullptr};
     void* alloc_exact_sums_ctx{nullptr};
+    // Optional caller-owned 64B-aligned reusable scratch buffer of at least
+    // `FusedGroupedAggTileWords(is_dense)` `uint32_t` words (avoids per-tile
+    // heap allocation). Falls back to uninitialized stack/heap scratch when
+    // null, undersized, or misaligned.
+    uint32_t* tile_scratch{nullptr};
+    size_t tile_scratch_words{0};
   };
 
   // P1-2(b)/(c): compiles / looks up a vertically fused grouped aggregation
@@ -433,6 +441,7 @@ class JitInt64Kernels {
       std::span<const StarProbeStepSpec> star_steps = {},
       std::span<const uint8_t> expr_col_sources = {},
       std::span<const uint8_t> direct_agg_sources = {});
+  [[nodiscard]] size_t FusedGroupedAggTileWords(bool is_dense) const noexcept;
   [[nodiscard]] size_t RunFusedGroupedAggStage(
       const FusedGroupedAggArgs& args) const noexcept;
 
@@ -525,16 +534,83 @@ class JitHtProbeStage {
     kNullAwareAnti = 3,
     kProbeOuter = 4,
   };
+  // `code_bytes == 8` keys compare against packed inline record words (in key
+  // order among `code_bytes == 8` keys); dictionary keys compare remapped codes
+  // with `build_codes[rid]`.
   struct CompositeKeyCol {
     uint8_t code_bytes{8};
     const void* data{nullptr};
     const uint64_t* null_bm{nullptr};
     const uint32_t* remap{nullptr};
     uint32_t dict_size{0};
-    uint32_t build_offset{0};
     const uint64_t* dict_hashes{nullptr};
     const uint32_t* build_codes{nullptr};
   };
+
+  // K18a `ColocatedSaltedBlockTable` for composite-key tuple joins: a tagged
+  // 64-bit directory plus one 64 B-aligned record slab indexed by build row.
+  //  - `dir[bucket]` = `(salt16 << 48) | (mixed << 32) | head_rid`, where
+  //    `head_rid == kTupleNil` marks an empty bucket (`kTupleDirEmpty`). When
+  //    `mixed == 0`, every record on the chain carries `salt16`, so a salt
+  //    mismatch is a miss without touching the slab.
+  //  - record `rid` at `slab + rid * stride`: `[u32 next | u16 salt | u16 0 |
+  //    u64 key[0 .. key_words)]`. Only raw 8 B INT64/DATE/TIME keys are packed
+  //    densely inline (in key order), so the compiled probes compare inline
+  //    keys without dereferencing the build tuple; other key types allocate no
+  //    slab word and compare through the tuple row or `build_codes`.
+  // A probe requires `key_words` to equal the count of inline
+  // (`code_bytes == 8` / INT64/DATE/TIME) keys and
+  // `stride == TupleRecordStride(key_words)`.
+  struct TupleTable {
+    const uint64_t* dir{nullptr};
+    const uint8_t* slab{nullptr};
+    uint64_t mask{0};
+    uint64_t stride{0};
+    uint64_t key_words{0};
+  };
+  static constexpr uint32_t kTupleNil = UINT32_MAX;
+  static constexpr uint64_t kTupleDirEmpty = kTupleNil;
+  static constexpr uint64_t kTupleDirMixed = uint64_t{1} << 32;
+  static constexpr unsigned kTupleDirTagShift = 48;
+  static constexpr uint32_t kTupleRecNextOff = 0;
+  static constexpr uint32_t kTupleRecSaltOff = 4;
+  static constexpr uint32_t kTupleRecKeyOff = 8;
+  // Exact 8 B-aligned record stride: `[next:4 | salt:2 | pad:2 | key[kw]*8]`.
+  [[nodiscard]] static constexpr uint32_t TupleRecordStride(
+      uint32_t key_words) noexcept {
+    return kTupleRecKeyOff + 8U * key_words;
+  }
+  // Chain head of `entry` for a probe with `salt`, or `kTupleNil`.
+  [[nodiscard]] static constexpr uint32_t TupleDirHead(uint64_t entry,
+                                                       uint16_t salt) noexcept {
+    const bool pass = (entry & kTupleDirMixed) != 0 ||
+                      static_cast<uint16_t>(entry >> kTupleDirTagShift) == salt;
+    return pass ? static_cast<uint32_t>(entry) : kTupleNil;
+  }
+  // Pushes record `rid` (already stamped with `salt`) onto `*slot`.
+  static void TupleDirLink(uint64_t* slot, uint8_t* rec, uint16_t salt,
+                           uint32_t rid) noexcept {
+    const uint64_t entry = *slot;
+    const auto head = static_cast<uint32_t>(entry);
+    std::memcpy(rec + kTupleRecNextOff, &head, sizeof(head));
+    uint64_t tag = salt;
+    uint64_t mixed = 0;
+    if (head != kTupleNil) {
+      tag = entry >> kTupleDirTagShift;
+      mixed = (entry & kTupleDirMixed) | (tag != salt ? kTupleDirMixed : 0U);
+    }
+    *slot = (tag << kTupleDirTagShift) | mixed | rid;
+  }
+  [[nodiscard]] static uint32_t TupleRecNext(const uint8_t* rec) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, rec + kTupleRecNextOff, sizeof(v));
+    return v;
+  }
+  [[nodiscard]] static uint16_t TupleRecSalt(const uint8_t* rec) noexcept {
+    uint16_t v = 0;
+    std::memcpy(&v, rec + kTupleRecSaltOff, sizeof(v));
+    return v;
+  }
   static constexpr size_t kPrefetchMinMask = 4095;  // 64 KiB of slots
   static constexpr size_t kPrefetchRows = 16;
 
@@ -625,31 +701,28 @@ class JitHtProbeStage {
       const uint64_t* key_nulls, const uint32_t* key_row_map,
       const uint16_t* active_in, size_t count, bool invert_anti,
       uint16_t* out_surv_pos, uint32_t* out_build_row) const noexcept;
-  // P2-1 composite-key probes over salted open-chaining tuple tables
-  // (`tuple_ht_heads`/`next`/`salt`/`build_tuple_ptrs`):
+  // P2-1/K18a composite-key probes over a `TupleTable`. Each emits the first
+  // match per probe row and records 1:N continuations as
+  // `(out_cont_probe, out_cont_next)` (next record of the matched chain):
   //  - `ProbeTupleU128`: 2-column 64-bit integer/date/time (`u128` packed)
   //  - `ProbeTupleMultiInt64`: 1..kMaxCompositeKeys integer/date/time columns
   //  - `ProbeTupleComposite`: mixed 8B integer + 1/2/4B dict-code columns
-  //    (returns `SIZE_MAX` on an out-of-range dict code).
+  // All return `SIZE_MAX` on a malformed table (`stride` mismatch) or an
+  // out-of-range dict code.
   [[nodiscard]] size_t ProbeTupleU128(
-      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
-      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
-      uint32_t off0, uint32_t off1, const int64_t* col0, const uint64_t* null0,
-      const int64_t* col1, const uint64_t* null1, const uint32_t* sel,
-      size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
-      uint32_t* out_cont_probe, uint32_t* out_cont_next,
+      CompositeMode mode, const TupleTable& table, const int64_t* col0,
+      const uint64_t* null0, const int64_t* col1, const uint64_t* null1,
+      const uint32_t* sel, size_t begin, size_t count, uint32_t* out_probe,
+      uint32_t* out_build, uint32_t* out_cont_probe, uint32_t* out_cont_next,
       size_t* out_cont_count) const noexcept;
   [[nodiscard]] size_t ProbeTupleMultiInt64(
-      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
-      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
-      uint32_t num_keys, const uint32_t* build_offsets,
+      CompositeMode mode, const TupleTable& table, uint32_t num_keys,
       const int64_t* const* cols, const uint64_t* const* nulls,
       const uint32_t* sel, size_t begin, size_t count, uint32_t* out_probe,
       uint32_t* out_build, uint32_t* out_cont_probe, uint32_t* out_cont_next,
       size_t* out_cont_count) const noexcept;
   [[nodiscard]] size_t ProbeTupleComposite(
-      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
-      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
+      CompositeMode mode, const TupleTable& table,
       const CompositeKeyCol* key_cols, uint32_t num_keys, const uint32_t* sel,
       size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
       uint32_t* out_cont_probe, uint32_t* out_cont_next,
@@ -743,48 +816,89 @@ class JitEncodedCodecStage {
   Kernel kernel_{Kernel::kDictFilterU8};
 };
 
-// C1-C12 / S1-S5: Per-expression compiled encoded-domain `LambLoop` stage
-// specialized over all 6 canonical `EncodedReadKind`s (`Flat`, `Const`,
-// `Dict`, `Rle`, `ForBp` incl. FastLanes 1024-value SIMD unpack, `RowRef`).
-// Drives codegen from `PlanCodecStage`, `PlanConjunctOrder`,
-// `PlanPredicateClusters`, `ChooseMaskRepr`, `ChooseBranchStrategy`,
-// `ChooseLoadStrategy`, and `ComputeCacheAwareTileRows`.
+// C15b: Runtime descriptor for one encoded-domain single-column runtime
+// filter (`StageProgram::EncodedRfSpec`). Bounds `[lo, hi]` apply when
+// `spec.has_bounds` is true; `kBloomWord` probes the canonical 64-bit
+// word-blocked Bloom filter (`HashInt64` + `BloomWordMask`); `kDenseBits`
+// probes `(key - lo)` in the LSB-first dense bitmap. `NULL` keys are always
+// rejected. `rejected_out` (optional) receives the count of otherwise-active,
+// filter-surviving lanes rejected by this filter.
+struct EncodedRfRuntime {
+  const uint64_t* words{nullptr};  // Bloom blocks or dense bitmap words
+  uint64_t word_mask{0};           // Bloom block mask or dense word count
+  int64_t lo{0};
+  int64_t hi{0};
+  uint64_t* rejected_out{nullptr};
+};
+
+// C1-C12 / C15b / S1-S5: Per-expression compiled encoded-domain `LambLoop`
+// stage specialized over all 6 canonical `EncodedReadKind`s (`Flat`, `Const`,
+// `Dict`, `Rle`, `ForBp` incl. FastLanes 1024-value SIMD unpack, `RowRef`),
+// optional single-column runtime filters (`EncodedRfSpec`), and an optional
+// LSB-first physical-row `active_mask` (bit 1 = active/visible; indexed by
+// `sel ? sel[i] : i`). Drives codegen from `PlanCodecStage`,
+// `PlanConjunctOrder`, `PlanPredicateClusters`, `ChooseMaskRepr`,
+// `ChooseBranchStrategy`, `ChooseLoadStrategy`, and
+// `ComputeCacheAwareTileRows`.
 class JitEncodedStage {
  public:
   [[nodiscard]] static std::optional<JitEncodedStage> Lookup(
       const LambScalar& program,
       std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
-      const StageInputGuards* guards = nullptr) noexcept;
+      const StageInputGuards* guards = nullptr,
+      std::span<const StageProgram::EncodedRfSpec> rf_specs = {},
+      bool has_active_mask = false) noexcept;
 
   [[nodiscard]] static std::optional<JitEncodedStage> Compile(
       const LambScalar& program,
       std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
-      const StageInputGuards* guards = nullptr) noexcept;
+      const StageInputGuards* guards = nullptr,
+      std::span<const StageProgram::EncodedRfSpec> rf_specs = {},
+      bool has_active_mask = false) noexcept;
 
   // Evaluates the compiled encoded stage. Returns `true` on success (storing
   // emitted row count into `*out_count`), or `false` on SQL error/corrupt input
-  // so caller replays via Tier C0 / AST for exact diagnostics.
-  [[nodiscard]] bool Run(std::span<const EncodedColRuntime> cols,
-                         const int64_t* literals, const uint32_t* sel,
-                         size_t count, uint32_t* out_rows, uint64_t* out_vals,
-                         uint64_t* out_nulls, size_t* out_count) const noexcept;
+  // so caller replays via Tier C0 / AST for exact diagnostics. When compiled
+  // with `has_active_mask = true`, `active_mask` must be non-null (bit 1 =
+  // active/visible, LSB-first, indexed by `sel ? sel[i] : i`); inactive rows
+  // are neither decoded nor evaluated (in projection mode they emit `0`/NULL).
+  [[nodiscard]] bool Run(
+      std::span<const EncodedColRuntime> cols, const int64_t* literals,
+      const uint32_t* sel, size_t count, uint32_t* out_rows, uint64_t* out_vals,
+      uint64_t* out_nulls, size_t* out_count,
+      const uint64_t* active_mask = nullptr,
+      std::span<const EncodedRfRuntime> rfs = {}) const noexcept;
 
   using DescRetFn = uint64_t (*)(const void*);
 
  private:
   JitEncodedStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
                   DescRetFn fn, size_t num_cols, size_t num_literals,
-                  bool is_filter) noexcept
+                  bool is_filter,
+                  std::span<const StageProgram::EncodedRfSpec> rf_specs,
+                  bool has_active_mask) noexcept
       : pin_(std::move(pin)),
         fn_(fn),
         num_cols_(num_cols),
         num_literals_(num_literals),
-        is_filter_(is_filter) {}
+        rf_count_(static_cast<uint8_t>(rf_specs.size())),
+        is_filter_(is_filter),
+        has_active_mask_(has_active_mask) {
+    for (size_t i = 0; i < rf_specs.size() && i < rf_kinds_.size(); ++i) {
+      rf_kinds_[i] = rf_specs[i].kind;
+      rf_has_bounds_[i] = rf_specs[i].has_bounds ? 1U : 0U;
+    }
+  }
   std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
   DescRetFn fn_{nullptr};
   size_t num_cols_{0};
   size_t num_literals_{0};
+  std::array<StageProgram::EncodedRfKind, StageProgram::kMaxEncodedRfs>
+      rf_kinds_{};
+  std::array<uint8_t, StageProgram::kMaxEncodedRfs> rf_has_bounds_{};
+  uint8_t rf_count_{0};
   bool is_filter_{false};
+  bool has_active_mask_{false};
 };
 
 // F5/K6: Process-cached compiled window kernels lowered through

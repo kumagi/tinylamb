@@ -331,13 +331,32 @@ struct StageProgram {
     bool zero_first_row{false};
     bool operator==(const EncodedReadSpec&) const = default;
   };
+  // C15b: Encoded-domain single-column runtime filter descriptor (maps 1:1 to
+  // `OpKind::kRfApply`).
+  enum class EncodedRfKind : uint8_t {
+    kNone = 0,
+    kMinMax = 1,
+    kBloomWord = 2,  // 64-bit word-blocked Bloom (+ optional [lo, hi] bounds)
+    kDenseBits = 3,  // Dense LSB-first bitmap over [lo, hi]
+  };
+  struct EncodedRfSpec {
+    uint8_t col_idx{0};
+    EncodedRfKind kind{EncodedRfKind::kNone};
+    bool has_bounds{false};
+    bool operator==(const EncodedRfSpec&) const = default;
+  };
+  static constexpr size_t kMaxEncodedRfs = 8;
+
   // Builds an encoded-domain StageProgram with first-class `kScanCol` /
   // `kConst` / `kDecode` (Dict/ForBp/Rle) / `kGather` (RowRef) read ops
-  // feeding `kFilter` / `kProject` + `kCompact` / `kOutStore`.
+  // feeding optional `kMaskOp` (`active_mask`), `kFilter` / `kProject`,
+  // optional `kRfApply`, and `kCompact` / `kOutStore`.
   [[nodiscard]] static StageProgram BuildEncoded(
       const LambScalar* filter, std::span<const LambScalar* const> projections,
       std::span<const EncodedReadSpec> read_specs,
-      ErrorRegime regime = ErrorRegime::kStrict);
+      ErrorRegime regime = ErrorRegime::kStrict,
+      std::span<const EncodedRfSpec> rf_specs = {},
+      bool has_active_mask = false);
 
   // Structural validation independent of the backing LambScalar frames.
   [[nodiscard]] bool Valid() const noexcept;

@@ -224,6 +224,66 @@ void EmitHotExactAddSsa(LambSsaBuilder& b, const AggExactSpecs& ex,
   b.EndIf(ifh);
 }
 
+// Compact inline fixed-exponent window update for an already-promoted
+// `ExactF64Sum*`: checks `shift < 2046 && word - base <= last - base &&
+// pending < 1023` (1 branch, zero FMF, zero `±0.0` branch bloat) and delegates
+// OOW / `±0.0` / `NaN` / `±Inf` / subnormals / empty / carry flush to the cold
+// `preserve_most` `TinylambExactAddBits` helper.
+void EmitInlineExactWinSsa(LambSsaBuilder& b, const AggExactSpecs& ex,
+                           uint8_t dom_exact, SsaValueId dst, SsaValueId raw) {
+  static_assert(ExactF64Sum::Layout::digits == 0);
+  const SsaValueId shift = b.Sub(
+      b.And(b.LShr(raw, b.ConstI64(52)), b.ConstI64(0x7FF)), b.ConstI64(1));
+  const SsaValueId word = b.LShr(shift, b.ConstI64(5));
+  const SsaValueId base =
+      b.ZExt(b.Load(b.Gep(dst, b.ConstI64(ExactF64Sum::Layout::base), 1),
+                    SsaType::U8(), 1),
+             SsaType::I64());
+  const SsaValueId last =
+      b.ZExt(b.Load(b.Gep(dst, b.ConstI64(ExactF64Sum::Layout::last), 1),
+                    SsaType::U8(), 1),
+             SsaType::I64());
+  const SsaValueId pend_ptr =
+      b.Gep(dst, b.ConstI64(ExactF64Sum::Layout::pending), 1);
+  const SsaValueId pending = b.Load(pend_ptr, SsaType::U32(), 4);
+  const SsaValueId in_win = b.And(
+      b.And(b.ICmp(SsaCmpPred::kULt, shift, b.ConstI64(2046)),
+            b.ICmp(SsaCmpPred::kULe, b.Sub(word, base), b.Sub(last, base))),
+      b.ICmp(SsaCmpPred::kULt, pending,
+             b.ConstI(SsaType::U32(), ExactF64Sum::Layout::carry - 1U)));
+  auto win_if = b.BeginIf("ex.win", in_win, {}, SsaBranchHint::kLikely);
+  b.Store(pend_ptr, b.Add(pending, b.ConstI(SsaType::U32(), 1)), 4);
+  const SsaValueId flags_ptr =
+      b.Gep(dst, b.ConstI64(ExactF64Sum::Layout::flags), 1);
+  b.Store(flags_ptr,
+          b.Or(b.Load(flags_ptr, SsaType::U8(), 1),
+               b.ConstU8(ExactF64Sum::Layout::finite)),
+          1);
+  const SsaValueId wide =
+      b.Load(b.Gep(dst, b.ConstI64(ExactF64Sum::Layout::wide), 1),
+             SsaType::Ptr(dom_exact), 8);
+  const SsaValueId digits = b.Select(b.IsNullPtr(wide), dst, wide);
+  const SsaValueId limb_p = b.Gep(digits, b.Sub(word, base), 8);
+  const SsaValueId m = b.Or(
+      b.And(raw, b.ConstI64(static_cast<int64_t>((uint64_t{1} << 52) - 1U))),
+      b.ConstI64(static_cast<int64_t>(uint64_t{1} << 52)));
+  const SsaValueId sign_mask = b.AShr(raw, b.ConstI64(63));
+  const SsaValueId signed_m = b.Sub(b.Xor(m, sign_mask), sign_mask);
+  const SsaValueId off = b.And(shift, b.ConstI64(31));
+  const SsaValueId add0 =
+      b.ZExt(b.Trunc(b.Shl(signed_m, off), SsaType::U32()), SsaType::I64());
+  const SsaValueId add1 = b.AShr(signed_m, b.Sub(b.ConstI64(32), off));
+  b.Store(limb_p, b.Add(b.Load(limb_p, SsaType::I64(), 8), add0), 8);
+  const SsaValueId limb1_p = b.Gep(limb_p, b.ConstI64(1), 8);
+  b.Store(limb1_p, b.Add(b.Load(limb1_p, SsaType::I64(), 8), add1), 8);
+  b.BeginElse(win_if);
+  const SsaValueId ok =
+      b.CallCold(ex.add_cold, std::array{dst, raw, b.ConstI64(1)});
+  EmitBailRetSsa(b, b.ICmp(SsaCmpPred::kEq, ok, b.ConstI64(0)),
+                 static_cast<int64_t>(UINT64_MAX), "allocation_failed");
+  b.EndIf(win_if);
+}
+
 void EmitExactAddWindowSsa(LambSsaBuilder& b, const AggExactSpecs& ex,
                            SsaValueId dst_ptr, SsaValueId w0, SsaValueId l0,
                            SsaValueId l1, SsaValueId l2, SsaValueId flags) {
@@ -406,6 +466,8 @@ struct SsaAggColumns {
 struct GroupAggFnEnv {
   LambSsaBuilder b;
   uint8_t dom_in{0};
+  uint8_t dom_desc{0};
+  uint8_t dom_cold{0};
   uint8_t dom_state{0};
   uint8_t dom_scr{0};
   uint8_t dom_undo{0};
@@ -414,7 +476,9 @@ struct GroupAggFnEnv {
   SsaValueId arg_gids{kInvalidSsaValue};
   SsaValueId count{kInvalidSsaValue};
   SsaValueId desc{kInvalidSsaValue};
+  SsaValueId cold_ctx{kInvalidSsaValue};
   SsaValueId state_buf{kInvalidSsaValue};
+  SsaValueId tile_gids{kInvalidSsaValue};
   AggExactSpecs ex{};
 
   GroupAggFnEnv(std::string name, std::string alias_dom)
@@ -426,7 +490,9 @@ GroupAggFnEnv OpenGroupAggSsa(string_view name, size_t desc_bytes,
                               bool other_writes, bool prefetches,
                               uint16_t prefer_w, std::string alias_dom,
                               bool is_explicit_simd, bool need_scr = false,
-                              bool need_undo = false, bool need_miss = false) {
+                              bool need_undo = false, bool need_miss = false,
+                              size_t cold_ctx_bytes = 0,
+                              size_t tile_gids_bytes = 0) {
   GroupAggFnEnv env(string(name), std::move(alias_dom));
   env.b.Program().is_explicit_simd = is_explicit_simd;
   env.b.Program().prefer_vec_width = prefer_w;
@@ -437,6 +503,10 @@ GroupAggFnEnv OpenGroupAggSsa(string_view name, size_t desc_bytes,
     env.b.Program().no_sync_no_free = true;
   }
   env.dom_in = env.b.AddAliasDomain("in", /*readonly=*/true);
+  if (cold_ctx_bytes > 0U) {
+    env.dom_desc = env.b.AddAliasDomain("desc", /*readonly=*/true);
+    env.dom_cold = env.b.AddAliasDomain("cold", /*readonly=*/true);
+  }
   env.dom_state = env.b.AddAliasDomain("state", /*readonly=*/false);
   if (need_scr) env.dom_scr = env.b.AddAliasDomain("scr", /*readonly=*/false);
   if (need_undo) {
@@ -460,13 +530,26 @@ GroupAggFnEnv OpenGroupAggSsa(string_view name, size_t desc_bytes,
   });
   env.desc = env.b.AddParam(SsaParam{
       .name = "desc",
-      .type = SsaType::Ptr(env.dom_in),
+      .type = SsaType::Ptr(cold_ctx_bytes > 0U ? env.dom_desc : env.dom_in),
       .align = alignof(void*),
       .deref_bytes = static_cast<uint32_t>(desc_bytes),
       .nonnull = true,
+      .noalias = cold_ctx_bytes > 0U,
       .readonly = true,
       .nocapture = true,
   });
+  if (cold_ctx_bytes > 0U) {
+    env.cold_ctx = env.b.AddParam(SsaParam{
+        .name = "cold_ctx",
+        .type = SsaType::Ptr(env.dom_cold),
+        .align = alignof(void*),
+        .deref_bytes = static_cast<uint32_t>(cold_ctx_bytes),
+        .nonnull = true,
+        .noalias = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+  }
   env.state_buf = env.b.AddParam(SsaParam{
       .name = "state_buf",
       .type = SsaType::Ptr(env.dom_state),
@@ -476,6 +559,17 @@ GroupAggFnEnv OpenGroupAggSsa(string_view name, size_t desc_bytes,
       .noalias = true,
       .nocapture = true,
   });
+  if (tile_gids_bytes > 0U) {
+    env.tile_gids = env.b.AddParam(SsaParam{
+        .name = "tile_gids",
+        .type = SsaType::Ptr(env.dom_scr),
+        .align = 64,
+        .deref_bytes = static_cast<uint32_t>(tile_gids_bytes),
+        .nonnull = true,
+        .noalias = true,
+        .nocapture = true,
+    });
+  }
   if (has_exact_sum) {
     env.ex = RegisterAggExactSpecs(env.b, env.dom_exact);
   }
@@ -1137,6 +1231,16 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
   const SsaValueId col_scales_ptr =
       sl.any_dec64 ? b.DescLoad(env.desc, 12U * 8U, SsaType::Ptr(env.dom_in))
                    : kInvalidSsaValue;
+  vector<SsaValueId> hoisted_col_scales(specs.size(), kInvalidSsaValue);
+  if (col_scales_ptr != kInvalidSsaValue) {
+    for (size_t a = 0; a < specs.size(); ++a) {
+      if (IsDec64SumSpec(specs[a])) {
+        hoisted_col_scales[a] =
+            b.LoadAt(col_scales_ptr, b.ConstI64(static_cast<int64_t>(a)),
+                     SsaType::U8(), 1);
+      }
+    }
+  }
   const SsaValueId w0_per_agg =
       sl.num_k5b > 0U ? b.DescLoad(env.desc, 5U * 8U, SsaType::Ptr(env.dom_in))
                       : kInvalidSsaValue;
@@ -1255,11 +1359,9 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
         const SsaValueId payload =
             is_sum ? sum128_red
                    : (ext_red != kInvalidSsaValue ? ext_red : word(0));
-        const SsaValueId in_sc =
-            (is_sum && IsDec64SumSpec(specs[a]))
-                ? b.LoadAt(col_scales_ptr, b.ConstI64(static_cast<int64_t>(a)),
-                           SsaType::U8(), 1)
-                : kInvalidSsaValue;
+        const SsaValueId in_sc = (is_sum && IsDec64SumSpec(specs[a]))
+                                     ? hoisted_col_scales[a]
+                                     : kInvalidSsaValue;
         rec.StoreSumOrExtreme(f, specs[a], payload, kInvalidSsaValue, tag,
                               first, in_sc, /*is_delta128=*/is_sum);
       }
@@ -1288,6 +1390,10 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
 
 // Longest lazy list whose per-row steps are emitted straight-line.
 constexpr size_t kMaxUnrolledLazySums = 8;
+// Widest lazy SUM(DOUBLE) list where `EmitInlineExactWinSsa` is inlined; wider
+// kernels keep `ga.ul.ae` / rolled `ga.ul.xw` and call `EmitColdExactAddSsa`
+// so ISel/RegAlloc compile time stays bounded.
+constexpr size_t kMaxInlineExactWinSums = 4U;
 
 SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
                                     span<const JitGroupAggSpec> specs,
@@ -1380,10 +1486,13 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
   const bool dense_bits = counted.none && non_empty_bit.affine &&
                           non_empty_bit.v[1] - non_empty_bit.v[0] == 1U;
   const bool carry_hdr = !dense_bits && !counted.all;
+  // Emit `ct_meta` whenever `!unrolled` so `ga.ul.xw` can always look up
+  // `(value_off, col, logical)` even when every `per_sum` array is affine.
   const uint32_t ct_meta =
-      use_meta ? b.AddConstTable64("ga.lz", meta_words, env.dom_in,
-                                   /*is_mutable=*/true)
-               : UINT32_MAX;
+      (use_meta || !unrolled)
+          ? b.AddConstTable64("ga.lz", meta_words, env.dom_in,
+                              /*is_mutable=*/true)
+          : UINT32_MAX;
 
   const SsaValueId zero = b.ConstI64(0);
   const SsaValueId vals_arr =
@@ -1393,9 +1502,17 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
       (unrolled && !nullable.none)
           ? b.DescLoad(env.desc, 8, SsaType::Ptr(env.dom_in))
           : kInvalidSsaValue;
+  const bool has_compact_log = !is_entry && !logical_in.none;
   const SsaValueId mapping =
-      logical_in.all ? kInvalidSsaValue
-                     : b.DescLoad(env.desc, 16, SsaType::Ptr(env.dom_in));
+      (logical_in.all && !has_compact_log)
+          ? kInvalidSsaValue
+          : b.DescLoad(env.desc, 16, SsaType::Ptr(env.dom_in));
+  const SsaValueId compact_log =
+      has_compact_log ? b.ICmp(SsaCmpPred::kNe,
+                               b.And(b.DescLoad(env.desc, 40, SsaType::I64()),
+                                     b.ConstI64(1)),
+                               zero)
+                      : kInvalidSsaValue;
   const SsaValueId offset = b.DescLoad(env.desc, 32, SsaType::I64());
   const SsaValueId row_end = b.Add(offset, count);
   SsaValueId pf_end = kInvalidSsaValue;
@@ -1423,7 +1540,7 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
   b.BreakIf(b.ICmp(SsaCmpPred::kUGe, logical, row_end), std::array{logical});
 
   SsaValueId physical = logical;
-  if (mapping != kInvalidSsaValue) {
+  if (!logical_in.all && mapping != kInvalidSsaValue) {
     auto mif =
         b.BeginIf("row", b.IsNullPtr(mapping), std::array{SsaType::I64()});
     b.BeginElse(mif, std::array{logical});
@@ -1431,9 +1548,22 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
         b.ZExt(b.LoadAt(mapping, logical, SsaType::U32(), 4), SsaType::I64());
     physical = b.EndIf(mif, std::array{pr})[0];
   }
+  SsaValueId logical_row = logical;
+  if (compact_log != kInvalidSsaValue) {
+    auto cl_if = b.BeginIf("ga.cl", compact_log, std::array{SsaType::I64()});
+    const SsaValueId lr = b.ZExt(
+        b.LoadAt(mapping,
+                 b.Add(logical, b.ConstI64(static_cast<int64_t>(
+                                    JitInt64Kernels::Impl::kSoaTileRows))),
+                 SsaType::U32(), 4),
+        SsaType::I64());
+    b.BeginElse(cl_if, std::array{lr});
+    logical_row = b.EndIf(cl_if, std::array{logical})[0];
+  }
   auto row_of = [&](SsaValueId j) -> SsaValueId {
     if (logical_in.none) return physical;
-    return b.Select(in_set(logical_in, j), logical, physical);
+    if (logical_in.all) return logical_row;
+    return b.Select(in_set(logical_in, j), logical_row, physical);
   };
   const SsaAggRecord rec = record_of(load_gid(logical));
   if (pf_end != kInvalidSsaValue) {
@@ -1498,171 +1628,277 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
       }
       return state;
     }
-    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, tag, b.ConstI64(0),
-                          b.ConstI64(static_cast<int64_t>(lazy.size())), state,
-                          1, 0, 0, true, /*disable_vec_unroll=*/true);
+    vector<SsaValueId> while_inits = state;
+    while_inits.push_back(b.ConstI64(0));
+    // Use `BeginWhile` instead of `BeginLoop` so LLVM does not classify the
+    // constant-trip branched loop as `kTinyConstTrip` and unroll it 4x.
+    auto lp = b.BeginWhile(tag, while_inits, /*trip_hint=*/0,
+                           /*disable_vec_unroll=*/true);
+    const SsaValueId j = lp.carried.back();
+    b.BreakIf(b.ICmp(SsaCmpPred::kUGe, j,
+                     b.ConstI64(static_cast<int64_t>(lazy.size()))),
+              lp.carried);
     if (ct_meta != UINT32_MAX) {
-      meta = b.LoadAt(b.ConstTablePtr(ct_meta, env.dom_in), lp.iv,
-                      SsaType::I64(), 8);
+      meta =
+          b.LoadAt(b.ConstTablePtr(ct_meta, env.dom_in), j, SsaType::I64(), 8);
     }
-    const auto nxt = body(lp.iv, 0U, lp.carried, true);
-    return b.EndLoop(lp, nxt);
+    auto nxt = body(j, 0U, lp.carried, true);
+    nxt.push_back(b.Add(j, b.ConstI64(1)));
+    auto res = b.EndLoop(lp, nxt);
+    res.pop_back();
+    return res;
   };
 
-  // Phase 1: validate every lazy sum for this row.
-  SsaValueId valid_mask = zero;
-  SsaValueId rejected = b.ConstBool(false);
-  if (unrolled) {
-    // 1-shot structured early-exit block: breaks straight to `reject` on the
-    // first failing sum with zero nested `ok` PHIs across steps.
-    auto p1w = b.BeginWhile("ga.ul.p1", std::array{zero, b.ConstBool(false)});
-    SsaValueId vm = zero;
-    for (size_t cj = 0; cj < lazy.size(); ++cj) {
-      const SsaValueId j = b.ConstI64(static_cast<int64_t>(cj));
-      auto vif =
-          b.BeginIf("ga.ul.v", valid_of(j, cj), std::array{SsaType::I64()});
-      const SsaValueId cnt = count_of(j, cj);
-      auto xif =
-          b.BeginIf("ga.ul.x", is_exact(hdr, j), std::array{SsaType::Bool()});
-      b.BeginElse(xif, std::array{b.ConstBool(true)});
-      const SsaValueId raw = raw_of(j, cj);
-      auto eif = b.BeginIf("ga.ul.e", is_empty(hdr, j, cj, cnt),
-                           std::array{SsaType::Bool()});
-      const SsaValueId fin = b.IsFinite(raw);
-      b.BeginElse(eif, std::array{fin});
-      const auto [_s, ts_ok] = EmitInlineSumStepSsa(
-          b, b.Load(field_ptr(value_off, j, cj), SsaType::I64(), 8), raw,
-          kInvalidSsaValue);
-      const SsaValueId inline_ok = b.EndIf(eif, std::array{ts_ok})[0];
-      SsaValueId ok = b.EndIf(xif, std::array{inline_ok})[0];
-      if (cnt != kInvalidSsaValue) {
-        const SsaValueId full =
-            b.And(in_set(counted, j),
-                  b.ICmp(SsaCmpPred::kSLt, b.Add(cnt, b.ConstI64(1)), zero));
-        ok = b.And(ok, b.Not(full));
+  // Fast path when every lazy sum in the group is already promoted to
+  // `ExactF64Sum*` (steady state for real queries): skip per-sum `is_exact`,
+  // `is_empty`, and Knuth TwoSum checks and jump straight to the single rolled
+  // inline fixed-exponent window loop (`ga.ul.xw`).
+  const bool use_all_exact_fast = dense_bits && unrolled;
+  auto emit_p1_p2 = [&]() -> SsaValueId {
+    // Phase 1: validate every lazy sum for this row.
+    SsaValueId valid_mask = zero;
+    SsaValueId rejected = b.ConstBool(false);
+    if (unrolled) {
+      // 1-shot structured early-exit block: breaks straight to `reject` on
+      // the first failing sum with zero nested `ok` PHIs across steps.
+      auto p1w = b.BeginWhile("ga.ul.p1", std::array{zero, b.ConstBool(false)});
+      SsaValueId vm = zero;
+      for (size_t cj = 0; cj < lazy.size(); ++cj) {
+        const SsaValueId j = b.ConstI64(static_cast<int64_t>(cj));
+        auto vif =
+            b.BeginIf("ga.ul.v", valid_of(j, cj), std::array{SsaType::I64()});
+        const SsaValueId cnt = count_of(j, cj);
+        auto xif =
+            b.BeginIf("ga.ul.x", is_exact(hdr, j), std::array{SsaType::Bool()});
+        b.BeginElse(xif, std::array{b.ConstBool(true)});
+        const SsaValueId raw = raw_of(j, cj);
+        auto eif = b.BeginIf("ga.ul.e", is_empty(hdr, j, cj, cnt),
+                             std::array{SsaType::Bool()});
+        const SsaValueId fin = b.IsFinite(raw);
+        b.BeginElse(eif, std::array{fin});
+        const auto [_s, ts_ok] = EmitInlineSumStepSsa(
+            b, b.Load(field_ptr(value_off, j, cj), SsaType::I64(), 8), raw,
+            kInvalidSsaValue);
+        const SsaValueId inline_ok = b.EndIf(eif, std::array{ts_ok})[0];
+        SsaValueId ok = b.EndIf(xif, std::array{inline_ok})[0];
+        if (cnt != kInvalidSsaValue) {
+          const SsaValueId full =
+              b.And(in_set(counted, j),
+                    b.ICmp(SsaCmpPred::kSLt, b.Add(cnt, b.ConstI64(1)), zero));
+          ok = b.And(ok, b.Not(full));
+        }
+        b.BreakIf(b.Not(ok), std::array{vm, b.ConstBool(true)});
+        b.BeginElse(vif, std::array{b.Or(vm, b.Shl(b.ConstI64(1), j))});
+        vm = b.EndIf(vif, std::array{vm})[0];
       }
-      b.BreakIf(b.Not(ok), std::array{vm, b.ConstBool(true)});
-      b.BeginElse(vif, std::array{b.Or(vm, b.Shl(b.ConstI64(1), j))});
-      vm = b.EndIf(vif, std::array{vm})[0];
+      b.BreakIf(b.ConstBool(true), std::array{vm, b.ConstBool(false)});
+      const auto p1 = b.EndLoop(p1w, std::array{vm, b.ConstBool(false)});
+      valid_mask = p1[0];
+      rejected = p1[1];
+    } else {
+      auto p1 = for_each_sum(
+          {zero, b.ConstBool(false)}, "ga.ul.p1",
+          [&](SsaValueId j, size_t cj, const vector<SsaValueId>& st,
+              bool in_loop) -> vector<SsaValueId> {
+            (void)in_loop;
+            auto vif = b.BeginIf("ga.ul.v", valid_of(j, cj),
+                                 std::array{SsaType::I64()});
+            const SsaValueId cnt = count_of(j, cj);
+            auto xif = b.BeginIf("ga.ul.x", is_exact(hdr, j),
+                                 std::array{SsaType::Bool()});
+            b.BeginElse(xif, std::array{b.ConstBool(true)});
+            const SsaValueId raw = raw_of(j, cj);
+            auto eif = b.BeginIf("ga.ul.e", is_empty(hdr, j, cj, cnt),
+                                 std::array{SsaType::Bool()});
+            const SsaValueId fin = b.IsFinite(raw);
+            b.BeginElse(eif, std::array{fin});
+            const auto [_s, ts_ok] = EmitInlineSumStepSsa(
+                b, b.Load(field_ptr(value_off, j, cj), SsaType::I64(), 8), raw,
+                kInvalidSsaValue);
+            const SsaValueId inline_ok = b.EndIf(eif, std::array{ts_ok})[0];
+            SsaValueId ok = b.EndIf(xif, std::array{inline_ok})[0];
+            if (cnt != kInvalidSsaValue) {
+              const SsaValueId full = b.And(
+                  in_set(counted, j),
+                  b.ICmp(SsaCmpPred::kSLt, b.Add(cnt, b.ConstI64(1)), zero));
+              ok = b.And(ok, b.Not(full));
+            }
+            b.BreakIf(b.Not(ok), std::array{st[0], b.ConstBool(true), j});
+            b.BeginElse(vif, std::array{b.Or(st[0], b.Shl(b.ConstI64(1), j))});
+            return {b.EndIf(vif, std::array{st[0]})[0], b.ConstBool(false)};
+          });
+      valid_mask = p1[0];
+      rejected = p1[1];
     }
-    b.BreakIf(b.ConstBool(true), std::array{vm, b.ConstBool(false)});
-    const auto p1 = b.EndLoop(p1w, std::array{vm, b.ConstBool(false)});
-    valid_mask = p1[0];
-    rejected = p1[1];
-  } else {
-    auto p1 = for_each_sum(
-        {zero, b.ConstBool(false)}, "ga.ul.p1",
+
+    auto rej_if = b.BeginIf("reject", rejected, std::array{SsaType::I64()},
+                            SsaBranchHint::kUnlikely);
+    if (has_fallback) {
+      constexpr uint64_t kMax = JitInt64Kernels::Impl::kMaxFallbackRows;
+      const SsaValueId list =
+          b.DescLoad(env.desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
+      const SsaValueId used_ptr = b.Select(
+          b.IsNullPtr(list), b.ConstTablePtr(ct_fbmax, env.dom_miss), list);
+      const SsaValueId used = b.Load(used_ptr, SsaType::I64(), 8);
+      b.BreakIf(b.Not(b.ICmp(SsaCmpPred::kULt, used,
+                             b.ConstI64(static_cast<int64_t>(kMax)))),
+                std::array{logical});
+      const SsaValueId slot = b.Add(used, b.ConstI64(1));
+      const SsaValueId cold_off = b.DescLoad(env.desc, 4U * 8U, SsaType::I64());
+      b.StoreAt(list, slot, b.Sub(logical, cold_off), 8);
+      b.Store(list, slot, 8);
+    } else {
+      b.BreakIf(b.ConstBool(true), std::array{logical});
+    }
+    b.BeginElse(rej_if, std::array{zero});
+    auto cm_if =
+        b.BeginIf("ga.ul.p2e", b.ICmp(SsaCmpPred::kNe, valid_mask, zero),
+                  std::array{SsaType::I64()});
+    const auto hdr_out = for_each_sum(
+        carry_hdr ? vector<SsaValueId>{hdr} : vector<SsaValueId>{}, "ga.ul.p2",
         [&](SsaValueId j, size_t cj, const vector<SsaValueId>& st,
-            bool in_loop) -> vector<SsaValueId> {
-          (void)in_loop;
-          auto vif =
-              b.BeginIf("ga.ul.v", valid_of(j, cj), std::array{SsaType::I64()});
+            bool) -> vector<SsaValueId> {
+          const SsaValueId cur = carry_hdr ? st[0] : hdr;
+          auto aif = b.BeginIf("ga.ul.a", test_bit(valid_mask, j),
+                               std::array{SsaType::I64()});
           const SsaValueId cnt = count_of(j, cj);
-          auto xif = b.BeginIf("ga.ul.x", is_exact(hdr, j),
-                               std::array{SsaType::Bool()});
-          b.BeginElse(xif, std::array{b.ConstBool(true)});
+          auto stif = b.BeginIf("ga.ul.st", b.Not(is_exact(cur, j)));
           const SsaValueId raw = raw_of(j, cj);
-          auto eif = b.BeginIf("ga.ul.e", is_empty(hdr, j, cj, cnt),
-                               std::array{SsaType::Bool()});
-          const SsaValueId fin = b.IsFinite(raw);
-          b.BeginElse(eif, std::array{fin});
-          const auto [_s, ts_ok] = EmitInlineSumStepSsa(
-              b, b.Load(field_ptr(value_off, j, cj), SsaType::I64(), 8), raw,
-              kInvalidSsaValue);
-          const SsaValueId inline_ok = b.EndIf(eif, std::array{ts_ok})[0];
-          SsaValueId ok = b.EndIf(xif, std::array{inline_ok})[0];
+          const SsaValueId p = field_ptr(value_off, j, cj);
+          const SsaValueId sum = b.FAdd(b.Load(p, SsaType::F64(), 8),
+                                        b.BitCast(raw, SsaType::F64()));
+          b.Store(p,
+                  b.Select(is_empty(cur, j, cj, cnt), raw,
+                           b.BitCast(sum, SsaType::I64())),
+                  8);
+          b.EndIf(stif);
+          auto cif = b.BeginIf("ga.ul.c", in_set(counted, j),
+                               std::array{SsaType::I64()});
           if (cnt != kInvalidSsaValue) {
-            const SsaValueId full = b.And(
-                in_set(counted, j),
-                b.ICmp(SsaCmpPred::kSLt, b.Add(cnt, b.ConstI64(1)), zero));
-            ok = b.And(ok, b.Not(full));
+            b.Store(field_ptr(count_off, j, cj), b.Add(cnt, b.ConstI64(1)), 8);
           }
-          b.BreakIf(b.Not(ok), std::array{st[0], b.ConstBool(true)});
-          b.BeginElse(vif, std::array{b.Or(st[0], b.Shl(b.ConstI64(1), j))});
-          return {b.EndIf(vif, std::array{st[0]})[0], b.ConstBool(false)};
+          b.BeginElse(cif, std::array{cur});
+          const SsaValueId next_h = b.EndIf(
+              cif,
+              std::array{b.Or(
+                  cur, b.Shl(b.ConstI64(1), at_sum(non_empty_bit, j, cj)))})[0];
+          b.BeginElse(aif, std::array{next_h});
+          const SsaValueId out_h = b.EndIf(aif, std::array{cur})[0];
+          return carry_hdr ? vector<SsaValueId>{out_h} : vector<SsaValueId>{};
         });
-    valid_mask = p1[0];
-    rejected = p1[1];
+    if (carry_hdr) hdr = hdr_out[0];
+    if (dense_bits) {
+      b.Store(rec.rec,
+              b.Or(hdr, b.Shl(valid_mask, b.ConstI64(static_cast<int64_t>(
+                                              non_empty_bit.v[0])))),
+              8);
+    } else if (carry_hdr) {
+      b.Store(rec.rec, hdr, 8);
+    }
+    const SsaValueId em = b.And(
+        valid_mask, b.LShr(hdr, b.ConstI64(static_cast<int64_t>(exact_bit0))));
+    b.BeginElse(cm_if, std::array{em});
+    const SsaValueId cm_em = b.EndIf(cm_if, std::array{zero})[0];
+    return b.EndIf(rej_if, std::array{cm_em})[0];
+  };
+
+  SsaValueId exact_mask = zero;
+  if (use_all_exact_fast) {
+    CHECK_MSG(exact_bit0 + lazy.size() <= 64U, "exact_bit mask overflow");
+    const uint64_t all_exact_bits = ((uint64_t{1} << lazy.size()) - 1ULL)
+                                    << exact_bit0;
+    const SsaValueId all_ex_mask =
+        b.ConstI64(static_cast<int64_t>(all_exact_bits));
+    auto ae_if =
+        b.BeginIf("ga.ul.ae",
+                  b.ICmp(SsaCmpPred::kEq, b.And(hdr, all_ex_mask), all_ex_mask),
+                  std::array{SsaType::I64()}, SsaBranchHint::kLikely);
+    SsaValueId ae_vm = zero;
+    if (nullable.none) {
+      ae_vm =
+          b.ConstI64(static_cast<int64_t>((uint64_t{1} << lazy.size()) - 1ULL));
+    } else {
+      for (size_t cj = 0; cj < lazy.size(); ++cj) {
+        const SsaValueId j = b.ConstI64(static_cast<int64_t>(cj));
+        const SsaValueId bit =
+            b.ConstI64(static_cast<int64_t>(uint64_t{1} << cj));
+        ae_vm = b.Or(ae_vm, b.Select(valid_of(j, cj), bit, zero));
+      }
+    }
+    const SsaValueId ne_bits =
+        b.Shl(ae_vm, b.ConstI64(static_cast<int64_t>(non_empty_bit.v[0])));
+    if (nullable.none) {
+      b.Store(rec.rec, b.Or(hdr, ne_bits), 8);
+    } else {
+      auto ne_if =
+          b.BeginIf("ga.ul.aene", b.ICmp(SsaCmpPred::kNe, ae_vm, zero));
+      b.Store(rec.rec, b.Or(hdr, ne_bits), 8);
+      b.EndIf(ne_if);
+    }
+    b.BeginElse(ae_if, std::array{ae_vm});
+    const SsaValueId slow_em = emit_p1_p2();
+    exact_mask = b.EndIf(ae_if, std::array{slow_em})[0];
+  } else {
+    exact_mask = emit_p1_p2();
   }
 
-  auto rej_if = b.BeginIf("reject", rejected, {}, SsaBranchHint::kUnlikely);
-  if (has_fallback) {
-    constexpr uint64_t kMax = JitInt64Kernels::Impl::kMaxFallbackRows;
-    const SsaValueId list =
-        b.DescLoad(env.desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
-    const SsaValueId used_ptr = b.Select(
-        b.IsNullPtr(list), b.ConstTablePtr(ct_fbmax, env.dom_miss), list);
-    const SsaValueId used = b.Load(used_ptr, SsaType::I64(), 8);
-    b.BreakIf(b.Not(b.ICmp(SsaCmpPred::kULt, used,
-                           b.ConstI64(static_cast<int64_t>(kMax)))),
-              std::array{logical});
-    const SsaValueId slot = b.Add(used, b.ConstI64(1));
-    const SsaValueId cold_off = b.DescLoad(env.desc, 4U * 8U, SsaType::I64());
-    b.StoreAt(list, slot, b.Sub(logical, cold_off), 8);
-    b.Store(list, slot, 8);
-  } else {
-    b.BreakIf(b.ConstBool(true), std::array{logical});
+  // Single rolled loop over set bits of `exact_mask` (`EmitInlineExactWinSsa`
+  // only up to `kMaxInlineExactWinSums`, `EmitColdExactAddSsa` otherwise).
+  uint32_t ct_xa = UINT32_MAX;
+  if (unrolled) {
+    vector<uint64_t> xa_words;
+    xa_words.reserve(lazy.size());
+    for (const size_t a : lazy) {
+      xa_words.push_back(uint64_t{fields[a].value_offset} |
+                         (uint64_t{a} << 16U) |
+                         (uint64_t{specs[a].logical} << 32U));
+    }
+    ct_xa = b.AddConstTable64("ga.xa", std::move(xa_words), env.dom_in,
+                              /*is_mutable=*/true);
   }
-  b.BeginElse(rej_if);
-  auto cm_if =
-      b.BeginIf("ga.ul.p2e", b.ICmp(SsaCmpPred::kNe, valid_mask, zero));
-  const auto hdr_out = for_each_sum(
-      carry_hdr ? vector<SsaValueId>{hdr} : vector<SsaValueId>{}, "ga.ul.p2",
-      [&](SsaValueId j, size_t cj, const vector<SsaValueId>& st,
-          bool) -> vector<SsaValueId> {
-        const SsaValueId cur = carry_hdr ? st[0] : hdr;
-        auto aif = b.BeginIf("ga.ul.a", test_bit(valid_mask, j),
-                             std::array{SsaType::I64()});
-        const SsaValueId cnt = count_of(j, cj);
-        auto stif = b.BeginIf("ga.ul.st", b.Not(is_exact(cur, j)));
-        const SsaValueId raw = raw_of(j, cj);
-        const SsaValueId p = field_ptr(value_off, j, cj);
-        const SsaValueId sum = b.FAdd(b.Load(p, SsaType::F64(), 8),
-                                      b.BitCast(raw, SsaType::F64()));
-        b.Store(p,
-                b.Select(is_empty(cur, j, cj, cnt), raw,
-                         b.BitCast(sum, SsaType::I64())),
-                8);
-        b.EndIf(stif);
-        auto cif = b.BeginIf("ga.ul.c", in_set(counted, j),
-                             std::array{SsaType::I64()});
-        if (cnt != kInvalidSsaValue) {
-          b.Store(field_ptr(count_off, j, cj), b.Add(cnt, b.ConstI64(1)), 8);
-        }
-        b.BeginElse(cif, std::array{cur});
-        const SsaValueId next_h = b.EndIf(
-            cif, std::array{b.Or(cur, b.Shl(b.ConstI64(1),
-                                            at_sum(non_empty_bit, j, cj)))})[0];
-        b.BeginElse(aif, std::array{next_h});
-        const SsaValueId out_h = b.EndIf(aif, std::array{cur})[0];
-        return carry_hdr ? vector<SsaValueId>{out_h} : vector<SsaValueId>{};
-      });
-  if (carry_hdr) hdr = hdr_out[0];
-  if (dense_bits) {
-    b.Store(
-        rec.rec,
-        b.Or(hdr, b.Shl(valid_mask,
-                        b.ConstI64(static_cast<int64_t>(non_empty_bit.v[0])))),
-        8);
-  } else if (carry_hdr) {
-    b.Store(rec.rec, hdr, 8);
-  }
-  const SsaValueId exact_mask = b.And(
-      valid_mask, b.LShr(hdr, b.ConstI64(static_cast<int64_t>(exact_bit0))));
+  const SsaValueId xa_vals =
+      vals_arr != kInvalidSsaValue
+          ? vals_arr
+          : b.DescLoad(env.desc, 0, SsaType::Ptr(env.dom_in));
   auto xa_if = b.BeginIf("ga.ul.xa", b.ICmp(SsaCmpPred::kNe, exact_mask, zero));
-  (void)for_each_sum(
-      {}, "ga.ul.xa",
-      [&](SsaValueId j, size_t cj, const vector<SsaValueId>&,
-          bool) -> vector<SsaValueId> {
-        auto xs_if = b.BeginIf("ga.ul.xs", test_bit(exact_mask, j));
-        EmitColdExactAddSsa(b, env.ex, env.dom_exact,
-                            field_ptr(value_off, j, cj), raw_of(j, cj));
-        b.EndIf(xs_if);
-        return {};
-      });
+  const SsaValueId xa_tbl =
+      b.ConstTablePtr(unrolled ? ct_xa : ct_meta, env.dom_in);
+  auto xw = b.BeginWhile("ga.ul.xw", std::array{exact_mask});
+  const SsaValueId rem_m = xw.carried[0];
+  b.BreakIf(b.ICmp(SsaCmpPred::kEq, rem_m, zero), std::array{rem_m});
+  const SsaValueId xj = b.Cttz(rem_m, /*is_zero_undef=*/true);
+  const SsaValueId xmeta = b.LoadAt(xa_tbl, xj, SsaType::I64(), 8);
+  const SsaValueId xvoff = b.And(xmeta, b.ConstI64(0xFFFF));
+  const SsaValueId xcol =
+      unrolled ? b.And(b.LShr(xmeta, b.ConstI64(16)), b.ConstI64(0xFFFF))
+               : b.And(b.LShr(xmeta, b.ConstI64(48)), b.ConstI64(0xFFFF));
+  SsaValueId xrow = physical;
+  if (logical_in.all) {
+    xrow = logical_row;
+  } else if (!logical_in.none) {
+    const SsaValueId xis_log =
+        unrolled
+            ? b.ICmp(SsaCmpPred::kNe,
+                     b.And(b.LShr(xmeta, b.ConstI64(32)), b.ConstI64(1)), zero)
+            : b.ICmp(SsaCmpPred::kNe,
+                     b.And(b.LShr(xmeta, b.ConstI64(logical_in.meta_bit)),
+                           b.ConstI64(1)),
+                     zero);
+    xrow = b.Select(xis_log, logical_row, physical);
+  }
+  const SsaValueId xraw =
+      b.LoadAt(b.LoadAt(xa_vals, xcol, SsaType::Ptr(env.dom_in), 8), xrow,
+               SsaType::I64(), 8);
+  if (unrolled && counted.none && lazy.size() <= kMaxInlineExactWinSums) {
+    const SsaValueId xdst =
+        b.Load(b.Gep(rec.rec, xvoff, 1), SsaType::Ptr(env.dom_exact), 8);
+    EmitInlineExactWinSsa(b, env.ex, env.dom_exact, xdst, xraw);
+  } else {
+    EmitColdExactAddSsa(b, env.ex, env.dom_exact, b.Gep(rec.rec, xvoff, 1),
+                        xraw);
+  }
+  b.EndLoop(xw, std::array{b.And(rem_m, b.Sub(rem_m, b.ConstI64(1)))});
   b.EndIf(xa_if);
-  b.EndIf(cm_if);
-  b.EndIf(rej_if);
 
   return b.EndLoop(outer, std::array{b.Add(logical, b.ConstI64(1))})[0];
 }
@@ -2379,14 +2615,73 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
 
   const bool has_l26_ws = tile_split && is_entry;
   GroupAggFnEnv env = OpenGroupAggSsa(
-      fn_name, (is_dense_mode || weighted) ? 0U : sizeof(Impl::GroupAggDesc),
+      fn_name,
+      is_dense_mode ? sizeof(Impl::GroupAggDenseHotDesc)
+                    : sizeof(Impl::GroupAggDesc),
       layout, has_sum_double,
       /*other_writes=*/is_dense_mode || defer_exact || has_l26_ws,
       /*prefetches=*/is_entry, prefer_w, "tinylamb.group_agg",
-      /*is_explicit_simd=*/true, /*need_scr=*/has_l26_ws,
+      /*is_explicit_simd=*/true, /*need_scr=*/has_l26_ws || is_dense_mode,
       /*need_undo=*/tile_split_lazy,
-      /*need_miss=*/is_dense_mode || has_fallback);
+      /*need_miss=*/has_fallback,
+      /*cold_ctx_bytes=*/
+      is_dense_mode ? sizeof(Impl::GroupAggDenseColdCtx) : 0U,
+      /*tile_gids_bytes=*/
+      is_dense_mode ? Impl::kDenseTileRows * 2U * sizeof(uint32_t) : 0U);
   LambSsaBuilder& b = env.b;
+  uint32_t dense_miss_helper_idx = UINT32_MAX;
+  if (is_dense_mode) {
+    LambSsaBuilder mb("dk.miss.slow", SsaType::Bool(),
+                      "tinylamb.group_agg_dense.miss");
+    mb.Program().is_internal = true;
+    mb.Program().cold = true;
+    mb.Program().preserve_most = true;
+    mb.Program().fn_mem_mode = 2U;
+    mb.Program().no_sync_no_free = true;
+    const uint8_t m_cold_a = mb.AddAliasDomain("cold", /*readonly=*/true);
+    const uint8_t m_miss_a = mb.AddAliasDomain("miss", /*readonly=*/false);
+    const SsaValueId m_cold = mb.AddParam(SsaParam{
+        .name = "cold_ctx",
+        .type = SsaType::Ptr(m_cold_a),
+        .align = alignof(Impl::GroupAggDenseColdCtx),
+        .deref_bytes = sizeof(Impl::GroupAggDenseColdCtx),
+        .nonnull = true,
+        .noalias = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId m_ri = mb.AddParam(SsaParam{
+        .name = "ri",
+        .type = SsaType::I64(),
+        .no_undef = true,
+    });
+    const SsaValueId mcap = mb.DescLoad(
+        m_cold, offsetof(Impl::GroupAggDenseColdCtx, miss_cap), SsaType::I64());
+    auto mc0 =
+        mb.BeginIf("dkm.cap0", mb.ICmp(SsaCmpPred::kEq, mcap, mb.ConstI64(0)),
+                   {}, SsaBranchHint::kUnlikely);
+    mb.Return(mb.ConstBool(false));
+    mb.EndIf(mc0);
+    const SsaValueId mcnt =
+        mb.DescLoad(m_cold, offsetof(Impl::GroupAggDenseColdCtx, miss_count),
+                    SsaType::Ptr(m_miss_a));
+    const SsaValueId mrows =
+        mb.DescLoad(m_cold, offsetof(Impl::GroupAggDenseColdCtx, miss_rows),
+                    SsaType::Ptr(m_miss_a));
+    const SsaValueId mc = mb.Load(mcnt, SsaType::U32(), 4);
+    const SsaValueId mc64 = mb.ZExt(mc, SsaType::I64());
+    auto mst = mb.BeginIf(
+        "dkm.full",
+        mb.Or(mb.ICmp(SsaCmpPred::kUGe, mc64, mcap),
+              mb.ICmp(SsaCmpPred::kUGt, m_ri, mb.ConstI64(UINT16_MAX))),
+        {}, SsaBranchHint::kUnlikely);
+    mb.Return(mb.ConstBool(false));
+    mb.EndIf(mst);
+    mb.StoreAt(mrows, mc64, mb.Trunc(m_ri, SsaType::U16()), 2);
+    mb.Store(mcnt, mb.Add(mc, mb.ConstI(SsaType::U32(), 1)), 4);
+    mb.Return(mb.ConstBool(true));
+    dense_miss_helper_idx = b.AddHelper(std::move(mb).Finish());
+  }
   const uint32_t ct_fbmax =
       has_fallback ? b.AddConstTable64("ga.fbmax", {Impl::kMaxFallbackRows},
                                        env.dom_miss)
@@ -2407,9 +2702,9 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
       is_entry ? kInvalidSsaValue
                : b.DescLoad(desc, 2U * 8U, SsaType::Ptr(env.dom_in));
   const SsaValueId col_scales_ptr =
-      any_dec64 ? b.DescLoad(desc, (is_dense_mode ? 14U : 6U) * 8U,
-                             SsaType::Ptr(env.dom_in))
-                : kInvalidSsaValue;
+      (any_dec64 && !is_dense_mode)
+          ? b.DescLoad(desc, 6U * 8U, SsaType::Ptr(env.dom_in))
+          : kInvalidSsaValue;
 
   SsaAggColumns cols{b, desc, env.dom_in, specs};
   if (!tile_split && !is_dense_mode) {
@@ -2422,18 +2717,25 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                                   kInvalidSsaValue, kInvalidSsaValue};
   auto dense_key_word = [&](size_t i) {
     if (dense_word[i] != kInvalidSsaValue) return dense_word[i];
-    return b.DescLoad(desc, static_cast<uint32_t>((6U + i) * 8U),
+    static constexpr array<uint32_t, 4> kOffs{
+        offsetof(Impl::GroupAggDenseHotDesc, dense_keys),
+        offsetof(Impl::GroupAggDenseHotDesc, dense_key_nulls),
+        offsetof(Impl::GroupAggDenseHotDesc, dense_base),
+        offsetof(Impl::GroupAggDenseHotDesc, dense_span),
+    };
+    return b.DescLoad(desc, kOffs[i],
                       i < 2U ? SsaType::Ptr(env.dom_in) : SsaType::I64());
   };
-  if (is_dense_mode) dense_word[1] = dense_key_word(1);
 
-  const SsaValueId offset = b.DescLoad(desc, 4U * 8U, SsaType::I64());
+  const SsaValueId offset = is_dense_mode
+                                ? kInvalidSsaValue
+                                : b.DescLoad(desc, 4U * 8U, SsaType::I64());
   const SsaValueId flags =
       ((is_entry && (!row_atomic_lazy || tile_split)) || weighted)
           ? b.DescLoad(desc, 5U * 8U, SsaType::I64())
           : kInvalidSsaValue;
   const SsaValueId ws_bytes =
-      (tile_split && is_entry && flags != kInvalidSsaValue)
+      (has_l26_ws && flags != kInvalidSsaValue)
           ? EmitGroupAggWorkingSetBytesSsa(
                 b, flags, static_cast<uint64_t>(layout.record_bytes))
           : kInvalidSsaValue;
@@ -2560,10 +2862,32 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         EmitBailRetSsa(b, any_bad, 0, "ga.tile.rej");
       }
 
+      const bool any_logical_spec =
+          std::ranges::any_of(specs, [](const auto& s) { return s.logical; });
+      const SsaValueId compact_log =
+          (!is_entry && !weighted && !is_dense_mode && any_logical_spec)
+              ? b.ICmp(SsaCmpPred::kNe,
+                       b.And(b.DescLoad(desc, 5U * 8U, SsaType::I64()),
+                             b.ConstI64(1)),
+                       b.ConstI64(0))
+              : kInvalidSsaValue;
+      auto load_logical_row = [&](SsaValueId map_ptr,
+                                  SsaValueId log_idx) -> SsaValueId {
+        if (compact_log == kInvalidSsaValue) return log_idx;
+        auto cl_if =
+            b.BeginIf("ga.cl", compact_log, std::array{SsaType::I64()});
+        const SsaValueId lr =
+            b.ZExt(b.LoadAt(map_ptr,
+                            b.Add(log_idx, b.ConstI64(static_cast<int64_t>(
+                                               Impl::kSoaTileRows))),
+                            SsaType::U32(), 4),
+                   SsaType::I64());
+        b.BeginElse(cl_if, std::array{lr});
+        return b.EndIf(cl_if, std::array{log_idx})[0];
+      };
       SsaValueId rows = count;
       if (any_fp_extreme) {
-        for (size_t a = 0; a < specs.size(); ++a) {
-          if (!AggStateLayout::IsDoubleExtreme(specs[a].kind)) continue;
+        auto emit_fp_check_one = [&](size_t a) {
           const array<size_t, 1> one{a};
           cols.HoistSubset(one);
           const auto& spec = specs[a];
@@ -2574,7 +2898,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                                          ? b.Add(flp.iv, offset)
                                          : kInvalidSsaValue;
           const SsaValueId r =
-              spec.logical ? logical
+              spec.logical ? load_logical_row(mapping, logical)
                            : load_phys(flp.iv, logical, mapping, id_flag);
           const SsaValueId valid =
               cols.HasNulls(a)
@@ -2590,6 +2914,111 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                              b.ICmp(SsaCmpPred::kULt, flp.iv, flp.carried[0])),
                        flp.iv, flp.carried[0]);
           rows = b.EndLoop(flp, std::array{nxt})[0];
+        };
+        // Group >=3 homogeneous FP-extreme checks into one outer loop over a
+        // constant table (mirroring `emit_homog_k5b_loop`) to curb IR bloat,
+        // compile latency, and `rows` register spills on wide MIN/MAX(DOUBLE).
+        array<vector<size_t>, 12> fp_buckets;
+        for (size_t a = 0; a < specs.size(); ++a) {
+          if (!AggStateLayout::IsDoubleExtreme(specs[a].kind)) continue;
+          const auto& f = layout.fields[a];
+          const size_t nan_mode = f.has_nan_bit ? 1U : (f.has_tag ? 2U : 0U);
+          const size_t bidx =
+              (size_t{cols.HasNulls(a)} * 2U + size_t{specs[a].logical}) * 3U +
+              nan_mode;
+          fp_buckets[bidx].push_back(a);
+        }
+        for (size_t bidx = 0; bidx < fp_buckets.size(); ++bidx) {
+          const auto& bucket = fp_buckets[bidx];
+          if (bucket.empty()) continue;
+          if (bucket.size() < 3U) {
+            for (const size_t a : bucket) emit_fp_check_one(a);
+            continue;
+          }
+          const size_t nan_mode = bidx % 3U;
+          const bool is_logical = ((bidx / 3U) & 1U) != 0U;
+          const bool has_nulls = ((bidx / 6U) & 1U) != 0U;
+          vector<uint64_t> tbl;
+          tbl.reserve(bucket.size() * 2U);
+          for (const size_t a : bucket) {
+            const auto& f = layout.fields[a];
+            const uint32_t meta_off =
+                nan_mode == 1U
+                    ? layout.nan_offset + uint32_t{f.nan_bit} / 64U * 8U
+                    : (nan_mode == 2U ? f.tag_offset : 0U);
+            const uint64_t nan_mask =
+                nan_mode == 1U ? (uint64_t{1} << (f.nan_bit & 63U)) : 0ULL;
+            tbl.push_back(uint64_t{a} | (uint64_t{meta_off} << 32U));
+            tbl.push_back(nan_mask);
+          }
+          const uint32_t tid =
+              b.AddConstTable64("ga.fp.tbl", std::move(tbl), env.dom_in);
+          const SsaValueId tbl_ptr = b.ConstTablePtr(tid, env.dom_in);
+          const SsaValueId vals_arr =
+              b.DescLoad(desc, 0U, SsaType::Ptr(env.dom_in));
+          const SsaValueId nulls_arr =
+              has_nulls ? b.DescLoad(desc, 8U, SsaType::Ptr(env.dom_in))
+                        : kInvalidSsaValue;
+          auto klp =
+              b.BeginWhile("ga.chk.fpk", std::array{b.ConstI64(0), rows});
+          const SsaValueId ki = klp.carried[0];
+          const SsaValueId cur_rows = klp.carried[1];
+          b.BreakIf(b.ICmp(SsaCmpPred::kUGe, ki,
+                           b.ConstI64(static_cast<int64_t>(bucket.size()))),
+                    std::array{ki, cur_rows});
+          const SsaValueId eoff = b.Shl(ki, b.ConstI64(1));
+          const SsaValueId w0 = b.LoadAt(tbl_ptr, eoff, SsaType::I64(), 8);
+          const SsaValueId nan_mask =
+              nan_mode == 1U ? b.LoadAt(tbl_ptr, b.Or(eoff, b.ConstI64(1)),
+                                        SsaType::I64(), 8)
+                             : kInvalidSsaValue;
+          const SsaValueId a_idx = b.And(w0, b.ConstI64(0xFFFFFFFFLL));
+          const SsaValueId meta_off = b.LShr(w0, b.ConstI64(32));
+          const SsaValueId col_val =
+              b.LoadAt(vals_arr, a_idx, SsaType::Ptr(env.dom_in), 8);
+          const SsaValueId col_null =
+              has_nulls
+                  ? b.LoadAt(nulls_arr, a_idx, SsaType::Ptr(env.dom_in), 8)
+                  : kInvalidSsaValue;
+          auto flp = b.BeginLoop(SsaRegionKind::kLoopVec, "ga.chk.fp",
+                                 b.ConstI64(0), cur_rows, std::array{cur_rows},
+                                 1, 0, 0, /*nuw_step=*/true,
+                                 /*disable_vec_unroll=*/true);
+          const SsaValueId logical = (is_logical || !id_false)
+                                         ? b.Add(flp.iv, offset)
+                                         : kInvalidSsaValue;
+          const SsaValueId r =
+              is_logical ? load_logical_row(mapping, logical)
+                         : load_phys(flp.iv, logical, mapping, id_flag);
+          const SsaValueId valid =
+              has_nulls ? b.Not(b.LoadBit(col_null, r, 1, false, false))
+                        : b.ConstBool(true);
+          const SsaAggRecord rec = record_of(load_row_gid(flp.iv));
+          SsaValueId saw_nan = b.ConstBool(false);
+          if (nan_mode == 1U) {
+            saw_nan = b.ICmp(
+                SsaCmpPred::kNe,
+                b.And(b.Load(b.Gep(rec.rec, meta_off, 1), SsaType::I64(), 8),
+                      nan_mask),
+                b.ConstI64(0));
+          } else if (nan_mode == 2U) {
+            saw_nan = b.ICmp(
+                SsaCmpPred::kEq,
+                b.And(b.Load(b.Gep(rec.rec, meta_off, 1), SsaType::U8(), 1),
+                      b.ConstU8(kAggKindMask)),
+                b.ConstU8(4));
+          }
+          const SsaValueId v = b.BitCast(
+              b.LoadAt(col_val, r, SsaType::I64(), 8), SsaType::F64());
+          const SsaValueId fresh_nan =
+              SsaLAnd(b, valid, b.And(b.IsNaN(v), b.Not(saw_nan)));
+          const SsaValueId nxt =
+              b.Select(b.And(fresh_nan,
+                             b.ICmp(SsaCmpPred::kULt, flp.iv, flp.carried[0])),
+                       flp.iv, flp.carried[0]);
+          const SsaValueId next_rows = b.EndLoop(flp, std::array{nxt})[0];
+          rows = b.EndLoop(klp,
+                           std::array{b.Add(ki, b.ConstI64(1)), next_rows})[1];
         }
         EmitBailRetSsa(b, b.ICmp(SsaCmpPred::kEq, rows, b.ConstI64(0)), 0,
                        "ga.tile.fp.rej");
@@ -2675,7 +3104,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                                          ? b.Add(idx, offset)
                                          : kInvalidSsaValue;
           const SsaValueId r = spec.logical
-                                   ? logical
+                                   ? load_logical_row(mapping, logical)
                                    : load_phys(idx, logical, mapping, id_flag);
           const SsaValueId slot = b.Gep(ubase, b.Shl(idx, b.ConstI64(2)), 8);
           auto skip_row = [&](SsaValueId is_ex) {
@@ -2780,7 +3209,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                                          ? b.Add(xlp.iv, offset)
                                          : kInvalidSsaValue;
           const SsaValueId r =
-              spec.logical ? logical
+              spec.logical ? load_logical_row(mapping, logical)
                            : load_phys(xlp.iv, logical, mapping, id_flag);
           const SsaAggRecord rec = record_of(load_row_gid(xlp.iv));
           const SsaValueId is_ex = rec.IsExact(f, rec.Tag(f));
@@ -2807,12 +3236,13 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         return b.DescLoad(desc, 4U * 8U, SsaType::I64());
       };
       SsaValueId queued_before = kInvalidSsaValue;
+      SsaValueId fallback_list = kInvalidSsaValue;
       if (row_atomic_lazy) {
         if (has_fallback) {
-          const SsaValueId list =
-              b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
-          const SsaValueId used_ptr = b.Select(
-              b.IsNullPtr(list), b.ConstTablePtr(ct_fb0, env.dom_miss), list);
+          fallback_list = b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
+          const SsaValueId used_ptr =
+              b.Select(b.IsNullPtr(fallback_list),
+                       b.ConstTablePtr(ct_fb0, env.dom_miss), fallback_list);
           queued_before = b.Load(used_ptr, SsaType::I64(), 8);
         }
         rows = EmitRowAtomicLazySumsSsa(env, specs, layout, lazy_indices, rows,
@@ -2820,8 +3250,6 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                                         ct_fbmax);
       }
 
-      const bool any_logical_spec =
-          std::ranges::any_of(specs, [](const auto& s) { return s.logical; });
       auto emit_chunk = [&](const vector<size_t>& chunk, SsaValueId begin,
                             SsaValueId end) {
         cols.HoistSubset(chunk);
@@ -2848,12 +3276,14 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                 : ((any_logical_spec || !id_false) ? b.Add(clp.iv, offset)
                                                    : kInvalidSsaValue);
         const SsaValueId physical = load_phys(clp.iv, logical, cur_map, cur_id);
+        const SsaValueId logical_row =
+            any_logical_spec ? load_logical_row(cur_map, logical) : logical;
         const SsaAggRecord rec = record_of(
             row_atomic_lazy ? load_gid(logical) : load_row_gid(clp.iv));
         for (const size_t a : chunk) {
           const auto& spec = specs[a];
           const auto& f = layout.fields[a];
-          const SsaValueId r = spec.logical ? logical : physical;
+          const SsaValueId r = spec.logical ? logical_row : physical;
           SsaValueId valid =
               cols.HasNulls(a)
                   ? b.Not(b.LoadBit(cols.Nulls(a), r, 1, false, false))
@@ -2905,8 +3335,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
               b.BeginWhile("ga.run", std::array{tile_offset(), queued_before});
           const SsaValueId rbegin = rwh.carried[0];
           const SsaValueId rk = rwh.carried[1];
-          const SsaValueId list =
-              b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
+          const SsaValueId list = fallback_list;
           auto qif = b.BeginIf("ga.run.q", b.IsNullPtr(list),
                                std::array{SsaType::Bool()});
           b.BeginElse(qif, std::array{b.ConstBool(false)});
@@ -2944,31 +3373,429 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
     return std::move(b).Finish();
   }
 
-  // Non-tile-split loop over logical rows
-  // (`kEntry`/`kGen`/`kWeighted`/`kDense`).
+  auto emit_row_body =
+      [&](SsaValueId gid, SsaValueId physical, SsaValueId logical_row,
+          SsaValueId cur_i_val, SsaValueId weight, SsaValueId failed,
+          SsaValueId pf_iv = kInvalidSsaValue,
+          SsaValueId pf_end = kInvalidSsaValue,
+          SsaValueId gid_base = kInvalidSsaValue,
+          SsaValueId row_col_scales = kInvalidSsaValue) -> bool {
+    const SsaValueId eff_col_scales =
+        row_col_scales != kInvalidSsaValue ? row_col_scales : col_scales_ptr;
+    const SsaAggRecord rec = record_of(gid);
+    if (can_pf != kInvalidSsaValue && pf_iv != kInvalidSsaValue) {
+      const SsaValueId pf_cond =
+          pf_end != kInvalidSsaValue
+              ? b.ICmp(SsaCmpPred::kULt, pf_iv, pf_end)
+              : b.And(can_pf, b.ICmp(SsaCmpPred::kULt, b.ConstI64(8),
+                                     b.Sub(count, pf_iv)));
+      auto pf_if = b.BeginIf("ga.pf", pf_cond);
+      const SsaValueId next_g =
+          b.ZExt(b.LoadAt(gid_base != kInvalidSsaValue ? gid_base : gids,
+                          b.Add(pf_iv, b.ConstI64(8)), SsaType::U32(), 4),
+                 SsaType::I64());
+      EmitPrefetchRecordSsa(b, record_of(next_g));
+      b.EndIf(pf_if);
+    }
+    auto row_of = [&](size_t a) {
+      return specs[a].logical ? logical_row : physical;
+    };
+    auto valid_of = [&](size_t a) {
+      return cols.HasNulls(a)
+                 ? b.Not(b.LoadBit(cols.Nulls(a), row_of(a), 1,
+                                   /*maybe_absent=*/false, /*rotate=*/false))
+                 : b.ConstBool(true);
+    };
+    auto raw_of = [&](size_t a) {
+      return b.LoadAt(cols.Values(a), row_of(a), SsaType::I64(), 8);
+    };
+    const SsaValueId zero128 =
+        any_dec64 ? b.ConstI(SsaType::I128(), 0) : kInvalidSsaValue;
+    vector<SsaValueId> inline_sum(specs.size(), kInvalidSsaValue);
+    vector<SsaValueId> phase1_fp(specs.size(), kInvalidSsaValue);
+    vector<SsaValueId> phase1_valid(specs.size(), kInvalidSsaValue);
+
+    SsaValueId row_failed = failed;
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& spec = specs[a];
+      const auto& f = layout.fields[a];
+      if (weighted && spec.kind == Agg::kSumDouble) {
+        row_failed =
+            b.Or(row_failed, b.ICmp(SsaCmpPred::kNe, weight, b.ConstI64(1)));
+      }
+      const bool fp_extreme = AggStateLayout::IsDoubleExtreme(spec.kind);
+      const bool lazy_sum = spec.kind == Agg::kSumDouble && spec.lazy_exact_f64;
+      const bool is_dec64 = IsDec64SumSpec(spec);
+      if (!f.has_count && !fp_extreme && !lazy_sum && !is_dec64) continue;
+      const SsaValueId valid = valid_of(a);
+      phase1_valid[a] = valid;
+      SsaValueId cnt = kInvalidSsaValue;
+      if (f.has_count) {
+        cnt = rec.Load64(f.count_offset);
+        const SsaValueId cnt_ovf =
+            weighted ? b.ICmp(SsaCmpPred::kSGt, cnt,
+                              b.Sub(b.ConstI64(kI64Max), weight))
+                     : b.ICmp(SsaCmpPred::kSLt, b.Add(cnt, b.ConstI64(1)),
+                              b.ConstI64(0));
+        row_failed = b.Or(row_failed, b.And(valid, cnt_ovf));
+      }
+      if (is_dec64) {
+        // Fast imm32 high-limb interior test (`|next| < 2^94 ~= 1.98e28`)
+        // uses zero 64-bit `movabs` GPRs in the hot loop; values outside
+        // `[-2^94, 2^94)` check exact `|next| < 10^38` in the cold branch.
+        // Do not carry 128-bit `next` (2 GPRs) across `reject` into Phase 2.
+        constexpr int64_t kImmHiHalf = int64_t{1} << 30U;
+        constexpr int64_t kImmHiSpan = (int64_t{1} << 31U) - 1;
+        auto eval_dec64_p1 = [&]() -> SsaValueId {
+          const SsaValueId tag = rec.Tag(f);
+          const SsaValueId is_empty = rec.Empty(f, tag, cnt);
+          const SsaValueId is_d64 = rec.TagIs(tag, kAggKindDec64);
+          const SsaValueId in_sc =
+              b.LoadAt(eff_col_scales, b.ConstI64(static_cast<int64_t>(a)),
+                       SsaType::U8(), 1);
+          const SsaValueId rec_sc =
+              b.Load(rec.At(f.scale_offset), SsaType::U8(), 1);
+          const SsaValueId sc_ok = b.Or(
+              is_empty, b.And(is_d64, b.ICmp(SsaCmpPred::kEq, rec_sc, in_sc)));
+          auto sc_if = b.BeginIf("d64.sc", sc_ok, std::array{SsaType::Bool()},
+                                 SsaBranchHint::kLikely);
+          const SsaValueId prior = b.Select(is_empty, zero128, rec.Load128(f));
+          SsaValueId delta = b.SExt(raw_of(a), SsaType::I128());
+          if (weighted) {
+            delta = b.Mul(delta, b.ZExt(weight, SsaType::I128()));
+          }
+          const SsaValueId next =
+              b.Add(prior, delta, SsaCheckMode::kCheckedOvf);
+          const SsaValueId ovf = b.RegionResult(next, 1, SsaType::Bool());
+          const SsaValueId next_hi32 =
+              b.AShr(b.Trunc(b.LShr(next, b.ConstI(SsaType::I128(), 64)),
+                             SsaType::I64()),
+                     b.ConstI64(32));
+          const SsaValueId fast_ok =
+              b.And(b.Not(ovf), b.ICmp(SsaCmpPred::kULt,
+                                       b.Add(next_hi32, b.ConstI64(kImmHiHalf)),
+                                       b.ConstI64(kImmHiSpan)));
+          auto edge_if =
+              b.BeginIf("d64.hi.ok", fast_ok, std::array{SsaType::Bool()},
+                        SsaBranchHint::kLikely);
+          b.BeginElse(edge_if, std::array{b.ConstBool(true)});
+          const SsaValueId mag_exact = b.And(
+              b.Not(ovf),
+              b.ICmp(SsaCmpPred::kULt,
+                     b.Add(next,
+                           EmitConstU128Ssa(b, kNumericUnscaledBound128 - 1U)),
+                     EmitConstU128Ssa(b, 2U * kNumericUnscaledBound128 - 1U)));
+          const SsaValueId mag_ok = b.EndIf(edge_if, std::array{mag_exact})[0];
+          b.BeginElse(sc_if, std::array{b.Or(row_failed, b.Not(mag_ok))});
+          return b.EndIf(sc_if, std::array{b.ConstBool(true)})[0];
+        };
+        if (IsConstBool(b, valid, true)) {
+          row_failed = eval_dec64_p1();
+        } else {
+          auto d_if = b.BeginIf("d64.p1", valid, std::array{SsaType::Bool()},
+                                SsaBranchHint::kLikely);
+          const SsaValueId rf1 = eval_dec64_p1();
+          b.BeginElse(d_if, std::array{rf1});
+          row_failed = b.EndIf(d_if, std::array{row_failed})[0];
+        }
+      } else if (fp_extreme) {
+        const SsaValueId v =
+            b.LoadAt(cols.Values(a), row_of(a), SsaType::F64(), 8);
+        phase1_fp[a] = v;
+        row_failed =
+            b.Or(row_failed,
+                 SsaLAnd(b, valid,
+                         SsaLOr(b, rec.SawNan(f, rec.Tag(f)), b.IsNaN(v))));
+      } else if (lazy_sum) {
+        const SsaValueId tag = rec.Tag(f);
+        const SsaValueId is_exact = rec.IsExact(f, tag);
+        const SsaValueId is_empty = rec.Empty(f, tag, cnt);
+        const std::array<SsaType, 2> kTys{SsaType::Bool(), SsaType::F64()};
+        auto ts_if =
+            b.BeginIf("twosum.p1", b.And(valid, b.Not(is_exact)), kTys);
+        const auto [cand, exact] = EmitInlineSumStepSsa(
+            b, rec.Load64(f.value_offset), raw_of(a), is_empty);
+        const SsaValueId cand_f = b.BitCast(cand, SsaType::F64());
+        const SsaValueId bad = b.Or(row_failed, b.Not(exact));
+        b.BeginElse(ts_if, std::array{bad, cand_f});
+        const auto res =
+            b.EndIf(ts_if, std::array{row_failed, b.ConstF64(0.0)});
+        row_failed = res[0];
+        inline_sum[a] = res[1];
+      }
+    }
+
+    auto rf_if = b.BeginIf("reject", row_failed, {}, SsaBranchHint::kUnlikely);
+    if (has_fallback) {
+      constexpr uint64_t kMax = Impl::kMaxFallbackRows;
+      const SsaValueId list =
+          b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
+      const SsaValueId used_ptr = b.Select(
+          b.IsNullPtr(list), b.ConstTablePtr(ct_fbmax, env.dom_miss), list);
+      const SsaValueId used = b.Load(used_ptr, SsaType::I64(), 8);
+      auto stop_if =
+          b.BeginIf("reject.stop",
+                    b.Not(b.ICmp(SsaCmpPred::kULt, used,
+                                 b.ConstI64(static_cast<int64_t>(kMax)))),
+                    {}, SsaBranchHint::kUnlikely);
+      b.Return(cur_i_val);
+      b.EndIf(stop_if);
+      const SsaValueId slot = b.Add(used, b.ConstI64(1));
+      b.StoreAt(list, slot, cur_i_val, 8);
+      b.Store(list, slot, 8);
+    } else {
+      b.Return(cur_i_val);
+    }
+    b.BeginElse(rf_if);
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& spec = specs[a];
+      const auto& f = layout.fields[a];
+      const SsaValueId valid =
+          phase1_valid[a] != kInvalidSsaValue ? phase1_valid[a] : valid_of(a);
+      SsaValueId cnt = kInvalidSsaValue;
+      if (f.has_count) {
+        cnt = rec.Load64(f.count_offset);
+        b.Store(rec.At(f.count_offset),
+                b.Add(cnt, b.Select(valid, weight, b.ConstI64(0))), 8);
+      }
+      if (!ReadsAggValue(spec.kind)) continue;
+      if (spec.kind == Agg::kSumDouble && !spec.lazy_exact_f64) {
+        auto do_exact = [&]() {
+          const SsaValueId dst =
+              b.Load(rec.At(f.value_offset), SsaType::Ptr(env.dom_exact), 8);
+          rec.MarkNonEmpty(f, b.ConstBool(true));
+          EmitHotExactAddSsa(b, env.ex, dst, raw_of(a), b.ConstBool(true));
+        };
+        if (IsConstBool(b, valid, true)) {
+          do_exact();
+        } else {
+          auto exv_if = b.BeginIf("exact.valid", valid);
+          do_exact();
+          b.EndIf(exv_if);
+        }
+        continue;
+      }
+      if (spec.kind == Agg::kSumDouble && (defer_exact || is_dense_mode)) {
+        auto inl_if = b.BeginIf(
+            "lazy.inline", b.And(valid, b.Not(rec.IsExact(f, rec.Tag(f)))));
+        rec.StoreInlineSum(f, inline_sum[a]);
+        b.EndIf(inl_if);
+        continue;
+      }
+      if (spec.kind == Agg::kSumDouble) {
+        auto v_if = b.BeginIf("lazy.valid", valid);
+        auto ex_if = b.BeginIf("lazy.exact", rec.IsExact(f, rec.Tag(f)), {},
+                               SsaBranchHint::kUnlikely);
+        // Keep external `preserve_most` cold call in narrow non-tile-split
+        // loops so inlining `TinylambBcExactAddBits` does not spill live loop
+        // GPRs past G5's 8% %rsp budget.
+        EmitColdExactAddSsa(b, env.ex, env.dom_exact, rec.At(f.value_offset),
+                            raw_of(a));
+        b.BeginElse(ex_if);
+        rec.StoreInlineSum(f, inline_sum[a]);
+        b.EndIf(ex_if);
+        b.EndIf(v_if);
+        continue;
+      }
+      if (spec.kind != Agg::kSumInt64 && !IsAggExtreme(spec.kind)) {
+        return false;
+      }
+      if (phase1_fp[a] != kInvalidSsaValue) {
+        const SsaValueId tag = rec.Tag(f);
+        const SsaValueId first = rec.Empty(f, tag, cnt);
+        const SsaValueId new_f = phase1_fp[a];
+        const SsaValueId old_f =
+            b.Load(rec.At(f.value_offset), SsaType::F64(), 8);
+        const SsaValueId better =
+            EmitExtremeBetterSsa(b, spec.kind, b.BitCast(new_f, SsaType::I64()),
+                                 b.BitCast(old_f, SsaType::I64()));
+        const SsaValueId take = SsaLAnd(b, valid, SsaLOr(b, first, better));
+        b.Store(rec.At(f.value_offset), b.Select(take, new_f, old_f), 8);
+        rec.MarkSeen(f, spec.meta_kind_byte, tag, first, valid);
+        continue;
+      }
+      const SsaValueId tag = rec.Tag(f);
+      const SsaValueId in_sc =
+          (spec.kind == Agg::kSumInt64 && IsDec64SumSpec(spec))
+              ? b.LoadAt(eff_col_scales, b.ConstI64(static_cast<int64_t>(a)),
+                         SsaType::U8(), 1)
+              : kInvalidSsaValue;
+      rec.StoreSumOrExtreme(
+          f, spec, raw_of(a), valid, tag, rec.Empty(f, tag, cnt), in_sc,
+          /*is_delta128=*/false, weighted ? weight : kInvalidSsaValue);
+    }
+    if (defer_exact || is_dense_mode) {
+      for (const size_t a : lazy_indices) {
+        const auto& f = layout.fields[a];
+        auto ex_if = b.BeginIf(
+            "lazy.exact", b.And(phase1_valid[a], rec.IsExact(f, rec.Tag(f))),
+            {}, SsaBranchHint::kUnlikely);
+        if (is_dense_mode && lazy_indices.size() <= kMaxInlineExactWinSums) {
+          const SsaValueId xdst =
+              b.Load(rec.At(f.value_offset), SsaType::Ptr(env.dom_exact), 8);
+          EmitInlineExactWinSsa(b, env.ex, env.dom_exact, xdst, raw_of(a));
+        } else {
+          // Keep external `preserve_most` cold call in narrow non-tile-split
+          // loops so inlining `TinylambBcExactAddBits` does not spill live loop
+          // GPRs past G5's 8% %rsp budget.
+          EmitColdExactAddSsa(b, env.ex, env.dom_exact, rec.At(f.value_offset),
+                              raw_of(a));
+        }
+        b.EndIf(ex_if);
+      }
+    }
+    b.EndIf(rf_if);
+    return true;
+  };
+
+  if (is_dense_mode) {
+    // 2-phase L1 tile kernel (M14): caller loops in `kDenseTileRows` chunks so
+    // there is no outer loop in LLVM IR for LICM to hoist Phase 2 pointers
+    // across Phase 1. Phase 1 resolves `dense_keys -> tile_gids` and
+    // `tile_phys` (`lp.iv` for identity rows so 64-bit offsets never truncate,
+    // `mapping[p1_off + lp.iv]` otherwise) and releases all `dense_*` / `gids`
+    // registers before the single shared Phase 2 loop updates agg state and
+    // calls `dk.miss.slow(cold_ctx, ri)` only on misses.
+    EmitBailRetSsa(b, b.ICmp(SsaCmpPred::kEq, count, b.ConstI64(0)), 0,
+                   "dk.empty");
+    const bool any_logical_spec =
+        std::ranges::any_of(specs, [](const auto& s) { return s.logical; });
+    const SsaValueId tile_gids = env.tile_gids;
+    const SsaValueId tile_phys = b.Gep(
+        tile_gids, b.ConstI64(static_cast<int64_t>(Impl::kDenseTileRows)), 4);
+    const SsaValueId u32_max = b.ConstI(SsaType::U32(), UINT32_MAX);
+    auto load_off = [&]() {
+      return b.DescLoad(desc, offsetof(Impl::GroupAggDenseHotDesc, offset),
+                        SsaType::I64());
+    };
+    auto emit_dense_phase1 = [&](bool id_map, bool has_nulls) {
+      const SsaValueId p1_off = load_off();
+      const SsaValueId map_base =
+          id_map ? kInvalidSsaValue : b.Gep(mapping, p1_off, 4);
+      const SsaValueId dense_keys = dense_key_word(0);
+      const SsaValueId key_nulls =
+          has_nulls ? dense_key_word(1) : kInvalidSsaValue;
+      const SsaValueId dense_base = dense_key_word(2);
+      const SsaValueId dense_span = dense_key_word(3);
+      const SsaValueId null_gid32 =
+          has_nulls ? b.Trunc(b.DescLoad(env.cold_ctx,
+                                         offsetof(Impl::GroupAggDenseColdCtx,
+                                                  dense_null_gid),
+                                         SsaType::I64()),
+                              SsaType::U32())
+                    : kInvalidSsaValue;
+      auto lp =
+          b.BeginLoop(SsaRegionKind::kLoopVec, has_nulls ? "dk.p1n" : "dk.p1f",
+                      b.ConstI64(0), count, {}, 1);
+      const SsaValueId phys =
+          id_map ? b.Add(p1_off, lp.iv) : phys_row(map_base, lp.iv);
+      auto lookup_key = [&]() -> SsaValueId {
+        const SsaValueId slot =
+            b.Sub(b.LoadAt(dense_keys, phys, SsaType::I64(), 8), dense_base);
+        auto in_if =
+            b.BeginIf("dk.in", b.ICmp(SsaCmpPred::kULt, slot, dense_span),
+                      std::array{SsaType::U32()}, SsaBranchHint::kLikely);
+        const SsaValueId dg = b.LoadAt(gids, slot, SsaType::U32(), 4);
+        b.BeginElse(in_if, std::array{dg});
+        return b.EndIf(in_if, std::array{u32_max})[0];
+      };
+      SsaValueId gid32 = kInvalidSsaValue;
+      if (has_nulls) {
+        const SsaValueId is_kn = b.LoadBit(key_nulls, phys, 1, false, false);
+        auto k_if = b.BeginIf("dk.k", is_kn, std::array{SsaType::U32()},
+                              SsaBranchHint::kUnlikely);
+        b.BeginElse(k_if, std::array{null_gid32});
+        const SsaValueId nn_gid = lookup_key();
+        gid32 = b.EndIf(k_if, std::array{nn_gid})[0];
+      } else {
+        gid32 = lookup_key();
+      }
+      b.StoreAt(tile_gids, lp.iv, gid32, alignof(uint32_t));
+      b.StoreAt(tile_phys, lp.iv,
+                b.Trunc(id_map ? lp.iv : phys, SsaType::U32()),
+                alignof(uint32_t));
+      b.EndLoop(lp, {});
+    };
+
+    auto emit_dense_phase1_null_split = [&](bool id_map) {
+      const SsaValueId kn_ptr = dense_key_word(1);
+      auto kn_if =
+          b.BeginIf("dk.nn", b.IsNullPtr(kn_ptr), {}, SsaBranchHint::kLikely);
+      emit_dense_phase1(id_map, /*has_nulls=*/false);
+      b.BeginElse(kn_if);
+      emit_dense_phase1(id_map, /*has_nulls=*/true);
+      b.EndIf(kn_if);
+    };
+
+    auto id_if = b.BeginIf("ga.id", identity_rows);
+    emit_dense_phase1_null_split(/*id_map=*/true);
+    b.BeginElse(id_if);
+    emit_dense_phase1_null_split(/*id_map=*/false);
+    b.EndIf(id_if);
+
+    const SsaValueId p2_off = load_off();
+    const SsaValueId p2_base = b.Select(identity_rows, p2_off, b.ConstI64(0));
+    const SsaValueId p2_col_scales =
+        any_dec64 ? b.DescLoad(env.cold_ctx,
+                               offsetof(Impl::GroupAggDenseColdCtx, col_scales),
+                               SsaType::Ptr(env.dom_in))
+                  : kInvalidSsaValue;
+    if (hoist_all) cols.Hoist();
+    auto p2 = b.BeginLoop(SsaRegionKind::kLoopVec, "dk.p2", b.ConstI64(0),
+                          count, {}, 1);
+    const SsaValueId ri = p2.iv;
+    const SsaValueId logical =
+        any_logical_spec ? b.Add(p2_off, ri) : kInvalidSsaValue;
+    const SsaValueId phys =
+        b.Add(p2_base,
+              b.ZExt(b.LoadAt(tile_phys, ri, SsaType::U32(), alignof(uint32_t)),
+                     SsaType::I64()));
+    const SsaValueId gid =
+        b.ZExt(b.LoadAt(tile_gids, ri, SsaType::U32(), alignof(uint32_t)),
+               SsaType::I64());
+    auto m_if = b.BeginIf("dk.miss",
+                          b.ICmp(SsaCmpPred::kEq, gid, b.ConstI64(UINT32_MAX)),
+                          {}, SsaBranchHint::kUnlikely);
+    const SsaValueId miss_ok = b.CallInternal(
+        dense_miss_helper_idx, std::array{env.cold_ctx, ri}, SsaType::Bool());
+    auto mst =
+        b.BeginIf("dk.mst", b.Not(miss_ok), {}, SsaBranchHint::kUnlikely);
+    b.Return(ri);
+    b.EndIf(mst);
+    b.BeginElse(m_if);
+    if (!emit_row_body(gid, phys, logical, ri, b.ConstI64(1),
+                       b.ConstBool(false), kInvalidSsaValue, kInvalidSsaValue,
+                       kInvalidSsaValue, p2_col_scales)) {
+      return std::nullopt;
+    }
+    b.EndIf(m_if);
+    b.EndLoop(p2, {});
+
+    b.Return(count);
+    return std::move(b).Finish();
+  }
+
+  // Non-tile-split loop over logical rows (`kEntry`/`kGen`/`kWeighted`).
   auto emit_main_loop = [&](SsaValueId id_flag) -> bool {
     const bool any_logical_spec =
         std::ranges::any_of(specs, [](const auto& s) { return s.logical; });
     const bool id_true = IsConstBool(b, id_flag, true);
     const bool id_false = IsConstBool(b, id_flag, false);
-    const bool dense_id_iv = is_dense_mode && id_true;
     // Wide non-hoisted `kEntry` loops iterate `iv` directly over
     // `[offset, offset + count)` with a frozen `gid_base = gids - 4*offset`
     // and non-zero `pf_end` empty bound `offset` so `offset`, `count`, and
     // `count - iv` do not occupy 3 extra live GPRs across the row body.
     const bool entry_id_iv = is_entry && (!hoist_all || any_dec64);
-    const bool use_logical_iv = dense_id_iv || entry_id_iv;
     const SsaValueId map_base =
         id_false ? b.Gep(mapping, offset, 4) : kInvalidSsaValue;
     const SsaValueId gid_base =
         entry_id_iv ? b.Gep(gids, b.Sub(b.ConstI64(0), offset), 4,
                             /*non_inbounds_freeze=*/true)
                     : kInvalidSsaValue;
-    const SsaValueId iv_start = entry_id_iv
-                                    ? b.DescLoad(desc, 4U * 8U, SsaType::I64())
-                                    : (dense_id_iv ? offset : b.ConstI64(0));
+    const SsaValueId iv_start =
+        entry_id_iv ? b.DescLoad(desc, 4U * 8U, SsaType::I64()) : b.ConstI64(0);
     const SsaValueId row_end =
-        use_logical_iv ? b.Add(iv_start, count) : kInvalidSsaValue;
+        entry_id_iv ? b.Add(iv_start, count) : kInvalidSsaValue;
     const SsaValueId pf_end =
         (entry_id_iv && can_pf != kInvalidSsaValue)
             ? b.Select(
@@ -2978,20 +3805,20 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
 
     auto wh = b.BeginWhile(weighted ? "loop.w" : "loop", std::array{iv_start});
     const SsaValueId iv = wh.carried[0];
-    b.BreakIf(use_logical_iv ? b.ICmp(SsaCmpPred::kUGe, iv, row_end)
-                             : b.Not(b.ICmp(SsaCmpPred::kULt, iv, count)),
+    b.BreakIf(entry_id_iv ? b.ICmp(SsaCmpPred::kUGe, iv, row_end)
+                          : b.Not(b.ICmp(SsaCmpPred::kULt, iv, count)),
               std::array{iv});
 
     auto cur_i = [&]() {
       if (entry_id_iv) {
         return b.Sub(iv, b.DescLoad(desc, 4U * 8U, SsaType::I64()));
       }
-      return dense_id_iv ? b.Sub(iv, offset) : iv;
+      return iv;
     };
     const SsaValueId logical =
-        use_logical_iv ? iv
-                       : ((any_logical_spec || !id_false) ? b.Add(iv, offset)
-                                                          : kInvalidSsaValue);
+        entry_id_iv ? iv
+                    : ((any_logical_spec || !id_false) ? b.Add(iv, offset)
+                                                       : kInvalidSsaValue);
     SsaValueId physical = logical;
     if (id_false) {
       physical = phys_row(map_base, iv);
@@ -3012,331 +3839,41 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                     b.ICmp(SsaCmpPred::kULt, b.Sub(count, iv), step));
     }
 
-    auto emit_body_with_gid = [&](SsaValueId gid) -> bool {
-      const SsaAggRecord rec = record_of(gid);
-      if (can_pf != kInvalidSsaValue) {
-        const SsaValueId pf_cond =
-            entry_id_iv ? b.ICmp(SsaCmpPred::kULt, iv, pf_end)
-                        : b.And(can_pf, b.ICmp(SsaCmpPred::kULt, b.ConstI64(8),
-                                               b.Sub(count, iv)));
-        auto pf_if = b.BeginIf("ga.pf", pf_cond);
-        const SsaValueId next_g =
-            b.ZExt(b.LoadAt(entry_id_iv ? gid_base : gids,
-                            b.Add(iv, b.ConstI64(8)), SsaType::U32(), 4),
-                   SsaType::I64());
-        EmitPrefetchRecordSsa(b, record_of(next_g));
-        b.EndIf(pf_if);
-      }
-      auto row_of = [&](size_t a) {
-        return specs[a].logical ? logical : physical;
-      };
-      auto valid_of = [&](size_t a) {
-        return cols.HasNulls(a)
-                   ? b.Not(b.LoadBit(cols.Nulls(a), row_of(a), 1,
-                                     /*maybe_absent=*/false, /*rotate=*/false))
-                   : b.ConstBool(true);
-      };
-      auto raw_of = [&](size_t a) {
-        return b.LoadAt(cols.Values(a), row_of(a), SsaType::I64(), 8);
-      };
-      const SsaValueId zero128 =
-          any_dec64 ? b.ConstI(SsaType::I128(), 0) : kInvalidSsaValue;
-      vector<SsaValueId> inline_sum(specs.size(), kInvalidSsaValue);
-      vector<SsaValueId> phase1_fp(specs.size(), kInvalidSsaValue);
-      vector<SsaValueId> phase1_valid(specs.size(), kInvalidSsaValue);
+    const SsaValueId compact_log =
+        (!is_entry && !weighted && any_logical_spec)
+            ? b.ICmp(SsaCmpPred::kNe,
+                     b.And(b.DescLoad(desc, 5U * 8U, SsaType::I64()),
+                           b.ConstI64(1)),
+                     b.ConstI64(0))
+            : kInvalidSsaValue;
+    SsaValueId logical_row = logical;
+    if (compact_log != kInvalidSsaValue) {
+      auto cl_if = b.BeginIf("ga.cl", compact_log, std::array{SsaType::I64()});
+      const SsaValueId lr = b.ZExt(
+          b.LoadAt(mapping,
+                   b.Add(logical,
+                         b.ConstI64(static_cast<int64_t>(Impl::kSoaTileRows))),
+                   SsaType::U32(), 4),
+          SsaType::I64());
+      b.BeginElse(cl_if, std::array{lr});
+      logical_row = b.EndIf(cl_if, std::array{logical})[0];
+    }
 
-      SsaValueId row_failed = failed;
-      for (size_t a = 0; a < specs.size(); ++a) {
-        const auto& spec = specs[a];
-        const auto& f = layout.fields[a];
-        if (weighted && spec.kind == Agg::kSumDouble) {
-          row_failed =
-              b.Or(row_failed, b.ICmp(SsaCmpPred::kNe, weight, b.ConstI64(1)));
-        }
-        const bool fp_extreme = AggStateLayout::IsDoubleExtreme(spec.kind);
-        const bool lazy_sum =
-            spec.kind == Agg::kSumDouble && spec.lazy_exact_f64;
-        const bool is_dec64 = IsDec64SumSpec(spec);
-        if (!f.has_count && !fp_extreme && !lazy_sum && !is_dec64) continue;
-        const SsaValueId valid = valid_of(a);
-        phase1_valid[a] = valid;
-        SsaValueId cnt = kInvalidSsaValue;
-        if (f.has_count) {
-          cnt = rec.Load64(f.count_offset);
-          const SsaValueId cnt_ovf =
-              weighted ? b.ICmp(SsaCmpPred::kSGt, cnt,
-                                b.Sub(b.ConstI64(kI64Max), weight))
-                       : b.ICmp(SsaCmpPred::kSLt, b.Add(cnt, b.ConstI64(1)),
-                                b.ConstI64(0));
-          row_failed = b.Or(row_failed, b.And(valid, cnt_ovf));
-        }
-        if (is_dec64) {
-          // Fast imm32 high-limb interior test (`|next| < 2^94 ~= 1.98e28`)
-          // uses zero 64-bit `movabs` GPRs in the hot loop; values outside
-          // `[-2^94, 2^94)` check exact `|next| < 10^38` in the cold branch.
-          // Do not carry 128-bit `next` (2 GPRs) across `reject` into Phase 2.
-          constexpr int64_t kImmHiHalf = int64_t{1} << 30U;
-          constexpr int64_t kImmHiSpan = (int64_t{1} << 31U) - 1;
-          auto eval_dec64_p1 = [&]() -> SsaValueId {
-            const SsaValueId tag = rec.Tag(f);
-            const SsaValueId is_empty = rec.Empty(f, tag, cnt);
-            const SsaValueId is_d64 = rec.TagIs(tag, kAggKindDec64);
-            const SsaValueId in_sc =
-                b.LoadAt(col_scales_ptr, b.ConstI64(static_cast<int64_t>(a)),
-                         SsaType::U8(), 1);
-            const SsaValueId rec_sc =
-                b.Load(rec.At(f.scale_offset), SsaType::U8(), 1);
-            const SsaValueId sc_ok =
-                b.Or(is_empty,
-                     b.And(is_d64, b.ICmp(SsaCmpPred::kEq, rec_sc, in_sc)));
-            auto sc_if = b.BeginIf("d64.sc", sc_ok, std::array{SsaType::Bool()},
-                                   SsaBranchHint::kLikely);
-            const SsaValueId prior =
-                b.Select(is_empty, zero128, rec.Load128(f));
-            SsaValueId delta = b.SExt(raw_of(a), SsaType::I128());
-            if (weighted) {
-              delta = b.Mul(delta, b.ZExt(weight, SsaType::I128()));
-            }
-            const SsaValueId next =
-                b.Add(prior, delta, SsaCheckMode::kCheckedOvf);
-            const SsaValueId ovf = b.RegionResult(next, 1, SsaType::Bool());
-            const SsaValueId next_hi32 =
-                b.AShr(b.Trunc(b.LShr(next, b.ConstI(SsaType::I128(), 64)),
-                               SsaType::I64()),
-                       b.ConstI64(32));
-            const SsaValueId fast_ok = b.And(
-                b.Not(ovf), b.ICmp(SsaCmpPred::kULt,
-                                   b.Add(next_hi32, b.ConstI64(kImmHiHalf)),
-                                   b.ConstI64(kImmHiSpan)));
-            auto edge_if =
-                b.BeginIf("d64.hi.ok", fast_ok, std::array{SsaType::Bool()},
-                          SsaBranchHint::kLikely);
-            b.BeginElse(edge_if, std::array{b.ConstBool(true)});
-            const SsaValueId mag_exact = b.And(
-                b.Not(ovf),
-                b.ICmp(
-                    SsaCmpPred::kULt,
-                    b.Add(next,
-                          EmitConstU128Ssa(b, kNumericUnscaledBound128 - 1U)),
-                    EmitConstU128Ssa(b, 2U * kNumericUnscaledBound128 - 1U)));
-            const SsaValueId mag_ok =
-                b.EndIf(edge_if, std::array{mag_exact})[0];
-            b.BeginElse(sc_if, std::array{b.Or(row_failed, b.Not(mag_ok))});
-            return b.EndIf(sc_if, std::array{b.ConstBool(true)})[0];
-          };
-          if (IsConstBool(b, valid, true)) {
-            row_failed = eval_dec64_p1();
-          } else {
-            auto d_if = b.BeginIf("d64.p1", valid, std::array{SsaType::Bool()},
-                                  SsaBranchHint::kLikely);
-            const SsaValueId rf1 = eval_dec64_p1();
-            b.BeginElse(d_if, std::array{rf1});
-            row_failed = b.EndIf(d_if, std::array{row_failed})[0];
-          }
-        } else if (fp_extreme) {
-          const SsaValueId v =
-              b.LoadAt(cols.Values(a), row_of(a), SsaType::F64(), 8);
-          phase1_fp[a] = v;
-          row_failed =
-              b.Or(row_failed,
-                   SsaLAnd(b, valid,
-                           SsaLOr(b, rec.SawNan(f, rec.Tag(f)), b.IsNaN(v))));
-        } else if (lazy_sum) {
-          const SsaValueId tag = rec.Tag(f);
-          const SsaValueId is_exact = rec.IsExact(f, tag);
-          const SsaValueId is_empty = rec.Empty(f, tag, cnt);
-          const std::array<SsaType, 2> kTys{SsaType::Bool(), SsaType::F64()};
-          auto ts_if =
-              b.BeginIf("twosum.p1", b.And(valid, b.Not(is_exact)), kTys);
-          const auto [cand, exact] = EmitInlineSumStepSsa(
-              b, rec.Load64(f.value_offset), raw_of(a), is_empty);
-          const SsaValueId cand_f = b.BitCast(cand, SsaType::F64());
-          const SsaValueId bad = b.Or(row_failed, b.Not(exact));
-          b.BeginElse(ts_if, std::array{bad, cand_f});
-          const auto res =
-              b.EndIf(ts_if, std::array{row_failed, b.ConstF64(0.0)});
-          row_failed = res[0];
-          inline_sum[a] = res[1];
-        }
-      }
-
-      auto rf_if =
-          b.BeginIf("reject", row_failed, {}, SsaBranchHint::kUnlikely);
-      if (has_fallback) {
-        constexpr uint64_t kMax = Impl::kMaxFallbackRows;
-        const SsaValueId list =
-            b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
-        const SsaValueId used_ptr = b.Select(
-            b.IsNullPtr(list), b.ConstTablePtr(ct_fbmax, env.dom_miss), list);
-        const SsaValueId used = b.Load(used_ptr, SsaType::I64(), 8);
-        auto stop_if =
-            b.BeginIf("reject.stop",
-                      b.Not(b.ICmp(SsaCmpPred::kULt, used,
-                                   b.ConstI64(static_cast<int64_t>(kMax)))),
-                      {}, SsaBranchHint::kUnlikely);
-        b.Return(cur_i());
-        b.EndIf(stop_if);
-        const SsaValueId slot = b.Add(used, b.ConstI64(1));
-        b.StoreAt(list, slot, cur_i(), 8);
-        b.Store(list, slot, 8);
-      } else {
-        b.Return(cur_i());
-      }
-      b.BeginElse(rf_if);
-      for (size_t a = 0; a < specs.size(); ++a) {
-        const auto& spec = specs[a];
-        const auto& f = layout.fields[a];
-        const SsaValueId valid =
-            phase1_valid[a] != kInvalidSsaValue ? phase1_valid[a] : valid_of(a);
-        SsaValueId cnt = kInvalidSsaValue;
-        if (f.has_count) {
-          cnt = rec.Load64(f.count_offset);
-          b.Store(rec.At(f.count_offset),
-                  b.Add(cnt, b.Select(valid, weight, b.ConstI64(0))), 8);
-        }
-        if (!ReadsAggValue(spec.kind)) continue;
-        if (spec.kind == Agg::kSumDouble && !spec.lazy_exact_f64) {
-          auto do_exact = [&]() {
-            const SsaValueId dst =
-                b.Load(rec.At(f.value_offset), SsaType::Ptr(env.dom_exact), 8);
-            rec.MarkNonEmpty(f, b.ConstBool(true));
-            EmitHotExactAddSsa(b, env.ex, dst, raw_of(a), b.ConstBool(true));
-          };
-          if (IsConstBool(b, valid, true)) {
-            do_exact();
-          } else {
-            auto exv_if = b.BeginIf("exact.valid", valid);
-            do_exact();
-            b.EndIf(exv_if);
-          }
-          continue;
-        }
-        if (spec.kind == Agg::kSumDouble && (defer_exact || is_dense_mode)) {
-          auto inl_if = b.BeginIf(
-              "lazy.inline", b.And(valid, b.Not(rec.IsExact(f, rec.Tag(f)))));
-          rec.StoreInlineSum(f, inline_sum[a]);
-          b.EndIf(inl_if);
-          continue;
-        }
-        if (spec.kind == Agg::kSumDouble) {
-          auto v_if = b.BeginIf("lazy.valid", valid);
-          auto ex_if = b.BeginIf("lazy.exact", rec.IsExact(f, rec.Tag(f)), {},
-                                 SsaBranchHint::kUnlikely);
-          EmitColdExactAddSsa(b, env.ex, env.dom_exact, rec.At(f.value_offset),
-                              raw_of(a));
-          b.BeginElse(ex_if);
-          rec.StoreInlineSum(f, inline_sum[a]);
-          b.EndIf(ex_if);
-          b.EndIf(v_if);
-          continue;
-        }
-        if (spec.kind != Agg::kSumInt64 && !IsAggExtreme(spec.kind)) {
-          return false;
-        }
-        if (phase1_fp[a] != kInvalidSsaValue) {
-          const SsaValueId tag = rec.Tag(f);
-          const SsaValueId first = rec.Empty(f, tag, cnt);
-          const SsaValueId new_f = phase1_fp[a];
-          const SsaValueId old_f =
-              b.Load(rec.At(f.value_offset), SsaType::F64(), 8);
-          const SsaValueId better = EmitExtremeBetterSsa(
-              b, spec.kind, b.BitCast(new_f, SsaType::I64()),
-              b.BitCast(old_f, SsaType::I64()));
-          const SsaValueId take = SsaLAnd(b, valid, SsaLOr(b, first, better));
-          b.Store(rec.At(f.value_offset), b.Select(take, new_f, old_f), 8);
-          rec.MarkSeen(f, spec.meta_kind_byte, tag, first, valid);
-          continue;
-        }
-        const SsaValueId tag = rec.Tag(f);
-        const SsaValueId in_sc =
-            (spec.kind == Agg::kSumInt64 && IsDec64SumSpec(spec))
-                ? b.LoadAt(col_scales_ptr, b.ConstI64(static_cast<int64_t>(a)),
-                           SsaType::U8(), 1)
-                : kInvalidSsaValue;
-        rec.StoreSumOrExtreme(
-            f, spec, raw_of(a), valid, tag, rec.Empty(f, tag, cnt), in_sc,
-            /*is_delta128=*/false, weighted ? weight : kInvalidSsaValue);
-      }
-      if (defer_exact || is_dense_mode) {
-        for (const size_t a : lazy_indices) {
-          const auto& f = layout.fields[a];
-          auto ex_if = b.BeginIf(
-              "lazy.exact", b.And(phase1_valid[a], rec.IsExact(f, rec.Tag(f))),
-              {}, SsaBranchHint::kUnlikely);
-          EmitColdExactAddSsa(b, env.ex, env.dom_exact, rec.At(f.value_offset),
-                              raw_of(a));
-          b.EndIf(ex_if);
-        }
-      }
-      b.EndIf(rf_if);
-      return true;
-    };
-
-    if (is_dense_mode) {
-      const SsaValueId key_nulls = dense_key_word(1);
-      auto kn_if = b.BeginIf("dk.nn", b.IsNullPtr(key_nulls),
-                             std::array{SsaType::Bool()});
-      b.BeginElse(kn_if, std::array{b.ConstBool(false)});
-      const SsaValueId is_kn = b.LoadBit(key_nulls, physical, 1, false, false);
-      const SsaValueId key_is_null = b.EndIf(kn_if, std::array{is_kn})[0];
-
-      auto k_if = b.BeginIf("dk.k", key_is_null, std::array{SsaType::I64()});
-      const SsaValueId null_g = b.DescLoad(desc, 10U * 8U, SsaType::I64());
-      b.BeginElse(k_if, std::array{null_g});
-      const SsaValueId slot =
-          b.Sub(b.LoadAt(dense_key_word(0), physical, SsaType::I64(), 8),
-                dense_key_word(2));
-      auto in_if =
-          b.BeginIf("dk.in", b.ICmp(SsaCmpPred::kULt, slot, dense_key_word(3)),
-                    std::array{SsaType::I64()}, SsaBranchHint::kLikely);
-      const SsaValueId dg =
-          b.ZExt(b.LoadAt(gids, slot, SsaType::U32(), 4), SsaType::I64());
-      b.BeginElse(in_if, std::array{dg});
-      const SsaValueId nn_gid =
-          b.EndIf(in_if, std::array{b.ConstI64(UINT32_MAX)})[0];
-      const SsaValueId gid = b.EndIf(k_if, std::array{nn_gid})[0];
-
-      auto m_if = b.BeginIf(
-          "dk.miss", b.ICmp(SsaCmpPred::kEq, gid, b.ConstI64(UINT32_MAX)), {},
-          SsaBranchHint::kUnlikely);
-      const SsaValueId miss_cap = b.DescLoad(desc, 13U * 8U, SsaType::I64());
-      auto mc0 =
-          b.BeginIf("dk.mchk", b.ICmp(SsaCmpPred::kEq, miss_cap, b.ConstI64(0)),
-                    {}, SsaBranchHint::kUnlikely);
-      b.Return(cur_i());
-      b.EndIf(mc0);
-      const SsaValueId miss_count =
-          b.DescLoad(desc, 12U * 8U, SsaType::Ptr(env.dom_miss));
-      const SsaValueId miss_rows =
-          b.DescLoad(desc, 11U * 8U, SsaType::Ptr(env.dom_miss));
-      const SsaValueId mc = b.Load(miss_count, SsaType::U32(), 4);
-      const SsaValueId mc64 = b.ZExt(mc, SsaType::I64());
-      const SsaValueId ri = cur_i();
-      auto mst =
-          b.BeginIf("dk.mst",
-                    b.Or(b.ICmp(SsaCmpPred::kUGe, mc64, miss_cap),
-                         b.ICmp(SsaCmpPred::kUGt, ri, b.ConstI64(UINT16_MAX))),
-                    {}, SsaBranchHint::kUnlikely);
-      b.Return(ri);
-      b.EndIf(mst);
-      b.StoreAt(miss_rows, mc64, b.Trunc(ri, SsaType::U16()), 2);
-      b.Store(miss_count, b.Add(mc, b.ConstI(SsaType::U32(), 1)), 4);
-      b.BeginElse(m_if);
-      if (!emit_body_with_gid(gid)) return false;
-      b.EndIf(m_if);
+    SsaValueId gid = kInvalidSsaValue;
+    const SsaValueId gid_src = entry_id_iv ? gid_base : gids;
+    if (IsConstBool(b, is_single, false)) {
+      gid = b.ZExt(b.LoadAt(gid_src, iv, SsaType::U32(), 4), SsaType::I64());
     } else {
-      SsaValueId gid = kInvalidSsaValue;
-      const SsaValueId gid_src = entry_id_iv ? gid_base : gids;
-      if (IsConstBool(b, is_single, false)) {
-        gid = b.ZExt(b.LoadAt(gid_src, iv, SsaType::U32(), 4), SsaType::I64());
-      } else {
-        auto gif = b.BeginIf("gid", is_single, std::array{SsaType::I64()});
-        b.BeginElse(gif, std::array{b.ConstI64(0)});
-        const SsaValueId g =
-            b.ZExt(b.LoadAt(gid_src, iv, SsaType::U32(), 4), SsaType::I64());
-        gid = b.EndIf(gif, std::array{g})[0];
-      }
-      if (!emit_body_with_gid(gid)) return false;
+      auto gif = b.BeginIf("gid", is_single, std::array{SsaType::I64()});
+      b.BeginElse(gif, std::array{b.ConstI64(0)});
+      const SsaValueId g =
+          b.ZExt(b.LoadAt(gid_src, iv, SsaType::U32(), 4), SsaType::I64());
+      gid = b.EndIf(gif, std::array{g})[0];
+    }
+    if (!emit_row_body(gid, physical, logical_row, cur_i(), weight, failed,
+                       can_pf != kInvalidSsaValue ? iv : kInvalidSsaValue,
+                       pf_end, gid_base)) {
+      return false;
     }
 
     const auto wh_out = b.EndLoop(wh, std::array{b.Add(iv, step)});
@@ -3346,7 +3883,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
     return true;
   };
 
-  if (!is_entry && !weighted && (!is_dense_mode || !hoist_all)) {
+  if (!is_entry && !weighted) {
     auto id_if = b.BeginIf("ga.id", identity_rows);
     if (!emit_main_loop(b.ConstBool(true))) return std::nullopt;
     b.BeginElse(id_if);
@@ -4249,14 +4786,16 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       // Wide dense-key lists (>4 aggs): resolve dense gids into an L1-resident
       // tile (mirroring `kDenseSoa`) and delegate hits to `kExec`/`kGen` so
       // `dense_*`, `key_nulls`, and `miss_*` do not spill wide agg loops.
-      // Expression outputs (`logical`) are indexed by `offset + orig`, so a
-      // tile holding them runs maximal miss-free row runs over the caller's
-      // own `mapping`/`offset` instead of a compacted `tile_rows`.
+      // When any spec is `logical` and `offset + count <= UINT32_MAX`, pack
+      // physical indices in `tile_rows[0..kTile)` and logical indices in
+      // `tile_rows[kTile..2*kTile)` with `flags |= 1` (`compact_logical` in
+      // `kGen`) so scattered hits run in ONE JIT call instead of per-run.
+      const bool any_logical =
+          std::ranges::any_of(specs, &JitGroupAggSpec::logical);
+      const bool u32_logical = args.count <= UINT32_MAX &&
+                               args.offset <= size_t{UINT32_MAX} - args.count;
       const bool by_runs =
-          std::ranges::any_of(specs, &JitGroupAggSpec::logical) ||
-          (args.mapping == nullptr &&
-           (args.count > UINT32_MAX ||
-            args.offset > size_t{UINT32_MAX} - args.count));
+          !u32_logical && (any_logical || args.mapping == nullptr);
       // A row needing scalar fallback (TwoSum promotion, ...) is handed back
       // through `miss_rows` like an unseen key so the tile continues past it.
       // DOUBLE MIN/MAX keep the first-seen zero sign and must stay in row
@@ -4271,12 +4810,13 @@ size_t JitInt64Kernels::RunGroupedAggStage(
             return AggStateLayout::IsDoubleExtreme(s.kind);
           });
       // `[0]` = slots in use, then tile rows (see `GroupAggDesc::fallback`).
-      array<uint64_t, 1U + Impl::kMaxFallbackRows> fallback{};
+      array<uint64_t, 1U + Impl::kMaxFallbackRows> fallback;
+      fallback[0] = 0;
       reset_miss();
       constexpr size_t kTile = Impl::kSoaTileRows;
       const size_t tile_cap = need_undo ? Impl::kLazyUndoRows : kTile;
       alignas(64) array<uint32_t, kTile> tile_gids{};
-      alignas(64) array<uint32_t, kTile> tile_rows{};
+      alignas(64) array<uint32_t, kTile * 2U> tile_rows;
       array<size_t, kTile> tile_orig{};
       array<size_t, kTile> tile_miss{};
       alignas(64) array<uint64_t, Impl::kLazyUndoBufWords> undo_buf;
@@ -4314,13 +4854,20 @@ size_t JitInt64Kernels::RunGroupedAggStage(
             tile_miss[n_miss++] = orig;
           } else {
             tile_gids[n_hit] = gid;
-            if (!by_runs) tile_rows[n_hit] = static_cast<uint32_t>(phys);
+            if (!by_runs) {
+              tile_rows[n_hit] = static_cast<uint32_t>(phys);
+              if (any_logical) {
+                tile_rows[kTile + n_hit] =
+                    static_cast<uint32_t>(args.offset + orig);
+              }
+            }
             tile_orig[n_hit] = orig;
             ++n_hit;
           }
         }
-        const bool compact =
-            !by_runs && (args.mapping != nullptr || n_miss > 0);
+        const bool compact = !by_runs && n_miss > 0;
+        const uint64_t call_flags =
+            packed_flags | ((compact && any_logical) ? 1ULL : 0ULL);
         const Impl::GroupAggVariant var = compact || args.mapping != nullptr
                                               ? Impl::GroupAggVariant::kGen
                                               : Impl::GroupAggVariant::kExec;
@@ -4352,7 +4899,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
               .weights = nullptr,
               // Kernels read `mapping[offset + i]` for the hit at `gids[i]`.
               .offset = U64(compact ? done_hits : args.offset + first),
-              .flags = packed_flags,
+              .flags = call_flags,
               .col_scales = args.col_scales,
               .undo_buf = need_undo ? undo_buf.data() : nullptr,
               .fallback = fallback.data(),
@@ -4404,58 +4951,43 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       return 0;
     }
     reset_miss();
-    record_exec(Impl::GroupAggVariant::kDense, args.count);
-    if (num_lazy == 0U || args.alloc_exact_sums == nullptr) {
-      const Impl::GroupAggDenseDesc desc{
-          .values = args.col_vals,
-          .nulls = args.col_nulls,
-          .mapping = args.mapping,
-          .weights = nullptr,
-          .offset = U64(args.offset),
-          .flags = 0,
-          .dense_keys = args.dense_keys,
-          .dense_key_nulls = args.dense_key_nulls,
-          .dense_base = args.dense_base,
-          .dense_span = eff_span,
-          .dense_null_gid = uint64_t{args.dense_null_gid},
-          .miss_rows = eff_miss_cap > 0 ? args.miss_rows : nullptr,
-          .miss_count = eff_miss_cap > 0 ? args.miss_count : nullptr,
-          .miss_cap = uint64_t{eff_miss_cap},
-          .col_scales = args.col_scales,
-      };
-      return static_cast<size_t>(CallJit(
-          dense_fn, args.dense_gids, U64(args.count), &desc, args.state_buf));
-    }
+    // First half holds `tile_gids`, second half holds `tile_phys`.
+    alignas(64) array<uint32_t, Impl::kDenseTileRows * 2U> tile_buf;
+    const bool promote_inline =
+        num_lazy > 0U && args.alloc_exact_sums != nullptr;
     size_t pos = 0;
     uint32_t total_miss = 0;
     while (pos < args.count) {
       const bool can_record_miss = eff_miss_cap > 0 && pos <= UINT16_MAX;
-      const size_t chunk = can_record_miss
-                               ? std::min<size_t>(args.count - pos,
-                                                  size_t{UINT16_MAX} + 1U - pos)
-                               : (args.count - pos);
+      const size_t chunk = std::min<size_t>(
+          args.count - pos,
+          can_record_miss ? std::min<size_t>(Impl::kDenseTileRows,
+                                             size_t{UINT16_MAX} + 1U - pos)
+                          : Impl::kDenseTileRows);
       uint32_t iter_miss = 0;
-      const Impl::GroupAggDenseDesc desc{
+      const Impl::GroupAggDenseHotDesc hot_desc{
           .values = args.col_vals,
           .nulls = args.col_nulls,
           .mapping = args.mapping,
-          .weights = nullptr,
           .offset = U64(args.offset + pos),
-          .flags = 0,
           .dense_keys = args.dense_keys,
           .dense_key_nulls = args.dense_key_nulls,
           .dense_base = args.dense_base,
           .dense_span = eff_span,
-          .dense_null_gid = uint64_t{args.dense_null_gid},
+      };
+      const Impl::GroupAggDenseColdCtx cold_ctx{
           .miss_rows =
               can_record_miss ? (args.miss_rows + total_miss) : nullptr,
           .miss_count = can_record_miss ? &iter_miss : nullptr,
           .miss_cap =
               can_record_miss ? uint64_t{eff_miss_cap - total_miss} : 0ULL,
+          .dense_null_gid = uint64_t{args.dense_null_gid},
           .col_scales = args.col_scales,
       };
+      record_exec(Impl::GroupAggVariant::kDense, chunk);
       const uint64_t d =
-          CallJit(dense_fn, args.dense_gids, U64(chunk), &desc, args.state_buf);
+          CallJit(dense_fn, args.dense_gids, U64(chunk), &hot_desc, &cold_ctx,
+                  args.state_buf, tile_buf.data());
       if (d == UINT64_MAX) return SIZE_MAX;
       for (uint32_t m = 0; m < iter_miss; ++m) {
         args.miss_rows[total_miss + m] =
@@ -4465,6 +4997,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       if (args.miss_count != nullptr) *args.miss_count = total_miss;
       pos += static_cast<size_t>(d);
       if (d < chunk) {
+        if (!promote_inline) return pos;
         const RowApplyResult res = ApplyGroupedAggRow(
             layout, specs, args, pos, /*is_dense_key=*/true, eff_span,
             /*eff_miss_cap=*/0U, /*fixed_gid=*/UINT32_MAX,
@@ -4486,8 +5019,10 @@ size_t JitInt64Kernels::RunGroupedAggStage(
   const uint64_t pf_flag =
       args.state_bytes > TileSizingOptions::kDefaultL2PerCoreBytes ? 2ULL
                                                                    : 0ULL;
-  const uint64_t flags = PackGroupAggFlags(
-      U64(args.encoding) | pf_flag, args.state_bytes, layout.record_bytes);
+  const uint64_t enc_flag =
+      args.multiplicities != nullptr ? U64(args.encoding) : 0ULL;
+  const uint64_t flags = PackGroupAggFlags(enc_flag | pf_flag, args.state_bytes,
+                                           layout.record_bytes);
   Impl::GroupAggVariant variant = Impl::GroupAggVariant::kExec;
   if (args.multiplicities != nullptr) {
     variant = Impl::GroupAggVariant::kWeighted;
@@ -4604,6 +5139,43 @@ size_t JitInt64Kernels::RunGroupedAggStage(
 const AggStateLayout& JitInt64Kernels::AggLayout() const noexcept {
   static const AggStateLayout kEmpty{};
   return impl_ ? impl_->group_agg_layout : kEmpty;
+}
+
+#ifdef TINYLAMB_HAS_LLVM
+namespace {
+
+size_t FusedTileWordsFor(size_t num_keys, size_t num_star_steps,
+                         bool is_hash_var, bool any_sum_double) noexcept {
+  const bool split_star_p0 =
+      num_star_steps >= 2U || (num_star_steps == 1U && is_hash_var &&
+                               (num_keys != 1U || any_sum_double));
+  const bool split_hash_p1 =
+      is_hash_var && (num_star_steps == 0U || split_star_p0);
+  const size_t tile_planes = (split_star_p0 ? 3U : 2U) + num_star_steps +
+                             (split_hash_p1 ? (4U + 2U * num_keys) : 0U);
+  return JitInt64Kernels::Impl::kFusedTileRows * tile_planes;
+}
+
+}  // namespace
+#endif
+
+size_t JitInt64Kernels::FusedGroupedAggTileWords(bool is_dense) const noexcept {
+#ifndef TINYLAMB_HAS_LLVM
+  (void)is_dense;
+  return 0;
+#else
+  if (!impl_ || !impl_->is_fused_grouped ||
+      impl_->tier == JitCompileTier::kTierD) {
+    return 0;
+  }
+  const bool any_sum_double =
+      std::ranges::any_of(impl_->reduce_aggs, [](const StageAggBinding& ab) {
+        return ab.spec.kind == JitStageAggKind::kSumDouble;
+      });
+  return FusedTileWordsFor(impl_->fused_group_keys.size(),
+                           impl_->fused_star_steps.size(), !is_dense,
+                           any_sum_double);
+#endif
 }
 
 size_t JitInt64Kernels::RunFusedGroupedAggStage(
@@ -4841,7 +5413,7 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
       .stored_keys = args.stored_keys,
       .stored_key_nulls = args.stored_key_nulls,
   };
-  const Impl::FusedGroupAggDesc desc{
+  const Impl::FusedGroupAggHotDesc hot_desc{
       .expr_inputs = args.expr_inputs,
       .expr_literals = args.expr_literals,
       .direct_key_vals = args.direct_key_vals,
@@ -4851,14 +5423,46 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
       .agg_col_scales = args.agg_col_scales,
       .selection = args.selection,
       .table = &table_desc,
-      .miss = eff_miss_cap > 0 ? &miss_desc : nullptr,
       .w0_per_agg = w0_arr.data(),
       .star_steps = star_specs.empty() ? nullptr : args.star_steps,
+  };
+  const Impl::FusedGroupAggColdCtx cold_ctx{
+      .miss = eff_miss_cap > 0 ? &miss_desc : nullptr,
       .out_step_hits = star_specs.empty() ? nullptr : args.out_step_hits,
       .out_step_null_rej =
           star_specs.empty() ? nullptr : args.out_step_null_rej,
   };
-  const uint64_t done = CallJit(fn, &desc, soa_buf.data(), U64(args.count));
+  const bool is_hash_var = (vidx & 2U) == 0U;
+  const bool any_sum_double =
+      std::ranges::any_of(aggs, [](const StageAggBinding& ab) {
+        return ab.spec.kind == JitStageAggKind::kSumDouble;
+      });
+  const size_t tile_words = FusedTileWordsFor(keys.size(), star_specs.size(),
+                                              is_hash_var, any_sum_double);
+  struct alignas(64) TileLine {
+    uint32_t w[16];
+  };
+  static_assert(sizeof(TileLine) == 64 && alignof(TileLine) == 64);
+  alignas(64) array<uint32_t, Impl::kFusedTileRows * 2U> inline_tile_buf;
+  std::unique_ptr<TileLine[]> heap_tile_buf;
+  uint32_t* tile_buf = nullptr;
+  if (args.tile_scratch != nullptr && args.tile_scratch_words >= tile_words &&
+      (reinterpret_cast<uintptr_t>(args.tile_scratch) % 64U) == 0U) {
+    tile_buf = args.tile_scratch;
+  } else if (tile_words <= inline_tile_buf.size()) {
+    tile_buf = inline_tile_buf.data();
+  } else {
+    try {
+      heap_tile_buf =
+          std::make_unique_for_overwrite<TileLine[]>((tile_words + 15U) / 16U);
+    } catch (const std::bad_alloc&) {
+      reset_miss();
+      return SIZE_MAX;
+    }
+    tile_buf = heap_tile_buf.get()->w;
+  }
+  const uint64_t done = CallJit(fn, &hot_desc, &cold_ctx, soa_buf.data(),
+                                tile_buf, U64(args.count));
   if (done != U64(args.count)) {
     reset_miss();
     return 0;

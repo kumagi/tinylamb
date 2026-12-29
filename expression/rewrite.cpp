@@ -1060,27 +1060,50 @@ const Column* FindUniqueCol(const Schema& schema, const ColumnName& col) {
   }
   return hit;
 }
-OSB ResolveUnSB(const UnaryExpression& un, const SB& ct) {
+enum class SBResolveMode : uint8_t {
+  kTotal,       // Exact type AND proven non-throwing (safe for NoThrow).
+  kStaticType,  // Pure static result type (may still throw at runtime).
+};
+
+OSB ResolveUnSB(const UnaryExpression& un, const SB& ct, SBResolveMode mode) {
   const UO op = un.Op();
   if (ct.is_constant) {
-    return FoldSB(TryEvaluateUnary(op, ct.const_val));
+    if (auto folded = FoldSB(TryEvaluateUnary(op, ct.const_val));
+        folded || mode == SBResolveMode::kTotal) {
+      return folded;
+    }
   }
-  return (op == UO::kIsNull || op == UO::kIsNotNull) ? OSB(BoolSB())
-         : IsBoolUnary(op)
-             ? ((ct.is_boolean || ct.type == VT::kNull) ? OSB(BoolSB())
-                                                        : std::nullopt)
-         : op == UO::kMinus ? ((ct.type == VT::kDouble || ct.type == VT::kNull)
-                                   ? OSB(MakeSB(ct.type))
-                                   : std::nullopt)
-         : (op == UO::kBitwiseNot &&
-            (ct.type == VT::kInt64 || ct.type == VT::kNull))
+  if (op == UO::kIsNull || op == UO::kIsNotNull) {
+    return BoolSB();
+  }
+  if (IsBoolUnary(op)) {
+    return (ct.is_boolean || ct.type == VT::kNull) ? OSB(BoolSB())
+                                                   : std::nullopt;
+  }
+  if (op == UO::kMinus) {
+    if (ct.type == VT::kDouble || ct.type == VT::kNull) {
+      return MakeSB(ct.type);
+    }
+    if (mode == SBResolveMode::kStaticType &&
+        ((ct.type == VT::kInt64 && !ct.is_unsigned) ||
+         ct.type == VT::kNumeric)) {
+      return MakeSB(ct.type);
+    }
+    return std::nullopt;
+  }
+  return (op == UO::kBitwiseNot &&
+          (ct.type == VT::kInt64 || ct.type == VT::kNull))
              ? OSB(MakeSB(ct.type, false, ct.is_unsigned))
              : std::nullopt;
 }
-OSB ResolveBinSB(const BinaryExpression& bin, const SB& lt, const SB& rt) {
+OSB ResolveBinSB(const BinaryExpression& bin, const SB& lt, const SB& rt,
+                 SBResolveMode mode) {
   const BO op = bin.Op();
   if (lt.is_constant && rt.is_constant) {
-    return FoldSB(TryEvaluateBinary(op, lt.const_val, rt.const_val));
+    if (auto folded = FoldSB(TryEvaluateBinary(op, lt.const_val, rt.const_val));
+        folded || mode == SBResolveMode::kTotal) {
+      return folded;
+    }
   }
   if (IsBoolBin(op)) {
     return (lt.is_boolean && rt.is_boolean) ? OSB(BoolSB()) : std::nullopt;
@@ -1101,6 +1124,55 @@ OSB ResolveBinSB(const BinaryExpression& bin, const SB& lt, const SB& rt) {
       return MakeSB(VT::kInt64);
     }
   }
+  if (mode == SBResolveMode::kStaticType) {
+    const auto is_num = [](VT t) {
+      return t == VT::kInt64 || t == VT::kDouble || t == VT::kNumeric ||
+             t == VT::kNull;
+    };
+    const bool add_sub = op == BO::kAdd || op == BO::kSubtract;
+    if (add_sub || op == BO::kMultiply) {
+      if (lt.type == VT::kInt64 && rt.type == VT::kInt64 &&
+          lt.is_unsigned == rt.is_unsigned) {
+        return MakeSB(VT::kInt64, false, lt.is_unsigned);
+      }
+      if (is_num(lt.type) && is_num(rt.type)) {
+        if (lt.type == VT::kDouble || rt.type == VT::kDouble) {
+          return MakeSB(VT::kDouble);
+        }
+        if (lt.type == VT::kNumeric || rt.type == VT::kNumeric) {
+          return MakeSB(VT::kNumeric);
+        }
+      }
+      if (add_sub) {
+        const auto is_signed_i64 = [](const SB& s) {
+          return s.type == VT::kInt64 && !s.is_unsigned;
+        };
+        if ((lt.type == VT::kDate && is_signed_i64(rt)) ||
+            (op == BO::kAdd && is_signed_i64(lt) && rt.type == VT::kDate) ||
+            (lt.type == VT::kDate && rt.type == VT::kInterval) ||
+            (op == BO::kAdd && lt.type == VT::kInterval &&
+             rt.type == VT::kDate)) {
+          return MakeSB(VT::kDate);
+        }
+        if (lt.type == VT::kInterval && rt.type == VT::kInterval) {
+          return MakeSB(VT::kInterval);
+        }
+      } else {
+        if ((lt.type == VT::kInterval && rt.type == VT::kInt64) ||
+            (lt.type == VT::kInt64 && rt.type == VT::kInterval)) {
+          return MakeSB(VT::kInterval);
+        }
+      }
+    }
+    if (op == BO::kDivide && is_num(lt.type) && is_num(rt.type)) {
+      const bool has_dbl = lt.type == VT::kDouble || rt.type == VT::kDouble;
+      const bool has_num = lt.type == VT::kNumeric || rt.type == VT::kNumeric;
+      return MakeSB(has_num && !has_dbl ? VT::kNumeric : VT::kDouble);
+    }
+    if ((op == BO::kLike || op == BO::kNotLike) && IsStrSB(lt) && IsStrSB(rt)) {
+      return BoolSB();
+    }
+  }
   return (op == BO::kLike || op == BO::kNotLike)
              ? ((IsStrSB(lt) && NoCISB(lt) && IsStrSB(rt) && NoCISB(rt) &&
                  (HasType(bin.Right(), TT::kConstantValue)
@@ -1113,8 +1185,51 @@ OSB ResolveBinSB(const BinaryExpression& bin, const SB& lt, const SB& rt) {
              ? OSB(MakeSB(VT::kInt64))
              : std::nullopt;
 }
+OSB ResolveCastStaticSB(const CastExpression& cast, const SB* child_sb) {
+  std::string u = AsciiToUpper(cast.TargetTypeName());
+  if (u.starts_with("ARRAY<")) {
+    return MakeSB(VT::kArray);
+  }
+  if (const size_t p = u.find('('); p != kNpos) {
+    u.resize(p);
+  }
+  if (u == "BOOL" || u == "BOOLEAN") {
+    return BoolSB();
+  }
+  if (WordIn(" int64 bigint int integer int32 smallint tinyint ",
+             AsciiToLower(u))) {
+    return MakeSB(VT::kInt64);
+  }
+  if (u == "UINT64" || u == "UINT32") {
+    return MakeSB(VT::kInt64, false, true);
+  }
+  if (WordIn(" float64 double float float32 real ", AsciiToLower(u))) {
+    return MakeSB(VT::kDouble);
+  }
+  if (WordIn(" numeric bignumeric decimal bigdecimal ", AsciiToLower(u))) {
+    return MakeSB(VT::kNumeric);
+  }
+  if (u == "BYTES" || u == "BYTES FORMAT HEX" || u == "BYTES FORMAT BASE64") {
+    return MakeSB(VT::kBytes);
+  }
+  if (u == "STRING" || u == "VARCHAR" || u == "CHAR" || u == "TEXT" ||
+      u == "STRING FORMAT HEX" || u == "STRING FORMAT BASE64") {
+    const Collation coll =
+        (child_sb != nullptr && child_sb->type == VT::kVarChar &&
+         !child_sb->is_json)
+            ? child_sb->collation
+            : Collation::kNone;
+    return StrSB(coll);
+  }
+  if (u == "DATE") return MakeSB(VT::kDate);
+  if (u == "TIMESTAMP") return MakeSB(VT::kTimestamp);
+  if (u == "DATETIME") return MakeSB(VT::kDatetime);
+  if (u == "TIME") return MakeSB(VT::kTime);
+  if (u == "INTERVAL") return MakeSB(VT::kInterval);
+  return std::nullopt;
+}
 OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
-                const std::vector<SB>& ats) {
+                const std::vector<SB>& ats, SBResolveMode mode) {
   const std::string name = AsciiToLower(fn.FuncName());
   if ((name == "coalesce" && !ats.empty()) ||
       (name == "ifnull" && ats.size() == 2)) {
@@ -1135,6 +1250,12 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
   if ((name == "substr" || name == "substring") &&
       (ats.size() == 2 || ats.size() == 3)) {
     int64_t len = 0;
+    if (mode == SBResolveMode::kStaticType && IsStrSB(ats[0]) &&
+        (ats[1].type == VT::kInt64 || ats[1].type == VT::kNull) &&
+        (ats.size() == 2 || ats[2].type == VT::kInt64 ||
+         ats[2].type == VT::kNull)) {
+      return StrSB(ats[0].collation);
+    }
     return (IsStrSB(ats[0]) && !ats[1].is_unsigned &&
             (ats[1].type == VT::kInt64 || ats[1].type == VT::kNull) &&
             (ats.size() == 2 || ats[2].type == VT::kNull ||
@@ -1158,8 +1279,9 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
     return MakeSB(VT::kInt64);
   }
   if (ats.size() == 2 && WordIn(" trim ltrim rtrim ", name)) {
-    if (IsStrSB(ats[0]) && IsStrSB(ats[1]) && NoCISB(ats[0]) &&
-        NoCISB(ats[1])) {
+    if (IsStrSB(ats[0]) && IsStrSB(ats[1]) &&
+        (mode == SBResolveMode::kStaticType ||
+         (NoCISB(ats[0]) && NoCISB(ats[1])))) {
       return StrSB(Collation::kNone);
     }
     const bool b0 = ats[0].type == VT::kBytes || ats[0].type == VT::kNull;
@@ -1262,7 +1384,124 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
     }
     return MakeSB(VT::kInt64, false, ats[0].is_unsigned);
   }
-  return AllOf(ats, &SB::is_constant) ? EvalConstSB(expr) : std::nullopt;
+  if (AllOf(ats, &SB::is_constant)) {
+    if (auto folded = EvalConstSB(expr);
+        folded || mode == SBResolveMode::kTotal) {
+      return folded;
+    }
+  }
+  if (mode != SBResolveMode::kStaticType) {
+    return std::nullopt;
+  }
+  if (name == "concat") {
+    if (AnyOf(ats, [](const SB& a) { return a.is_json; })) {
+      return std::nullopt;
+    }
+    bool any_arr = false;
+    bool any_bytes = false;
+    for (const SB& a : ats) {
+      any_arr |= a.type == VT::kArray;
+      any_bytes |= a.type == VT::kBytes;
+    }
+    if (any_arr) {
+      return MakeSB(VT::kArray);
+    }
+    if (any_bytes) {
+      return MakeSB(VT::kBytes);
+    }
+    return StrSB(Collation::kNone);
+  }
+  if (name == "if" && ats.size() == 3) {
+    OSB res;
+    return (MergeSB(res, ats[1]) && MergeSB(res, ats[2]))
+               ? OSB(res.value_or(NullBoolSB()))
+               : std::nullopt;
+  }
+  if (WordIn(" round trunc truncate abs ceil ceiling floor ", name) &&
+      !ats.empty()) {
+    const bool ok_arity = WordIn(" round trunc truncate ", name)
+                              ? (ats.size() == 1 || ats.size() == 2)
+                              : (ats.size() == 1);
+    const VT t0 = ats[0].type;
+    if (ok_arity && (t0 == VT::kInt64 || t0 == VT::kDouble ||
+                     t0 == VT::kNumeric || t0 == VT::kNull)) {
+      return MakeSB(t0, false, ats[0].is_unsigned);
+    }
+  }
+  if (name == "div" && ats.size() == 2) {
+    const auto num_or_null = [](VT t) {
+      return t == VT::kInt64 || t == VT::kDouble || t == VT::kNumeric ||
+             t == VT::kNull;
+    };
+    const VT t0 = ats[0].type;
+    const VT t1 = ats[1].type;
+    if (num_or_null(t0) && num_or_null(t1)) {
+      const bool has_dbl = t0 == VT::kDouble || t1 == VT::kDouble;
+      const bool has_num = t0 == VT::kNumeric || t1 == VT::kNumeric;
+      if (has_num && !has_dbl) {
+        return MakeSB(VT::kNumeric);
+      }
+      if (!has_dbl && ats[0].is_unsigned == ats[1].is_unsigned) {
+        return MakeSB(VT::kInt64, false, ats[0].is_unsigned);
+      }
+    }
+  }
+  if ((name == "date_add" || name == "date_sub") &&
+      (ats.size() == 2 || ats.size() == 3)) {
+    const VT t0 = ats[0].type;
+    if (t0 == VT::kDate || t0 == VT::kDatetime || t0 == VT::kTimestamp) {
+      return MakeSB(t0);
+    }
+  }
+  if (name == "date_trunc" && (ats.size() == 2 || ats.size() == 3)) {
+    const VT t0 = ats[0].type;
+    if (t0 == VT::kDate || t0 == VT::kDatetime || t0 == VT::kTimestamp) {
+      return MakeSB(t0);
+    }
+  }
+  if (name == "datetime_trunc" && (ats.size() == 2 || ats.size() == 3) &&
+      (ats[0].type == VT::kDatetime || ats[0].type == VT::kTimestamp ||
+       ats[0].type == VT::kDate)) {
+    return MakeSB(VT::kDatetime);
+  }
+  if (name == "timestamp_trunc" && (ats.size() == 2 || ats.size() == 3) &&
+      (ats[0].type == VT::kTimestamp || ats[0].type == VT::kDatetime ||
+       ats[0].type == VT::kDate)) {
+    return MakeSB(VT::kTimestamp);
+  }
+  if ((name == "date_diff" || name == "datetime_diff" ||
+       name == "timestamp_diff") &&
+      ats.size() == 3) {
+    return MakeSB(VT::kInt64);
+  }
+  if (name.starts_with("extract_") && (ats.size() == 1 || ats.size() == 2)) {
+    const VT t0 = ats[0].type;
+    if (t0 == VT::kDate || t0 == VT::kDatetime || t0 == VT::kTimestamp ||
+        t0 == VT::kTime || t0 == VT::kInterval || t0 == VT::kNull) {
+      if (name == "extract_date") return MakeSB(VT::kDate);
+      if (name == "extract_datetime") return MakeSB(VT::kDatetime);
+      if (name == "extract_time") return MakeSB(VT::kTime);
+      if (name.starts_with("extract_week(") ||
+          WordIn(" extract_year extract_month extract_day extract_quarter "
+                 "extract_dayofweek extract_dayofyear extract_hour "
+                 "extract_minute extract_second extract_week extract_isoweek "
+                 "extract_isoyear extract_weekday extract_microsecond "
+                 "extract_millisecond extract_nanosecond ",
+                 name)) {
+        return MakeSB(VT::kInt64);
+      }
+    }
+  }
+  if (WordIn(" left right replace reverse lpad rpad repeat ", name) &&
+      !ats.empty()) {
+    if (ats[0].type == VT::kBytes) {
+      return MakeSB(VT::kBytes);
+    }
+    if (IsStrSB(ats[0])) {
+      return StrSB(Collation::kNone);
+    }
+  }
+  return std::nullopt;
 }
 
 // Lean proof: lean/TinylambOpt/Optimizer/PredicateAndRelationalLowering.lean
@@ -1289,12 +1528,13 @@ struct ColLookupRef {
 };
 
 OSB ResolveSBTypeWithLookup(const E& expr, ColLookupRef lookup,  // NOLINT
-                            size_t depth = 0) {
+                            size_t depth = 0,
+                            SBResolveMode mode = SBResolveMode::kTotal) {
   if (!expr || depth > 128) {
     return std::nullopt;
   }
   const auto rec = [&](const E& x) {
-    return ResolveSBTypeWithLookup(x, lookup, depth + 1);
+    return ResolveSBTypeWithLookup(x, lookup, depth + 1, mode);
   };
   switch (expr->Type()) {
     case TT::kConstantValue:
@@ -1312,13 +1552,13 @@ OSB ResolveSBTypeWithLookup(const E& expr, ColLookupRef lookup,  // NOLINT
     }
     case TT::kUnaryExp: {
       const auto ct = rec(AsUn(expr).Child());
-      return ct ? ResolveUnSB(AsUn(expr), *ct) : std::nullopt;
+      return ct ? ResolveUnSB(AsUn(expr), *ct, mode) : std::nullopt;
     }
     case TT::kBinaryExp: {
       const auto& bin = AsBin(expr);
       const auto lt = rec(bin.Left());
       const auto rt = rec(bin.Right());
-      return (lt && rt) ? ResolveBinSB(bin, *lt, *rt) : std::nullopt;
+      return (lt && rt) ? ResolveBinSB(bin, *lt, *rt, mode) : std::nullopt;
     }
     case TT::kInExp: {
       const auto& in = AsIn(expr);
@@ -1340,7 +1580,9 @@ OSB ResolveSBTypeWithLookup(const E& expr, ColLookupRef lookup,  // NOLINT
       };
       return (AllOf(c.when_clauses_,
                     [&](const auto& w) {
-                      return rec(w.first) && add_b(w.second);
+                      return (mode == SBResolveMode::kStaticType ||
+                              rec(w.first).has_value()) &&
+                             add_b(w.second);
                     }) &&
               (!c.else_clause_ || add_b(c.else_clause_)))
                  ? OSB(res.value_or(NullBoolSB()))
@@ -1360,17 +1602,32 @@ OSB ResolveSBTypeWithLookup(const E& expr, ColLookupRef lookup,  // NOLINT
         }
         ats.push_back(*at);
       }
-      return ResolveFnSB(expr, fn, ats);
+      return ResolveFnSB(expr, fn, ats, mode);
     }
-    case TT::kCastExp:
-    case TT::kIntervalExp:
-      return AllKids(expr,
-                     [&](const E& ch) {
-                       const auto cht = rec(ch);
-                       return cht && cht->is_constant;
-                     })
-                 ? EvalConstSB(expr)
+    case TT::kCastExp: {
+      const auto cht = rec(AsCast(expr).Child());
+      if (cht && cht->is_constant) {
+        if (auto folded = EvalConstSB(expr);
+            folded || mode == SBResolveMode::kTotal) {
+          return folded;
+        }
+      }
+      return mode == SBResolveMode::kStaticType
+                 ? ResolveCastStaticSB(AsCast(expr), cht ? &*cht : nullptr)
                  : std::nullopt;
+    }
+    case TT::kIntervalExp:
+      if (AllKids(expr, [&](const E& ch) {
+            const auto cht = rec(ch);
+            return cht && cht->is_constant;
+          })) {
+        if (auto folded = EvalConstSB(expr);
+            folded || mode == SBResolveMode::kTotal) {
+          return folded;
+        }
+      }
+      return mode == SBResolveMode::kStaticType ? OSB(MakeSB(VT::kInterval))
+                                                : std::nullopt;
     case TT::kArrayExp: {
       const auto& arr = AsArr(expr);
       OSB elem_type;
@@ -1379,7 +1636,8 @@ OSB ResolveSBTypeWithLookup(const E& expr, ColLookupRef lookup,  // NOLINT
       for (const E& el : arr.Elements()) {
         const auto et = rec(el);
         if (!et) {
-          return std::nullopt;
+          return mode == SBResolveMode::kStaticType ? OSB(MakeSB(VT::kArray))
+                                                    : std::nullopt;
         }
         all_const &= et->is_constant;
         if (et->type == VT::kArray || !MergeSB(elem_type, *et)) {
@@ -1387,10 +1645,12 @@ OSB ResolveSBTypeWithLookup(const E& expr, ColLookupRef lookup,  // NOLINT
         }
       }
       if (!arr.ElementSqlType().empty() || !same_elem_type) {
-        return (all_const && !HasParam(expr) &&
-                expr->TouchedColumns().empty() && Eval0(expr).HasValue())
-                   ? OSB(MakeSB(VT::kArray))
-                   : std::nullopt;
+        if (all_const && !HasParam(expr) && expr->TouchedColumns().empty() &&
+            Eval0(expr).HasValue()) {
+          return MakeSB(VT::kArray);
+        }
+        return mode == SBResolveMode::kStaticType ? OSB(MakeSB(VT::kArray))
+                                                  : std::nullopt;
       }
       return MakeSB(VT::kArray);
     }
@@ -1399,8 +1659,19 @@ OSB ResolveSBTypeWithLookup(const E& expr, ColLookupRef lookup,  // NOLINT
   }
 }
 
+// Pure static result-type resolution (may still throw at runtime). Use ONLY
+// in callers that never drop, duplicate, or reorder `expr` without checking
+// SafeDup / NoThrow / ResolveSBType separately.
+OSB ResolveStaticType(const E& expr, const Schema& schema, size_t depth = 0) {
+  return ResolveSBTypeWithLookup(expr, ColLookupRef::FromSchema(schema), depth,
+                                 SBResolveMode::kStaticType);
+}
+
+// Totality + exact-type proof: returns a value only when `expr` is proven free
+// of catchable SQL errors under `schema`.
 OSB ResolveSBType(const E& expr, const Schema& schema, size_t depth = 0) {
-  return ResolveSBTypeWithLookup(expr, ColLookupRef::FromSchema(schema), depth);
+  return ResolveSBTypeWithLookup(expr, ColLookupRef::FromSchema(schema), depth,
+                                 SBResolveMode::kTotal);
 }
 
 bool NoThrowWithLookup(const E& expr,  // NOLINT(misc-no-recursion)
@@ -2170,7 +2441,7 @@ bool IsPlainStr(const E& input) {
             (CVal(input).type == VT::kVarChar && !CVal(input).IsJson()));
   }
   const Schema* s = NEmpS();
-  const auto r = s != nullptr ? ResolveSBType(input, *s) : OSB{};
+  const auto r = s != nullptr ? ResolveStaticType(input, *s) : OSB{};
   return r && r->type == VT::kVarChar && !r->is_json;
 }
 
@@ -2186,7 +2457,7 @@ bool HasCaseInsensitiveCollation(const E& e) {
         ImplicitSchemaCollation(e.get(), *s) == Collation::kCaseInsensitive) {
       return true;
     }
-    if (const auto sb = ResolveSBType(e, *s);
+    if (const auto sb = ResolveStaticType(e, *s);
         sb && sb->collation == Collation::kCaseInsensitive) {
       return true;
     }
@@ -2248,6 +2519,63 @@ E R_FoldFn(const E& e) {
   });
   return ok ? R_FoldClosed(e) : E{};
 }
+size_t CountAstNodesCapped(const E& expr,  // NOLINT(misc-no-recursion)
+                           size_t cap) {
+  if (!expr || cap == 0) {
+    return 0;
+  }
+  size_t count = 1;
+  (void)EachKid(expr, [&](const E& ch) {
+    if (count >= cap) {
+      return false;
+    }
+    count += CountAstNodesCapped(ch, cap - count);
+    return count < cap;
+  });
+  return count;
+}
+
+E R_ExpandBetween(const E& e) {
+  const auto& fn = AsFn(e);
+  if (fn.FuncId() != ScalarFunctionId::kInternalBetween ||
+      fn.Args().size() != 3) {
+    return {};
+  }
+  const E& x = fn.Args()[0];
+  const E& lo = fn.Args()[1];
+  const E& hi = fn.Args()[2];
+  if (!x || !lo || !hi || !SafeDup(x) || HasParam(x)) {
+    return {};
+  }
+  // Bound probe duplication so nested BETWEEN cannot blow up AST size as 2^N.
+  constexpr size_t kMaxExpandBetweenProbeNodes = 12;
+  if (CountAstNodesCapped(x, kMaxExpandBetweenProbeNodes + 1) >
+      kMaxExpandBetweenProbeNodes) {
+    return {};
+  }
+  const auto all_cols_in_schema = [](const E& expr, const Schema& schema) {
+    return AllOf(expr->TouchedColumns(), [&](const ColumnName& col) {
+      return FindUniqueCol(schema, col) != nullptr;
+    });
+  };
+  const Schema* s = NEmpS();
+  // BinaryExpression resolves implicit-vs-explicit collation conflicts via
+  // ResolveComparisonOperandCollations, whereas __between does not; fail
+  // closed when expansion could change collation-override behavior, including
+  // on empty or partial schemas missing referenced columns.
+  if (s != nullptr && all_cols_in_schema(x, *s) && all_cols_in_schema(lo, *s) &&
+      all_cols_in_schema(hi, *s)) {
+    if (EncodeBinaryCollationOverride(x.get(), lo.get(), *s) != 0 ||
+        EncodeBinaryCollationOverride(x.get(), hi.get(), *s) != 0) {
+      return {};
+    }
+  } else if (HasExplicitCollation(x.get()) || HasExplicitCollation(lo.get()) ||
+             HasExplicitCollation(hi.get())) {
+    return {};
+  }
+  return Bin(Bin(x, BO::kGreaterThanEquals, lo), BO::kAnd,
+             Bin(x, BO::kLessThanEquals, hi));
+}
 E R_SimpIn(const E& e) {
   const auto& in = AsIn(e);
   VE items;
@@ -2281,7 +2609,7 @@ E R_SimpIn(const E& e) {
         if (s == nullptr) {
           return false;
         }
-        const OSB os = ResolveSBType(o_exp, *s);
+        const OSB os = ResolveStaticType(o_exp, *s);
         if (!os || os->type != VT::kVarChar || os->is_json) {
           return false;
         }
@@ -2640,7 +2968,7 @@ E LikeToCmp(const E& l, const E& pat_exp, BO target_op) {
   if (s == nullptr) {
     return {};
   }
-  const OSB ls = ResolveSBType(l, *s);
+  const OSB ls = ResolveStaticType(l, *s);
   const Collation pc = CollationOf(p);
   if (!ls || ls->type != VT::kVarChar || ls->is_json ||
       (ls->collation != Collation::kNone && pc != Collation::kNone &&
@@ -2743,11 +3071,45 @@ E SimpNullif(const E& expr, const E& a, const E& b, bool to_case) {
              ? CaseExp({{Bin(a, BO::kEquals, b), Lit()}}, a)
              : E{};
 }
+bool SBTypeMatchesRuntimeType(const SB& sb, TT rt) {
+  if (rt == TT::kInvalid) {
+    return sb.type == VT::kNull;
+  }
+  switch (sb.type) {
+    case VT::kNull:
+      return false;
+    case VT::kInt64:
+      return rt == TT::kBigInt || rt == TT::kInteger;
+    case VT::kDouble:
+      return rt == TT::kDouble;
+    case VT::kNumeric:
+      return rt == TT::kNumeric;
+    case VT::kDate:
+      return rt == TT::kDate;
+    case VT::kTimestamp:
+      return rt == TT::kTimestamp;
+    case VT::kDatetime:
+      return rt == TT::kDatetime;
+    case VT::kTime:
+      return rt == TT::kTime;
+    case VT::kInterval:
+      return rt == TT::kInterval;
+    case VT::kVarChar:
+      return rt == TT::kVarChar;
+    case VT::kBytes:
+      return rt == TT::kBytes;
+    case VT::kArray:
+      return rt == TT::kArray;
+    default:
+      return false;
+  }
+}
 bool AllArgsShareSBType(const VE& args, const Schema& schema) {
   OSB merged;
   for (const E& a : args) {
-    const OSB sb = ResolveSBType(a, schema);
-    if (!sb || !MergeSB(merged, *sb)) {
+    const OSB sb = ResolveStaticType(a, schema);
+    if (!sb || !MergeSB(merged, *sb) ||
+        !SBTypeMatchesRuntimeType(*sb, ResType(a, schema))) {
       return false;
     }
   }
@@ -2863,21 +3225,56 @@ E R_FactorAnd(const E& expr) {
 }
 E MergeArrays(const VE& arrays) {
   std::string et;
+  bool has_nonempty_untyped = false;
   VE merged;
   for (const E& el : arrays) {
     if (!HasType(el, TT::kArrayExp)) {
       return {};
     }
     const auto& arr = AsArr(el);
-    if (!arr.ElementSqlType().empty()) {
-      if (!et.empty() && et != arr.ElementSqlType()) {
+    std::string elem_type = arr.ElementSqlType();
+    if (elem_type.empty()) {
+      if (arr.Elements().empty()) {
+        // Bare [] evaluates to Value::Array({}, "INT64") in TryBuildArray.
+        elem_type = "INT64";
+      } else {
+        has_nonempty_untyped = true;
+      }
+    }
+    if (has_nonempty_untyped && arrays.size() > 1) {
+      return {};
+    }
+    if (!elem_type.empty()) {
+      if (!et.empty() && et != elem_type) {
         return {};
       }
-      et = arr.ElementSqlType();
+      et = std::move(elem_type);
     }
     merged.insert(merged.end(), arr.Elements().begin(), arr.Elements().end());
   }
   return ArrExp(std::move(merged), et);
+}
+std::string StaticArrayElementSqlType(const E& e) {
+  if (!e) {
+    return {};
+  }
+  if (HasType(e, TT::kArrayExp)) {
+    const auto& arr = AsArr(e);
+    if (arr.ElementSqlType().empty()) {
+      return arr.Elements().empty() ? "INT64" : std::string{};
+    }
+    return std::string(TrimAsciiWhitespace(arr.ElementSqlType()));
+  }
+  if (HasType(e, TT::kCastExp)) {
+    // Match CastExpression::ParseType / TryCastValueCore, which do not trim
+    // outer whitespace on TargetTypeName().
+    const std::string u = AsciiToUpper(AsCast(e).TargetTypeName());
+    if (u.starts_with("ARRAY<") && u.ends_with(">")) {
+      return std::string(
+          TrimAsciiWhitespace(std::string_view(u).substr(6, u.size() - 7)));
+    }
+  }
+  return {};
 }
 E R_ArrFlat(const E& expr) {
   const auto& fn = AsFn(expr);
@@ -2908,17 +3305,28 @@ E R_ArrFlat(const E& expr) {
   const auto is_arr = [](const E& a) { return HasType(a, TT::kArrayExp); };
   if (flat.size() >= 2 && !AllOf(flat, is_arr)) {
     VE ne;
-    for (const E& a : flat) {
-      if (!is_arr(a) || !AsArr(a).Elements().empty()) {
-        ne.push_back(a);
+    bool has_prior_typed_arr = false;
+    for (size_t i = 0; i < flat.size(); ++i) {
+      const E& a = flat[i];
+      const std::string a_elem = StaticArrayElementSqlType(a);
+      if (is_arr(a) && AsArr(a).Elements().empty()) {
+        const std::string empty_elem = AsciiToUpper(a_elem);
+        const bool next_matches =
+            !empty_elem.empty() && i + 1 < flat.size() &&
+            AsciiToUpper(StaticArrayElementSqlType(flat[i + 1])) == empty_elem;
+        if (has_prior_typed_arr || next_matches) {
+          continue;
+        }
       }
+      has_prior_typed_arr |= !a_elem.empty();
+      ne.push_back(a);
     }
     if (ne.size() != flat.size()) {
       if (ne.size() != 1) {
         return ne.empty() ? ArrExp({}) : FnExp("array_concat", std::move(ne));
       }
       const Schema* s = ActS();
-      const auto r = s != nullptr ? ResolveSBType(ne[0], *s) : OSB{};
+      const auto r = s != nullptr ? ResolveStaticType(ne[0], *s) : OSB{};
       if (is_arr(ne[0]) || (r && r->type == VT::kArray)) {
         return ne[0];
       }
@@ -3525,8 +3933,8 @@ E R_IsDistinctSimplify(const E& expr) {
   // DISTINCT FROM NaN, yet NaN != NaN), IS [NOT] DISTINCT FROM reduces to !=/=.
   if (schema && IsProvenNotNull(l) && IsProvenNotNull(r) &&
       !SideCanBeDouble(l, *schema) && !SideCanBeDouble(r, *schema)) {
-    const OSB ls = ResolveSBType(l, *schema);
-    const OSB rs = ResolveSBType(r, *schema);
+    const OSB ls = ResolveStaticType(l, *schema);
+    const OSB rs = ResolveStaticType(r, *schema);
     if (ls && rs && SBComparable(*ls, *rs)) {
       return Bin(l, is_distinct ? BO::kNotEquals : BO::kEquals, r);
     }
@@ -3544,7 +3952,7 @@ E R_LikeMatchAll(const E& expr) {
     return {};
   }
   if (const Schema* s = NEmpS(); s != nullptr) {
-    const auto lsb = ResolveSBType(bin.Left(), *s);
+    const auto lsb = ResolveStaticType(bin.Left(), *s);
     const Collation pc = CollationOf(pat);
     if (!lsb || (lsb->collation != Collation::kNone && pc != Collation::kNone &&
                  lsb->collation != pc)) {
@@ -3666,7 +4074,7 @@ E R_ExtractYearToDateRange(const E& expr) {
       return {};
     }
     const E& d = fn.Args()[0];
-    const auto dt = ResolveSBType(d, *ActS());
+    const auto dt = ResolveStaticType(d, *ActS());
     if (!dt.has_value() ||
         (dt->type != VT::kDate && dt->type != VT::kDatetime)) {
       return {};
@@ -3795,7 +4203,7 @@ std::optional<TruncBucket> ComputeTruncBucket(const FunctionCallExpression& fn,
     if (days < kDateMinDays || days > kDateMaxDays) {
       return std::nullopt;
     }
-    const auto dt = ResolveSBType(args[0], schema);
+    const auto dt = ResolveStaticType(args[0], schema);
     if (!dt) {
       return std::nullopt;
     }
@@ -3855,7 +4263,7 @@ std::optional<TruncBucket> ComputeTruncBucket(const FunctionCallExpression& fn,
   if (part_v.IsNull() || part_v.type != VT::kVarChar) {
     return std::nullopt;
   }
-  const auto dt = ResolveSBType(args[0], schema);
+  const auto dt = ResolveStaticType(args[0], schema);
   if (!dt.has_value() || dt->type != expect) {
     return std::nullopt;
   }
@@ -4081,21 +4489,6 @@ E R_CanonBool(const E& expr) {
     }
   }
   return Un(s, UO::kNot);
-}
-size_t CountAstNodesCapped(const E& expr,  // NOLINT(misc-no-recursion)
-                           size_t cap) {
-  if (!expr || cap == 0) {
-    return 0;
-  }
-  size_t count = 1;
-  (void)EachKid(expr, [&](const E& ch) {
-    if (count >= cap) {
-      return false;
-    }
-    count += CountAstNodesCapped(ch, cap - count);
-    return count < cap;
-  });
-  return count;
 }
 
 E R_DistOrAnd(const E& expr) {
@@ -4560,7 +4953,7 @@ I64Range ProvenInt64Range(const E& a, const SB& sb, const Schema& schema,
     const auto& fn = AsFn(a);
     if (fn.Args().size() == 1 && fn.Args()[0]) {
       const std::string low = AsciiToLower(fn.FuncName());
-      if (const OSB asb = ResolveSBType(fn.Args()[0], schema)) {
+      if (const OSB asb = ResolveStaticType(fn.Args()[0], schema)) {
         if (const auto er = ExtractPartRange(low, asb->type)) {
           r = IntersectI64(r, *er);
         } else if (IsStrSB(*asb) &&
@@ -5220,7 +5613,7 @@ E TryRewriteDateArithOrExtractCmp(const E& cmp, const Schema& schema,
       int64_t kv = 0;
       const std::string low = AsciiToLower(fn.FuncName());
       if (low != "extract_year" && AsI64C(*lit, &kv) && SafeDup(fn.Args()[0])) {
-        if (const OSB asb = ResolveSBType(fn.Args()[0], schema)) {
+        if (const OSB asb = ResolveStaticType(fn.Args()[0], schema)) {
           if (const auto pr = ExtractPartRange(low, asb->type)) {
             if (op == BO::kNotEquals) {
               if (kv < pr->lo || kv > pr->hi) {
@@ -6224,19 +6617,34 @@ struct SargAtom {
       : target(std::move(t)), domain(d), set(std::move(s)) {}
 };
 
+std::optional<Value> ExtractSargLiteral(const E& expr) {
+  if (!expr || HasParam(expr)) {
+    return std::nullopt;
+  }
+  if (IsConst(expr)) {
+    return CVal(expr);
+  }
+  if (HasType(expr, TT::kIntervalExp) && expr->TouchedColumns().empty()) {
+    const SOV v = Eval0(expr);
+    if (v.HasValue() && v.Value().type == VT::kInterval) {
+      return v.Value();
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<SargAtom> ParseSargInList(const InExpression& in, bool negated,
                                         const Schema& schema,
                                         bool allow_ci = true) {
   if (in.list_.empty() || in.list_.size() > kMaxSargAtomPoints) {
     return std::nullopt;
   }
-  const E& first = in.list_.front();
-  if (!IsConst(first) || HasParam(first) || CVal(first).IsNull()) {
+  const std::optional<Value> first_v = ExtractSargLiteral(in.list_.front());
+  if (!first_v || first_v->IsNull()) {
     return std::nullopt;
   }
-  const Collation first_lc = CVal(first).type == VT::kVarChar
-                                 ? CollationOf(CVal(first))
-                                 : Collation::kNone;
+  const Collation first_lc =
+      first_v->type == VT::kVarChar ? CollationOf(*first_v) : Collation::kNone;
   const auto dom = ResolveSargDomain(in.child_, schema, first_lc, allow_ci);
   if (!dom) {
     return std::nullopt;
@@ -6246,20 +6654,19 @@ std::optional<SargAtom> ParseSargInList(const InExpression& in, bool negated,
   VE deduped;
   deduped.reserve(in.list_.size());
   for (const E& item : in.list_) {
-    if (!IsConst(item) || HasParam(item) || CVal(item).IsNull()) {
+    const std::optional<Value> v = ExtractSargLiteral(item);
+    if (!v || v->IsNull() || !dom->IsValidValue(*v)) {
       return std::nullopt;
     }
-    const Value& v = CVal(item);
-    if (!dom->IsValidValue(v)) {
+    if (dom->type == VT::kVarChar && CollationOf(*v) != first_lc) {
       return std::nullopt;
     }
-    if (dom->type == VT::kVarChar && CollationOf(v) != first_lc) {
-      return std::nullopt;
-    }
-    if (!AnyOf(deduped,
-               [&](const E& k) { return dom->Compare(CVal(k), v) == 0; })) {
+    if (!AnyOf(deduped, [&](const E& k) {
+          const std::optional<Value> kv = ExtractSargLiteral(k);
+          return kv && dom->Compare(*kv, *v) == 0;
+        })) {
       deduped.push_back(item);
-      vals.push_back(v);
+      vals.push_back(*v);
     }
   }
   auto ss = SargSet::FromPoints(*dom, vals);
@@ -6312,12 +6719,11 @@ std::optional<SargAtom> ParseSargAtom(const E& expr, const Schema& schema) {
     const bool lit_right = HasType(bin.Right(), TT::kIntervalExp);
     const E& tgt = lit_right ? bin.Left() : bin.Right();
     const E& ivx = lit_right ? bin.Right() : bin.Left();
-    if (!HasType(ivx, TT::kIntervalExp) || HasType(tgt, TT::kIntervalExp) ||
-        HasParam(ivx) || !ivx->TouchedColumns().empty()) {
+    if (!HasType(ivx, TT::kIntervalExp) || HasType(tgt, TT::kIntervalExp)) {
       return std::nullopt;
     }
-    const SOV v = Eval0(ivx);
-    if (!v.HasValue() || v.Value().type != VT::kInterval) {
+    const std::optional<Value> v = ExtractSargLiteral(ivx);
+    if (!v || v->type != VT::kInterval) {
       return std::nullopt;
     }
     const BO cmp_op = lit_right ? bin.Op() : FlipComparison(bin.Op());
@@ -6325,7 +6731,7 @@ std::optional<SargAtom> ParseSargAtom(const E& expr, const Schema& schema) {
     if (!dom || dom->type != VT::kInterval) {
       return std::nullopt;
     }
-    auto ss = SargSet::FromComparison(*dom, cmp_op, v.Value());
+    auto ss = SargSet::FromComparison(*dom, cmp_op, *v);
     if (!ss) {
       return std::nullopt;
     }
@@ -6465,26 +6871,28 @@ std::optional<SargSet> TryParseSingleTargetSarg(const E& expr, const E& target,
 }
 
 // Order closure over column-vs-column comparisons in a predicate-context
-// conjunction whose conjuncts are all non-throwing. Within one exact
-// SargDomain (same type and signedness, no implicit coercion; VARCHAR only
-// without a case-insensitive collation; DOUBLE is not a SargDomain), `x < y`,
-// `x <= y` and `x = y` are edges of a strict / non-strict order (`!=` is not).
-// The transitive closure (a) folds the conjunction to FALSE on a strict cycle
-// or when a derived constant bound empties a column's SargSet, (b) replaces
-// every weak cycle (a strongly connected component of the <=/= graph with at
-// least one non-`=` edge, e.g. `a <= b AND b <= c AND c <= a`) by the
-// spanning equality chain `a = b AND a = c`, and (c) appends constant
-// bounds implied through the chain (`x < y AND y <= 10` -> `x < 10`) only when
-// they strictly shrink the column's existing SargSet, so a second pass is a
-// no-op and growth is bounded by 2 * kMaxOrderTerms^2 conjuncts per pass. Every
-// derived conjunct is TRUE whenever all original conjuncts are TRUE (a TRUE
-// comparison has non-NULL operands), so only TRUE vs {FALSE, NULL} is
-// preserved.
+// conjunction. Within one exact SargDomain (same type and signedness, no
+// implicit coercion; VARCHAR only without a case-insensitive collation; DOUBLE
+// is not a SargDomain), `x < y`, `x <= y` and `x = y` are edges of a strict /
+// non-strict order (`!=` is not). Only safe conjuncts contribute edges and
+// bounds. When `allow_destructive` is true (every conjunct in `conjs` is
+// non-throwing, pure, and boolean), the closure also (a) folds the conjunction
+// to FALSE on a strict cycle or when a derived constant bound empties a
+// column's SargSet, and (b) replaces every weak cycle (a strongly connected
+// component of the <=/= graph with at least one non-`=` edge, e.g.
+// `a <= b AND b <= c AND c <= a`) by the spanning equality chain
+// `a = b AND a = c`. Regardless of `allow_destructive`, (c) appends constant
+// bounds implied through the chain (`x < y AND y <= 10` -> `x < 10`) after all
+// original conjuncts only when they strictly shrink the column's existing
+// SargSet (and do not contradict it when `!allow_destructive`), preserving
+// left-to-right short-circuit order, volatility, and errors while bounding
+// growth by 2 * kMaxOrderTerms^2 conjuncts per pass.
 constexpr size_t kMaxOrderTerms = 16;
 constexpr size_t kMaxOrderEdges = 64;
 
 E SargInequalityClosure(const VE& conjs,
                         const std::vector<std::optional<SargAtom>>& atoms,
+                        const std::vector<bool>& safe, bool allow_destructive,
                         const Schema& schema) {
   struct Term {
     E expr;
@@ -6513,7 +6921,7 @@ E SargInequalityClosure(const VE& conjs,
     return terms.size() - 1;
   };
   for (size_t i = 0; i < conjs.size() && edges.size() < kMaxOrderEdges; ++i) {
-    if (atoms[i] || !HasType(conjs[i], TT::kBinaryExp)) {
+    if (!safe[i] || atoms[i] || !HasType(conjs[i], TT::kBinaryExp)) {
       continue;
     }
     const auto& bin = AsBin(conjs[i]);
@@ -6568,7 +6976,7 @@ E SargInequalityClosure(const VE& conjs,
   }
   for (size_t i = 0; i < n; ++i) {
     if (rel[(i * n) + i] == 2) {
-      return Lit(Value(false));
+      return allow_destructive ? Lit(Value(false)) : E{};
     }
   }
   std::vector<std::optional<SargSet>> sets(n);
@@ -6589,7 +6997,7 @@ E SargInequalityClosure(const VE& conjs,
   std::vector<Hull> hull(n);
   for (size_t t = 0; t < n; ++t) {
     if (sets[t] && sets[t]->IsEmpty()) {
-      return Lit(Value(false));
+      return allow_destructive ? Lit(Value(false)) : E{};
     }
     if (sets[t]) {
       hull[t] = {sets[t]->Intervals().front().lo,
@@ -6606,53 +7014,57 @@ E SargInequalityClosure(const VE& conjs,
   // equal. A component carrying at least one non-`=` edge has every conjunct
   // inside it replaced by the spanning chain `rep = t_k`; members are ordered
   // by first appearance as an edge endpoint, so a second pass (only `=` edges
-  // remain) is a no-op.
-  std::vector<size_t> order;
-  std::vector<bool> seen(n, false);
-  for (const Edge& e : edges) {
-    for (const size_t t : {e.from, e.to}) {
-      if (!seen[t]) {
-        seen[t] = true;
-        order.push_back(t);
-      }
-    }
-  }
-  std::vector<bool> assigned(n, false);
-  for (size_t oi = 0; oi < order.size(); ++oi) {
-    const size_t t = order[oi];
-    if (assigned[t]) {
-      continue;
-    }
-    std::vector<size_t> members = {t};
-    std::vector<bool> in_comp(n, false);
-    in_comp[t] = true;
-    for (size_t oj = oi + 1; oj < order.size(); ++oj) {
-      const size_t u = order[oj];
-      if (rel[(t * n) + u] != 0 && rel[(u * n) + t] != 0) {
-        members.push_back(u);
-        in_comp[u] = true;
-      }
-    }
-    for (const size_t mbr : members) {
-      assigned[mbr] = true;
-    }
-    if (members.size() < 2 || !AnyOf(edges, [&](const Edge& e) {
-          return !e.eq && in_comp[e.from] && in_comp[e.to];
-        })) {
-      continue;
-    }
-    size_t anchor = conjs.size();
+  // remain) is a no-op. Restricted to `allow_destructive` because replacing
+  // `a <= b AND b <= c AND c <= a` can turn NULL into FALSE and short-circuit
+  // a later unsafe conjunct.
+  if (allow_destructive) {
+    std::vector<size_t> order;
+    std::vector<bool> seen(n, false);
     for (const Edge& e : edges) {
-      if (in_comp[e.from] && in_comp[e.to]) {
-        dropped[e.conj] = true;
-        anchor = std::min(anchor, e.conj);
+      for (const size_t t : {e.from, e.to}) {
+        if (!seen[t]) {
+          seen[t] = true;
+          order.push_back(t);
+        }
       }
     }
-    for (size_t k = 1; k < members.size(); ++k) {
-      inject[anchor].push_back(Bin(terms[members.front()].expr, BO::kEquals,
-                                   terms[members[k]].expr));
+    std::vector<bool> assigned(n, false);
+    for (size_t oi = 0; oi < order.size(); ++oi) {
+      const size_t t = order[oi];
+      if (assigned[t]) {
+        continue;
+      }
+      std::vector<size_t> members = {t};
+      std::vector<bool> in_comp(n, false);
+      in_comp[t] = true;
+      for (size_t oj = oi + 1; oj < order.size(); ++oj) {
+        const size_t u = order[oj];
+        if (rel[(t * n) + u] != 0 && rel[(u * n) + t] != 0) {
+          members.push_back(u);
+          in_comp[u] = true;
+        }
+      }
+      for (const size_t mbr : members) {
+        assigned[mbr] = true;
+      }
+      if (members.size() < 2 || !AnyOf(edges, [&](const Edge& e) {
+            return !e.eq && in_comp[e.from] && in_comp[e.to];
+          })) {
+        continue;
+      }
+      size_t anchor = conjs.size();
+      for (const Edge& e : edges) {
+        if (in_comp[e.from] && in_comp[e.to]) {
+          dropped[e.conj] = true;
+          anchor = std::min(anchor, e.conj);
+        }
+      }
+      for (size_t k = 1; k < members.size(); ++k) {
+        inject[anchor].push_back(Bin(terms[members.front()].expr, BO::kEquals,
+                                     terms[members[k]].expr));
+      }
+      changed = true;
     }
-    changed = true;
   }
   // Appends `t op v` when it strictly shrinks t's SargSet; false if emptied.
   const auto tighten = [&](size_t t, BO op, const Value& v) {
@@ -6682,14 +7094,14 @@ E SargInequalityClosure(const VE& conjs,
                          (r == 2 || !lo->inclusive) ? BO::kGreaterThan
                                                     : BO::kGreaterThanEquals,
                          lo->value)) {
-        return Lit(Value(false));
+        return allow_destructive ? Lit(Value(false)) : E{};
       }
       if (const auto& hi = hull[j].hi;
           hi && !tighten(i,
                          (r == 2 || !hi->inclusive) ? BO::kLessThan
                                                     : BO::kLessThanEquals,
                          hi->value)) {
-        return Lit(Value(false));
+        return allow_destructive ? Lit(Value(false)) : E{};
       }
     }
   }
@@ -6817,7 +7229,8 @@ E R_SargSimplify(const E& expr) {
         const VE& src = atoms[first_in_idx]->in_items;
         kept.reserve(src.size());
         for (const E& item : src) {
-          if (merged.Contains(CVal(item))) {
+          const std::optional<Value> v = ExtractSargLiteral(item);
+          if (v && merged.Contains(*v)) {
             kept.push_back(item);
           }
         }
@@ -6890,8 +7303,7 @@ E R_SargSimplify(const E& expr) {
       }
     }
     if (!changed) {
-      return all_conjs_safe ? SargInequalityClosure(conjs, atoms, *schema)
-                            : E{};
+      return SargInequalityClosure(conjs, atoms, safe, all_conjs_safe, *schema);
     }
     VE out;
     out.reserve(conjs.size());
@@ -7705,8 +8117,8 @@ E R_IsNotDistinctFromToEq(const E& expr) {
   if (CVal(*c).type == VT::kDouble && std::isnan(CVal(*c).value.double_value)) {
     return {};
   }
-  const OSB xs = ResolveSBType(*x, *schema);
-  const OSB cs = ResolveSBType(*c, *schema);
+  const OSB xs = ResolveStaticType(*x, *schema);
+  const OSB cs = ResolveStaticType(*c, *schema);
   if (!xs || !cs || !SBComparable(*xs, *cs)) {
     return {};
   }
@@ -7973,6 +8385,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
        [](const E& e) { return AllKids(e, IsConst) ? R_FoldClosed(e) : E{}; });
     a1("fold_in", in0(), R_FoldIn);
     a1("fold_function", fn(), R_FoldFn);
+    a1("expand_between", fn(), R_ExpandBetween);
     a1("simplify_in_list", in0(), R_SimpIn);
     add("canonicalize_comparison",
         bops_lr({BO::kEquals, BO::kNotEquals, BO::kLessThan,
@@ -8559,7 +8972,7 @@ E RewriteTypedArithmetic(const E& expression,  // NOLINT(misc-no-recursion)
     });
     if (m1 != nullptr && IsNumOp(*val, schema) &&
         (CVal(*m1).type != VT::kDouble || IsDbl(*val) || [&] {
-          const auto sb = ResolveSBType(*val, schema);
+          const auto sb = ResolveStaticType(*val, schema);
           return sb && sb->type == VT::kDouble;
         }())) {
       return Un(*val, UO::kMinus);
@@ -8615,39 +9028,6 @@ bool ReferencesOnly(const E& expression,
          AllOf(expression->TouchedColumns(), [&](const ColumnName& col) {
            return !col.schema.empty() && relation_names.contains(col.schema);
          });
-}
-bool ContainsNotOfOrderedDoubleComparison(const E& expr,  // NOLINT
-                                          const Schema& schema) {
-  if (!expr) {
-    return false;
-  }
-  const auto ord_dbl = [&](const E& e) {
-    if (!HasType(e, TT::kBinaryExp)) {
-      return false;
-    }
-    const auto& b = AsBin(e);
-    return (b.Op() == BO::kLessThan || b.Op() == BO::kLessThanEquals ||
-            b.Op() == BO::kGreaterThan || b.Op() == BO::kGreaterThanEquals) &&
-           (SideCanBeDouble(b.Left(), schema) ||
-            SideCanBeDouble(b.Right(), schema));
-  };
-  const auto rec = [&](const E& x) {
-    return ContainsNotOfOrderedDoubleComparison(x, schema);
-  };
-  return (HasType(expr, TT::kUnaryExp) && AsUn(expr).Op() == UO::kNot &&
-          ord_dbl(AsUn(expr).Child())) ||
-         (IsBinOp(expr, BO::kXor) &&
-          (ord_dbl(AsBin(expr).Left()) || ord_dbl(AsBin(expr).Right()))) ||
-         (HasType(expr, TT::kLambdaExp) ? rec(expr->AsLambdaExpression().Body())
-                                        : AnyKid(expr, rec));
-}
-const ExpressionRuleSet& NotComparisonFreeRules() {
-  static const ExpressionRuleSet rules = [] {
-    ExpressionRuleSet copy = ExpressionRuleSet::Default();
-    copy.Remove("not_comparison");
-    return copy;
-  }();
-  return rules;
 }
 
 namespace {

@@ -7,7 +7,12 @@
 #include <string>
 #include <vector>
 
+#include "common/random_string.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "expression/interval_expression.hpp"
 #include "gtest/gtest.h"
+#include "query/sql_engine.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
@@ -289,7 +294,8 @@ TEST(SargSetTest, ColumnMetaDomainAndAtomParsing) {
   EXPECT_TRUE(SargDomainOfColumn(&x).has_value());
   EXPECT_TRUE(SargDomainOfColumn(&s).has_value());
   EXPECT_TRUE(SargDomainOfColumn(&u).has_value());
-  EXPECT_FALSE(SargDomainOfColumn(&ci).has_value());
+  ASSERT_TRUE(SargDomainOfColumn(&ci).has_value());
+  EXPECT_EQ(SargDomainOfColumn(&ci)->collation, Collation::kCaseInsensitive);
   EXPECT_FALSE(SargDomainOfColumn(&b).has_value());
   EXPECT_FALSE(SargDomainOfColumn(&d).has_value());
   EXPECT_FALSE(SargDomainOfColumn(nullptr).has_value());
@@ -341,6 +347,224 @@ TEST(SargSetTest, ColumnPredicateTreeUnitesAndIntersects) {
   EXPECT_TRUE(disj->set.Contains(Value(int64_t{9})));
   EXPECT_FALSE(disj->set.Contains(Value(int64_t{10})));
   EXPECT_FALSE(mixed_cols.has_value());
+}
+
+TEST(SargSetTest, IntervalAndCaseInsensitiveColumnDomainsAndPredicates) {
+  Column ci("ci", VT::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin("bin", VT::kVarChar);
+  bin.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Column plain("plain", VT::kVarChar);
+  const Column iv("iv", VT::kInterval);
+  const auto meta_of = [&](const ColumnName& c) -> const Column* {
+    for (const Column* col :
+         std::initializer_list<const Column*>{&ci, &bin, &plain, &iv}) {
+      if (c.name == col->Name().name) {
+        return col;
+      }
+    }
+    return nullptr;
+  };
+  const auto lit = [](const Value& v) { return ConstantValueExp(v); };
+  const auto ivl = [](int64_t months, int64_t days, int64_t nanos) {
+    return Value::Interval(
+        IntervalValue{.months = months, .days = days, .nanos = nanos});
+  };
+  const Value a_ci =
+      Value(std::string("A"))
+          .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Value a_bin =
+      Value(std::string("a"))
+          .WithCollation(static_cast<uint8_t>(Collation::kBinary));
+
+  const auto iv_dom = SargDomainOfColumn(&iv);
+  const auto ci_dom = SargDomainOfColumn(&ci);
+  const auto plain_dom = SargDomainOfColumn(&plain);
+
+  ASSERT_TRUE(iv_dom.has_value());
+  EXPECT_EQ(iv_dom->type, VT::kInterval);
+  EXPECT_FALSE(iv_dom->IsDiscrete());
+  EXPECT_TRUE(SargLiteralInDomain(ivl(0, 1, 0), *iv_dom));
+  EXPECT_FALSE(SargLiteralInDomain(Value(int64_t{1}), *iv_dom));
+
+  ASSERT_TRUE(ci_dom.has_value());
+  EXPECT_EQ(ci_dom->type, VT::kVarChar);
+  EXPECT_EQ(ci_dom->collation, Collation::kCaseInsensitive);
+  EXPECT_FALSE(ci_dom->IsDiscrete());
+  EXPECT_FALSE(SargDomainOfColumn(&bin).has_value());
+  EXPECT_TRUE(SargLiteralInDomain(Value(std::string("a")), *ci_dom));
+  EXPECT_TRUE(SargLiteralInDomain(a_ci, *ci_dom));
+  EXPECT_FALSE(SargLiteralInDomain(a_bin, *ci_dom));
+  ASSERT_TRUE(plain_dom.has_value());
+  EXPECT_FALSE(SargLiteralInDomain(a_ci, *plain_dom));
+  EXPECT_FALSE(SargLiteralInDomain(a_bin, *plain_dom));
+
+  const Expression c_iv = ColumnValueExp(ColumnName("t", "iv"));
+  const auto iv_range = ParseColumnSargPredicate(
+      BinaryExpressionExp(
+          BinaryExpressionExp(c_iv, BO::kGreaterThanEquals, lit(ivl(0, 1, 0))),
+          BO::kAnd,
+          BinaryExpressionExp(c_iv, BO::kLessThan, lit(ivl(1, 0, 0)))),
+      meta_of);
+  ASSERT_TRUE(iv_range.has_value());
+  EXPECT_TRUE(iv_range->set.Contains(ivl(0, 30, 0)));
+  EXPECT_FALSE(iv_range->set.Contains(ivl(1, 0, 0)));
+  EXPECT_FALSE(ParseColumnSargAtom(BinaryExpressionExp(c_iv, BO::kEquals,
+                                                       lit(Value(int64_t{1}))),
+                                   meta_of)
+                   .has_value());
+
+  const Expression c_ci = ColumnValueExp(ColumnName("t", "ci"));
+  const auto ci_eq = ParseColumnSargPredicate(
+      BinaryExpressionExp(
+          BinaryExpressionExp(c_ci, BO::kEquals, lit(Value(std::string("a")))),
+          BO::kAnd,
+          BinaryExpressionExp(c_ci, BO::kEquals, lit(Value(std::string("A"))))),
+      meta_of);
+  ASSERT_TRUE(ci_eq.has_value());
+  ASSERT_EQ(ci_eq->set.Intervals().size(), 1U);
+  EXPECT_TRUE(ci_eq->set.Intervals()[0].IsSingleton(*ci_dom));
+  EXPECT_TRUE(ci_eq->set.Contains(Value(std::string("a"))));
+  EXPECT_TRUE(ci_eq->set.Contains(Value(std::string("A"))));
+  EXPECT_TRUE(ci_eq->set.Contains(a_ci));
+
+  const auto ci_le = ParseColumnSargPredicate(
+      BinaryExpressionExp(BinaryExpressionExp(c_ci, BO::kGreaterThanEquals,
+                                              lit(Value(std::string("a")))),
+                          BO::kAnd,
+                          BinaryExpressionExp(c_ci, BO::kLessThanEquals,
+                                              lit(Value(std::string("B"))))),
+      meta_of);
+  ASSERT_TRUE(ci_le.has_value());
+  EXPECT_TRUE(ci_le->set.Contains(Value(std::string("A"))));
+  EXPECT_TRUE(ci_le->set.Contains(Value(std::string("b"))));
+  EXPECT_TRUE(ci_le->set.Contains(Value(std::string("ab"))));
+  EXPECT_FALSE(ci_le->set.Contains(Value(std::string("c"))));
+
+  const auto ci_empty = ParseColumnSargPredicate(
+      BinaryExpressionExp(
+          BinaryExpressionExp(c_ci, BO::kEquals, lit(Value(std::string("a")))),
+          BO::kAnd,
+          BinaryExpressionExp(c_ci, BO::kNotEquals,
+                              lit(Value(std::string("A"))))),
+      meta_of);
+  ASSERT_TRUE(ci_empty.has_value());
+  EXPECT_TRUE(ci_empty->set.IsEmpty());
+
+  const auto ci_in = ParseColumnSargAtom(
+      InExpressionExp(c_ci, {lit(Value(std::string("a"))),
+                             lit(Value(std::string("A"))), lit(a_ci)}),
+      meta_of);
+  ASSERT_TRUE(ci_in.has_value());
+  const auto ci_pts = ci_in->set.TryExtractPoints(4);
+  ASSERT_TRUE(ci_pts.has_value());
+  EXPECT_EQ(ci_pts->size(), 1U);
+  EXPECT_TRUE(ci_in->set.Contains(Value(std::string("A"))));
+
+  const SargSet not_in = ci_in->set.Complement();
+  EXPECT_FALSE(not_in.Contains(Value(std::string("a"))));
+  EXPECT_FALSE(not_in.Contains(Value(std::string("A"))));
+  EXPECT_FALSE(not_in.Contains(a_ci));
+  EXPECT_TRUE(not_in.Contains(Value(std::string("b"))));
+  EXPECT_FALSE(ParseColumnSargAtom(
+                   BinaryExpressionExp(c_ci, BO::kEquals, lit(a_bin)), meta_of)
+                   .has_value());
+  EXPECT_FALSE(
+      ParseColumnSargAtom(
+          InExpressionExp(c_ci, {lit(Value(std::string("a"))), lit(a_bin)}),
+          meta_of)
+          .has_value());
+  EXPECT_TRUE(ParseColumnSargAtom(
+                  BinaryExpressionExp(c_ci, BO::kEquals, lit(a_ci)), meta_of)
+                  .has_value());
+  EXPECT_FALSE(ParseColumnSargAtom(
+                   BinaryExpressionExp(ColumnValueExp(ColumnName("t", "plain")),
+                                       BO::kEquals, lit(a_ci)),
+                   meta_of)
+                   .has_value());
+}
+
+TEST(SargSetTest, IntervalExpLiteralsParseAndMatchSqlEvaluation) {
+  const Column iv("iv", VT::kInterval);
+  const Column x("x", VT::kInt64);
+  const auto meta_of = [&](const ColumnName& c) -> const Column* {
+    return c.name == "iv" ? &iv : (c.name == "x" ? &x : nullptr);
+  };
+  const auto ivl = [](int64_t months, int64_t days, int64_t nanos) {
+    return Value::Interval(
+        IntervalValue{.months = months, .days = days, .nanos = nanos});
+  };
+  const Expression c_iv = ColumnValueExp(ColumnName("t", "iv"));
+  const Expression iv_1d = IntervalExpressionExp(1, "DAY");
+  const Expression iv_1m = IntervalExpressionExp(1, "MONTH");
+
+  const auto ge_1d = ParseColumnSargAtom(
+      BinaryExpressionExp(c_iv, BO::kGreaterThanEquals, iv_1d), meta_of);
+  const auto flipped_le = ParseColumnSargAtom(
+      BinaryExpressionExp(iv_1d, BO::kLessThanEquals, c_iv), meta_of);
+  const auto range = ParseColumnSargPredicate(
+      BinaryExpressionExp(
+          BinaryExpressionExp(c_iv, BO::kGreaterThanEquals, iv_1d), BO::kAnd,
+          BinaryExpressionExp(c_iv, BO::kLessThan, iv_1m)),
+      meta_of);
+  const auto in_list =
+      ParseColumnSargAtom(InExpressionExp(c_iv, {iv_1d, iv_1m}), meta_of);
+  const auto wrong_col = ParseColumnSargAtom(
+      BinaryExpressionExp(ColumnValueExp("x"), BO::kEquals, iv_1d), meta_of);
+
+  ASSERT_TRUE(ge_1d.has_value());
+  EXPECT_TRUE(ge_1d->set.Contains(ivl(0, 1, 0)));
+  EXPECT_FALSE(ge_1d->set.Contains(ivl(0, 0, 0)));
+  ASSERT_TRUE(flipped_le.has_value());
+  EXPECT_TRUE(flipped_le->set.Contains(ivl(0, 1, 0)));
+  EXPECT_FALSE(flipped_le->set.Contains(ivl(0, 0, 0)));
+  ASSERT_TRUE(range.has_value());
+  EXPECT_TRUE(range->set.Contains(ivl(0, 30, 0)));
+  EXPECT_FALSE(range->set.Contains(ivl(1, 0, 0)));
+  ASSERT_TRUE(in_list.has_value());
+  EXPECT_TRUE(in_list->set.Contains(ivl(0, 1, 0)));
+  EXPECT_TRUE(in_list->set.Contains(ivl(1, 0, 0)));
+  EXPECT_FALSE(in_list->set.Contains(ivl(0, 30, 0)));
+  EXPECT_FALSE(wrong_col.has_value());
+
+  auto db_res = Database::Create("sarg_set_iv_sql-" + RandomString());
+  ASSERT_TRUE(db_res.HasValue()) << db_res.GetStatus().GetMessage();
+  auto db = db_res.MoveValue();
+  const auto exec = [&](const std::string& sql) {
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine engine(*db);
+    auto r = engine.Execute(ctx, sql);
+    ASSERT_TRUE(r.HasValue()) << sql << " -> " << r.GetStatus().GetMessage();
+    r.Value().ForEach([](const Row&) {});
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess) << sql;
+  };
+  const auto query_count = [&](const std::string& where) -> int64_t {
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine engine(*db);
+    int64_t count = -1;
+    auto r = engine.Execute(ctx, "SELECT COUNT(*) FROM t WHERE " + where);
+    EXPECT_TRUE(r.HasValue()) << where << " -> " << r.GetStatus().GetMessage();
+    if (r.HasValue()) {
+      r.Value().ForEach([&](const Row& row) {
+        if (!row.values_.empty() && row.values_[0].type == VT::kInt64) {
+          count = row.values_[0].value.int_value;
+        }
+      });
+      EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << where;
+    }
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return count;
+  };
+
+  exec("CREATE TABLE t (id INT64, iv INTERVAL)");
+  exec(
+      "INSERT INTO t VALUES (1, INTERVAL 0 DAY), (2, INTERVAL 1 DAY), "
+      "(3, INTERVAL 30 DAY), (4, INTERVAL 1 MONTH)");
+
+  EXPECT_EQ(query_count("iv >= INTERVAL 1 DAY"), 3);
+  EXPECT_EQ(query_count("INTERVAL 1 DAY <= iv AND iv < INTERVAL 1 MONTH"), 2);
+  EXPECT_EQ(query_count("iv IN (INTERVAL 1 DAY, INTERVAL 1 MONTH)"), 2);
 }
 
 }  // namespace

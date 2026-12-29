@@ -8,6 +8,7 @@
 #include <exception>
 #include <limits>
 #include <ostream>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1070,6 +1071,56 @@ double ExprDomainCap(const Expression& e, const TableStatistics& stats,
       return kInf;
   }
 }
+std::vector<IndexStats> RemapIndexStats(const std::vector<IndexStats>* src,
+                                        std::span<const int> out_to_src) {
+  if (src == nullptr || src->empty() || out_to_src.size() < 2) {
+    return {};
+  }
+  std::unordered_map<size_t, size_t> src_to_out;
+  src_to_out.reserve(out_to_src.size());
+  for (size_t i = 0; i < out_to_src.size(); ++i) {
+    if (out_to_src[i] >= 0) {
+      src_to_out.try_emplace(static_cast<size_t>(out_to_src[i]), i);
+    }
+  }
+  if (src_to_out.size() < 2) {
+    return {};
+  }
+  std::vector<IndexStats> out;
+  out.reserve(src->size());
+  for (const IndexStats& idx : *src) {
+    if (idx.kind != IndexStatKind::kLsm) {
+      continue;
+    }
+    const size_t max_p = std::min(idx.prefix_ndv.size(), idx.key_cols.size());
+    if (max_p < 2) {
+      continue;
+    }
+    std::vector<uint16_t> mapped_keys;
+    mapped_keys.reserve(max_p);
+    for (size_t k = 0; k < max_p; ++k) {
+      const auto it = src_to_out.find(static_cast<size_t>(idx.key_cols[k]));
+      if (it == src_to_out.end() ||
+          it->second > std::numeric_limits<uint16_t>::max()) {
+        break;
+      }
+      mapped_keys.push_back(static_cast<uint16_t>(it->second));
+    }
+    if (mapped_keys.size() < 2) {
+      continue;
+    }
+    IndexStats mapped = idx;
+    const bool full_key_preserved =
+        mapped_keys.size() == idx.prefix_ndv.size() &&
+        mapped_keys.size() == idx.key_cols.size();
+    mapped.is_unique = idx.is_unique && full_key_preserved;
+    mapped.key_cols = std::move(mapped_keys);
+    mapped.prefix_ndv.resize(mapped.key_cols.size());
+    out.push_back(std::move(mapped));
+  }
+  return out;
+}
+
 }  // namespace
 
 std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
@@ -1102,6 +1153,8 @@ plan_detail::RemapFunctionalDeps(
     stats::FunctionalDependencyStat mapped;
     mapped.dependent_col = dep_it->second;
     mapped.degree = fd.degree;
+    mapped.support_rows = fd.support_rows;
+    mapped.exact_full_scan = fd.exact_full_scan;
     mapped.determinant_cols.reserve(fd.determinant_cols.size());
     bool ok = true;
     for (const size_t det : fd.determinant_cols) {
@@ -1375,6 +1428,11 @@ TableStatistics plan_detail::ProjectedStats(
              ProjectRowSample(src.RowSampleDataPtr().get(), src_sc, targets,
                               out_to_src),
              RemapFunctionalDeps(src.FunctionalDeps(), out_to_src));
+  if (std::vector<IndexStats> mapped_indexes =
+          RemapIndexStats(src.Indexes(), out_to_src);
+      !mapped_indexes.empty()) {
+    res.SetIndexStats(std::move(mapped_indexes));
+  }
   // Projection preserves the population, but not the layout proof (or its
   // associated UnanalyzedDeltaUpper).
   res.SetModificationCount(src.ModificationCount());

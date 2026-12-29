@@ -86,6 +86,7 @@ _SCALE_UP_KEY_TO_RULE: dict[str, str] = {
 _L25_MBUF_META_RE = re.compile(r'!"(?:l1_)?mbuf(?:_\d+)?"')
 _L25_AMAC_LOOP_META_RE = re.compile(r'!"tinylamb\.l25\.amac"')
 _L25_MBUF_LOOP_META_RE = re.compile(r'!"tinylamb\.l25\.mbuf"')
+_L29_GP_LOOP_META_RE = re.compile(r'!"tinylamb\.l29\.gp"')
 _IR_STR_OR_COMMENT_RE = re.compile(r'"[^"]*"|;[^\n]*')
 _IR_MD_DEF_RE = re.compile(r"^!(\d+)\s*=\s*(?:distinct\s+)?!\{(.*)\}\s*$", re.M)
 _IR_MD_REF_RE = re.compile(r"!(\d+)\b")
@@ -111,6 +112,16 @@ _L25_AMAC_LABEL_RE = re.compile(
     rf"|\blabel\s+%[A-Za-z0-9_.$-]*{_L25_AMAC_SUFFIX}(?![A-Za-z0-9_.$-])",
     re.M,
 )
+_L29_GP_SUFFIX = (
+    r"\.gp\.(?:init|fill|hash|pf|s1|s2|grp|walk|hop|ret|active|probe|step|"
+    rf"compact|drain|done)(?:\.\d+|\d+)?(?:\.[hbxtemd])?(?:\.\d+|\d+)?{_LLVM_CFG_SUFFIX}"
+)
+_L29_GP_LABEL_RE = re.compile(
+    rf"^(?:[A-Za-z0-9_.$-]*{_L29_GP_SUFFIX}:)"
+    rf"|\blabel\s+%[A-Za-z0-9_.$-]*{_L29_GP_SUFFIX}(?![A-Za-z0-9_.$-])",
+    re.M,
+)
+INTERPRETED_HEAVY_STAGE_MIN_ROWS = 10_000
 _SCALE_UP_LOG_RULE_RE = re.compile(
     r"\b(L25|E21|E22|K16|K17|L12)\s*=\s*(-?\d+)\b", re.I
 )
@@ -169,24 +180,25 @@ _CALL_OR_INVOKE_RE = re.compile(r"\b(?:call|invoke)\b")
 # entry points and the subset requiring L7 software prefetch (`@llvm.prefetch`).
 _HT_PROBE_FN_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|bitset|singleton|"
-    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|u128|"
-    r"multi_i64|composite(?:_s[0-9a-f]+)?)|tinylamb_ht_build_flat16|"
-    r"tinylamb_enc_dict_probe)$"
+    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|"
+    r"u128(?:_s[0-9a-f]+)?|multi_i64|composite(?:_s[0-9a-f]+)?)|"
+    r"tinylamb_ht_build_flat16|tinylamb_enc_dict_probe)$"
 )
 _HT_PROBE_STAGE_FN_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|bitset|singleton|"
-    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|u128|"
-    r"multi_i64|composite(?:_s[0-9a-f]+)?)|tinylamb_ht_build_flat16)$"
+    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|"
+    r"u128(?:_s[0-9a-f]+)?|multi_i64|composite(?:_s[0-9a-f]+)?)|"
+    r"tinylamb_ht_build_flat16)$"
 )
 _HT_PROBE_KERNEL_TAG_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:stage|heads|pairs|first_hit|direct|bitset|"
     r"singleton|swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|"
-    r"singleton))?|u128|multi_i64|composite(?:_s[0-9a-f]+)?)|"
+    r"singleton))?|u128(?:_s[0-9a-f]+)?|multi_i64|composite(?:_s[0-9a-f]+)?)|"
     r"tinylamb_ht_build_flat16)$"
 )
 _HT_PROBE_PREFETCH_REQ_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|swiss16|"
-    r"star_step(?:_direct(?:_s[0-9a-f]+)?)?|u128|multi_i64|"
+    r"star_step(?:_direct(?:_s[0-9a-f]+)?)?|u128(?:_s[4-7])?|multi_i64|"
     r"composite(?:_s[0-9a-f]+)?)|tinylamb_ht_build_flat16)$"
 )
 _PREFETCH_CALL_RE = re.compile(r"\bcall\s+void\s+@llvm\.prefetch")
@@ -329,9 +341,66 @@ _GEP_CONST_RE = re.compile(
 )
 _STORE_PTR_RE = re.compile(r"^\s*store\s+(?:volatile\s+|atomic\s+)?[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
 _READONLY_PARAM_RE = re.compile(r"\bptr\b(?=[^,]*\breadonly\b)[^,]*(%[A-Za-z0-9_.$]+)")
+_NOALIAS_READONLY_PARAM_RE = re.compile(
+    r"\bptr\b(?=[^,]*\bnoalias\b)(?=[^,]*\breadonly\b)[^,]*(%[A-Za-z0-9_.$]+)"
+)
 _COLD_LOOP_BB_RE = re.compile(
     r"^(?:k5b\.|dk\.miss|dk\.mchk|dk\.mst|dk\.null|exact\.|lazy\.exact|"
     r"overflow|reject|slow|deopt|oob|err|fail|miss|rsel\.t|s7\.sp)"
+)
+_CALL_INST_RE = re.compile(
+    r"^\s*(?:%[A-Za-z0-9_.$]+\s*=\s*)?"
+    r"(?:(?:tail|musttail|notail)\s+)?(?:call|invoke)\b"
+)
+_CALL_CALLEE_RE = re.compile(
+    r'(@(?:"[^"]+"|[A-Za-z0-9_.$]+)|%[A-Za-z0-9_.$]+)\s*\('
+)
+_SAFE_INTRINSIC_CALLEE_RE = re.compile(
+    r'^@"?llvm\.(?:prefetch(?:\.[A-Za-z0-9_.$]+)?|'
+    r"lifetime\.(?:start|end)(?:\.[A-Za-z0-9_.$]+)?|"
+    r"assume|dbg\.[A-Za-z0-9_.$]+|experimental\.noalias\.scope\.decl)\"?$"
+)
+_READONLY_CALL_ATTR_RE = re.compile(
+    r"\b(?:readonly|readnone)\b"
+    r"|\bmemory\(\s*(?:(?:argmem|inaccessiblemem|errnomem|target_mem\d*)\s*:\s*)?(?:none|read)"
+    r"(?:\s*,\s*(?:(?:argmem|inaccessiblemem|errnomem|target_mem\d*)\s*:\s*)?(?:none|read))*\s*\)"
+)
+_ATTR_GROUP_DEF_RE = re.compile(r"^attributes\s+(#\d+)\s*=\s*\{([^}]*)\}")
+_ATTR_GROUP_REF_RE = re.compile(r"#\d+\b")
+_DECLARE_OR_DEFINE_RE = re.compile(r"^(?:declare|define)\b")
+_CALLEE_NAME_DEF_RE = re.compile(r'(@(?:"[^"]+"|[A-Za-z0-9_.$]+))\s*\(')
+_CALL_SUFFIX_CUT_RE = re.compile(r"\b(?:to|unwind)\s+label\b|,\s*!")
+_QUOTED_STR_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_GEP_I8_CONST_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*"
+    r"i8,\s*ptr(?:\s+addrspace\(\d+\))?\s+(%[A-Za-z0-9_.$]+),\s*i\d+\s+(-?\d+)\s*$"
+)
+_INVARIANT_LOAD_MD_RE = re.compile(r",\s*!invariant\.load\b")
+_GEP_ANY_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*"
+    r"[^,\n]+,\s*ptr(?:\s+addrspace\(\d+\))?\s+(%[A-Za-z0-9_.$]+)(?:,|\s|$)"
+)
+_PTR_CAST_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*(?:bitcast|addrspacecast)\s+"
+    r"ptr(?:\s+addrspace\(\d+\))?\s+(%[A-Za-z0-9_.$]+)\s+to\s+ptr\b"
+)
+_PHI_PTR_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*phi\s+(?:[a-z]+\s+)*"
+    r"ptr(?:\s+addrspace\(\d+\))?\s+(.+)$"
+)
+_PHI_INCOMING_VAL_RE = re.compile(r"\[\s*([^,\]]+),")
+_SELECT_PTR_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*select\s+(?:[a-z]+\s+)*i1\s+[^,]+,\s*"
+    r"ptr(?:\s+addrspace\(\d+\))?\s+([^,]+),\s*"
+    r"ptr(?:\s+addrspace\(\d+\))?\s+([^,\s]+)"
+)
+_LOAD_ANY_INST_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*load\s+(?:volatile\s+|atomic\s+)?"
+    r"[^,\n]+,\s*ptr(?:\s+addrspace\(\d+\))?\s+(%[A-Za-z0-9_.$]+)\b"
+)
+_STORE_ANY_PTR_RE = re.compile(
+    r"^\s*store\s+(?:volatile\s+|atomic\s+)?[^,\n]+,\s*"
+    r"ptr(?:\s+addrspace\(\d+\))?\s+(%[A-Za-z0-9_.$]+)\b"
 )
 _EXPLAIN_PIPELINE_RE = re.compile(r"\b(?:Pipeline|Stage)\s*(?:#|\d+|\[)", re.I)
 _EXPLAIN_MAT_BOUND_RE = re.compile(
@@ -366,6 +435,20 @@ _EXPLAIN_LAMB_PROJECT_BATCHES_RE = re.compile(
     r"\blamb_project_jit_batches=(\d+)\b"
 )
 _EXPLAIN_LAMB_GROUP_BATCHES_RE = re.compile(r"\blamb_group_jit_batches=(\d+)\b")
+_EXPLAIN_PIPELINE_LINE_RE = re.compile(r'Pipeline:[^\n"]*')
+_EXPLAIN_INTERPRETED_STAGES_RE = re.compile(r"\binterpreted_stages=(\d+)\b")
+_EXPLAIN_JIT_KERNEL_STAGES_RE = re.compile(r"\bjit_kernel_stages=(\d+)\b")
+_EXPLAIN_OBS_ROWS_RE = re.compile(r"\bobs_rows=(\d+)\b")
+_EXPLAIN_STAGE_IO_ROWS_RE = re.compile(
+    r"\bstage_io\[\d+\]\{[^}]*\brows=(\d+)\b"
+)
+_EXPLAIN_ANY_LAMB_JIT_BATCHES_RE = re.compile(
+    r"\blamb_(?:(?:select|dict|rle|encoded|for|project|fused|group)_jit"
+    r"|agg_fused)_batches=(\d+)\b"
+)
+_EXPLAIN_FUSED_EXEC_BATCHES_RE = re.compile(
+    r"\bfused_(?:filter_reduce|map_group_agg|star_group_agg)_batches=(\d+)\b"
+)
 _EXPLAIN_JIT_COMPILES_RE = re.compile(r"\bjit_compiles=(\d+)\b")
 _EXPLAIN_JIT_COMPILE_MS_RE = re.compile(
     r"\bjit_compile_ms=([0-9]+(?:\.[0-9]+)?)\b"
@@ -400,6 +483,18 @@ DEFAULT_MAX_FNS_BY_KIND: dict[str, int] = {
     "window": 2,
     "sort": 3,
 }
+# Per-kind cap on outlined `internal preserve_mostcc` `cold` `noinline` slow-path
+# helpers excluded from `max_fns_per_module_by_kind` (M14 Hot/Cold ABI split).
+# Keep `group_agg` at 1 so extra or hot helpers still fail `DEFAULT_MAX_FNS_BY_KIND`.
+MAX_COLD_PRESERVE_MOST_HELPERS_BY_KIND: dict[str, int] = {
+    "group_agg": 1,
+    "ht_probe": 1,
+}
+_NON_INTRINSIC_CALLEE_RE = re.compile(
+    r'\b(?:call|invoke)\b([^@\n]*)@(?:"([^"]+)"|([A-Za-z0-9_.$]+))'
+)
+_COLD_ATTR_RE = re.compile(r"\bcold\b")
+_NOINLINE_ATTR_RE = re.compile(r"\bnoinline\b")
 # Calibrated Wave 5 per-kind G5 compile-latency ceilings (ms) for non-Tier-D
 # modules (all strictly below Wave 4 regressions on split kinds: reduce 63.7->
 # 21.3ms, window 45.4->22.0ms, group_agg 56.4->33.5ms, ht_probe 18.0->16.5ms).
@@ -967,6 +1062,99 @@ def _count_non_align_ptrtoint(body: str) -> int:
   return non_align
 
 
+def _empty_interpreted_heavy_stages() -> dict[str, Any]:
+  return {
+      "status": "unavailable",
+      "count": None,
+      "min_rows": INTERPRETED_HEAVY_STAGE_MIN_ROWS,
+      "heavy_pipelines": 0,
+      "ambiguous_pipelines": 0,
+      "pipelines_without_rows": 0,
+      "log_files_read": 0,
+  }
+
+
+def _parse_interpreted_heavy_stages_from_text(
+    text: str,
+) -> dict[str, int]:
+  """Count >= 10K-row stages without per-stage Lamb JIT execution.
+
+  Uses `jit_kernel_stages=` when emitted (exact `interpreted - jit_kernel`).
+  For older logs lacking `jit_kernel_stages=`, only counts pipelines whose
+  Lamb JIT batch counters are all zero; pipelines with non-zero JIT batch
+  counters are reported under `ambiguous_pipelines` instead of guessing.
+  """
+  count = 0
+  heavy_pipelines = 0
+  ambiguous_pipelines = 0
+  pipelines_without_rows = 0
+  for m in _EXPLAIN_PIPELINE_LINE_RE.finditer(text):
+    line = m.group(0)
+    im = _EXPLAIN_INTERPRETED_STAGES_RE.search(line)
+    if not im:
+      continue
+    interp = int(im.group(1))
+    row_vals: list[int] = []
+    row_vals.extend(int(rm.group(1)) for rm in _EXPLAIN_OBS_ROWS_RE.finditer(line))
+    row_vals.extend(
+        int(rm.group(1)) for rm in _EXPLAIN_STAGE_IO_ROWS_RE.finditer(line)
+    )
+    row_vals.extend(
+        int(rm.group(1))
+        for rm in _EXPLAIN_HT_PROBE_CPP_FB_ROWS_RE.finditer(line)
+    )
+    if not row_vals:
+      pipelines_without_rows += 1
+      continue
+    max_rows = max(row_vals)
+    if max_rows < INTERPRETED_HEAVY_STAGE_MIN_ROWS:
+      continue
+    heavy_pipelines += 1
+    jm = _EXPLAIN_JIT_KERNEL_STAGES_RE.search(line)
+    if jm:
+      jit_stages = int(jm.group(1))
+      count += max(0, interp - jit_stages)
+      continue
+    jit_batches = sum(
+        int(bm.group(1)) for bm in _EXPLAIN_ANY_LAMB_JIT_BATCHES_RE.finditer(line)
+    ) + sum(
+        int(bm.group(1)) for bm in _EXPLAIN_FUSED_EXEC_BATCHES_RE.finditer(line)
+    )
+    if jit_batches == 0:
+      count += interp
+    else:
+      ambiguous_pipelines += 1
+  return {
+      "count": count,
+      "heavy_pipelines": heavy_pipelines,
+      "ambiguous_pipelines": ambiguous_pipelines,
+      "pipelines_without_rows": pipelines_without_rows,
+  }
+
+
+def _parse_interpreted_heavy_stages_from_paths(
+    paths: Iterable[Path],
+) -> dict[str, Any]:
+  out = _empty_interpreted_heavy_stages()
+  total_count = 0
+  files_read = 0
+  for p in sorted(set(paths)):
+    if not p.is_file():
+      continue
+    files_read += 1
+    text = p.read_text(encoding="utf-8", errors="replace")
+    parsed = _parse_interpreted_heavy_stages_from_text(text)
+    total_count += parsed["count"]
+    out["heavy_pipelines"] += parsed["heavy_pipelines"]
+    out["ambiguous_pipelines"] += parsed["ambiguous_pipelines"]
+    out["pipelines_without_rows"] += parsed["pipelines_without_rows"]
+  out["log_files_read"] = files_read
+  if files_read > 0:
+    out["status"] = "available"
+    out["count"] = total_count
+  return out
+
+
 def parse_explain_materialization_boundaries(
     explain_paths: Iterable[Path],
 ) -> dict[str, Any]:
@@ -992,12 +1180,23 @@ def parse_explain_materialization_boundaries(
   jit_compiles = 0
   jit_compile_ms = 0.0
   jit_compile_ms_seen = False
+  heavy_stage_info = _empty_interpreted_heavy_stages()
+  heavy_stage_count = 0
   files_read = 0
   for p in sorted(set(explain_paths)):
     if not p.is_file():
       continue
     files_read += 1
     text = p.read_text(encoding="utf-8", errors="replace")
+    parsed_heavy = _parse_interpreted_heavy_stages_from_text(text)
+    heavy_stage_count += parsed_heavy["count"]
+    heavy_stage_info["heavy_pipelines"] += parsed_heavy["heavy_pipelines"]
+    heavy_stage_info["ambiguous_pipelines"] += parsed_heavy[
+        "ambiguous_pipelines"
+    ]
+    heavy_stage_info["pipelines_without_rows"] += parsed_heavy[
+        "pipelines_without_rows"
+    ]
     ht_probe_llvm_rows += sum(
         int(m.group(1)) for m in _EXPLAIN_HT_PROBE_LLVM_ROWS_RE.finditer(text)
     )
@@ -1069,6 +1268,10 @@ def parse_explain_materialization_boundaries(
     else:
       pipelines += len(_EXPLAIN_PIPELINE_RE.findall(text))
       boundaries += len(_EXPLAIN_MAT_BOUND_RE.findall(text))
+  if files_read > 0:
+    heavy_stage_info["status"] = "available"
+    heavy_stage_info["count"] = heavy_stage_count
+    heavy_stage_info["log_files_read"] = files_read
   ratio = round(boundaries / pipelines, 4) if pipelines > 0 else None
   return {
       "files_read": files_read,
@@ -1094,6 +1297,7 @@ def parse_explain_materialization_boundaries(
       "jit_compiles": jit_compiles,
       "jit_compile_ms": round(jit_compile_ms, 4),
       "jit_compile_ms_seen": jit_compile_ms_seen,
+      "interpreted_heavy_stages": heavy_stage_info,
   }
 
 
@@ -1203,6 +1407,14 @@ def parse_ir_module(
   window_stage_fns = 0
   sort_stage_fns = 0
   defined_fns = 0
+  cold_preserve_most_helpers = 0
+  attr_groups = _parse_attr_group_bodies(post_ir)
+  parsed_fns = list(_iter_ir_functions_with_header(post_ir))
+  cold_preserve_most_fn_names = {
+      fn_name
+      for fn_name, hdr, _body in parsed_fns
+      if _is_cold_preserve_most_helper(hdr, attr_groups)
+  }
   dead_empty_loops = 0
   dead_empty_loop_fns: list[str] = []
   non_align_ptrtoint = 0
@@ -1212,8 +1424,10 @@ def parse_ir_module(
   )
   bc_calls_post = 0
   bc_unlined_fns: list[str] = []
-  for fn_name, _hdr, body in _iter_ir_functions_with_header(post_ir):
+  for fn_name, _hdr, body in parsed_fns:
     defined_fns += 1
+    if fn_name in cold_preserve_most_fn_names:
+      cold_preserve_most_helpers += 1
     # `_warm` / `_gen` kernels loop over rows too, so no suffix is exempt.
     hot_loop_volatile_loads += _count_hot_loop_volatile_loads(body)
     stack_scratch += _count_stack_scratch(body)
@@ -1237,7 +1451,9 @@ def parse_ir_module(
       if _HT_PROBE_PREFETCH_REQ_RE.match(base_name):
         ht_probe_prefetch_req_fns += 1
         ht_probe_prefetch_fns += int(bool(_PREFETCH_CALL_RE.search(body)))
-      ht_probe_helper_calls += len(_NON_INTRINSIC_CALL_RE.findall(body))
+      ht_probe_helper_calls += _count_disallowed_ht_probe_calls(
+          body, cold_preserve_most_fn_names
+      )
     if _ENCODED_READ_FN_RE.match(base_name):
       encoded_read_fns += 1
     if _WINDOW_STAGE_FN_RE.match(base_name):
@@ -1407,6 +1623,7 @@ def parse_ir_module(
       "narrow_lane_vecs": narrow_lane_vecs,
       "module_kind": module_kind,
       "defined_fns": defined_fns,
+      "cold_preserve_most_helpers": cold_preserve_most_helpers,
       "dead_empty_loops": dead_empty_loops,
       "dead_empty_loop_fns": dead_empty_loop_fns,
       "has_alias_scope": has_alias_scope,
@@ -1780,20 +1997,53 @@ def _load_jit_stats_full(
   ht_probe_kernels = []
   by_kind_non_d: dict[str, list[dict[str, Any]]] = defaultdict(list)
   executed_by_kind: Counter[str] = Counter()
+  executed_non_d_by_kind: Counter[str] = Counter()
+  rows_non_d_by_kind: Counter[str] = Counter()
+  has_rows_non_d_by_kind: set[str] = set()
   for k in kernels:
     ktag = str(k.get("tag") or "").strip()
     kname = str(k.get("name") or "").strip()
     name_prefix = re.sub(r"-\d+$", "", kname)
     kind = _classify_module_kind(ktag or name_prefix)
-    executed_by_kind[kind] += int(k.get("executed", 0))
+    exe_k = int(k.get("executed", 0))
+    executed_by_kind[kind] += exe_k
     raw_tier = str(k.get("tier") or "").strip().upper()
     if raw_tier != "D":
       by_kind_non_d[kind].append(k)
+      if "rows" in k:
+        has_rows_non_d_by_kind.add(kind)
+        executed_non_d_by_kind[kind] += exe_k
+        rows_non_d_by_kind[kind] += int(k.get("rows", 0))
     if _HT_PROBE_KERNEL_TAG_RE.match(ktag) or _HT_PROBE_KERNEL_TAG_RE.match(name_prefix):
       ht_probe_kernels.append(k)
   ht_probe_compile_ms = _summarize_compile_ms(ht_probe_kernels)
   compile_ms_by_kind = {
       kind: _summarize_compile_ms(rs) for kind, rs in sorted(by_kind_non_d.items())
+  }
+
+  def _avg_rows_entry(rows_v: int, calls_v: int, has_rows: bool) -> dict[str, Any]:
+    return {
+        "rows": rows_v,
+        "calls": calls_v,
+        "avg": round(rows_v / calls_v, 2) if (calls_v > 0 and has_rows) else None,
+    }
+
+  avg_rows_per_jit_call = {
+      "overall": _avg_rows_entry(
+          sum(rows_non_d_by_kind.values()),
+          sum(executed_non_d_by_kind.values()),
+          bool(has_rows_non_d_by_kind),
+      ),
+      "group_agg": _avg_rows_entry(
+          rows_non_d_by_kind["group_agg"],
+          executed_non_d_by_kind["group_agg"],
+          "group_agg" in has_rows_non_d_by_kind,
+      ),
+      "ht_probe": _avg_rows_entry(
+          rows_non_d_by_kind["ht_probe"],
+          executed_non_d_by_kind["ht_probe"],
+          "ht_probe" in has_rows_non_d_by_kind,
+      ),
   }
 
   # Q13b indicator: Tier A verifyModule > 20% of total AND > 0.3 ms (mean or p50).
@@ -1822,6 +2072,7 @@ def _load_jit_stats_full(
       "compile_ms_by_tier": compile_by_tier,
       "compile_ms_by_kind": compile_ms_by_kind,
       "executed_by_kind": dict(sorted(executed_by_kind.items())),
+      "avg_rows_per_jit_call": avg_rows_per_jit_call,
       "ht_probe_compile_ms": ht_probe_compile_ms,
       "q13b_verify_relax_candidate": q13b_relax_candidate,
       "stage_opt_present": stage_opt_present,
@@ -2054,8 +2305,12 @@ def analyze_dump_dir(
           "reduce_sel_scalar_fallback"
       ]
       kind = ir_m["module_kind"]
+      cold_cap = MAX_COLD_PRESERVE_MOST_HELPERS_BY_KIND.get(kind, 0)
+      counted_fns = int(ir_m["defined_fns"]) - min(
+          int(ir_m["cold_preserve_most_helpers"]), cold_cap
+      )
       max_fns_per_module_by_kind[kind] = max(
-          max_fns_per_module_by_kind.get(kind, 0), int(ir_m["defined_fns"])
+          max_fns_per_module_by_kind.get(kind, 0), counted_fns
       )
       dl_cnt = int(ir_m["dead_empty_loops"])
       totals["dead_empty_loops"] += dl_cnt
@@ -3277,32 +3532,280 @@ def _count_volatile_loads_in_fn(body: str) -> dict[str, int]:
   return {"total": total, "in_loops": in_loops}
 
 
-def _find_unhoisted_descriptor_loads(hdr: str, body: str) -> dict[str, Any]:
+def _find_matching_paren(text: str, open_idx: int) -> int:
+  """Return index of matching ')' for text[open_idx] == '(', or -1."""
+  depth = 0
+  in_quote = False
+  escaped = False
+  for i in range(open_idx, len(text)):
+    ch = text[i]
+    if in_quote:
+      if escaped:
+        escaped = False
+      elif ch == "\\":
+        escaped = True
+      elif ch == '"':
+        in_quote = False
+      continue
+    if ch == '"':
+      in_quote = True
+    elif ch == "(":
+      depth += 1
+    elif ch == ")":
+      depth -= 1
+      if depth == 0:
+        return i
+  return -1
+
+
+def _strip_operand_bundles_and_quotes(text: str) -> str:
+  """Remove `[ ... ]` operand bundles and quoted string literals."""
+  out: list[str] = []
+  i = 0
+  n = len(text)
+  while i < n:
+    ch = text[i]
+    if ch == '"':
+      i += 1
+      while i < n:
+        if text[i] == "\\":
+          i += 2
+          continue
+        if text[i] == '"':
+          i += 1
+          break
+        i += 1
+      out.append(" ")
+      continue
+    if ch == "[":
+      depth = 1
+      i += 1
+      in_q = False
+      esc = False
+      while i < n and depth > 0:
+        c = text[i]
+        if in_q:
+          if esc:
+            esc = False
+          elif c == "\\":
+            esc = True
+          elif c == '"':
+            in_q = False
+        elif c == '"':
+          in_q = True
+        elif c == "[":
+          depth += 1
+        elif c == "]":
+          depth -= 1
+        i += 1
+      out.append(" ")
+      continue
+    out.append(ch)
+    i += 1
+  return "".join(out)
+
+
+def _extract_call_fn_attrs(suffix: str) -> str:
+  """Extract the call-site fn-attr span after ')' before labels/metadata."""
+  cleaned = _strip_operand_bundles_and_quotes(suffix)
+  cut_m = _CALL_SUFFIX_CUT_RE.search(cleaned)
+  return cleaned[: cut_m.start()] if cut_m else cleaned
+
+
+def _parse_attr_group_bodies(ir: str) -> dict[str, str]:
+  """Parse comment- and quote-stripped `attributes #N = { ... }` bodies."""
+  groups: dict[str, str] = {}
+  for raw in ir.splitlines():
+    code = raw.split(";", 1)[0].strip()
+    am = _ATTR_GROUP_DEF_RE.match(code)
+    if am:
+      groups[am.group(1)] = _QUOTED_STR_RE.sub(" ", am.group(2))
+  return groups
+
+
+def _is_cold_preserve_most_helper(
+    hdr: str, attr_groups: dict[str, str]
+) -> bool:
+  """Return True iff `hdr` defines an `internal preserve_mostcc` cold noinline fn."""
+  code_hdr = _QUOTED_STR_RE.sub(" ", hdr.split(";", 1)[0])
+  at_idx = code_hdr.find("@")
+  if at_idx < 0:
+    return False
+  sig_prefix = code_hdr[:at_idx]
+  if not (
+      re.search(r"\binternal\b", sig_prefix)
+      and re.search(r"\bpreserve_mostcc\b", sig_prefix)
+  ):
+    return False
+  open_idx = code_hdr.find("(", at_idx)
+  if open_idx < 0:
+    return False
+  close_idx = _find_matching_paren(code_hdr, open_idx)
+  if close_idx < 0:
+    return False
+  tail = code_hdr[close_idx + 1:]
+  combined = tail + " " + " ".join(
+      attr_groups.get(g, "") for g in _ATTR_GROUP_REF_RE.findall(tail)
+  )
+  return bool(
+      _COLD_ATTR_RE.search(combined) and _NOINLINE_ATTR_RE.search(combined)
+  )
+
+
+def _count_disallowed_ht_probe_calls(
+    body: str, cold_preserve_most_fn_names: set[str]
+) -> int:
+  """Count non-intrinsic calls in an `ht_probe` fn excluding verified cold helpers.
+
+  A call is exempted only if:
+    - its callee is a defined (not merely declared) function in the same module
+      already verified by `_is_cold_preserve_most_helper` (`internal` +
+      `preserve_mostcc` + `cold` + `noinline`),
+    - the call site uses `preserve_mostcc` (catching calling-convention
+      mismatches), and
+    - the callee token is immediately followed by `(`.
+  All external, warm, non-`preserve_mostcc`, or malformed calls are counted.
+  """
+  count = 0
+  for raw in body.splitlines():
+    code = raw.split(";", 1)[0]
+    for m in _NON_INTRINSIC_CALL_RE.finditer(code):
+      cm = _NON_INTRINSIC_CALLEE_RE.match(code, m.start())
+      if not cm:
+        count += 1
+        continue
+      call_prefix = cm.group(1)
+      callee = cm.group(2) or cm.group(3)
+      after = code[cm.end():].lstrip()
+      if (
+          callee in cold_preserve_most_fn_names
+          and after.startswith("(")
+          and re.search(r"\bpreserve_mostcc\b", call_prefix)
+      ):
+        continue
+      count += 1
+  return count
+
+
+def _parse_module_fn_attrs(post_ir: str) -> tuple[set[str], set[str]]:
+  """Parse non-clobbering `#N` attribute groups and direct callees from IR."""
+  non_clobber_groups: set[str] = set()
+  pending_callees: list[tuple[str, str]] = []
+  for raw in post_ir.splitlines():
+    code = raw.split(";", 1)[0].strip()
+    if not code:
+      continue
+    am = _ATTR_GROUP_DEF_RE.match(code)
+    if am:
+      body_no_q = _QUOTED_STR_RE.sub(" ", am.group(2))
+      if _READONLY_CALL_ATTR_RE.search(body_no_q):
+        non_clobber_groups.add(am.group(1))
+      continue
+    if _DECLARE_OR_DEFINE_RE.match(code):
+      cm = _CALLEE_NAME_DEF_RE.search(code)
+      if not cm:
+        continue
+      open_idx = cm.end() - 1
+      close_idx = _find_matching_paren(code, open_idx)
+      if close_idx < 0:
+        continue
+      tail = code[close_idx + 1:].split("{", 1)[0]
+      tail_no_q = _QUOTED_STR_RE.sub(" ", tail)
+      pending_callees.append((cm.group(1), tail_no_q))
+
+  non_clobber_callees: set[str] = set()
+  for callee, tail_no_q in pending_callees:
+    if _READONLY_CALL_ATTR_RE.search(tail_no_q):
+      non_clobber_callees.add(callee)
+      continue
+    if any(g in non_clobber_groups for g in _ATTR_GROUP_REF_RE.findall(tail_no_q)):
+      non_clobber_callees.add(callee)
+  return non_clobber_callees, non_clobber_groups
+
+
+def _is_clobbering_call(
+    code: str,
+    *,
+    non_clobbering_callees: frozenset[str] | set[str] = frozenset(),
+    non_clobbering_attr_groups: frozenset[str] | set[str] = frozenset(),
+) -> bool:
+  """Return True if a call/invoke instruction may clobber readable memory.
+
+  Exempts `_SAFE_INTRINSIC_CALLEE_RE`, direct callees whose `declare`/`define`
+  proves `readonly`/`readnone`/`memory(none|read|...)`, and call-site fn-attrs
+  or `#N` attribute groups (strictly after `)` and before `to`/`unwind` labels,
+  operand bundles, quoted strings, and metadata).
+  """
+  m = _CALL_INST_RE.match(code)
+  if not m:
+    return False
+  callee_m = _CALL_CALLEE_RE.search(code, m.end())
+  if not callee_m:
+    return True
+  callee = callee_m.group(1)
+  if _SAFE_INTRINSIC_CALLEE_RE.match(callee):
+    return False
+  if callee.startswith("@") and callee in non_clobbering_callees:
+    return False
+  open_idx = callee_m.end() - 1
+  if open_idx < 0 or code[open_idx] != "(":
+    return True
+  close_idx = _find_matching_paren(code, open_idx)
+  if close_idx < 0:
+    return True
+  fn_attrs = _extract_call_fn_attrs(code[close_idx + 1:])
+  if _READONLY_CALL_ATTR_RE.search(fn_attrs):
+    return False
+  if any(
+      g in non_clobbering_attr_groups for g in _ATTR_GROUP_REF_RE.findall(fn_attrs)
+  ):
+    return False
+  return True
+
+
+def _find_unhoisted_descriptor_loads(
+    hdr: str,
+    body: str,
+    *,
+    non_clobbering_callees: frozenset[str] | set[str] = frozenset(),
+    non_clobbering_attr_groups: frozenset[str] | set[str] = frozenset(),
+) -> dict[str, Any]:
   """Find unhoisted descriptor/runtime-struct loads inside natural loops.
 
   Matching rule (grounded in tinylamb's dumped LLVM IR):
     1. Seed `readonly_roots` with pointer parameters carrying the `readonly`
-       attribute in the function `define` header (descriptor/context structs).
+       attribute in the function `define` header, and `noalias_readonly_roots`
+       with those also carrying `noalias`.
     2. Track constant-offset GEP chains (`%p = getelementptr ..., ptr %b,
-       iN <const>...`) and non-volatile, non-atomic loads (`%v = load ...,
-       ptr %p`) across the function. Variable-indexed array/table loads (e.g.
-       `gep [8 x i8], ptr %col, i64 %iv`) have non-constant indices and are
-       excluded.
-    3. For every natural loop (without skipping loops that contain cold helper
-       calls), collect SSA defs and root pointers written by any `store` inside
-       the loop.
+       iN <const>...`), pointer casts (`bitcast`/`addrspacecast`), and
+       non-volatile, non-atomic loads (`%v = load ..., ptr %p`) across the
+       function. Variable-indexed array/table loads are excluded as candidate
+       descriptor loads.
+    3. For every natural loop, collect SSA defs, mutating external
+       `call`/`invoke` presence (using call-site fn-attrs, `#N` groups, callee
+       `declare`/`define` attrs, and `_SAFE_INTRINSIC_CALLEE_RE`), same-object
+       `written_obj_roots` (cycle-safe `gep` const/var, `phi`/`select` merges,
+       `bitcast`/`addrspacecast` — never crossing `load` into `%desc`), and
+       separate `written_indirect_slots` for stores through loaded pointers.
     4. Flag every non-volatile, non-atomic `load` inside the loop whose pointer
-       operand traces through constant-offset GEPs and prior loads back to a
-       `readonly` root parameter and whose root is not written inside the loop.
-       Each flagged load is classified as `dominates_latch` (unconditional per
-       iteration) vs `conditional_in_loop` (branch-guarded inside the loop),
-       and `in_cold_bb` when its block label matches `_COLD_LOOP_BB_RE`.
+       operand traces through constant-offset GEPs, pointer casts, and prior
+       loads back to a `readonly` root parameter. Loads carrying
+       `!invariant.load` remain immune to call/store clobbering. Direct 0-hop
+       loads from `noalias_readonly_roots` are immune to `by_call` (per LLVM
+       LangRef) and are never poisoned by stores through loaded pointers.
+       Otherwise loads aliased by a store or clobbered by a mutating call are
+       counted separately under `clobbered_or_aliased` (`clobbered_by_call` /
+       `aliased_by_store`) instead of falsely flagged as unhoisted readonly
+       descriptor loads.
   """
   empty: dict[str, Any] = {
       "total": 0,
       "dominates_latch": 0,
       "conditional_in_loop": 0,
       "in_cold_bb": 0,
+      "clobbered_or_aliased": 0,
+      "clobbered_by_call": 0,
+      "aliased_by_store": 0,
       "samples": [],
   }
   blocks = _split_basic_blocks(body)
@@ -3314,41 +3817,132 @@ def _find_unhoisted_descriptor_loads(hdr: str, body: str) -> dict[str, Any]:
   readonly_roots: set[str] = set(_READONLY_PARAM_RE.findall(param_str))
   if not readonly_roots:
     return empty
+  noalias_readonly_roots: set[str] = set(
+      _NOALIAS_READONLY_PARAM_RE.findall(param_str)
+  )
 
   gep_parent: dict[str, str] = {}
+  gep_i8_off: dict[str, tuple[str, int]] = {}
+  cast_parent: dict[str, str] = {}
   load_src: dict[str, str] = {}
+  all_load_src: dict[str, str] = {}
+  obj_alias_parents: dict[str, list[str]] = defaultdict(list)
   for _lbl, lines in blocks:
     for ln in lines:
       code = ln.split(";", 1)[0]
+      gi8 = _GEP_I8_CONST_RE.match(code)
+      if gi8:
+        gep_i8_off[gi8.group(1)] = (gi8.group(2), int(gi8.group(3)))
       gm = _GEP_CONST_RE.match(code)
       if gm:
         gep_parent[gm.group(1)] = gm.group(2)
+        obj_alias_parents[gm.group(1)].append(gm.group(2))
+        continue
+      gam = _GEP_ANY_RE.match(code)
+      if gam:
+        obj_alias_parents[gam.group(1)].append(gam.group(2))
+        continue
+      cm = _PTR_CAST_RE.match(code)
+      if cm:
+        cast_parent[cm.group(1)] = cm.group(2)
+        obj_alias_parents[cm.group(1)].append(cm.group(2))
+        continue
+      pm = _PHI_PTR_RE.match(code)
+      if pm:
+        dst = pm.group(1)
+        for val_expr in _PHI_INCOMING_VAL_RE.findall(pm.group(2)):
+          obj_alias_parents[dst].extend(_SSA_NAME_RE.findall(val_expr))
+        continue
+      slm = _SELECT_PTR_RE.match(code)
+      if slm:
+        dst = slm.group(1)
+        for op in (slm.group(2), slm.group(3)):
+          obj_alias_parents[dst].extend(_SSA_NAME_RE.findall(op))
         continue
       lm = _LOAD_INST_RE.match(code)
       if lm:
         load_src[lm.group(1)] = lm.group(2)
+        all_load_src[lm.group(1)] = lm.group(2)
+        continue
+      lam = _LOAD_ANY_INST_RE.match(code)
+      if lam:
+        all_load_src[lam.group(1)] = lam.group(2)
+
+  def _trace_obj_roots(start: str) -> set[str]:
+    visited: set[str] = set()
+    stack = [start]
+    while stack:
+      cur = stack.pop()
+      if cur in visited:
+        continue
+      visited.add(cur)
+      for par in obj_alias_parents.get(cur, ()):
+        if par not in visited:
+          stack.append(par)
+    return visited
 
   def _root_ptr(var: str) -> str:
     seen: set[str] = set()
     cur = var
-    while cur in gep_parent and cur not in seen:
+    while cur not in seen:
       seen.add(cur)
-      cur = gep_parent[cur]
+      if cur in gep_parent:
+        cur = gep_parent[cur]
+        continue
+      if cur in cast_parent:
+        cur = cast_parent[cur]
+        continue
+      break
     return cur
 
-  def _is_readonly_chain(var: str) -> bool:
+  def _slot_key(slot_ptr: str) -> tuple[str, int | None]:
+    """Return `(base_obj, byte_offset_or_None)` for a loaded-pointer slot."""
+    seen: set[str] = set()
+    cur = slot_ptr
+    total_off = 0
+    exact = True
+    while cur not in seen:
+      seen.add(cur)
+      if cur in gep_i8_off:
+        par, off = gep_i8_off[cur]
+        total_off += off
+        cur = par
+        continue
+      if cur in cast_parent:
+        cur = cast_parent[cur]
+        continue
+      if cur in gep_parent:
+        exact = False
+        cur = gep_parent[cur]
+        continue
+      break
+    return (cur, total_off if exact else None)
+
+  def _slot_matches_written(
+      slot_ptr: str, written_slots: set[tuple[str, int | None]]
+  ) -> bool:
+    base, off = _slot_key(slot_ptr)
+    if (base, None) in written_slots:
+      return True
+    if off is None:
+      return any(wb == base for wb, _wo in written_slots)
+    return (base, off) in written_slots
+
+  def _readonly_chain_info(var: str) -> tuple[bool, str, int]:
     seen: set[str] = set()
     cur = var
+    hops = 0
     while cur not in seen:
       seen.add(cur)
       r = _root_ptr(cur)
       if r in readonly_roots:
-        return True
+        return True, r, hops
       if r in load_src:
         cur = load_src[r]
+        hops += 1
         continue
       break
-    return False
+    return False, "", 0
 
   loops_with_latch, dom = _find_hot_loops(blocks)
   if not loops_with_latch:
@@ -3356,18 +3950,31 @@ def _find_unhoisted_descriptor_loads(hdr: str, body: str) -> dict[str, Any]:
 
   # Track per-block worst classification if a block belongs to nested loops.
   hits: dict[tuple[int, str], dict[str, Any]] = {}
+  clobbered: dict[tuple[int, str], dict[str, bool]] = {}
   for header, latch, lset in loops_with_latch:
-    written_roots: set[str] = set()
+    written_obj_roots: set[str] = set()
+    written_indirect_slots: set[tuple[str, int | None]] = set()
     loop_defs: set[str] = set()
+    has_ext_call = False
     for bidx in lset:
       for ln in blocks[bidx][1]:
         code = ln.split(";", 1)[0]
         dm = _SSA_DEF_RE.match(code)
         if dm:
           loop_defs.add(dm.group(1))
-        sm = _STORE_PTR_RE.match(code)
+        sm = _STORE_ANY_PTR_RE.match(code)
         if sm:
-          written_roots.add(_root_ptr(sm.group(1)))
+          store_roots = _trace_obj_roots(sm.group(1))
+          written_obj_roots.update(store_roots)
+          for sr in store_roots:
+            if sr in all_load_src:
+              written_indirect_slots.add(_slot_key(all_load_src[sr]))
+        if not has_ext_call and _is_clobbering_call(
+            code,
+            non_clobbering_callees=non_clobbering_callees,
+            non_clobbering_attr_groups=non_clobbering_attr_groups,
+        ):
+          has_ext_call = True
 
     latch_dom = dom.get(latch, set())
     hdr_lbl = blocks[header][0]
@@ -3382,17 +3989,51 @@ def _find_unhoisted_descriptor_loads(hdr: str, body: str) -> dict[str, Any]:
           continue
         dst, ptr = lm.group(1), lm.group(2)
         root = _root_ptr(ptr)
-        if root in written_roots:
-          continue
         # Reject loads from variable-indexed pointers computed inside the loop.
-        if ptr in loop_defs and ptr not in gep_parent and ptr not in load_src:
+        if (
+            ptr in loop_defs
+            and ptr not in gep_parent
+            and ptr not in cast_parent
+            and ptr not in load_src
+        ):
           continue
-        if ptr in loop_defs and ptr in gep_parent and root in loop_defs:
-          if root not in load_src:
-            continue
-        if not _is_readonly_chain(ptr):
+        if ptr in loop_defs and root in loop_defs and root not in load_src:
           continue
+        is_ro, ro_root, hops = _readonly_chain_info(ptr)
+        if not is_ro:
+          continue
+        is_invariant = bool(_INVARIANT_LOAD_MD_RE.search(code))
         key = (bidx, dst)
+        if not is_invariant:
+          by_store = bool(_trace_obj_roots(ptr) & written_obj_roots)
+          if not by_store and hops >= 1:
+            seen_h: set[str] = set()
+            cur_p = ptr
+            while cur_p not in seen_h:
+              seen_h.add(cur_p)
+              hr = _root_ptr(cur_p)
+              if hr in load_src:
+                slot_p = load_src[hr]
+                if (
+                    _trace_obj_roots(slot_p) & written_obj_roots
+                    or _slot_matches_written(slot_p, written_indirect_slots)
+                ):
+                  by_store = True
+                  break
+                cur_p = slot_p
+                continue
+              break
+          by_call = has_ext_call and not (
+              hops == 0 and ro_root in noalias_readonly_roots
+          )
+          if by_store or by_call:
+            prev_c = clobbered.get(key)
+            if prev_c is None:
+              clobbered[key] = {"by_store": by_store, "by_call": by_call}
+            else:
+              prev_c["by_store"] = prev_c["by_store"] or by_store
+              prev_c["by_call"] = prev_c["by_call"] or by_call
+            continue
         prev = hits.get(key)
         if prev is None:
           hits[key] = {
@@ -3406,7 +4047,8 @@ def _find_unhoisted_descriptor_loads(hdr: str, body: str) -> dict[str, Any]:
         elif dom_latch:
           prev["dominates_latch"] = True
 
-  if not hits:
+  clobbered_only = {k: v for k, v in clobbered.items() if k not in hits}
+  if not hits and not clobbered_only:
     return empty
   dom_count = sum(1 for h in hits.values() if h["dominates_latch"])
   cond_count = len(hits) - dom_count
@@ -3416,6 +4058,13 @@ def _find_unhoisted_descriptor_loads(hdr: str, body: str) -> dict[str, Any]:
       "dominates_latch": dom_count,
       "conditional_in_loop": cond_count,
       "in_cold_bb": cold_count,
+      "clobbered_or_aliased": len(clobbered_only),
+      "clobbered_by_call": sum(
+          1 for c in clobbered_only.values() if c["by_call"]
+      ),
+      "aliased_by_store": sum(
+          1 for c in clobbered_only.values() if c["by_store"]
+      ),
       "samples": [
           f"{h['loop']}/{h['bb']}:{h['dst']}=load({h['ptr']})"
           for h in sorted(
@@ -3508,6 +4157,26 @@ def _detect_l25_ir_markers(post_ir: str) -> dict[str, Any]:
       "mbuf_label_fns": mbuf_label_fns,
       "amac_state_machine_fns": amac_sm_fns,
       "has_l25_ir_marker": bool(prefetch_calls > 0 and has_auto_marker),
+  }
+
+
+def _detect_l29_gp_markers(post_ir: str) -> dict[str, Any]:
+  """Inspect post-opt LLVM IR for L29 2-stage AoS Group-Prefetch markers."""
+  gp_md_ids = _collect_loop_md_ids(post_ir, _L29_GP_LOOP_META_RE)
+  gp_fns: list[str] = []
+  prefetch_calls = 0
+  for fn_name, body in _iter_ir_functions(post_ir):
+    code = _strip_ir_comments_and_strings(body)
+    loop_ids = (
+        set(_IR_LOOP_MD_ATTACH_RE.findall(code)) if gp_md_ids else set()
+    )
+    if _L29_GP_LABEL_RE.search(code) or (loop_ids & gp_md_ids):
+      gp_fns.append(fn_name)
+      prefetch_calls += len(_PREFETCH_CALL_RE.findall(code))
+  return {
+      "prefetch_calls": prefetch_calls,
+      "gp_fns": gp_fns,
+      "has_l29_gp_marker": bool(prefetch_calls > 0 and gp_fns),
   }
 
 
@@ -3710,8 +4379,14 @@ def _parse_scale_up_stats_and_logs(
   counts: dict[str, int] = {}
   sources: dict[str, list[str]] = defaultdict(list)
   l25_stats: dict[str, int] = {}
+  negative_source_rules: list[str] = []
   stats_files_read = 0
   log_files_read = 0
+
+  def _record_negatives(local_counts: dict[str, int]) -> None:
+    for r, v in local_counts.items():
+      if v < 0 and r in TRACKED_SCALE_UP_RULES and r not in negative_source_rules:
+        negative_source_rules.append(r)
 
   for p in sorted(set(stats_paths)):
     if not p.is_file():
@@ -3726,16 +4401,25 @@ def _parse_scale_up_stats_and_logs(
         if not line:
           continue
         obj = json.loads(line)
-        _merge_scale_up_json_object(obj, p.name, counts, sources, l25_stats)
+        local_counts: dict[str, int] = {}
+        _merge_scale_up_json_object(obj, p.name, local_counts, sources, l25_stats)
+        _record_negatives(local_counts)
+        for r, v in local_counts.items():
+          counts[r] = counts.get(r, 0) + v
     else:
       obj = json.loads(text)
-      _merge_scale_up_json_object(obj, p.name, counts, sources, l25_stats)
+      local_counts = {}
+      _merge_scale_up_json_object(obj, p.name, local_counts, sources, l25_stats)
+      _record_negatives(local_counts)
+      for r, v in local_counts.items():
+        counts[r] = counts.get(r, 0) + v
 
   for p in sorted(set(log_paths)):
     if not p.is_file():
       continue
     text = p.read_text(encoding="utf-8", errors="replace")
     log_files_read += 1
+    local_counts = {}
     file_explicit_l25 = False
     file_l25_sub = 0
     file_l25_sub_tags: list[str] = []
@@ -3744,7 +4428,7 @@ def _parse_scale_up_stats_and_logs(
     file_l12_sub_tags: list[str] = []
     for m in _SCALE_UP_LOG_RULE_RE.finditer(text):
       rule = m.group(1).upper()
-      counts[rule] = counts.get(rule, 0) + int(m.group(2))
+      local_counts[rule] = local_counts.get(rule, 0) + int(m.group(2))
       if rule == "L25":
         file_explicit_l25 = True
       elif rule == "L12":
@@ -3768,22 +4452,25 @@ def _parse_scale_up_stats_and_logs(
         continue
       if kl == "l25_auto_amac_mbuf":
         file_explicit_l25 = True
-      counts[rule] = counts.get(rule, 0) + val
+      local_counts[rule] = local_counts.get(rule, 0) + val
       if tag not in sources[rule]:
         sources[rule].append(tag)
     for pm in _SCALE_UP_LOG_PARTITION_CHAINS_RE.finditer(text):
       file_l12_sub += int(pm.group(1))
       file_l12_sub_tags.append(f"{p.name}:partition_chains")
     if file_l25_sub_tags and not file_explicit_l25:
-      counts["L25"] = counts.get("L25", 0) + file_l25_sub
+      local_counts["L25"] = local_counts.get("L25", 0) + file_l25_sub
       for tag in file_l25_sub_tags:
         if tag not in sources["L25"]:
           sources["L25"].append(tag)
     if file_l12_sub_tags and not file_explicit_l12:
-      counts["L12"] = counts.get("L12", 0) + file_l12_sub
+      local_counts["L12"] = local_counts.get("L12", 0) + file_l12_sub
       for tag in file_l12_sub_tags:
         if tag not in sources["L12"]:
           sources["L12"].append(tag)
+    _record_negatives(local_counts)
+    for r, v in local_counts.items():
+      counts[r] = counts.get(r, 0) + v
 
   counters_out: dict[str, int | None] = {
       r: counts.get(r) for r in TRACKED_SCALE_UP_RULES
@@ -3803,8 +4490,617 @@ def _parse_scale_up_stats_and_logs(
       "sources": {r: sources.get(r, []) for r in TRACKED_SCALE_UP_RULES},
       "dead_passes": dead_passes,
       "unavailable_rules": unavailable_rules,
+      "negative_source_rules": negative_source_rules,
       "l25_stats": l25_stats,
   }
+
+
+def _parse_nonneg_report_int(val: Any, field: str, source_tag: str) -> int:
+  """Validate a non-negative integer field inside a saved scale-up report."""
+  ival = _parse_scale_up_int(val, field, source_tag)
+  if ival < 0:
+    raise ValueError(
+        f"negative counter value for {field!r} in {source_tag}: {ival}"
+    )
+  return ival
+
+
+def _load_scale_up_report_file(path: Path) -> dict[str, dict[str, Any]]:
+  """Load and validate per-corpus entries from a saved report JSON file.
+
+  Accepts either a full `check_jit_ir_gate.py --json` report (with
+  `"scale_up_report": {"corpora": {...}}`) or a standalone scale-up report dict
+  (with `"corpora": {...}`).
+  """
+  source_tag = str(path)
+  data = json.loads(path.read_text(encoding="utf-8"))
+  if not isinstance(data, dict):
+    raise ValueError(
+        f"invalid scale-up report {source_tag}: expected JSON object"
+    )
+  su_obj = data["scale_up_report"] if "scale_up_report" in data else data
+  if not isinstance(su_obj, dict):
+    raise ValueError(
+        f"invalid 'scale_up_report' in {source_tag}: expected dict"
+    )
+  corpora = su_obj.get("corpora")
+  if not isinstance(corpora, dict) or not corpora:
+    raise ValueError(
+        f"invalid or empty 'corpora' in {source_tag}: expected non-empty dict"
+    )
+  out: dict[str, dict[str, Any]] = {}
+  for label, entry in corpora.items():
+    if not isinstance(entry, dict):
+      raise ValueError(
+          f"invalid corpus entry {label!r} in {source_tag}: expected dict"
+      )
+    vl = entry.get("hot_loop_load_volatile")
+    ud = entry.get("unhoisted_descriptor_loads")
+    l25 = entry.get("l25_auto_amac_mbuf")
+    dp = entry.get("dead_pass_counters")
+    for key, sub in (
+        ("hot_loop_load_volatile", vl),
+        ("unhoisted_descriptor_loads", ud),
+        ("l25_auto_amac_mbuf", l25),
+        ("dead_pass_counters", dp),
+    ):
+      if not isinstance(sub, dict):
+        raise ValueError(
+            f"invalid {key!r} for corpus {label!r} in {source_tag}: "
+            "expected dict"
+        )
+    vl_norm = dict(vl)
+    for fk in ("total", "in_loops", "in_loops_non_tier_d"):
+      vl_norm[fk] = _parse_nonneg_report_int(
+          vl.get(fk), f"hot_loop_load_volatile.{fk}", f"{source_tag}:{label}"
+      )
+    ud_norm = dict(ud)
+    for fk in (
+        "total",
+        "non_tier_d_total",
+        "dominates_latch",
+        "conditional_in_loop",
+        "in_cold_bb",
+    ):
+      ud_norm[fk] = _parse_nonneg_report_int(
+          ud.get(fk),
+          f"unhoisted_descriptor_loads.{fk}",
+          f"{source_tag}:{label}",
+      )
+    for opt_fk in (
+        "non_tier_d_dominates_latch",
+        "non_tier_d_conditional_in_loop",
+        "non_tier_d_in_cold_bb",
+        "clobbered_or_aliased",
+        "clobbered_by_call",
+        "aliased_by_store",
+        "non_tier_d_clobbered_or_aliased",
+        "non_tier_d_clobbered_by_call",
+        "non_tier_d_aliased_by_store",
+    ):
+      if opt_fk in ud and ud[opt_fk] is not None:
+        ud_norm[opt_fk] = _parse_nonneg_report_int(
+            ud[opt_fk],
+            f"unhoisted_descriptor_loads.{opt_fk}",
+            f"{source_tag}:{label}",
+        )
+      else:
+        ud_norm[opt_fk] = 0
+    markers = l25.get("ir_l25_marker_modules")
+    if not isinstance(markers, list) or not all(
+        isinstance(m, str) and m.strip() for m in markers
+    ):
+      raise ValueError(
+          f"invalid 'ir_l25_marker_modules' for corpus {label!r} in "
+          f"{source_tag}: expected list of non-empty strings"
+      )
+    raw_counters = dp.get("counters")
+    if not isinstance(raw_counters, dict):
+      raise ValueError(
+          f"invalid 'dead_pass_counters.counters' for corpus {label!r} in "
+          f"{source_tag}: expected dict"
+      )
+    norm_counters: dict[str, int | None] = {}
+    for r in TRACKED_SCALE_UP_RULES:
+      rv = raw_counters.get(r)
+      if rv is None:
+        norm_counters[r] = None
+      else:
+        norm_counters[r] = _parse_scale_up_int(
+            rv, f"counters.{r}", f"{source_tag}:{label}"
+        )
+    raw_sources = dp.get("sources")
+    if raw_sources is None:
+      norm_sources: dict[str, list[str]] = {r: [] for r in TRACKED_SCALE_UP_RULES}
+    elif isinstance(raw_sources, dict):
+      norm_sources = {}
+      for r in TRACKED_SCALE_UP_RULES:
+        sv = raw_sources.get(r, [])
+        if not isinstance(sv, list) or not all(isinstance(x, str) for x in sv):
+          raise ValueError(
+              f"invalid 'dead_pass_counters.sources.{r}' for corpus {label!r} "
+              f"in {source_tag}: expected list of strings"
+          )
+        norm_sources[r] = list(sv)
+    else:
+      raise ValueError(
+          f"invalid 'dead_pass_counters.sources' for corpus {label!r} in "
+          f"{source_tag}: expected dict"
+      )
+    raw_negs = dp.get("negative_source_rules")
+    if raw_negs is None:
+      norm_negs: list[str] = []
+    elif isinstance(raw_negs, list) and all(
+        isinstance(x, str) for x in raw_negs
+    ):
+      norm_negs = list(raw_negs)
+    else:
+      raise ValueError(
+          f"invalid 'dead_pass_counters.negative_source_rules' for corpus "
+          f"{label!r} in {source_tag}: expected list of strings"
+      )
+    dp_norm = dict(dp)
+    dp_norm["tracked_rules"] = list(TRACKED_SCALE_UP_RULES)
+    dp_norm["counters"] = norm_counters
+    dp_norm["sources"] = norm_sources
+    dp_norm["negative_source_rules"] = norm_negs
+    dp_norm["dead_passes"] = [
+        r
+        for r in TRACKED_SCALE_UP_RULES
+        if norm_counters[r] is not None and norm_counters[r] <= 0
+    ]
+    dp_norm["unavailable_rules"] = [
+        r for r in TRACKED_SCALE_UP_RULES if norm_counters[r] is None
+    ]
+    l25_norm = dict(l25)
+    l25_norm["ir_l25_marker_modules"] = list(markers)
+    loaded_entry: dict[str, Any] = {
+        **entry,
+        "hot_loop_load_volatile": vl_norm,
+        "unhoisted_descriptor_loads": ud_norm,
+        "l25_auto_amac_mbuf": l25_norm,
+        "dead_pass_counters": dp_norm,
+    }
+    raw_simd = entry.get("simd_rows_pct")
+    if raw_simd is not None:
+      if not isinstance(raw_simd, dict):
+        raise ValueError(
+            f"invalid 'simd_rows_pct' for corpus {label!r} in {source_tag}: "
+            "expected dict"
+        )
+      s_rows = _parse_nonneg_report_int(
+          raw_simd.get("simd_rows", 0),
+          "simd_rows_pct.simd_rows",
+          f"{source_tag}:{label}",
+      )
+      t_rows = _parse_nonneg_report_int(
+          raw_simd.get("total_rows", 0),
+          "simd_rows_pct.total_rows",
+          f"{source_tag}:{label}",
+      )
+      loaded_entry["simd_rows_pct"] = {
+          "simd_rows": s_rows,
+          "total_rows": t_rows,
+          "pct": round(100.0 * s_rows / t_rows, 2) if t_rows > 0 else None,
+      }
+    raw_avg = entry.get("avg_rows_per_jit_call")
+    if raw_avg is not None:
+      if not isinstance(raw_avg, dict):
+        raise ValueError(
+            f"invalid 'avg_rows_per_jit_call' for corpus {label!r} in "
+            f"{source_tag}: expected dict"
+        )
+      norm_avg: dict[str, dict[str, Any]] = {}
+      for bk in ("overall", "group_agg", "ht_probe"):
+        bv = raw_avg.get(bk)
+        if bv is None:
+          norm_avg[bk] = {"rows": 0, "calls": 0, "avg": None}
+          continue
+        if not isinstance(bv, dict):
+          raise ValueError(
+              f"invalid 'avg_rows_per_jit_call.{bk}' for corpus {label!r} in "
+              f"{source_tag}: expected dict"
+          )
+        br = _parse_nonneg_report_int(
+            bv.get("rows", 0),
+            f"avg_rows_per_jit_call.{bk}.rows",
+            f"{source_tag}:{label}",
+        )
+        bc = _parse_nonneg_report_int(
+            bv.get("calls", 0),
+            f"avg_rows_per_jit_call.{bk}.calls",
+            f"{source_tag}:{label}",
+        )
+        bavg_raw = bv.get("avg")
+        if bavg_raw is not None and (
+            isinstance(bavg_raw, bool)
+            or not isinstance(bavg_raw, (int, float))
+            or not math.isfinite(bavg_raw)
+            or bavg_raw < 0
+        ):
+          raise ValueError(
+              f"invalid 'avg_rows_per_jit_call.{bk}.avg' for corpus "
+              f"{label!r} in {source_tag}: {bavg_raw!r}"
+          )
+        norm_avg[bk] = {
+            "rows": br,
+            "calls": bc,
+            "avg": (
+                round(br / bc, 2)
+                if (bc > 0 and bavg_raw is not None)
+                else None
+            ),
+        }
+      loaded_entry["avg_rows_per_jit_call"] = norm_avg
+    raw_gp = entry.get("gp_active_modules")
+    if raw_gp is not None:
+      if not isinstance(raw_gp, dict):
+        raise ValueError(
+            f"invalid 'gp_active_modules' for corpus {label!r} in "
+            f"{source_tag}: expected dict"
+        )
+      act = raw_gp.get("active_modules", [])
+      htk = raw_gp.get("ht_kernel_modules", [])
+      gp_fns = raw_gp.get("ir_gp_fns", [])
+      for fk, fv in (
+          ("active_modules", act),
+          ("ht_kernel_modules", htk),
+          ("ir_gp_fns", gp_fns),
+      ):
+        if not isinstance(fv, list) or not all(
+            isinstance(x, str) and x.strip() for x in fv
+        ):
+          raise ValueError(
+              f"invalid 'gp_active_modules.{fk}' for corpus {label!r} in "
+              f"{source_tag}: expected list of non-empty strings"
+          )
+      act_ht = sum(1 for m in act if m in set(htk))
+      loaded_entry["gp_active_modules"] = {
+          "active_modules": list(act),
+          "active_count": len(act),
+          "active_ht_count": act_ht,
+          "ht_kernel_modules": list(htk),
+          "ht_kernel_count": len(htk),
+          "pct_of_ht_kernels": (
+              round(100.0 * act_ht / len(htk), 2) if htk else None
+          ),
+          "ir_gp_fns": list(gp_fns),
+      }
+    raw_hs = entry.get("interpreted_heavy_stages")
+    if raw_hs is not None:
+      if not isinstance(raw_hs, dict):
+        raise ValueError(
+            f"invalid 'interpreted_heavy_stages' for corpus {label!r} in "
+            f"{source_tag}: expected dict"
+        )
+      hs_status = str(raw_hs.get("status", "unavailable"))
+      if hs_status not in ("available", "unavailable"):
+        raise ValueError(
+            f"invalid 'interpreted_heavy_stages.status' for corpus {label!r} "
+            f"in {source_tag}: {hs_status!r}"
+        )
+      hs_cnt_raw = raw_hs.get("count")
+      hs_cnt = (
+          None
+          if hs_cnt_raw is None
+          else _parse_nonneg_report_int(
+              hs_cnt_raw,
+              "interpreted_heavy_stages.count",
+              f"{source_tag}:{label}",
+          )
+      )
+      loaded_entry["interpreted_heavy_stages"] = {
+          "status": hs_status,
+          "count": hs_cnt,
+          "min_rows": _parse_nonneg_report_int(
+              raw_hs.get("min_rows", INTERPRETED_HEAVY_STAGE_MIN_ROWS),
+              "interpreted_heavy_stages.min_rows",
+              f"{source_tag}:{label}",
+          ),
+          "heavy_pipelines": _parse_nonneg_report_int(
+              raw_hs.get("heavy_pipelines", 0),
+              "interpreted_heavy_stages.heavy_pipelines",
+              f"{source_tag}:{label}",
+          ),
+          "ambiguous_pipelines": _parse_nonneg_report_int(
+              raw_hs.get("ambiguous_pipelines", 0),
+              "interpreted_heavy_stages.ambiguous_pipelines",
+              f"{source_tag}:{label}",
+          ),
+          "pipelines_without_rows": _parse_nonneg_report_int(
+              raw_hs.get("pipelines_without_rows", 0),
+              "interpreted_heavy_stages.pipelines_without_rows",
+              f"{source_tag}:{label}",
+          ),
+          "log_files_read": _parse_nonneg_report_int(
+              raw_hs.get("log_files_read", 0),
+              "interpreted_heavy_stages.log_files_read",
+              f"{source_tag}:{label}",
+          ),
+      }
+    out[str(label)] = loaded_entry
+  return out
+
+
+def _aggregate_scale_up_corpora(
+    by_corpus: dict[str, dict[str, Any]],
+    *,
+    extra_dead_pass_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+  """Aggregate tracked Scale-Up counters, L25 IR markers, and IR breakdowns."""
+  agg_counts: dict[str, int | None] = {r: None for r in TRACKED_SCALE_UP_RULES}
+  agg_sources: dict[str, list[str]] = {r: [] for r in TRACKED_SCALE_UP_RULES}
+  negative_source_rules: list[str] = []
+
+  def _fold_counters(
+      src_label: str,
+      counters: dict[str, int | None],
+      sources: dict[str, list[str]],
+      neg_rules: Iterable[str] = (),
+  ) -> None:
+    for nr in neg_rules:
+      if nr in TRACKED_SCALE_UP_RULES and nr not in negative_source_rules:
+        negative_source_rules.append(nr)
+    for r in TRACKED_SCALE_UP_RULES:
+      val = counters.get(r)
+      if val is None:
+        continue
+      agg_counts[r] = val if agg_counts[r] is None else agg_counts[r] + val
+      if val < 0 and r not in negative_source_rules:
+        negative_source_rules.append(r)
+      for st in sources.get(r, ()):
+        tagged = f"[{src_label}]{st}"
+        if tagged not in agg_sources[r]:
+          agg_sources[r].append(tagged)
+
+  vol_total = 0
+  vol_in_loops = 0
+  vol_in_loops_non_tier_d = 0
+  desc_total = 0
+  desc_non_tier_d = 0
+  desc_dom = 0
+  desc_cond = 0
+  desc_cold = 0
+  desc_dom_ntd = 0
+  desc_cond_ntd = 0
+  desc_cold_ntd = 0
+  desc_clob = 0
+  desc_clob_call = 0
+  desc_clob_store = 0
+  desc_clob_ntd = 0
+  desc_clob_call_ntd = 0
+  desc_clob_store_ntd = 0
+  marker_mods: list[str] = []
+  simd_rows_sum = 0
+  total_rows_sum = 0
+  avg_buckets: dict[str, dict[str, Any]] = {
+      bk: {"rows": 0, "calls": 0, "has_rows": False}
+      for bk in ("overall", "group_agg", "ht_probe")
+  }
+  gp_active_mods: list[str] = []
+  gp_ht_mods: list[str] = []
+  gp_active_ht_count = 0
+  heavy_stages_avail = False
+  heavy_stages_sum = 0
+  heavy_stages_pipelines = 0
+  heavy_stages_ambig = 0
+  heavy_stages_no_rows = 0
+  heavy_stages_files = 0
+
+  for label, su in sorted(by_corpus.items()):
+    vl = su["hot_loop_load_volatile"]
+    vol_total += vl["total"]
+    vol_in_loops += vl["in_loops"]
+    vol_in_loops_non_tier_d += vl["in_loops_non_tier_d"]
+
+    ud = su["unhoisted_descriptor_loads"]
+    desc_total += ud["total"]
+    desc_non_tier_d += ud["non_tier_d_total"]
+    desc_dom += ud["dominates_latch"]
+    desc_cond += ud["conditional_in_loop"]
+    desc_cold += ud["in_cold_bb"]
+    desc_dom_ntd += ud.get("non_tier_d_dominates_latch", 0)
+    desc_cond_ntd += ud.get("non_tier_d_conditional_in_loop", 0)
+    desc_cold_ntd += ud.get("non_tier_d_in_cold_bb", 0)
+    desc_clob += ud.get("clobbered_or_aliased", 0)
+    desc_clob_call += ud.get("clobbered_by_call", 0)
+    desc_clob_store += ud.get("aliased_by_store", 0)
+    desc_clob_ntd += ud.get("non_tier_d_clobbered_or_aliased", 0)
+    desc_clob_call_ntd += ud.get("non_tier_d_clobbered_by_call", 0)
+    desc_clob_store_ntd += ud.get("non_tier_d_aliased_by_store", 0)
+
+    for mod in su["l25_auto_amac_mbuf"]["ir_l25_marker_modules"]:
+      tagged_mod = f"{label}:{mod}"
+      if tagged_mod not in marker_mods:
+        marker_mods.append(tagged_mod)
+
+    sr = su.get("simd_rows_pct")
+    if isinstance(sr, dict):
+      simd_rows_sum += int(sr.get("simd_rows", 0))
+      total_rows_sum += int(sr.get("total_rows", 0))
+
+    ar = su.get("avg_rows_per_jit_call")
+    if isinstance(ar, dict):
+      for bk in ("overall", "group_agg", "ht_probe"):
+        bv = ar.get(bk)
+        if isinstance(bv, dict):
+          avg_buckets[bk]["rows"] += int(bv.get("rows", 0))
+          avg_buckets[bk]["calls"] += int(bv.get("calls", 0))
+          if bv.get("avg") is not None:
+            avg_buckets[bk]["has_rows"] = True
+
+    gp = su.get("gp_active_modules")
+    if isinstance(gp, dict):
+      ht_set = set(gp.get("ht_kernel_modules", ()))
+      for mod in gp.get("active_modules", ()):
+        tagged_mod = f"{label}:{mod}"
+        if tagged_mod not in gp_active_mods:
+          gp_active_mods.append(tagged_mod)
+          if mod in ht_set:
+            gp_active_ht_count += 1
+      for mod in gp.get("ht_kernel_modules", ()):
+        tagged_mod = f"{label}:{mod}"
+        if tagged_mod not in gp_ht_mods:
+          gp_ht_mods.append(tagged_mod)
+
+    hs = su.get("interpreted_heavy_stages")
+    if isinstance(hs, dict):
+      heavy_stages_files += int(hs.get("log_files_read", 0))
+      heavy_stages_pipelines += int(hs.get("heavy_pipelines", 0))
+      heavy_stages_ambig += int(hs.get("ambiguous_pipelines", 0))
+      heavy_stages_no_rows += int(hs.get("pipelines_without_rows", 0))
+      if hs.get("status") == "available" and hs.get("count") is not None:
+        heavy_stages_avail = True
+        heavy_stages_sum += int(hs["count"])
+
+    dp = su["dead_pass_counters"]
+    _fold_counters(
+        label,
+        dp["counters"],
+        dp["sources"],
+        dp.get("negative_source_rules", ()),
+    )
+
+  if extra_dead_pass_info is not None:
+    _fold_counters(
+        "aggregate",
+        extra_dead_pass_info["counters"],
+        extra_dead_pass_info["sources"],
+        extra_dead_pass_info.get("negative_source_rules", ()),
+    )
+
+  dead_passes = [
+      r
+      for r in TRACKED_SCALE_UP_RULES
+      if agg_counts[r] is not None and agg_counts[r] <= 0
+  ]
+  unavailable_rules = [
+      r for r in TRACKED_SCALE_UP_RULES if agg_counts[r] is None
+  ]
+  return {
+      "tracked_rules": list(TRACKED_SCALE_UP_RULES),
+      "counters": agg_counts,
+      "sources": agg_sources,
+      "dead_passes": dead_passes,
+      "unavailable_rules": unavailable_rules,
+      "negative_source_rules": negative_source_rules,
+      "ir_l25_marker_modules": marker_mods,
+      "hot_loop_load_volatile": {
+          "total": vol_total,
+          "in_loops": vol_in_loops,
+          "in_loops_non_tier_d": vol_in_loops_non_tier_d,
+      },
+      "unhoisted_descriptor_loads": {
+          "total": desc_total,
+          "non_tier_d_total": desc_non_tier_d,
+          "dominates_latch": desc_dom,
+          "conditional_in_loop": desc_cond,
+          "in_cold_bb": desc_cold,
+          "non_tier_d_dominates_latch": desc_dom_ntd,
+          "non_tier_d_conditional_in_loop": desc_cond_ntd,
+          "non_tier_d_in_cold_bb": desc_cold_ntd,
+          "clobbered_or_aliased": desc_clob,
+          "clobbered_by_call": desc_clob_call,
+          "aliased_by_store": desc_clob_store,
+          "non_tier_d_clobbered_or_aliased": desc_clob_ntd,
+          "non_tier_d_clobbered_by_call": desc_clob_call_ntd,
+          "non_tier_d_aliased_by_store": desc_clob_store_ntd,
+      },
+      "simd_rows_pct": {
+          "simd_rows": simd_rows_sum,
+          "total_rows": total_rows_sum,
+          "pct": (
+              round(100.0 * simd_rows_sum / total_rows_sum, 2)
+              if total_rows_sum > 0
+              else None
+          ),
+      },
+      "avg_rows_per_jit_call": {
+          bk: {
+              "rows": b["rows"],
+              "calls": b["calls"],
+              "avg": (
+                  round(b["rows"] / b["calls"], 2)
+                  if (b["calls"] > 0 and b["has_rows"])
+                  else None
+              ),
+          }
+          for bk, b in avg_buckets.items()
+      },
+      "gp_active_modules": {
+          "active_modules": gp_active_mods,
+          "active_count": len(gp_active_mods),
+          "active_ht_count": gp_active_ht_count,
+          "ht_kernel_modules": gp_ht_mods,
+          "ht_kernel_count": len(gp_ht_mods),
+          "pct_of_ht_kernels": (
+              round(100.0 * gp_active_ht_count / len(gp_ht_mods), 2)
+              if gp_ht_mods
+              else None
+          ),
+      },
+      "interpreted_heavy_stages": {
+          "status": "available" if heavy_stages_avail else "unavailable",
+          "count": heavy_stages_sum if heavy_stages_avail else None,
+          "min_rows": INTERPRETED_HEAVY_STAGE_MIN_ROWS,
+          "heavy_pipelines": heavy_stages_pipelines,
+          "ambiguous_pipelines": heavy_stages_ambig,
+          "pipelines_without_rows": heavy_stages_no_rows,
+          "log_files_read": heavy_stages_files,
+      },
+  }
+
+
+def _evaluate_scale_up_strict(
+    by_corpus: dict[str, dict[str, Any]],
+    aggregate: dict[str, Any],
+) -> list[str]:
+  """Evaluate fail-closed `--strict-scale-up` assertions."""
+  strict_failures: list[str] = []
+  for label, su in sorted(by_corpus.items()):
+    vl = su["hot_loop_load_volatile"]
+    ud = su["unhoisted_descriptor_loads"]
+    if vl["in_loops_non_tier_d"] > 0:
+      strict_failures.append(
+          f"[{label}] scale-up hot_loop_load_volatile="
+          f"{vl['in_loops_non_tier_d']} (must be 0 with --strict-scale-up)"
+      )
+    if ud["non_tier_d_total"] > 0:
+      strict_failures.append(
+          f"[{label}] scale-up unhoisted_descriptor_loads="
+          f"{ud['non_tier_d_total']} "
+          f"(dom_latch={ud.get('non_tier_d_dominates_latch', 0)}, "
+          f"cond={ud.get('non_tier_d_conditional_in_loop', 0)}, "
+          f"cold_bb={ud.get('non_tier_d_in_cold_bb', 0)}, "
+          f"clobbered_or_aliased={ud.get('non_tier_d_clobbered_or_aliased', ud.get('clobbered_or_aliased', 0))}; "
+          "must be 0 with --strict-scale-up)"
+      )
+
+  scope_label = next(iter(by_corpus)) if len(by_corpus) == 1 else "aggregate"
+  if aggregate["dead_passes"]:
+    strict_failures.append(
+        f"[{scope_label}] scale-up dead_passes="
+        f"{aggregate['dead_passes']} "
+        "(all tracked rules must be > 0 with --strict-scale-up)"
+    )
+  if aggregate["negative_source_rules"]:
+    strict_failures.append(
+        f"[{scope_label}] scale-up negative_source_rules="
+        f"{aggregate['negative_source_rules']} "
+        "(negative rule counters are invalid with --strict-scale-up)"
+    )
+  if aggregate["unavailable_rules"]:
+    strict_failures.append(
+        f"[{scope_label}] scale-up unavailable_rules="
+        f"{aggregate['unavailable_rules']} "
+        "(counters required with --strict-scale-up)"
+    )
+  if not aggregate["ir_l25_marker_modules"]:
+    strict_failures.append(
+        f"[{scope_label}] scale-up ir_l25_marker_modules is empty "
+        "(must be non-empty with --strict-scale-up)"
+    )
+  return strict_failures
 
 
 def build_scale_up_report(
@@ -3812,15 +5108,26 @@ def build_scale_up_report(
     *,
     stats_paths_by_label: dict[str, list[Path]],
     log_paths_by_label: dict[str, list[Path]],
+    preloaded_corpora: dict[str, dict[str, Any]] | None = None,
+    extra_stats_paths: Iterable[Path] = (),
+    extra_log_paths: Iterable[Path] = (),
     strict: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
-  """Build the Scale-Up Phase 0 report-only diagnostics across corpora.
+  """Build the Scale-Up Phase 0 diagnostics across corpora.
+
+  Per-corpus `dead_pass_counters` always reflect each corpus's own counters.
+  Cross-corpus `aggregate` sums fired counts for `TRACKED_SCALE_UP_RULES` and
+  collects `ir_l25_marker_modules`; `--strict-scale-up` enforces zero
+  non-Tier-D volatile/descriptor loads per corpus plus non-dead, available
+  tracked rules and non-empty `ir_l25_marker_modules` globally.
 
   Returns `(scale_up_report, strict_failures)`. Callers only enforce
   `strict_failures` when `--strict-scale-up` is explicitly requested.
   """
   by_corpus: dict[str, dict[str, Any]] = {}
-  strict_failures: list[str] = []
+  if preloaded_corpora:
+    for label, entry in preloaded_corpora.items():
+      by_corpus[label] = entry
 
   for label, c in sorted(corpora.items()):
     dump_dir = Path(c["dump_dir"])
@@ -3845,6 +5152,15 @@ def build_scale_up_report(
     desc_cond = 0
     desc_cold_bb = 0
     desc_non_tier_d = 0
+    desc_dom_latch_ntd = 0
+    desc_cond_ntd = 0
+    desc_cold_bb_ntd = 0
+    desc_clob = 0
+    desc_clob_call = 0
+    desc_aliased_store = 0
+    desc_clob_ntd = 0
+    desc_clob_call_ntd = 0
+    desc_aliased_store_ntd = 0
     desc_by_file: dict[str, dict[str, Any]] = {}
 
     l25_prefetch_calls = 0
@@ -3853,11 +5169,15 @@ def build_scale_up_report(
     l25_mbuf_label_fns: list[str] = []
     l25_amac_sm_fns: list[str] = []
     l25_ir_marker_mods: list[str] = []
+    gp_active_mods: list[str] = []
+    gp_ht_kernel_mods: list[str] = []
+    gp_ir_fns: list[str] = []
 
     for ll_path in ll_files:
       stem = ll_path.name[:-3]
       is_tier_d = tiers_by_name.get(stem) == {"D"}
       post_ir = ll_path.read_text(encoding="utf-8", errors="replace")
+      non_clob_callees, non_clob_groups = _parse_module_fn_attrs(post_ir)
 
       file_vol_total = 0
       file_vol_loops = 0
@@ -3867,6 +5187,9 @@ def build_scale_up_report(
       file_desc_dom = 0
       file_desc_cond = 0
       file_desc_cold = 0
+      file_desc_clobbered = 0
+      file_desc_clobbered_call = 0
+      file_desc_aliased_store = 0
       file_desc_fns: dict[str, dict[str, Any]] = {}
 
       for fn_name, hdr, body in _iter_ir_functions_with_header(post_ir):
@@ -3876,7 +5199,15 @@ def build_scale_up_report(
           file_vol_loops += vc["in_loops"]
           file_vol_fns[fn_name] = vc
 
-        dc = _find_unhoisted_descriptor_loads(hdr, body)
+        dc = _find_unhoisted_descriptor_loads(
+            hdr,
+            body,
+            non_clobbering_callees=non_clob_callees,
+            non_clobbering_attr_groups=non_clob_groups,
+        )
+        file_desc_clobbered += dc["clobbered_or_aliased"]
+        file_desc_clobbered_call += dc["clobbered_by_call"]
+        file_desc_aliased_store += dc["aliased_by_store"]
         if dc["total"] > 0:
           file_desc_total += dc["total"]
           file_desc_dom += dc["dominates_latch"]
@@ -3898,6 +5229,15 @@ def build_scale_up_report(
           entry["tier"] = "D"
         vol_by_file[stem] = entry
 
+      if file_desc_clobbered > 0:
+        desc_clob += file_desc_clobbered
+        desc_clob_call += file_desc_clobbered_call
+        desc_aliased_store += file_desc_aliased_store
+        if not is_tier_d:
+          desc_clob_ntd += file_desc_clobbered
+          desc_clob_call_ntd += file_desc_clobbered_call
+          desc_aliased_store_ntd += file_desc_aliased_store
+
       if file_desc_total > 0:
         desc_total += file_desc_total
         desc_dom_latch += file_desc_dom
@@ -3905,11 +5245,17 @@ def build_scale_up_report(
         desc_cold_bb += file_desc_cold
         if not is_tier_d:
           desc_non_tier_d += file_desc_total
+          desc_dom_latch_ntd += file_desc_dom
+          desc_cond_ntd += file_desc_cond
+          desc_cold_bb_ntd += file_desc_cold
         entry = {
             "total": file_desc_total,
             "dominates_latch": file_desc_dom,
             "conditional_in_loop": file_desc_cond,
             "in_cold_bb": file_desc_cold,
+            "clobbered_or_aliased": file_desc_clobbered,
+            "clobbered_by_call": file_desc_clobbered_call,
+            "aliased_by_store": file_desc_aliased_store,
             "functions": file_desc_fns,
         }
         if is_tier_d:
@@ -3929,6 +5275,13 @@ def build_scale_up_report(
           l25_amac_sm_fns.append(f"{stem}:{fn_name}")
         if lm["has_l25_ir_marker"]:
           l25_ir_marker_mods.append(stem)
+        if _classify_module_kind(stem) == "ht_probe":
+          gp_ht_kernel_mods.append(stem)
+        gm = _detect_l29_gp_markers(post_ir)
+        for fn_name in gm["gp_fns"]:
+          gp_ir_fns.append(f"{stem}:{fn_name}")
+        if gm["has_l29_gp_marker"]:
+          gp_active_mods.append(stem)
 
     dead_pass_info = _parse_scale_up_stats_and_logs(
         dir_stats + stats_paths_by_label.get(label, []),
@@ -3959,6 +5312,47 @@ def build_scale_up_report(
         ),
     }
 
+    c_totals = c.get("totals") or {}
+    simd_rows = int(c_totals.get("simd_executed_rows", 0))
+    total_rows = int(c_totals.get("executed_rows_total", 0))
+    simd_rows_info = {
+        "simd_rows": simd_rows,
+        "total_rows": total_rows,
+        "pct": (
+            round(100.0 * simd_rows / total_rows, 2) if total_rows > 0 else None
+        ),
+    }
+    avg_rows_info = _js.get("avg_rows_per_jit_call") or {
+        bk: {"rows": 0, "calls": 0, "avg": None}
+        for bk in ("overall", "group_agg", "ht_probe")
+    }
+    gp_ht_set = set(gp_ht_kernel_mods)
+    gp_active_ht = sum(1 for mod in gp_active_mods if mod in gp_ht_set)
+    gp_info = {
+        "active_modules": gp_active_mods,
+        "active_count": len(gp_active_mods),
+        "active_ht_count": gp_active_ht,
+        "ht_kernel_modules": gp_ht_kernel_mods,
+        "ht_kernel_count": len(gp_ht_kernel_mods),
+        "pct_of_ht_kernels": (
+            round(100.0 * gp_active_ht / len(gp_ht_kernel_mods), 2)
+            if gp_ht_kernel_mods
+            else None
+        ),
+        "ir_gp_fns": gp_ir_fns,
+    }
+    c_em = c.get("explain_materialization") or {}
+    if int(c_em.get("files_read", 0)) > 0 and isinstance(
+        c_em.get("interpreted_heavy_stages"), dict
+    ):
+      heavy_stages_info = dict(c_em["interpreted_heavy_stages"])
+    elif log_paths_by_label.get(label):
+      heavy_stages_info = _parse_interpreted_heavy_stages_from_paths(
+          log_paths_by_label[label]
+      )
+    else:
+      heavy_stages_info = _empty_interpreted_heavy_stages()
+
     by_corpus[label] = {
         "hot_loop_load_volatile": {
             "total": vol_total,
@@ -3972,8 +5366,21 @@ def build_scale_up_report(
             "dominates_latch": desc_dom_latch,
             "conditional_in_loop": desc_cond,
             "in_cold_bb": desc_cold_bb,
+            "non_tier_d_dominates_latch": desc_dom_latch_ntd,
+            "non_tier_d_conditional_in_loop": desc_cond_ntd,
+            "non_tier_d_in_cold_bb": desc_cold_bb_ntd,
+            "clobbered_or_aliased": desc_clob,
+            "clobbered_by_call": desc_clob_call,
+            "aliased_by_store": desc_aliased_store,
+            "non_tier_d_clobbered_or_aliased": desc_clob_ntd,
+            "non_tier_d_clobbered_by_call": desc_clob_call_ntd,
+            "non_tier_d_aliased_by_store": desc_aliased_store_ntd,
             "by_file": desc_by_file,
         },
+        "simd_rows_pct": simd_rows_info,
+        "avg_rows_per_jit_call": avg_rows_info,
+        "gp_active_modules": gp_info,
+        "interpreted_heavy_stages": heavy_stages_info,
         "l25_auto_amac_mbuf": l25_info,
         "dead_pass_counters": {
             "tracked_rules": list(TRACKED_SCALE_UP_RULES),
@@ -3981,39 +5388,31 @@ def build_scale_up_report(
             "sources": dead_pass_info["sources"],
             "dead_passes": dead_pass_info["dead_passes"],
             "unavailable_rules": dead_pass_info["unavailable_rules"],
+            "negative_source_rules": dead_pass_info["negative_source_rules"],
             "stats_files_read": dead_pass_info["stats_files_read"],
             "log_files_read": dead_pass_info["log_files_read"],
         },
     }
 
-    if strict:
-      if vol_in_loops_non_tier_d > 0:
-        strict_failures.append(
-            f"[{label}] scale-up hot_loop_load_volatile="
-            f"{vol_in_loops_non_tier_d} (must be 0 with --strict-scale-up)"
-        )
-      if desc_non_tier_d > 0:
-        strict_failures.append(
-            f"[{label}] scale-up unhoisted_descriptor_loads={desc_non_tier_d} "
-            "(must be 0 with --strict-scale-up)"
-        )
-      if dead_pass_info["dead_passes"]:
-        strict_failures.append(
-            f"[{label}] scale-up dead_passes="
-            f"{dead_pass_info['dead_passes']} "
-            "(all tracked rules must be > 0 with --strict-scale-up)"
-        )
-      if dead_pass_info["unavailable_rules"]:
-        strict_failures.append(
-            f"[{label}] scale-up unavailable_rules="
-            f"{dead_pass_info['unavailable_rules']} "
-            "(counters required with --strict-scale-up)"
-        )
+  extra_sp = list(extra_stats_paths)
+  extra_lp = list(extra_log_paths)
+  extra_dp = (
+      _parse_scale_up_stats_and_logs(extra_sp, extra_lp)
+      if (extra_sp or extra_lp)
+      else None
+  )
+  aggregate = _aggregate_scale_up_corpora(
+      by_corpus, extra_dead_pass_info=extra_dp
+  )
+  strict_failures = (
+      _evaluate_scale_up_strict(by_corpus, aggregate) if strict else []
+  )
 
   return {
       "mode": "strict" if strict else "report-only",
       "tracked_rules": list(TRACKED_SCALE_UP_RULES),
       "corpora": by_corpus,
+      "aggregate": aggregate,
   }, strict_failures
 
 
@@ -4030,7 +5429,10 @@ def format_scale_up_report(scale_up_report: dict[str, Any]) -> str:
         f"(non_tier_d={vl['in_loops_non_tier_d']},total={vl['total']})"
         f" unhoisted_descriptor_loads={ud['total']}"
         f"(non_tier_d={ud['non_tier_d_total']},dom_latch={ud['dominates_latch']},"
-        f"cond={ud['conditional_in_loop']},cold_bb={ud['in_cold_bb']})"
+        f"cond={ud['conditional_in_loop']},cold_bb={ud['in_cold_bb']},"
+        f"clobbered={ud.get('clobbered_or_aliased', 0)}"
+        f"[call={ud.get('clobbered_by_call', 0)},"
+        f"store={ud.get('aliased_by_store', 0)}])"
     )
     for stem, info in sorted(vl["by_file"].items()):
       fn_parts = ", ".join(
@@ -4041,7 +5443,8 @@ def format_scale_up_report(scale_up_report: dict[str, Any]) -> str:
     for stem, info in sorted(ud["by_file"].items()):
       fn_parts = ", ".join(
           f"{fn}:{fc['total']}(dom={fc['dominates_latch']},"
-          f"cond={fc['conditional_in_loop']},cold={fc['in_cold_bb']})"
+          f"cond={fc['conditional_in_loop']},cold={fc['in_cold_bb']},"
+          f"clob={fc.get('clobbered_or_aliased', 0)})"
           for fn, fc in sorted(info["functions"].items())
       )
       lines.append(f"    descriptor_load: {stem} ({fn_parts})")
@@ -4059,6 +5462,30 @@ def format_scale_up_report(scale_up_report: dict[str, Any]) -> str:
         f" mbuf_label_fns={len(l25['ir_mbuf_label_fns'])},"
         f" amac_sm_fns={len(l25['ir_amac_state_machine_fns'])})"
     )
+    sr = su.get("simd_rows_pct") or {}
+    sr_s = f"{sr['pct']:.1f}%" if sr.get("pct") is not None else "n/a"
+    ar = su.get("avg_rows_per_jit_call") or {}
+    ga_avg = (ar.get("group_agg") or {}).get("avg")
+    ht_avg = (ar.get("ht_probe") or {}).get("avg")
+    ga_s = f"{ga_avg:.1f}" if ga_avg is not None else "n/a"
+    ht_s = f"{ht_avg:.1f}" if ht_avg is not None else "n/a"
+    gp = su.get("gp_active_modules") or {}
+    gp_pct = gp.get("pct_of_ht_kernels")
+    gp_pct_s = f"{gp_pct:.1f}%" if gp_pct is not None else "n/a"
+    hs = su.get("interpreted_heavy_stages") or {}
+    hs_s = (
+        str(hs["count"])
+        if hs.get("status") == "available" and hs.get("count") is not None
+        else "unavailable"
+    )
+    lines.append(
+        f"    s1_telemetry: simd_rows_pct={sr_s}"
+        f" avg_rows_per_jit_call(group_agg={ga_s},ht_probe={ht_s})"
+        f" gp_active_modules={gp.get('active_ht_count', gp.get('active_count', 0))}/"
+        f"{gp.get('ht_kernel_count', 0)}({gp_pct_s})"
+        f" interpreted_heavy_stages={hs_s}"
+        f"(ambig={hs.get('ambiguous_pipelines', 0)})"
+    )
     cnt_parts = " ".join(
         f"{r}={'unavailable' if dp['counters'][r] is None else dp['counters'][r]}"
         for r in dp["tracked_rules"]
@@ -4067,6 +5494,56 @@ def format_scale_up_report(scale_up_report: dict[str, Any]) -> str:
     lines.append(
         f"    dead_passes: {dp['dead_passes']}"
         f" unavailable_rules: {dp['unavailable_rules']}"
+    )
+  agg = scale_up_report.get("aggregate")
+  if agg is not None:
+    avl = agg["hot_loop_load_volatile"]
+    aud = agg["unhoisted_descriptor_loads"]
+    agg_cnt_parts = " ".join(
+        f"{r}={'unavailable' if agg['counters'][r] is None else agg['counters'][r]}"
+        for r in agg["tracked_rules"]
+    )
+    lines.append(
+        f"  [aggregate] hot_loop_load_volatile={avl['in_loops']}"
+        f"(non_tier_d={avl['in_loops_non_tier_d']},total={avl['total']})"
+        f" unhoisted_descriptor_loads={aud['total']}"
+        f"(non_tier_d={aud['non_tier_d_total']},"
+        f"dom_latch={aud['dominates_latch']},"
+        f"cond={aud['conditional_in_loop']},"
+        f"cold_bb={aud['in_cold_bb']},"
+        f"clobbered={aud['clobbered_or_aliased']}"
+        f"[call={aud['clobbered_by_call']},"
+        f"store={aud['aliased_by_store']}])"
+        f" ir_l25_marker_modules={len(agg['ir_l25_marker_modules'])}"
+    )
+    asr = agg.get("simd_rows_pct") or {}
+    asr_s = f"{asr['pct']:.1f}%" if asr.get("pct") is not None else "n/a"
+    aar = agg.get("avg_rows_per_jit_call") or {}
+    aga_avg = (aar.get("group_agg") or {}).get("avg")
+    aht_avg = (aar.get("ht_probe") or {}).get("avg")
+    aga_s = f"{aga_avg:.1f}" if aga_avg is not None else "n/a"
+    aht_s = f"{aht_avg:.1f}" if aht_avg is not None else "n/a"
+    agp = agg.get("gp_active_modules") or {}
+    agp_pct = agp.get("pct_of_ht_kernels")
+    agp_pct_s = f"{agp_pct:.1f}%" if agp_pct is not None else "n/a"
+    ahs = agg.get("interpreted_heavy_stages") or {}
+    ahs_s = (
+        str(ahs["count"])
+        if ahs.get("status") == "available" and ahs.get("count") is not None
+        else "unavailable"
+    )
+    lines.append(
+        f"    s1_telemetry: simd_rows_pct={asr_s}"
+        f" avg_rows_per_jit_call(group_agg={aga_s},ht_probe={aht_s})"
+        f" gp_active_modules={agp.get('active_ht_count', agp.get('active_count', 0))}/"
+        f"{agp.get('ht_kernel_count', 0)}({agp_pct_s})"
+        f" interpreted_heavy_stages={ahs_s}"
+        f"(ambig={ahs.get('ambiguous_pipelines', 0)})"
+    )
+    lines.append(f"    dead_pass_counters: {agg_cnt_parts}")
+    lines.append(
+        f"    dead_passes: {agg['dead_passes']}"
+        f" unavailable_rules: {agg['unavailable_rules']}"
     )
   return "\n".join(lines)
 
@@ -4078,9 +5555,10 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
       "--dump-dir",
       action="append",
-      required=True,
+      default=[],
       help="TINYLAMB_JIT_DUMP_DIR path or `<label>=<path>` (repeatable; labels: "
-      "jit_test, sql, tpcds, const_div, default).",
+      "jit_test, sql, tpcds, const_div, default). Required unless "
+      "--aggregate-scale-up is given.",
   )
   parser.add_argument(
       "--stats",
@@ -4287,6 +5765,17 @@ def main(argv: list[str] | None = None) -> int:
       "`partition_chains=<w>/<p>`).",
   )
   parser.add_argument(
+      "--aggregate-scale-up",
+      nargs="+",
+      action="extend",
+      type=Path,
+      default=[],
+      help="Saved check_jit_ir_gate JSON report(s) (or standalone "
+      "scale_up_report JSON) to aggregate across corpora (implies "
+      "--scale-up-report; combines with optional --dump-dir, --stats-json, "
+      "and --stats-log).",
+  )
+  parser.add_argument(
       "--json",
       type=Path,
       default=None,
@@ -4303,12 +5792,30 @@ def main(argv: list[str] | None = None) -> int:
   if args.mca:
     mca_bin = _find_tool(args.llvm_mca, ("llvm-mca-23", "llvm-mca-21", "llvm-mca"))
 
-  if (args.stats_json or args.stats_log) and not (
-      args.scale_up_report or args.strict_scale_up
-  ):
+  has_aggregate = bool(args.aggregate_scale_up)
+  want_scale_up = bool(
+      args.scale_up_report or args.strict_scale_up or has_aggregate
+  )
+
+  if not args.dump_dir and not has_aggregate:
+    print(
+        "jit-ir-gate error: at least one --dump-dir or --aggregate-scale-up "
+        "argument is required",
+        file=sys.stderr,
+    )
+    return 2
+
+  if args.gate is not None and not args.dump_dir:
+    print(
+        "jit-ir-gate error: --gate requires at least one --dump-dir",
+        file=sys.stderr,
+    )
+    return 2
+
+  if (args.stats_json or args.stats_log) and not want_scale_up:
     print(
         "jit-ir-gate error: --stats-json and --stats-log require "
-        "--scale-up-report or --strict-scale-up",
+        "--scale-up-report, --strict-scale-up, or --aggregate-scale-up",
         file=sys.stderr,
     )
     return 2
@@ -4364,7 +5871,7 @@ def main(argv: list[str] | None = None) -> int:
     dump_labels.add(label)
     dump_dir_entries.append((label, dpath))
 
-  if len(dump_dir_entries) > 1:
+  if len(dump_dir_entries) > 1 and not has_aggregate:
     if unlabeled_stats_json:
       print(
           "jit-ir-gate error: unlabeled --stats-json cannot be combined with "
@@ -4380,7 +5887,7 @@ def main(argv: list[str] | None = None) -> int:
       )
       return 2
 
-  if args.scale_up_report or args.strict_scale_up:
+  if want_scale_up:
     for su_lbl in sorted(stats_json_by_label):
       if su_lbl not in dump_labels:
         print(
@@ -4413,6 +5920,14 @@ def main(argv: list[str] | None = None) -> int:
       if not lp.is_file():
         print(f"jit-ir-gate error: stats log not found: {lp}", file=sys.stderr)
         return 2
+    if has_aggregate:
+      for ep in unlabeled_explains:
+        if not ep.is_file():
+          print(
+              f"jit-ir-gate error: explain log not found: {ep}",
+              file=sys.stderr,
+          )
+          return 2
     for su_lbl, lps in sorted(stats_log_by_label.items()):
       for lp in lps:
         if not lp.is_file():
@@ -4422,6 +5937,45 @@ def main(argv: list[str] | None = None) -> int:
           )
           return 2
 
+  preloaded_corpora: dict[str, dict[str, Any]] = {}
+  used_labels: set[str] = set(dump_labels)
+  seen_agg_paths: set[Path] = set()
+  for agg_path in args.aggregate_scale_up:
+    if not agg_path.is_file():
+      print(
+          f"jit-ir-gate error: scale-up report not found: {agg_path}",
+          file=sys.stderr,
+      )
+      return 2
+    resolved_agg = agg_path.resolve()
+    if resolved_agg in seen_agg_paths:
+      print(
+          f"jit-ir-gate error: duplicate --aggregate-scale-up report: "
+          f"{agg_path}",
+          file=sys.stderr,
+      )
+      return 2
+    seen_agg_paths.add(resolved_agg)
+    try:
+      loaded = _load_scale_up_report_file(agg_path)
+    except (json.JSONDecodeError, ValueError, TypeError, OSError) as exc:
+      print(
+          f"jit-ir-gate error: invalid scale-up report {agg_path}: {exc}",
+          file=sys.stderr,
+      )
+      return 2
+    for orig_lbl, entry in loaded.items():
+      target_lbl = orig_lbl
+      if target_lbl in used_labels:
+        base_lbl = f"{orig_lbl}:{agg_path.stem}"
+        target_lbl = base_lbl
+        suffix = 2
+        while target_lbl in used_labels:
+          target_lbl = f"{base_lbl}_{suffix}"
+          suffix += 1
+      used_labels.add(target_lbl)
+      preloaded_corpora[target_lbl] = entry
+
   corpora: dict[str, dict[str, Any]] = {}
   su_stats_paths_by_label: dict[str, list[Path]] = {}
   su_log_paths_by_label: dict[str, list[Path]] = {}
@@ -4429,7 +5983,7 @@ def main(argv: list[str] | None = None) -> int:
     corpus_explains = list(explain_by_label.get(label, ()))
     corpus_stats_json = list(stats_json_by_label.get(label, ()))
     corpus_stats_log = list(stats_log_by_label.get(label, ()))
-    if len(dump_dir_entries) == 1:
+    if len(dump_dir_entries) == 1 and not has_aggregate:
       corpus_explains.extend(unlabeled_explains)
       corpus_stats_json.extend(unlabeled_stats_json)
       corpus_stats_log.extend(unlabeled_stats_log)
@@ -4448,7 +6002,18 @@ def main(argv: list[str] | None = None) -> int:
         explain_paths=corpus_explains,
     )
 
-  mem_effects = None if args.skip_source_scan else scan_memory_effects_unknown(args.root)
+  extra_agg_stats = list(unlabeled_stats_json) if has_aggregate else []
+  extra_agg_logs = (
+      list(unlabeled_explains) + list(unlabeled_stats_log)
+      if has_aggregate
+      else []
+  )
+
+  mem_effects = (
+      None
+      if (args.skip_source_scan or not corpora)
+      else scan_memory_effects_unknown(args.root)
+  )
   baseline = (
       json.loads(args.baseline.read_text(encoding="utf-8"))
       if args.baseline is not None
@@ -4486,7 +6051,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
   scale_up_report: dict[str, Any] | None = None
-  if args.scale_up_report or args.strict_scale_up:
+  if want_scale_up:
     for su_lbl, su_paths in sorted(su_stats_paths_by_label.items()):
       for sp in su_paths:
         if not sp.is_file():
@@ -4500,6 +6065,9 @@ def main(argv: list[str] | None = None) -> int:
           corpora,
           stats_paths_by_label=su_stats_paths_by_label,
           log_paths_by_label=su_log_paths_by_label,
+          preloaded_corpora=preloaded_corpora,
+          extra_stats_paths=extra_agg_stats,
+          extra_log_paths=extra_agg_logs,
           strict=args.strict_scale_up,
       )
     except (json.JSONDecodeError, ValueError, TypeError, OSError) as exc:

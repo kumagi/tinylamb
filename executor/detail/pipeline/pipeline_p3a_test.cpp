@@ -63,6 +63,7 @@
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "table/fastlanes_bitpack.hpp"
+#include "table/pax_chunk/pax_chunk_internal.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
@@ -532,6 +533,24 @@ TEST(PipelineP3aTest, FusedSumLowersAndKeepsNullAndErrorSemantics) {
       << explain.str();
   EXPECT_EQ(explain.str().find("interpreted_stages=0 "), std::string::npos)
       << explain.str();
+  EXPECT_NE(explain.str().find("jit_kernel_stages="), std::string::npos)
+      << explain.str();
+  if (auto* pipe = dynamic_cast<PipelineExecutor*>(fused.get())) {
+    const PipelineExecutionMetrics m = pipe->Metrics();
+    const uint64_t jit_batches =
+        m.lamb_select_jit_batches + m.lamb_for_jit_batches +
+        m.lamb_dict_jit_batches + m.lamb_rle_jit_batches +
+        m.lamb_encoded_jit_batches + m.lamb_project_jit_batches +
+        m.lamb_fused_jit_batches + m.lamb_agg_fused_batches +
+        m.lamb_group_jit_batches + m.fused_filter_reduce_batches +
+        m.fused_map_group_agg_batches + m.fused_star_group_agg_batches;
+    EXPECT_LE(m.jit_kernel_stages, m.interpreted_stages);
+    if (jit_batches > 0) {
+      EXPECT_GE(m.jit_kernel_stages, 1U);
+    } else {
+      EXPECT_EQ(m.jit_kernel_stages, 0U);
+    }
+  }
 
   ASSIGN_OR_ASSERT_FAIL(Executor, empty,
                         PipelineLowering::LowerToExecutor(
@@ -1357,9 +1376,11 @@ TEST(PipelineP3aTest, ReleaseResidentMemoryDropsTupleIndexWithGrant) {
   OocHashJoinContext join(OocHashJoinSpec{});
   join.build_tuples.emplace();
   join.build_tuple_ptrs.push_back(nullptr);
-  join.tuple_ht_heads.push_back(0);
-  join.tuple_ht_next.push_back(UINT32_MAX);
-  join.tuple_ht_salt.push_back(0);
+  join.tuple_table.dir = std::make_unique<uint64_t[]>(16);
+  join.tuple_table.slab =
+      std::make_unique<OocHashJoinContext::TupleHashTable::Line[]>(1);
+  join.tuple_table.buckets = 16;
+  join.tuple_table.rows = 1;
   join.tuple_index_ready = true;
 
   join.ReleaseResidentMemory();
@@ -1367,9 +1388,9 @@ TEST(PipelineP3aTest, ReleaseResidentMemoryDropsTupleIndexWithGrant) {
   EXPECT_FALSE(join.tuple_index_ready);
   EXPECT_FALSE(join.build_tuples);
   EXPECT_EQ(join.build_tuple_ptrs.capacity(), 0U);
-  EXPECT_EQ(join.tuple_ht_heads.capacity(), 0U);
-  EXPECT_EQ(join.tuple_ht_next.capacity(), 0U);
-  EXPECT_EQ(join.tuple_ht_salt.capacity(), 0U);
+  EXPECT_TRUE(join.tuple_table.Empty());
+  EXPECT_EQ(join.tuple_table.slab, nullptr);
+  EXPECT_EQ(join.tuple_table.rows, 0U);
 }
 
 TEST(PipelineP3aTest, ParallelIndexOwnsDisjointRangesWithinGrant) {
@@ -13439,6 +13460,1693 @@ TEST(PipelineP3aTest, TypedTileCallPreservesVectorConstantTag) {
   EXPECT_TRUE(const_rows[0][0].IsJson());
   EXPECT_EQ(const_rows[0][0].AsStringView(), "[1,\"[1,0]\"]");
   EXPECT_TRUE(const_rows[0][1].IsVector());
+}
+
+TEST(PipelineP3aTest, JoinPartitionChainEmptyBuildPreservesThrowingOps) {
+  struct TrackingSource final : PipelineSource {
+    std::vector<Row> rows;
+    size_t idx{0};
+    bool opened{false};
+    explicit TrackingSource(std::vector<Row> r) : rows(std::move(r)) {}
+    Status Open(PipelineContext*) override {
+      opened = true;
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                            size_t max_rows) override {
+      if (idx >= rows.size()) {
+        out->Reset();
+        return false;
+      }
+      DataChunk chunk;
+      const size_t take = std::min(max_rows, rows.size() - idx);
+      for (size_t i = 0; i < take; ++i) chunk.Append(rows[idx++]);
+      RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, out));
+      return true;
+    }
+    std::string Describe() const override { return "TrackingSource"; }
+  };
+
+  const Schema a_schema(
+      "a", {Column("k", ValueType::kInt64), Column("va", ValueType::kInt64)});
+  const Schema b_schema(
+      "b", {Column("kb", ValueType::kInt64), Column("vb", ValueType::kInt64)});
+  const Schema c_schema(
+      "c", {Column("kc", ValueType::kInt64), Column("vc", ValueType::kInt64)});
+  const Schema s0_out = a_schema + b_schema;
+  const Schema s1_out = s0_out + c_schema;
+  const Schema agg_out("agg", {Column("k", ValueType::kInt64),
+                               Column("cnt", ValueType::kInt64)});
+
+  auto make_div_zero_filter = [](const Schema& schema, const std::string& col) {
+    const Expression div_zero =
+        BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kDivide,
+                            ConstantValueExp(Value(int64_t{0})));
+    const Expression pred =
+        BinaryExpressionExp(div_zero, BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    return std::make_shared<FilterOp>(pred, schema);
+  };
+  auto make_safe_filter = [](const Schema& schema, const std::string& col) {
+    const Expression pred =
+        BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0})));
+    return std::make_shared<FilterOp>(pred, schema);
+  };
+
+  const bool prev_always_spill =
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  const ScopeExit restore_spill([prev_always_spill] {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_always_spill);
+  });
+
+  // 1. len == 1: empty inner build with throwing vs safe probe_ops.
+  for (const bool throwing : {false, true}) {
+    auto probe_src = std::make_shared<TrackingSource>(
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})});
+    auto build_src = std::make_shared<TrackingSource>(std::vector<Row>{});
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.left_schema = a_schema;
+    spec.right_schema = b_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    std::vector<std::shared_ptr<PipelineOperator>> probe_ops{
+        throwing ? make_div_zero_filter(a_schema, "k")
+                 : make_safe_filter(a_schema, "k")};
+    auto probe = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc, probe_src, std::move(probe_ops), "J0");
+    auto agg_sink = std::make_shared<OocGroupAggSink>(
+        s0_out, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kCount, nullptr)},
+        agg_out, "GroupAgg");
+
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = agg_out;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "B0",
+        .source = build_src,
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(jc, "B0"),
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "P",
+        .source = probe,
+        .operators = {},
+        .sink = std::move(agg_sink),
+    });
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> rows = DrainExecutor(&exec);
+    const std::string exp = exec.ExplainPipeline();
+    EXPECT_NE(exp.find("partition_chains=1/"), std::string::npos) << exp;
+    EXPECT_TRUE(rows.empty());
+    if (throwing) {
+      EXPECT_FALSE(exec.GetStatus().ok()) << "len=1 throwing probe_ops";
+    } else {
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+      EXPECT_NE(exp.find("partition_chains=1/0"), std::string::npos) << exp;
+      EXPECT_FALSE(probe_src->opened);
+    }
+  }
+
+  // 2. len == 2: empty inner build with throwing build_ops[1], throwing
+  // probe_ops[1], or safe ops across all steps.
+  enum class Case2 { kSafeShortCircuit, kThrowingBuild1, kThrowingProbe1 };
+  for (const Case2 tc : {Case2::kSafeShortCircuit, Case2::kThrowingBuild1,
+                         Case2::kThrowingProbe1}) {
+    auto probe_src = std::make_shared<TrackingSource>(
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})});
+    auto b0_rows =
+        tc == Case2::kThrowingProbe1
+            ? std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{20})})}
+            : std::vector<Row>{};
+    auto b1_rows =
+        tc == Case2::kThrowingBuild1
+            ? std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{30})})}
+            : std::vector<Row>{};
+    auto build0_src = std::make_shared<TrackingSource>(std::move(b0_rows));
+    auto build1_src = std::make_shared<TrackingSource>(std::move(b1_rows));
+
+    OocHashJoinSpec spec0;
+    spec0.kind = JoinKind::kInner;
+    spec0.left_schema = a_schema;
+    spec0.right_schema = b_schema;
+    spec0.left_cols = {0};
+    spec0.right_cols = {0};
+    auto jc0 = std::make_shared<OocHashJoinContext>(std::move(spec0));
+
+    OocHashJoinSpec spec1;
+    spec1.kind = JoinKind::kInner;
+    spec1.left_schema = s0_out;
+    spec1.right_schema = c_schema;
+    spec1.left_cols = {0};
+    spec1.right_cols = {0};
+    auto jc1 = std::make_shared<OocHashJoinContext>(std::move(spec1));
+
+    std::vector<std::shared_ptr<PipelineOperator>> build1_ops;
+    if (tc == Case2::kThrowingBuild1) {
+      build1_ops.push_back(make_div_zero_filter(c_schema, "kc"));
+    } else {
+      build1_ops.push_back(make_safe_filter(c_schema, "kc"));
+    }
+    std::vector<std::shared_ptr<PipelineOperator>> probe1_ops;
+    if (tc == Case2::kThrowingProbe1) {
+      probe1_ops.push_back(make_div_zero_filter(s0_out, "k"));
+    } else {
+      probe1_ops.push_back(make_safe_filter(s0_out, "k"));
+    }
+
+    auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc0, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{}, "J0");
+    auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, p0, std::move(probe1_ops), "J1");
+
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = s1_out;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "B0",
+        .source = build0_src,
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "B1",
+        .source = build1_src,
+        .operators = std::move(build1_ops),
+        .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "P",
+        .source = p1,
+        .operators = {},
+    });
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> rows = DrainExecutor(&exec);
+    const std::string exp = exec.ExplainPipeline();
+    EXPECT_NE(exp.find("partition_chains=1/"), std::string::npos) << exp;
+    EXPECT_TRUE(rows.empty());
+    if (tc == Case2::kSafeShortCircuit) {
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+      EXPECT_NE(exp.find("partition_chains=1/0"), std::string::npos) << exp;
+      EXPECT_FALSE(build1_src->opened);
+      EXPECT_FALSE(probe_src->opened);
+    } else {
+      EXPECT_FALSE(exec.GetStatus().ok()) << "tc=" << static_cast<int>(tc);
+      if (tc == Case2::kThrowingProbe1) {
+        EXPECT_NE(exp.find("partition_chains=1/1"), std::string::npos) << exp;
+      }
+    }
+  }
+}
+
+TEST(PipelineP3aTest, PaxIntBetweenPushdownCoversAllSchemesEdgesAndFallback) {
+  using namespace pax_detail;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  using enum BinaryOperation;
+
+  auto make_pred = [](const char* col, BinaryOperation op, const Value& v) {
+    return BinaryExpressionExp(ColumnValueExp(col), op, ConstantValueExp(v));
+  };
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pax_between_unit_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginContext();
+  const Schema int_schema("t", {Column("x", ValueType::kInt64)});
+  const Schema date_schema("dt", {Column("d", ValueType::kDate)});
+  ASSIGN_OR_ASSERT_FAIL(Table, int_tbl, db->CreateTable(tx, int_schema));
+  ASSIGN_OR_ASSERT_FAIL(Table, date_tbl, db->CreateTable(tx, date_schema));
+
+  auto check_block = [&](const Table& tbl, const LSTablePageBlock& blk,
+                         const std::vector<int64_t>& vals,
+                         const std::vector<uint8_t>& nulls,
+                         const Schema& schema,
+                         const std::vector<Expression>& preds, uint32_t r0,
+                         size_t take, const char* label) {
+    auto compiled =
+        relational_detail::CompileScanFilter(preds, schema, nullptr, false);
+    ParallelTableScanSource scan(&tbl, schema);
+    scan.SetRowFilter(preds, std::move(compiled), {});
+    std::vector<uint32_t> got;
+    ASSERT_TRUE(scan.TryFilterLSTableBlockSimpleForTest(blk, r0, take, &got))
+        << label;
+
+    std::vector<uint32_t> want;
+    for (size_t r = 0; r < take; ++r) {
+      const size_t idx = r0 + r;
+      const Value cell = (!nulls.empty() && nulls[idx] != 0U)
+                             ? Value()
+                             : (schema.GetColumn(0).Type() == ValueType::kDate
+                                    ? Value::DateFromDays(vals[idx])
+                                    : Value(vals[idx]));
+      const Row row({cell});
+      bool keep = true;
+      for (const Expression& p : preds) {
+        ASSIGN_OR_ASSERT_FAIL(Value, res, p->TryEvaluate(row, schema));
+        if (res.IsNull() || !res.Truthy()) {
+          keep = false;
+          break;
+        }
+      }
+      if (keep) want.push_back(static_cast<uint32_t>(r));
+    }
+    EXPECT_EQ(got, want) << label << " r0=" << r0 << " take=" << take;
+  };
+  auto check_both_storage =
+      [&](const Table& tbl, const PaxNativeBlock& pax_blk,
+          const std::vector<int64_t>& vals, const std::vector<uint8_t>& nulls,
+          const Schema& schema, const std::vector<Expression>& preds,
+          uint32_t r0, size_t take, const char* label) {
+        auto owned = std::make_shared<PaxNativeBlock>(pax_blk);
+        LSTablePageBlock mem_blk;
+        mem_blk.row_count = pax_blk.total_rows;
+        mem_blk.columns.resize(1);
+        mem_blk.columns[0].type = schema.GetColumn(0).Type();
+        mem_blk.columns[0].has_null = !nulls.empty();
+        mem_blk.columns[0].nulls = nulls;
+        mem_blk.columns[0].pax_native = owned;
+        check_block(tbl, mem_blk, vals, nulls, schema, preds, r0, take, label);
+
+        std::vector<uint8_t> raw;
+        ASSERT_TRUE(SerializePaxNativeBlock(pax_blk, &raw)) << label;
+        LSTablePageBlock wire_blk;
+        wire_blk.row_count = pax_blk.total_rows;
+        wire_blk.columns.resize(1);
+        wire_blk.columns[0].type = schema.GetColumn(0).Type();
+        wire_blk.columns[0].has_null = !nulls.empty();
+        wire_blk.columns[0].nulls = nulls;
+        wire_blk.columns[0].pax_native_bytes = raw;
+        check_block(tbl, wire_blk, vals, nulls, schema, preds, r0, take, label);
+      };
+
+  const std::vector<std::vector<Expression>> int_cases = {
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kLessThanEquals, Value(int64_t{50}))},
+      {make_pred("x", kLessThanEquals, Value(int64_t{50})),
+       make_pred("x", kGreaterThanEquals, Value(int64_t{10}))},
+      {make_pred("x", kGreaterThan, Value(int64_t{10})),
+       make_pred("x", kLessThan, Value(int64_t{50}))},
+      {make_pred("x", kGreaterThan, Value(int64_t{10})),
+       make_pred("x", kLessThanEquals, Value(int64_t{11}))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kLessThan, Value(int64_t{11}))},
+      {make_pred("x", kGreaterThan, Value(int64_t{10})),
+       make_pred("x", kLessThan, Value(int64_t{11}))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{50})),
+       make_pred("x", kLessThanEquals, Value(int64_t{10}))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kLessThanEquals, Value(int64_t{10}))},
+      {make_pred("x", kGreaterThanEquals, Value(kMin)),
+       make_pred("x", kLessThanEquals, Value(kMax))},
+      {make_pred("x", kGreaterThan, Value(kMin)),
+       make_pred("x", kLessThan, Value(kMax))},
+      {make_pred("x", kGreaterThan, Value(kMax)),
+       make_pred("x", kLessThanEquals, Value(int64_t{10}))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kLessThan, Value(kMin))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kGreaterThanEquals, Value(int64_t{20})),
+       make_pred("x", kLessThanEquals, Value(int64_t{50}))},
+  };
+
+  // Multi-sub-region block covering kConst, kRle, kForBp (non-wrapping and
+  // wrapping across INT64_MIN/INT64_MAX), kDict (<=16 and >16), and kOpDict.
+  const std::vector<int64_t> v_const(16, 10);
+  const std::vector<int64_t> v_rle = {5,  5,  5,  5,  10, 10, 10, 11,
+                                      11, 50, 50, 50, 51, 51, -3, -3};
+  const std::vector<int64_t> v_for_narrow = {5,  10, 11, 20, 25,
+                                             49, 50, 51, 80, 99};
+  const std::vector<int64_t> v_for = {kMin, kMin + 1, -100, 0,  10,       11,
+                                      25,   50,       51,   99, kMax - 1, kMax};
+  const std::vector<int64_t> v_dict16 = {10, 11, 50, -5, 10, 11, 100, 50};
+  std::vector<int64_t> v_dict24;
+  for (int64_t i = 0; i < 24; ++i) v_dict24.push_back(i * 3 - 5);
+  const std::vector<int64_t> v_opdict = {9, 10, 11, 49, 50, 51, kMin, kMax};
+
+  std::vector<int64_t> all_vals;
+  const std::vector<const std::vector<int64_t>*> segs = {
+      &v_const, &v_rle, &v_for_narrow, &v_for, &v_dict16, &v_dict24, &v_opdict};
+  for (const auto* seg : segs) {
+    all_vals.insert(all_vals.end(), seg->begin(), seg->end());
+  }
+  std::vector<uint8_t> nulls(all_vals.size(), 0U);
+  for (size_t i = 0; i < nulls.size(); i += 7) nulls[i] = 1U;
+
+  const auto e_const = EncConstI64(10);
+  const auto e_rle = EncRleI64(v_rle);
+  const auto e_for_narrow = EncForBp(v_for_narrow);
+  const auto e_for = EncForBp(v_for);
+  const auto e_dict16 = EncDictI64(v_dict16);
+  const auto e_dict24 = EncDictI64(v_dict24);
+  const auto e_opdict = EncOpDictI64(v_opdict);
+  ASSERT_EQ(e_rle.scheme, PaxChunk::Scheme::kRle);
+  ASSERT_EQ(e_for_narrow.scheme, PaxChunk::Scheme::kForBp);
+  ASSERT_EQ(e_for.scheme, PaxChunk::Scheme::kForBp);
+  ASSERT_EQ(e_dict16.scheme, PaxChunk::Scheme::kDict);
+  ASSERT_EQ(e_dict24.scheme, PaxChunk::Scheme::kDict);
+  ASSERT_EQ(e_opdict.scheme, PaxChunk::Scheme::kOpDict);
+
+  const PaxNativeBlock mixed_blk{
+      .type = ValueType::kInt64,
+      .total_rows = static_cast<uint32_t>(all_vals.size()),
+      .subs = {
+          {PaxChunk::Scheme::kConst, e_const.param,
+           static_cast<uint32_t>(v_const.size()), e_const.buf},
+          {e_rle.scheme, e_rle.param, static_cast<uint32_t>(v_rle.size()),
+           e_rle.buf},
+          {e_for_narrow.scheme, e_for_narrow.param,
+           static_cast<uint32_t>(v_for_narrow.size()), e_for_narrow.buf},
+          {e_for.scheme, e_for.param, static_cast<uint32_t>(v_for.size()),
+           e_for.buf},
+          {e_dict16.scheme, e_dict16.param,
+           static_cast<uint32_t>(v_dict16.size()), e_dict16.buf},
+          {e_dict24.scheme, e_dict24.param,
+           static_cast<uint32_t>(v_dict24.size()), e_dict24.buf},
+          {e_opdict.scheme, e_opdict.param,
+           static_cast<uint32_t>(v_opdict.size()), e_opdict.buf},
+      }};
+  for (const auto& preds : int_cases) {
+    check_both_storage(int_tbl, mixed_blk, all_vals, nulls, int_schema, preds,
+                       0, all_vals.size(), "mixed_full");
+    // Partial window straddling kConst, kRle, kForBp, kDict, and kOpDict.
+    check_both_storage(int_tbl, mixed_blk, all_vals, nulls, int_schema, preds,
+                       9, all_vals.size() - 13, "mixed_partial");
+    check_both_storage(int_tbl, mixed_blk, all_vals, {}, int_schema, preds, 9,
+                       all_vals.size() - 13, "mixed_partial_nonull");
+  }
+
+  // Fallback schemes: kPlain, kBitWeave, kDeltaFp return false from
+  // EvalPaxSubRegionIntBetween and must fall back cleanly with exact parity.
+  const std::vector<int64_t> fb_vals = {-20, 5, 10, 11, 25, 50, 51, 90};
+  std::vector<uint8_t> fb_nulls = {0, 1, 0, 0, 1, 0, 0, 0};
+  std::vector<char> plain_buf;
+  for (const int64_t v : fb_vals)
+    AppendLE64(plain_buf, static_cast<uint64_t>(v));
+  const auto e_bw = EncBitWeaveI64(fb_vals);
+  const auto e_dfp = EncDeltaFp(fb_vals);
+  for (const auto& sub : std::vector<PaxNativeSubRegion>{
+           {PaxChunk::Scheme::kPlain, 0, static_cast<uint32_t>(fb_vals.size()),
+            plain_buf},
+           {e_bw.scheme, e_bw.param, static_cast<uint32_t>(fb_vals.size()),
+            e_bw.buf},
+           {e_dfp.scheme, e_dfp.param, static_cast<uint32_t>(fb_vals.size()),
+            e_dfp.buf}}) {
+    const PaxNativeBlock fb_blk{
+        .type = ValueType::kInt64,
+        .total_rows = static_cast<uint32_t>(fb_vals.size()),
+        .subs = {sub}};
+    check_both_storage(int_tbl, fb_blk, fb_vals, fb_nulls, int_schema,
+                       int_cases[0], 0, fb_vals.size(), "fallback_scheme");
+    check_both_storage(int_tbl, fb_blk, fb_vals, fb_nulls, int_schema,
+                       int_cases[2], 2, 5, "fallback_scheme_partial");
+  }
+
+  // Truncated/invalid PAX sub-region must fail closed (return false) rather
+  // than falling through to `cb.for_base == 0`.
+  {
+    const PaxNativeBlock bad_blk{
+        .type = ValueType::kInt64,
+        .total_rows = 4,
+        .subs = {{PaxChunk::Scheme::kConst, 0, 4, {'x', 'y'}}}};
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(SerializePaxNativeBlock(bad_blk, &raw));
+    LSTablePageBlock blk;
+    blk.row_count = 4;
+    blk.columns.resize(1);
+    blk.columns[0].type = ValueType::kInt64;
+    blk.columns[0].pax_native_bytes = raw;
+    for (const size_t case_idx : {size_t{0}, size_t{10}}) {
+      auto compiled = relational_detail::CompileScanFilter(
+          int_cases[case_idx], int_schema, nullptr, false);
+      ParallelTableScanSource scan(&int_tbl, int_schema);
+      scan.SetRowFilter(int_cases[case_idx], std::move(compiled), {});
+      std::vector<uint32_t> got;
+      EXPECT_FALSE(scan.TryFilterLSTableBlockSimpleForTest(blk, 0, 4, &got))
+          << "case_idx=" << case_idx;
+    }
+  }
+
+  // DATE column with date_string_payload lower/upper bounds on kForBp.
+  const std::vector<int64_t> d_vals = {18000, 18005, 18010, 18015,
+                                       18020, 18025, 18030, 18035};
+  const std::vector<uint8_t> d_nulls = {0, 0, 1, 0, 0, 1, 0, 0};
+  const auto e_dfor = EncForBp(d_vals);
+  const PaxNativeBlock d_blk{
+      .type = ValueType::kDate,
+      .total_rows = static_cast<uint32_t>(d_vals.size()),
+      .subs = {{e_dfor.scheme, e_dfor.param,
+                static_cast<uint32_t>(d_vals.size()), e_dfor.buf}}};
+  const std::vector<Expression> date_preds = {
+      make_pred("d", kGreaterThanEquals, Value::DateFromDays(18005)),
+      make_pred("d", kLessThanEquals, Value::DateFromDays(18025))};
+  check_both_storage(date_tbl, d_blk, d_vals, d_nulls, date_schema, date_preds,
+                     0, d_vals.size(), "date_between");
+  ASSERT_SUCCESS(tx.Abort());
+}
+
+TEST(PipelineP3aTest, PaxIntBetweenSqlParityAndUnsignedNotBetween) {
+  ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", "FORBP");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pax_between_sql_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine engine(*db);
+
+  auto exec_ok = [&](TransactionContext& tc, std::string_view sql) {
+    auto r = engine.Execute(tc, sql);
+    if (!r.HasValue()) {
+      ADD_FAILURE() << sql << ": " << engine.LastError();
+      return std::vector<Row>{};
+    }
+    return r.Value().Collect();
+  };
+  auto w = db->BeginContext();
+  (void)exec_ok(w, "CREATE TABLE t (id INT64, v INT64, u UINT64)");
+
+  struct RowData {
+    int64_t id;
+    std::optional<int64_t> v;
+    std::optional<uint64_t> u;
+  };
+  std::vector<RowData> data;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr uint64_t kUMax = std::numeric_limits<uint64_t>::max();
+  int64_t next_id = 0;
+  for (int i = 0; i < 64; ++i) {
+    const std::optional<int64_t> v =
+        (i % 9 == 0) ? std::nullopt : std::optional<int64_t>((i / 4) * 5 - 15);
+    const std::optional<uint64_t> u =
+        (i % 11 == 0) ? std::nullopt : std::optional<uint64_t>(i * 7U);
+    data.push_back({next_id++, v, u});
+  }
+  data.push_back({next_id++, kMin, uint64_t{0}});
+  data.push_back({next_id++, kMax, kUMax});
+  data.push_back({next_id++, int64_t{7}, uint64_t{10}});
+  data.push_back({next_id++, int64_t{7}, uint64_t{100}});
+  data.push_back({next_id++, std::nullopt, std::nullopt});
+
+  std::string ins = "INSERT INTO t (id, v, u) VALUES ";
+  for (size_t i = 0; i < data.size(); ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(data[i].id) + ", ";
+    ins += data[i].v.has_value() ? std::to_string(*data[i].v) : "NULL";
+    ins += ", ";
+    ins += data[i].u.has_value() ? std::to_string(*data[i].u) : "NULL";
+    ins += ")";
+  }
+  (void)exec_ok(w, ins);
+  ASSERT_SUCCESS(w.PreCommit());
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  auto expect_ids = [&](const std::string& sql, auto&& keep) {
+    std::vector<int64_t> want;
+    for (const RowData& r : data) {
+      if (keep(r)) want.push_back(r.id);
+    }
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, engine.Execute(ro, sql));
+    const std::vector<Row> rows = res.Collect();
+    std::vector<int64_t> got;
+    got.reserve(rows.size());
+    for (const Row& row : rows) got.push_back(row[0].value.int_value);
+    EXPECT_EQ(got, want) << sql;
+  };
+
+  expect_ids("SELECT id FROM t WHERE v BETWEEN -10 AND 50 ORDER BY id",
+             [](const RowData& r) {
+               return r.v.has_value() && *r.v >= -10 && *r.v <= 50;
+             });
+  expect_ids("SELECT id FROM t WHERE v BETWEEN 50 AND -10 ORDER BY id",
+             [](const RowData&) { return false; });
+  expect_ids("SELECT id FROM t WHERE v BETWEEN 7 AND 7 ORDER BY id",
+             [](const RowData& r) { return r.v.has_value() && *r.v == 7; });
+  expect_ids(
+      "SELECT id FROM t WHERE v BETWEEN -9223372036854775808 AND "
+      "9223372036854775807 ORDER BY id",
+      [](const RowData& r) { return r.v.has_value(); });
+  expect_ids("SELECT id FROM t WHERE v >= -10 AND v <= 50 ORDER BY id",
+             [](const RowData& r) {
+               return r.v.has_value() && *r.v >= -10 && *r.v <= 50;
+             });
+  expect_ids("SELECT id FROM t WHERE v > -10 AND v < 50 ORDER BY id",
+             [](const RowData& r) {
+               return r.v.has_value() && *r.v > -10 && *r.v < 50;
+             });
+  expect_ids("SELECT id FROM t WHERE v NOT BETWEEN -10 AND 50 ORDER BY id",
+             [](const RowData& r) {
+               return r.v.has_value() && (*r.v < -10 || *r.v > 50);
+             });
+  expect_ids(
+      "SELECT id FROM t WHERE u BETWEEN 0 AND 18446744073709551615 ORDER BY id",
+      [](const RowData& r) { return r.u.has_value(); });
+  expect_ids("SELECT id FROM t WHERE u NOT BETWEEN 10 AND 100 ORDER BY id",
+             [](const RowData& r) {
+               return r.u.has_value() && (*r.u < 10 || *r.u > 100);
+             });
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest, E23K20GroupedConditionalAggDispatchParity) {
+  const std::string db_name = "e23_k20_dispatch_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine engine(*db);
+
+  auto exec_rows = [&](TransactionContext& tc,
+                       const std::string& sql) -> std::vector<Row> {
+    auto r = engine.Execute(tc, sql);
+    if (!r.HasValue()) {
+      ADD_FAILURE() << sql << ": " << engine.LastError();
+      return {};
+    }
+    return r.Value().Collect();
+  };
+
+  auto w = db->BeginContext();
+  (void)exec_rows(w,
+                  "CREATE TABLE sales ("
+                  "g INT64, d_day STRING, d_ci STRING COLLATE 'und:ci', "
+                  "d_int INT64, d_date DATE, p_i64 INT64, p_f64 DOUBLE)");
+  // Cover: all 7 days (Q59), NULL discriminant, NULL value, unmatched day,
+  // matched-only-NULL vs matched-NULL+unmatched, -0.0, +0.0, NaN, cancellation,
+  // und:ci mixed case, and duplicate rows across TLCS dictionary encoding.
+  std::string ins =
+      "INSERT INTO sales VALUES "
+      "(1, 'Sunday', 'sunday', 1, DATE '2024-01-01', 10, 1.5), "
+      "(1, 'Monday', 'MONDAY', 2, DATE '2024-01-02', 20, 2.5), "
+      "(1, 'Tuesday', 'tUeSdAy', 1, DATE '2024-01-01', NULL, NULL), "
+      "(1, 'Wednesday', 'Wednesday', 3, DATE '2024-01-03', 40, 1e16), "
+      "(1, 'Wednesday', 'wednesday', 3, DATE '2024-01-03', 5, 1.0), "
+      "(1, 'Wednesday', 'WEDNESDAY', 3, DATE '2024-01-03', -5, -1e16), "
+      "(1, 'Thursday', 'thursday', 2, DATE '2024-01-02', 50, -0.0), "
+      "(1, 'Friday', 'friday', 2, DATE '2024-01-02', 60, 0.0), "
+      "(1, 'Saturday', 'saturday', 1, DATE '2024-01-01', 70, 7.0), "
+      "(1, NULL, NULL, NULL, NULL, 999, 999.0), "
+      "(1, 'Other', 'other', 99, DATE '2024-01-09', 888, 888.0), "
+      "(2, 'Monday', 'monday', 2, DATE '2024-01-02', NULL, NULL), "
+      "(3, 'Other', 'other', 99, DATE '2024-01-09', 1, 1.0), "
+      "(4, 'Thursday', 'thursday', 2, DATE '2024-01-02', 3, -0.0), "
+      "(4, 'Friday', 'friday', 2, DATE '2024-01-02', 4, 0.0)";
+  for (int rep = 0; rep < 3; ++rep) {
+    ins += ", (5, 'Monday', 'MONDAY', 1, DATE '2024-01-01', 10, 0.25)";
+    ins += ", (5, 'Tuesday', 'tuesday', 2, DATE '2024-01-02', 20, 0.5)";
+  }
+  ins +=
+      ", (6, 'Monday', 'monday', 1, DATE '2024-01-01', 1, "
+      "IEEE_DIVIDE(0.0, 0.0))";
+  ins +=
+      ", (7, 'Monday', 'monday', 1, DATE '2024-01-01', 1, "
+      "IEEE_DIVIDE(1.0, 0.0))";
+  ins +=
+      ", (7, 'Tuesday', 'tuesday', 2, DATE '2024-01-02', 1, "
+      "IEEE_DIVIDE(-1.0, 0.0))";
+  (void)exec_rows(w, ins);
+  ASSERT_SUCCESS(w.PreCommit());
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "sales"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  auto explain_text = [&](const std::string& sql) -> std::string {
+    const auto rows = exec_rows(ro, "EXPLAIN ANALYZE " + sql);
+    std::string out;
+    for (const Row& r : rows) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        out += r[0].AsString();
+        out += '\n';
+      }
+    }
+    return out;
+  };
+  // 1. Grouped 7-day Q59 shape (ELSE NULL).
+  const std::string q59_sql =
+      "SELECT g, "
+      "SUM(CASE WHEN d_day = 'Sunday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Monday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Tuesday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Wednesday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Thursday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Friday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Saturday' THEN p_f64 END) "
+      "FROM sales GROUP BY g ORDER BY g";
+  const auto q59 = exec_rows(ro, q59_sql);
+  EXPECT_NE(explain_text(q59_sql).find("cond_agg_batches="), std::string::npos);
+  ASSERT_EQ(q59.size(), 7U);
+  EXPECT_EQ(q59[0][0].AsInt64(), 1);
+  EXPECT_DOUBLE_EQ(q59[0][1].AsDouble(), 1.5);
+  EXPECT_DOUBLE_EQ(q59[0][2].AsDouble(), 2.5);
+  EXPECT_TRUE(q59[0][3].IsNull());
+  EXPECT_DOUBLE_EQ(q59[0][4].AsDouble(), 1.0);  // exact cancellation
+  EXPECT_DOUBLE_EQ(q59[0][5].AsDouble(), 0.0);
+  EXPECT_TRUE(std::signbit(q59[0][5].AsDouble()));  // -0.0 preserved
+  EXPECT_DOUBLE_EQ(q59[0][6].AsDouble(), 0.0);
+  EXPECT_FALSE(std::signbit(q59[0][6].AsDouble()));  // +0.0 preserved
+  EXPECT_DOUBLE_EQ(q59[0][7].AsDouble(), 7.0);
+  EXPECT_EQ(q59[1][0].AsInt64(), 2);
+  EXPECT_TRUE(q59[1][2].IsNull());  // matched NULL only -> NULL
+  EXPECT_EQ(q59[2][0].AsInt64(), 3);
+  EXPECT_TRUE(q59[2][2].IsNull());  // unmatched only with ELSE NULL -> NULL
+  EXPECT_EQ(q59[4][0].AsInt64(), 5);
+  EXPECT_DOUBLE_EQ(q59[4][2].AsDouble(), 0.75);
+  EXPECT_DOUBLE_EQ(q59[4][3].AsDouble(), 1.5);
+  EXPECT_EQ(q59[5][0].AsInt64(), 6);
+  EXPECT_TRUE(std::isnan(q59[5][2].AsDouble()));
+  EXPECT_EQ(q59[6][0].AsInt64(), 7);
+  EXPECT_TRUE(std::isinf(q59[6][2].AsDouble()));
+  EXPECT_GT(q59[6][2].AsDouble(), 0.0);
+  EXPECT_TRUE(std::isinf(q59[6][3].AsDouble()));
+  EXPECT_LT(q59[6][3].AsDouble(), 0.0);
+
+  // 2. ELSE 0 / ELSE 0.0 vs ELSE NULL (incl. AVG and matched-NULL cases).
+  const auto else_rows =
+      exec_rows(ro,
+                "SELECT g, "
+                "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END), "
+                "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 END), "
+                "AVG(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END), "
+                "SUM(CASE WHEN d_day = 'Thursday' THEN p_f64 ELSE 0.0 END), "
+                "SUM(CASE WHEN d_day = 'Tuesday' THEN p_i64 ELSE 0 END) "
+                "FROM sales WHERE g IN (1, 2, 3, 4) GROUP BY g ORDER BY g");
+  ASSERT_EQ(else_rows.size(), 4U);
+  // g=1: Monday=20 (11 rows total -> avg = 20/11); Tuesday matched NULL + 10
+  // unmatched -> 0; Thursday matched -0.0 + 10 unmatched (+0.0) -> +0.0.
+  EXPECT_EQ(else_rows[0][1].AsInt64(), 20);
+  EXPECT_EQ(else_rows[0][2].AsInt64(), 20);
+  EXPECT_NEAR(else_rows[0][3].AsDouble(), 20.0 / 11.0, 1e-12);
+  EXPECT_DOUBLE_EQ(else_rows[0][4].AsDouble(), 0.0);
+  EXPECT_FALSE(std::signbit(else_rows[0][4].AsDouble()));
+  EXPECT_EQ(else_rows[0][5].AsInt64(), 0);
+  // g=2: single row (Monday, NULL) -> ELSE 0 is never taken -> NULL!
+  EXPECT_TRUE(else_rows[1][1].IsNull());
+  EXPECT_TRUE(else_rows[1][2].IsNull());
+  // g=3: single row (Other, 1) -> unmatched -> ELSE 0 yields 0; ELSE NULL ->
+  // NULL.
+  EXPECT_EQ(else_rows[2][1].AsInt64(), 0);
+  EXPECT_TRUE(else_rows[2][2].IsNull());
+  EXPECT_DOUBLE_EQ(else_rows[2][3].AsDouble(), 0.0);
+
+  // 3. Ungrouped (ng == 0) incl. exact cancellation, plain K5b SUM(DOUBLE)
+  // alongside dispatch group, and empty input.
+  const std::string ungrouped_sql =
+      "SELECT "
+      "SUM(p_f64), "
+      "SUM(CASE WHEN d_day = 'Wednesday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Thursday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END), "
+      "COUNT(CASE WHEN d_day = 'Friday' THEN 1 END) "
+      "FROM sales WHERE g IN (1, 2, 3, 4, 5)";
+  const auto ungrouped = exec_rows(ro, ungrouped_sql);
+  EXPECT_NE(explain_text(ungrouped_sql).find("cond_agg_batches="),
+            std::string::npos);
+  ASSERT_EQ(ungrouped.size(), 1U);
+  EXPECT_DOUBLE_EQ(ungrouped[0][0].AsDouble(), 1902.25);
+  EXPECT_DOUBLE_EQ(ungrouped[0][1].AsDouble(), 1.0);
+  EXPECT_DOUBLE_EQ(ungrouped[0][2].AsDouble(), 0.0);
+  EXPECT_TRUE(std::signbit(ungrouped[0][2].AsDouble()));
+  EXPECT_EQ(ungrouped[0][3].AsInt64(), 50);
+  EXPECT_EQ(ungrouped[0][4].AsInt64(), 2);
+
+  const auto empty =
+      exec_rows(ro,
+                "SELECT "
+                "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END), "
+                "SUM(CASE WHEN d_day = 'Tuesday' THEN p_f64 END), "
+                "COUNT(CASE WHEN d_day = 'Monday' THEN 1 END) "
+                "FROM sales WHERE g = 9999");
+  ASSERT_EQ(empty.size(), 1U);
+  EXPECT_TRUE(empty[0][0].IsNull());
+  EXPECT_TRUE(empty[0][1].IsNull());
+  EXPECT_EQ(empty[0][2].AsInt64(), 0);
+
+  // 4. und:ci collation end-to-end parity. (LambProjectionStage::Match
+  // currently rejects und:ci, so this exercises the canonical fallback path;
+  // E23 und:ci rejection & BuildDiscriminantDictLut folding are covered in
+  // StageOptTest.E23DiscriminantDispatchOverlapCollationAndDictLut.)
+  const auto ci_rows =
+      exec_rows(ro,
+                "SELECT g, "
+                "SUM(CASE WHEN d_ci = 'Monday' THEN p_i64 END), "
+                "SUM(CASE WHEN d_ci = 'TUESDAY' THEN p_i64 END), "
+                "COUNT(CASE WHEN d_ci = 'wednesday' THEN 1 END) "
+                "FROM sales WHERE g IN (1, 5) GROUP BY g ORDER BY g");
+  ASSERT_EQ(ci_rows.size(), 2U);
+  EXPECT_EQ(ci_rows[0][1].AsInt64(), 20);
+  EXPECT_TRUE(ci_rows[0][2].IsNull());
+  EXPECT_EQ(ci_rows[0][3].AsInt64(), 3);
+  EXPECT_EQ(ci_rows[1][1].AsInt64(), 30);
+  EXPECT_EQ(ci_rows[1][2].AsInt64(), 60);
+  EXPECT_EQ(ci_rows[1][3].AsInt64(), 0);
+
+  // 5. Overlapping constants across 2 separate aggregates (must reject E23
+  // dispatch and still return exact doubled sum).
+  const std::string overlap_sql =
+      "SELECT g, "
+      "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 END), "
+      "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END) "
+      "FROM sales WHERE g IN (1, 5) GROUP BY g ORDER BY g";
+  const auto overlap_rows = exec_rows(ro, overlap_sql);
+  EXPECT_EQ(explain_text(overlap_sql).find("cond_agg_batches="),
+            std::string::npos);
+  ASSERT_EQ(overlap_rows.size(), 2U);
+  EXPECT_EQ(overlap_rows[0][1].AsInt64(), 20);
+  EXPECT_EQ(overlap_rows[0][2].AsInt64(), 20);
+  EXPECT_EQ(overlap_rows[1][1].AsInt64(), 30);
+  EXPECT_EQ(overlap_rows[1][2].AsInt64(), 30);
+
+  // 6. INT64 and DATE discriminants.
+  const auto id_rows =
+      exec_rows(ro,
+                "SELECT g, "
+                "SUM(CASE WHEN d_int = 1 THEN p_i64 END), "
+                "SUM(CASE WHEN d_int = 2 THEN p_i64 END), "
+                "SUM(CASE WHEN d_date = DATE '2024-01-01' THEN p_i64 END), "
+                "SUM(CASE WHEN d_date = DATE '2024-01-02' THEN p_i64 END) "
+                "FROM sales WHERE g IN (1, 5) GROUP BY g ORDER BY g");
+  ASSERT_EQ(id_rows.size(), 2U);
+  EXPECT_EQ(id_rows[0][1].AsInt64(), 80);
+  EXPECT_EQ(id_rows[0][2].AsInt64(), 130);
+  EXPECT_EQ(id_rows[0][3].AsInt64(), 80);
+  EXPECT_EQ(id_rows[0][4].AsInt64(), 130);
+  EXPECT_EQ(id_rows[1][1].AsInt64(), 30);
+  EXPECT_EQ(id_rows[1][2].AsInt64(), 60);
+  EXPECT_EQ(id_rows[1][3].AsInt64(), 30);
+  EXPECT_EQ(id_rows[1][4].AsInt64(), 60);
+
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest, S11TryFactorAffineSumGuardedNonNullParity) {
+  const Schema in_schema("in", {Column("a", ValueType::kInt64)});
+  const Schema out_schema(
+      "out", {Column("s", ValueType::kInt64), Column("c", ValueType::kInt64)});
+  const Expression affine = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{3}))),
+      BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{7})));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, affine),
+      AggregateExpressionExp(AggregationType::kCount, nullptr)};
+  const auto affine_item = LambProjectionStage::Match(0, affine, in_schema);
+  ASSERT_TRUE(affine_item.has_value());
+  const std::vector<LambProjectionStage::Item> child_items{*affine_item};
+  auto run_once = [&](bool ast_mode,
+                      std::string* explain_out =
+                          nullptr) -> StatusOr<std::pair<int64_t, int64_t>> {
+    std::optional<ScopedEnvVar> ast;
+    if (ast_mode) ast.emplace("TINYLAMB_JIT_TIER", "ast");
+    PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+    OocGroupAggSink sink(in_schema, {}, aggs, out_schema);
+    sink.BindReduction({0}, {0}, nullptr, child_items);
+    RETURN_IF_FAIL(sink.Init(&ctx, 1));
+
+    // Tile 1: ZoneMap satisfies ValueCount()+NullCount()==phys_rows (123+5=128)
+    // while conservatively over-reporting NullCount()>0 on a non-null tile.
+    DataChunk c1(in_schema, 128);
+    for (int64_t i = 0; i < 128; ++i) c1.Append(Row({Value(i)}));
+    TileArena a1;
+    TileView t1;
+    RETURN_IF_FAIL(TileViewFromDataChunk(c1, a1, &t1));
+    ZoneMap zm1;
+    zm1.AddIntRange(0, 127, 123);
+    zm1.AddNulls(5);
+    t1.SetZoneMaps({&zm1});
+    RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, t1));
+
+    // Tile 2: ZoneMap reports NullCount()>0 (112+16=128) and tile has NULLs;
+    // must not reuse a null_free=true cache entry from Tile 1.
+    DataChunk c2(in_schema, 128);
+    for (int64_t i = 0; i < 128; ++i) {
+      c2.Append(Row({(i % 8 == 0) ? Value() : Value(i)}));
+    }
+    TileArena a2;
+    TileView t2;
+    RETURN_IF_FAIL(TileViewFromDataChunk(c2, a2, &t2));
+    ZoneMap zm2;
+    zm2.AddIntRange(0, 127, 112);
+    zm2.AddNulls(16);
+    t2.SetZoneMaps({&zm2});
+    RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, t2));
+
+    // Tile 3: selection contains kNullRowIndex (must not assert non-null).
+    std::vector<uint32_t> sel;
+    sel.reserve(65);
+    for (uint32_t i = 0; i < 64; ++i) sel.push_back(i);
+    sel.push_back(kNullRowIndex);
+    TileArena a3;
+    TileView t3;
+    RETURN_IF_FAIL(TileViewFromDataChunk(c1, a3, &t3));
+    t3.SetSelection(sel.data(), static_cast<uint32_t>(sel.size()));
+    t3.SetZoneMaps({&zm1});
+    RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, t3));
+
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
+    RETURN_IF_FAIL(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_RETURN(bool, more, TestNextChunk(*src, &ctx, &out));
+    if (!more || out.Size() != 1U) return Status::kCorrupt;
+    if (explain_out != nullptr) {
+      std::ostringstream oss;
+      sink.DumpExplain(oss, 0);
+      *explain_out = oss.str();
+    }
+    return std::make_pair(out.RowAt(0)[0].AsInt64(), out.RowAt(0)[1].AsInt64());
+  };
+
+  using Pair = std::pair<int64_t, int64_t>;
+  std::string explain;
+  ASSIGN_OR_ASSERT_FAIL(Pair, got, run_once(/*ast_mode=*/false, &explain));
+  ASSIGN_OR_ASSERT_FAIL(Pair, ref, run_once(/*ast_mode=*/true));
+
+  int64_t expected_sum = 0;
+  for (int64_t i = 0; i < 128; ++i) {
+    expected_sum += i * 3 + 7;
+    if (i % 8 != 0) {
+      expected_sum += i * 3 + 7;
+    }
+  }
+  for (int64_t i = 0; i < 64; ++i) {
+    expected_sum += i * 3 + 7;
+  }
+  const int64_t expected_cnt = 128 + 128 + 65;
+  EXPECT_NE(explain.find("affine_sum_batches="), std::string::npos) << explain;
+  EXPECT_EQ(got, std::make_pair(expected_sum, expected_cnt));
+  EXPECT_EQ(got, ref);
+}
+
+TEST(PipelineP3aTest, S2P01DenseOnePassWithDispatchParity) {
+  const std::string db_name = "s2_p01_dense_dispatch_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  SqlEngine engine(*db);
+
+  auto exec_rows = [&](TransactionContext& tc,
+                       const std::string& sql) -> std::vector<Row> {
+    auto r = engine.Execute(tc, sql);
+    if (!r.HasValue()) {
+      ADD_FAILURE() << sql << ": " << engine.LastError();
+      return {};
+    }
+    return r.Value().Collect();
+  };
+
+  constexpr int kRows = 4608;
+  {
+    auto w = db->BeginContext();
+    (void)exec_rows(w,
+                    "CREATE TABLE s2p01 ("
+                    "g INT64, g2 INT64, d_day STRING, total INT64)");
+    constexpr std::array<const char*, 5> kDays = {"'Mon'", "'Tue'", "'Wed'",
+                                                  "'Thu'", "'Other'"};
+    for (int base = 0; base < kRows; base += 256) {
+      std::string sql = "INSERT INTO s2p01 VALUES ";
+      for (int i = 0; i < 256; ++i) {
+        if (i > 0) sql += ", ";
+        const int r = base + i;
+        const int g = (r < 2048) ? (r % 8) : (r % 16);
+        const int g2 = r % 3;
+        const char* day = (r % 131 == 0) ? "NULL" : kDays[r % 5];
+        const std::string total =
+            (r % 97 == 0) ? "NULL" : std::to_string(r % 100 + 1);
+        sql += "(" + std::to_string(g) + ", " + std::to_string(g2) + ", " +
+               day + ", " + total + ")";
+      }
+      (void)exec_rows(w, sql);
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "s2p01"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+
+  struct Acc {
+    int64_t cnt{0};
+    int64_t sum_total{0};
+    bool has_total{false};
+    int64_t sum_mon{0};
+    bool has_mon{false};
+    int64_t sum_tue{0};
+    bool has_tue{false};
+    int64_t cnt_wed{0};
+    int64_t cnt_thu{0};
+  };
+  std::map<std::pair<int64_t, int64_t>, Acc> exp1;
+  std::map<std::pair<int64_t, int64_t>, Acc> exp2;
+  for (int r = 0; r < kRows; ++r) {
+    const int64_t g = (r < 2048) ? (r % 8) : (r % 16);
+    const int64_t g2 = r % 3;
+    const int day = (r % 131 == 0) ? -1 : (r % 5);
+    const bool total_null = (r % 97 == 0);
+    const int64_t total = total_null ? 0 : (r % 100 + 1);
+    for (auto* a : {&exp1[{g, 0}], &exp2[{g, g2}]}) {
+      ++a->cnt;
+      if (!total_null) {
+        a->sum_total += total;
+        a->has_total = true;
+      }
+      if (day == 0) {
+        if (!total_null) {
+          a->sum_mon += total;
+          a->has_mon = true;
+        }
+      } else {
+        a->sum_mon += 0;
+        a->has_mon = true;
+      }
+      if (day == 1) {
+        if (!total_null) {
+          a->sum_tue += total;
+          a->has_tue = true;
+        }
+      } else {
+        a->sum_tue += 0;
+        a->has_tue = true;
+      }
+      if (day == 2) ++a->cnt_wed;
+      if (day == 3) ++a->cnt_thu;
+    }
+  }
+
+  auto check_query = [&](const std::string& sql, size_t ng,
+                         const std::map<std::pair<int64_t, int64_t>, Acc>& exp,
+                         const char* tag) {
+    std::vector<Row> jit_rows;
+    std::string explain;
+    {
+      const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+      auto ro = db->BeginReadOnlyContext();
+      jit_rows = exec_rows(ro, sql);
+      const auto ex = exec_rows(ro, "EXPLAIN ANALYZE " + sql);
+      for (const Row& r : ex) {
+        if (r.Count() > 0 && !r[0].IsNull()) {
+          explain += r[0].AsString();
+          explain += '\n';
+        }
+      }
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    std::vector<Row> ast_rows;
+    {
+      const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+      auto ro = db->BeginReadOnlyContext();
+      ast_rows = exec_rows(ro, sql);
+      ASSERT_SUCCESS(ro.Abort());
+    }
+
+    EXPECT_NE(explain.find("cond_agg_batches="), std::string::npos)
+        << tag << ": " << explain;
+    ASSERT_EQ(jit_rows.size(), exp.size()) << tag;
+    ASSERT_EQ(ast_rows.size(), exp.size()) << tag;
+    int64_t total_cnt = 0;
+    size_t idx = 0;
+    for (const auto& [k, a] : exp) {
+      const Row& jr = jit_rows[idx];
+      const Row& ar = ast_rows[idx];
+      ++idx;
+      EXPECT_EQ(jr[0].AsInt64(), k.first) << tag;
+      if (ng == 2) EXPECT_EQ(jr[1].AsInt64(), k.second) << tag;
+      const size_t base = ng;
+      EXPECT_EQ(jr[base + 0].AsInt64(), a.cnt) << tag;
+      EXPECT_EQ(jr[base + 1].IsNull(), !a.has_total) << tag;
+      if (a.has_total) EXPECT_EQ(jr[base + 1].AsInt64(), a.sum_total) << tag;
+      EXPECT_EQ(jr[base + 2].IsNull(), !a.has_mon) << tag;
+      if (a.has_mon) EXPECT_EQ(jr[base + 2].AsInt64(), a.sum_mon) << tag;
+      EXPECT_EQ(jr[base + 3].IsNull(), !a.has_tue) << tag;
+      if (a.has_tue) EXPECT_EQ(jr[base + 3].AsInt64(), a.sum_tue) << tag;
+      EXPECT_EQ(jr[base + 4].AsInt64(), a.cnt_wed) << tag;
+      EXPECT_EQ(jr[base + 5].AsInt64(), a.cnt_thu) << tag;
+      ASSERT_EQ(jr.Count(), ar.Count()) << tag;
+      for (size_t c = 0; c < jr.Count(); ++c) {
+        EXPECT_EQ(jr[c], ar[c]) << tag << " col=" << c;
+      }
+      total_cnt += jr[base + 0].AsInt64();
+    }
+    EXPECT_EQ(total_cnt, kRows) << tag;
+  };
+
+  check_query(
+      "SELECT g, COUNT(*), SUM(total), "
+      "SUM(CASE WHEN d_day = 'Mon' THEN total ELSE 0 END), "
+      "SUM(CASE WHEN d_day = 'Tue' THEN total ELSE 0 END), "
+      "COUNT(CASE WHEN d_day = 'Wed' THEN 1 END), "
+      "COUNT(CASE WHEN d_day = 'Thu' THEN 1 END) "
+      "FROM s2p01 GROUP BY g ORDER BY g",
+      1, exp1, "ng=1");
+  check_query(
+      "SELECT g, g2, COUNT(*), SUM(total), "
+      "SUM(CASE WHEN d_day = 'Mon' THEN total ELSE 0 END), "
+      "SUM(CASE WHEN d_day = 'Tue' THEN total ELSE 0 END), "
+      "COUNT(CASE WHEN d_day = 'Wed' THEN 1 END), "
+      "COUNT(CASE WHEN d_day = 'Thu' THEN 1 END) "
+      "FROM s2p01 GROUP BY g, g2 ORDER BY g, g2",
+      2, exp2, "ng=2");
+}
+
+TEST(PipelineP3aTest, S2P13S2P23NarrowIntDispatchAndZeroOnFalseScratch) {
+  const Schema in_schema(
+      "in", {Column("g", ValueType::kInt64), Column("d", ValueType::kInt64),
+             Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("g", ValueType::kInt64), Column("s10", ValueType::kInt64),
+       Column("s11", ValueType::kInt64), Column("s12", ValueType::kInt64),
+       Column("s13", ValueType::kInt64)});
+  auto make_arm = [](int64_t k) {
+    return AggregateExpressionExp(
+        AggregationType::kSum,
+        CaseExpressionExp(
+            {{BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(k))),
+              ColumnValueExp("v")}},
+            ConstantValueExp(Value(int64_t{0}))));
+  };
+  const std::vector<Expression> aggs{make_arm(10), make_arm(11), make_arm(12),
+                                     make_arm(13)};
+  std::vector<LambProjectionStage::Item> child_items;
+  for (size_t i = 0; i < aggs.size(); ++i) {
+    const auto* agg = static_cast<const AggregateExpression*>(aggs[i].get());
+    const auto item = LambProjectionStage::Match(i, agg->Child(), in_schema);
+    ASSERT_TRUE(item.has_value());
+    child_items.push_back(*item);
+  }
+
+  struct RowSpec {
+    int64_t g;
+    std::optional<int64_t> d;
+    std::optional<int64_t> v;
+  };
+  constexpr uint32_t kN = 128;
+  std::vector<RowSpec> tile1_rows;
+  std::vector<RowSpec> tile2_rows;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const int64_t g = i % 8;
+    const std::optional<int64_t> d =
+        (i % 19 == 0) ? std::nullopt
+                      : std::optional<int64_t>(10 + (i % 5));  // 14 unmatched
+    const std::optional<int64_t> v =
+        (i % 13 == 0) ? std::nullopt : std::optional<int64_t>(i + 1);
+    tile1_rows.push_back({g, d, v});
+  }
+  for (uint32_t i = 0; i < kN; ++i) {
+    const int64_t g = 4 + (i % 8);
+    const std::optional<int64_t> d =
+        (i % 17 == 0)
+            ? std::nullopt
+            : std::optional<int64_t>((i % 6 == 5) ? -5 : 10 + (i % 4));
+    const std::optional<int64_t> v =
+        (i % 11 == 0) ? std::nullopt : std::optional<int64_t>(i * 2 + 3);
+    tile2_rows.push_back({g, d, v});
+  }
+  // Single-row group 12 matching d=10 with v=NULL: ELSE 0 never taken -> NULL.
+  tile2_rows.push_back({12, 10, std::nullopt});
+
+  std::map<int64_t, std::array<std::optional<int64_t>, 4>> expected;
+  auto accum_expected = [&](const std::vector<RowSpec>& specs) {
+    for (const auto& r : specs) {
+      auto& arr = expected[r.g];
+      for (int a = 0; a < 4; ++a) {
+        if (r.d.has_value() && *r.d == 10 + a) {
+          if (r.v.has_value()) {
+            arr[a] = arr[a].value_or(0) + *r.v;
+          }
+        } else {
+          arr[a] = arr[a].value_or(0);
+        }
+      }
+    }
+  };
+  accum_expected(tile1_rows);
+  accum_expected(tile2_rows);
+
+  auto make_narrow_tile =
+      [&]<typename NarrowT>(
+          const std::vector<RowSpec>& specs, PhysTypeKind kind,
+          TileArena& arena, std::vector<NarrowT>& disc_buf,
+          std::vector<uint64_t>& disc_nulls, TileView* out_tile) -> Status {
+    const size_t n = specs.size();
+    DataChunk chunk(in_schema, n);
+    disc_buf.resize(n);
+    disc_nulls.assign((n + 63) / 64, 0);
+    size_t null_count = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const Value dv = specs[i].d.has_value() ? Value(*specs[i].d) : Value();
+      const Value vv = specs[i].v.has_value() ? Value(*specs[i].v) : Value();
+      chunk.Append(Row({Value(specs[i].g), dv, vv}));
+      if (specs[i].d.has_value()) {
+        disc_buf[i] = static_cast<NarrowT>(*specs[i].d);
+      } else {
+        disc_buf[i] = 0;
+        disc_nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+        ++null_count;
+      }
+    }
+    RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, out_tile));
+    TileColumnView dcol;
+    dcol.data = disc_buf.data();
+    dcol.null_bm = null_count > 0 ? disc_nulls.data() : nullptr;
+    dcol.phys_rows = static_cast<uint32_t>(n);
+    dcol.null_count = static_cast<uint32_t>(null_count);
+    dcol.logical_type = ValueType::kInt64;
+    dcol.phys_type = PhysType{.kind = kind};
+    dcol.encoding = TileEncoding::kFlat;
+    dcol.repr = ReprFacts{.alignment = alignof(NarrowT)};
+    out_tile->SetColumns(static_cast<uint32_t>(n),
+                         {out_tile->Col(0), dcol, out_tile->Col(2)});
+    return out_tile->Valid() ? Status::kSuccess : Status::kCorrupt;
+  };
+
+  PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+  OocGroupAggSink sink(in_schema, {ColumnValueExp("g")}, aggs, out_schema);
+  sink.BindReduction({}, {}, nullptr, child_items);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  TileArena a1;
+  TileArena a2;
+  std::vector<int32_t> d32;
+  std::vector<int16_t> d16;
+  std::vector<uint64_t> n1;
+  std::vector<uint64_t> n2;
+  TileView t1;
+  TileView t2;
+  ASSERT_SUCCESS(
+      make_narrow_tile(tile1_rows, PhysTypeKind::kI32, a1, d32, n1, &t1));
+  ASSERT_SUCCESS(
+      make_narrow_tile(tile2_rows, PhysTypeKind::kI16, a2, d16, n2, &t2));
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, t1));
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, t2));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  std::ostringstream explain;
+  sink.DumpExplain(explain, 0);
+  EXPECT_NE(explain.str().find("cond_agg_batches="), std::string::npos)
+      << explain.str();
+  ASSERT_SUCCESS(src->Open(&ctx));
+  std::map<int64_t, std::array<std::optional<int64_t>, 4>> got;
+  for (;;) {
+    DataChunk out;
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+    if (!more) break;
+    for (size_t i = 0; i < out.Size(); ++i) {
+      const Row r = out.RowAt(i);
+      std::array<std::optional<int64_t>, 4> arr{};
+      for (int a = 0; a < 4; ++a) {
+        if (!r[1 + a].IsNull()) arr[a] = r[1 + a].AsInt64();
+      }
+      got[r[0].AsInt64()] = arr;
+    }
+  }
+  EXPECT_EQ(got, expected);
+}
+
+TEST(PipelineP3aTest, FusedMapGroupAggLargeMissQueueParity) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "16");
+
+  const Schema in_schema("fm_miss", {Column("k", ValueType::kInt64),
+                                     Column("price", ValueType::kDouble),
+                                     Column("qty", ValueType::kInt64)});
+  const Schema out_schema(
+      "fm_miss_out",
+      {Column("k", ValueType::kInt64), Column("s_p", ValueType::kDouble),
+       Column("s_q", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  const Expression price_mul =
+      BinaryExpressionExp(ColumnValueExp("price"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(1.5)));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, price_mul),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("qty")),
+      AggregateExpressionExp(AggregationType::kCount, nullptr)};
+
+  struct RowSpec {
+    std::optional<int64_t> k;
+    std::optional<double> price;
+    std::optional<int64_t> qty;
+  };
+  using AggMap = std::map<
+      std::optional<int64_t>,
+      std::tuple<std::optional<uint64_t>, std::optional<int64_t>, int64_t>>;
+
+  auto make_tile = [&](const std::vector<RowSpec>& specs, TileArena& arena,
+                       TileView* out_tile) -> Status {
+    DataChunk chunk(in_schema, specs.size());
+    for (const auto& r : specs) {
+      chunk.Append(Row({r.k.has_value() ? Value(*r.k) : Value(),
+                        r.price.has_value() ? Value(*r.price) : Value(),
+                        r.qty.has_value() ? Value(*r.qty) : Value()}));
+    }
+    return TileViewFromDataChunk(chunk, arena, out_tile);
+  };
+  auto run_case = [&](const std::vector<std::vector<RowSpec>>& tiles,
+                      bool force_ast, std::vector<uint64_t>* fused_after,
+                      AggMap* out_map) {
+    std::optional<ScopedEnvVar> ast;
+    if (force_ast) ast.emplace("TINYLAMB_JIT_TIER", "ast");
+    PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+    OocGroupAggSink sink(in_schema, {ColumnValueExp("k")}, aggs, out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    fused_after->clear();
+    for (const auto& specs : tiles) {
+      TileArena arena;
+      TileView tile;
+      ASSERT_SUCCESS(make_tile(specs, arena, &tile));
+      ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+      fused_after->push_back(ctx.fused_map_group_agg_batches.load());
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    fused_after->push_back(ctx.fused_map_group_agg_batches.load());
+    ASSERT_SUCCESS(src->Open(&ctx));
+    out_map->clear();
+    for (;;) {
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+      if (!more) break;
+      for (size_t i = 0; i < out.Size(); ++i) {
+        const Row r = out.RowAt(i);
+        const std::optional<int64_t> k =
+            r[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[0].AsInt64());
+        const std::optional<uint64_t> sp =
+            r[1].IsNull() ? std::nullopt
+                          : std::optional<uint64_t>(
+                                std::bit_cast<uint64_t>(r[1].AsDouble()));
+        const std::optional<int64_t> sq =
+            r[2].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[2].AsInt64());
+        (*out_map)[k] = {sp, sq, r[3].AsInt64()};
+      }
+    }
+  };
+  auto price_for = [](size_t i) -> std::optional<double> {
+    if (i % 13 == 0) return std::nullopt;
+    return 0.25 * static_cast<double>((i % 16) + 1);
+  };
+  auto qty_for = [](size_t i) -> std::optional<int64_t> {
+    if (i % 17 == 0) return std::nullopt;
+    return static_cast<int64_t>((i % 19) + 1);
+  };
+
+  // Case 1: >64 misses (772 misses across 128 new groups incl. NULL) stays
+  // fused across tiles 1, 2, and 3.
+  std::vector<RowSpec> c1_t1(kDefaultVectorSize);
+  std::vector<RowSpec> c1_t2(kDefaultVectorSize);
+  std::vector<RowSpec> c1_t3(kDefaultVectorSize);
+  for (size_t i = 0; i < kDefaultVectorSize; ++i) {
+    c1_t1[i] = {int64_t{0}, price_for(i), qty_for(i)};
+    if (i < 762) {
+      c1_t2[i] = {static_cast<int64_t>((i % 127) + 1), price_for(i + 1),
+                  qty_for(i + 1)};
+    } else if (i < 772) {
+      c1_t2[i] = {std::nullopt, price_for(i + 1), qty_for(i + 1)};
+    } else {
+      c1_t2[i] = {int64_t{0}, price_for(i + 1), qty_for(i + 1)};
+    }
+    const size_t mod = i % 129;
+    c1_t3[i] = {mod == 128 ? std::nullopt
+                           : std::optional<int64_t>(static_cast<int64_t>(mod)),
+                price_for(i + 2), qty_for(i + 2)};
+  }
+  std::vector<uint64_t> jit_batches;
+  std::vector<uint64_t> ast_batches;
+  AggMap jit_out;
+  AggMap ast_out;
+  run_case({c1_t1, c1_t2, c1_t3}, false, &jit_batches, &jit_out);
+  run_case({c1_t1, c1_t2, c1_t3}, true, &ast_batches, &ast_out);
+  ASSERT_EQ(jit_batches.size(), 4U);
+  EXPECT_EQ(jit_batches.back(), 3U);
+  EXPECT_EQ(ast_batches.back(), 0U);
+  EXPECT_EQ(jit_out.size(), 129U);
+  EXPECT_EQ(jit_out, ast_out);
+
+  // Case 2: 1024 distinct misses (1023 new keys + NULL) in a single full tile,
+  // followed by a post-256 tile mixing hits, NULLs, and additional new keys.
+  std::vector<RowSpec> c2_t1(kDefaultVectorSize);
+  std::vector<RowSpec> c2_t2(kDefaultVectorSize);
+  std::vector<RowSpec> c2_t3(kDefaultVectorSize);
+  for (size_t i = 0; i < kDefaultVectorSize; ++i) {
+    c2_t1[i] = {int64_t{0}, price_for(i), qty_for(i)};
+    c2_t2[i] = {i == 1023 ? std::nullopt
+                          : std::optional<int64_t>(static_cast<int64_t>(i + 1)),
+                price_for(i + 3), qty_for(i + 3)};
+    if (i % 11 == 0) {
+      c2_t3[i] = {std::nullopt, price_for(i + 5), qty_for(i + 5)};
+    } else if (i % 5 == 0) {
+      c2_t3[i] = {static_cast<int64_t>(1024 + (i % 77)), price_for(i + 5),
+                  qty_for(i + 5)};
+    } else {
+      c2_t3[i] = {static_cast<int64_t>(i % 1024), price_for(i + 5),
+                  qty_for(i + 5)};
+    }
+  }
+  run_case({c2_t1, c2_t2, c2_t3}, false, &jit_batches, &jit_out);
+  run_case({c2_t1, c2_t2, c2_t3}, true, &ast_batches, &ast_out);
+  ASSERT_EQ(jit_batches.size(), 4U);
+  // Tile 1 and the 1024-miss tile 2 must both commit on the fused JIT path.
+  EXPECT_EQ(jit_batches.back(), 2U);
+  EXPECT_EQ(ast_batches.back(), 0U);
+  EXPECT_GT(jit_out.size(), 1024U);
+  EXPECT_EQ(jit_out, ast_out);
+}
+
+TEST(PipelineP3aTest, FusedStarProbeGroupAggLargeMissQueueParity) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "16");
+
+  // Dim keys 0..1199 map to grp=k; key 1200 maps to grp=NULL.
+  constexpr int64_t kNullGrpKey = 1200;
+  constexpr size_t kDimRows = 1201;
+  const Schema dim_schema("fs_dim", {Column("k", ValueType::kInt64),
+                                     Column("grp", ValueType::kInt64),
+                                     Column("w", ValueType::kDouble)});
+  const Schema leaf_schema("fs_leaf", {Column("fk", ValueType::kInt64),
+                                       Column("price", ValueType::kDouble),
+                                       Column("qty", ValueType::kInt64)});
+  const Schema sink_schema(
+      "fs_in",
+      {Column("grp", ValueType::kInt64), Column("w", ValueType::kDouble),
+       Column("price", ValueType::kDouble), Column("qty", ValueType::kInt64)});
+  const Schema out_schema(
+      "fs_out",
+      {Column("grp", ValueType::kInt64), Column("s_pw", ValueType::kDouble),
+       Column("s_q", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  const Expression pw = BinaryExpressionExp(
+      ColumnValueExp("price"), BinaryOperation::kMultiply, ColumnValueExp("w"));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, pw),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("qty")),
+      AggregateExpressionExp(AggregationType::kCount, nullptr)};
+
+  DataChunk dim_chunk(dim_schema, kDimRows);
+  std::vector<uint32_t> dim_heads(kDimRows, UINT32_MAX);
+  std::vector<std::optional<int64_t>> dim_grp(kDimRows);
+  std::vector<double> dim_w(kDimRows);
+  for (size_t k = 0; k < kDimRows; ++k) {
+    dim_heads[k] = static_cast<uint32_t>(k);
+    dim_grp[k] = (static_cast<int64_t>(k) == kNullGrpKey)
+                     ? std::nullopt
+                     : std::optional<int64_t>(static_cast<int64_t>(k));
+    dim_w[k] = 0.5 * static_cast<double>((k % 4) + 1);
+    dim_chunk.Append(Row({Value(static_cast<int64_t>(k)),
+                          dim_grp[k].has_value() ? Value(*dim_grp[k]) : Value(),
+                          Value(dim_w[k])}));
+  }
+  TileArena dim_arena;
+  TileView dim_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(dim_chunk, dim_arena, &dim_tile));
+  const std::array<OocGroupAggSink::StarProbeLeafView::StepView, 1> steps{{
+      {.layout = StageProgram::HtLayout::kDirectArray,
+       .key_from_leaf = true,
+       .key_dim_idx = 0,
+       .key_col_idx = 0,
+       .table_ptr = dim_heads.data(),
+       .param0 = 0,
+       .param1 = static_cast<uint64_t>(kDimRows - 1),
+       .entries_ptr = nullptr,
+       .build_tile = &dim_tile,
+       .is_semi = false,
+       .is_anti = false},
+  }};
+  const std::array<OocGroupAggSink::StarProbeLeafView::ColOrigin, 4> out_cols{{
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 2},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 2},
+  }};
+
+  struct FactSpec {
+    std::optional<int64_t> fk;
+    std::optional<double> price;
+    std::optional<int64_t> qty;
+  };
+  using AggMap = std::map<
+      std::optional<int64_t>,
+      std::tuple<std::optional<uint64_t>, std::optional<int64_t>, int64_t>>;
+
+  auto make_leaf_tile = [&](const std::vector<FactSpec>& specs,
+                            TileArena& arena, TileView* out_tile) -> Status {
+    DataChunk chunk(leaf_schema, specs.size());
+    for (const auto& r : specs) {
+      chunk.Append(Row({r.fk.has_value() ? Value(*r.fk) : Value(),
+                        r.price.has_value() ? Value(*r.price) : Value(),
+                        r.qty.has_value() ? Value(*r.qty) : Value()}));
+    }
+    return TileViewFromDataChunk(chunk, arena, out_tile);
+  };
+  auto run_jit = [&](const std::vector<std::vector<FactSpec>>& tiles,
+                     std::vector<std::pair<uint64_t, uint64_t>>* step_stats,
+                     std::vector<bool>* used_fused, uint64_t* fused_batches,
+                     AggMap* out_map) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+    OocGroupAggSink sink(sink_schema, {ColumnValueExp("grp")}, aggs,
+                         out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    ASSERT_TRUE(sink.CanConsumeStarProbeLeaf());
+    step_stats->clear();
+    used_fused->clear();
+    for (const auto& specs : tiles) {
+      TileArena arena;
+      TileView leaf;
+      ASSERT_SUCCESS(make_leaf_tile(specs, arena, &leaf));
+      OocGroupAggSink::StarProbeLeafView view{
+          .steps = steps,
+          .out_cols = out_cols,
+          .leaf = &leaf,
+          .leaf_row_map = nullptr,
+          .slice_n = specs.size(),
+      };
+      std::array<uint64_t, 1> hits{};
+      std::array<uint64_t, 1> nrej{};
+      ASSIGN_OR_ASSERT_FAIL(
+          std::optional<size_t>, matched,
+          sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
+      if (matched.has_value()) {
+        EXPECT_EQ(*matched, static_cast<size_t>(hits[0]));
+        step_stats->push_back({hits[0], nrej[0]});
+        used_fused->push_back(true);
+      } else {
+        DataChunk joined(sink_schema, specs.size());
+        uint64_t fb_hits = 0;
+        uint64_t fb_nrej = 0;
+        for (const auto& r : specs) {
+          if (!r.fk.has_value()) {
+            ++fb_nrej;
+            continue;
+          }
+          const int64_t fk = *r.fk;
+          if (fk < 0 || static_cast<size_t>(fk) >= kDimRows) continue;
+          ++fb_hits;
+          const size_t d = static_cast<size_t>(fk);
+          joined.Append(Row(
+              {dim_grp[d].has_value() ? Value(*dim_grp[d]) : Value(),
+               Value(dim_w[d]), r.price.has_value() ? Value(*r.price) : Value(),
+               r.qty.has_value() ? Value(*r.qty) : Value()}));
+        }
+        step_stats->push_back({fb_hits, fb_nrej});
+        used_fused->push_back(false);
+        if (joined.Size() > 0) {
+          TileArena fb_arena;
+          TileView fb_tile;
+          ASSERT_SUCCESS(TileViewFromDataChunk(joined, fb_arena, &fb_tile));
+          ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, fb_tile));
+        }
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    *fused_batches = ctx.fused_star_group_agg_batches.load();
+    ASSERT_SUCCESS(src->Open(&ctx));
+    out_map->clear();
+    for (;;) {
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+      if (!more) break;
+      for (size_t i = 0; i < out.Size(); ++i) {
+        const Row r = out.RowAt(i);
+        const std::optional<int64_t> g =
+            r[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[0].AsInt64());
+        const std::optional<uint64_t> spw =
+            r[1].IsNull() ? std::nullopt
+                          : std::optional<uint64_t>(
+                                std::bit_cast<uint64_t>(r[1].AsDouble()));
+        const std::optional<int64_t> sq =
+            r[2].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[2].AsInt64());
+        (*out_map)[g] = {spw, sq, r[3].AsInt64()};
+      }
+    }
+  };
+  auto run_ast = [&](const std::vector<std::vector<FactSpec>>& tiles,
+                     std::vector<std::pair<uint64_t, uint64_t>>* step_stats,
+                     AggMap* out_map) {
+    const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+    PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+    OocGroupAggSink sink(sink_schema, {ColumnValueExp("grp")}, aggs,
+                         out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    step_stats->clear();
+    for (const auto& specs : tiles) {
+      DataChunk joined(sink_schema, specs.size());
+      uint64_t hits = 0;
+      uint64_t nrej = 0;
+      for (const auto& r : specs) {
+        if (!r.fk.has_value()) {
+          ++nrej;
+          continue;
+        }
+        const int64_t fk = *r.fk;
+        if (fk < 0 || static_cast<size_t>(fk) >= kDimRows) continue;
+        ++hits;
+        const size_t d = static_cast<size_t>(fk);
+        joined.Append(Row(
+            {dim_grp[d].has_value() ? Value(*dim_grp[d]) : Value(),
+             Value(dim_w[d]), r.price.has_value() ? Value(*r.price) : Value(),
+             r.qty.has_value() ? Value(*r.qty) : Value()}));
+      }
+      step_stats->push_back({hits, nrej});
+      if (joined.Size() > 0) {
+        TileArena arena;
+        TileView tile;
+        ASSERT_SUCCESS(TileViewFromDataChunk(joined, arena, &tile));
+        ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    EXPECT_EQ(ctx.fused_star_group_agg_batches.load(), 0U);
+    ASSERT_SUCCESS(src->Open(&ctx));
+    out_map->clear();
+    for (;;) {
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+      if (!more) break;
+      for (size_t i = 0; i < out.Size(); ++i) {
+        const Row r = out.RowAt(i);
+        const std::optional<int64_t> g =
+            r[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[0].AsInt64());
+        const std::optional<uint64_t> spw =
+            r[1].IsNull() ? std::nullopt
+                          : std::optional<uint64_t>(
+                                std::bit_cast<uint64_t>(r[1].AsDouble()));
+        const std::optional<int64_t> sq =
+            r[2].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[2].AsInt64());
+        (*out_map)[g] = {spw, sq, r[3].AsInt64()};
+      }
+    }
+  };
+  auto price_for = [](size_t i) -> std::optional<double> {
+    if (i % 13 == 0) return std::nullopt;
+    return 0.25 * static_cast<double>((i % 16) + 1);
+  };
+  auto qty_for = [](size_t i) -> std::optional<int64_t> {
+    if (i % 17 == 0) return std::nullopt;
+    return static_cast<int64_t>((i % 19) + 1);
+  };
+
+  // Case 1: >64 misses (772 misses across 128 new groups incl. NULL grp) stays
+  // fused across tiles 1, 2, and 3, with exact star-probe hit/null counts.
+  std::vector<FactSpec> c1_t1(kDefaultVectorSize);
+  std::vector<FactSpec> c1_t2(kDefaultVectorSize);
+  std::vector<FactSpec> c1_t3(kDefaultVectorSize);
+  for (size_t i = 0; i < kDefaultVectorSize; ++i) {
+    c1_t1[i] = {int64_t{0}, price_for(i), qty_for(i)};
+    if (i < 762) {
+      c1_t2[i] = {static_cast<int64_t>((i % 127) + 1), price_for(i + 1),
+                  qty_for(i + 1)};
+    } else if (i < 772) {
+      c1_t2[i] = {kNullGrpKey, price_for(i + 1), qty_for(i + 1)};
+    } else {
+      c1_t2[i] = {int64_t{0}, price_for(i + 1), qty_for(i + 1)};
+    }
+    if (i % 29 == 0) {
+      c1_t3[i] = {std::nullopt, price_for(i + 2), qty_for(i + 2)};
+    } else {
+      const size_t mod = i % 129;
+      c1_t3[i] = {mod == 128 ? kNullGrpKey : static_cast<int64_t>(mod),
+                  price_for(i + 2), qty_for(i + 2)};
+    }
+  }
+  std::vector<std::pair<uint64_t, uint64_t>> jit_stats;
+  std::vector<std::pair<uint64_t, uint64_t>> ast_stats;
+  std::vector<bool> used_fused;
+  uint64_t fused_batches = 0;
+  AggMap jit_out;
+  AggMap ast_out;
+  run_jit({c1_t1, c1_t2, c1_t3}, &jit_stats, &used_fused, &fused_batches,
+          &jit_out);
+  run_ast({c1_t1, c1_t2, c1_t3}, &ast_stats, &ast_out);
+  EXPECT_EQ(used_fused, (std::vector<bool>{true, true, true}));
+  EXPECT_EQ(fused_batches, 3U);
+  EXPECT_EQ(jit_stats, ast_stats);
+  EXPECT_EQ(jit_out.size(), 129U);
+  EXPECT_EQ(jit_out, ast_out);
+
+  // Case 2: 1024 distinct misses (1023 new groups + NULL grp) in a single full
+  // tile, followed by a post-256 tile with NULL fk and unmatched fk=9999.
+  std::vector<FactSpec> c2_t1(kDefaultVectorSize);
+  std::vector<FactSpec> c2_t2(kDefaultVectorSize);
+  std::vector<FactSpec> c2_t3(kDefaultVectorSize);
+  for (size_t i = 0; i < kDefaultVectorSize; ++i) {
+    c2_t1[i] = {int64_t{0}, price_for(i), qty_for(i)};
+    c2_t2[i] = {i == 1023 ? kNullGrpKey : static_cast<int64_t>(i + 1),
+                price_for(i + 3), qty_for(i + 3)};
+    if (i % 19 == 0) {
+      c2_t3[i] = {std::nullopt, price_for(i + 5), qty_for(i + 5)};
+    } else if (i % 23 == 0) {
+      c2_t3[i] = {int64_t{9999}, price_for(i + 5), qty_for(i + 5)};
+    } else if (i % 11 == 0) {
+      c2_t3[i] = {kNullGrpKey, price_for(i + 5), qty_for(i + 5)};
+    } else if (i % 5 == 0) {
+      c2_t3[i] = {static_cast<int64_t>(1024 + (i % 77)), price_for(i + 5),
+                  qty_for(i + 5)};
+    } else {
+      c2_t3[i] = {static_cast<int64_t>(i % 1024), price_for(i + 5),
+                  qty_for(i + 5)};
+    }
+  }
+  run_jit({c2_t1, c2_t2, c2_t3}, &jit_stats, &used_fused, &fused_batches,
+          &jit_out);
+  run_ast({c2_t1, c2_t2, c2_t3}, &ast_stats, &ast_out);
+  // Tile 1 and the 1024-miss tile 2 must both commit on the fused JIT path;
+  // tile 3 (>256 groups) cleanly returns not_fused for caller fallback.
+  EXPECT_EQ(used_fused, (std::vector<bool>{true, true, false}));
+  EXPECT_EQ(fused_batches, 2U);
+  EXPECT_EQ(jit_stats, ast_stats);
+  EXPECT_GT(jit_out.size(), 1024U);
+  EXPECT_EQ(jit_out, ast_out);
 }
 
 }  // namespace

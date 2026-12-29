@@ -1185,5 +1185,345 @@ TEST(PaxChunkCodecsTest, OptFsstCompressionAndRoundTrip) {
   EXPECT_LT(opt_bytes, legacy_bytes);
 }
 
+void ExpectBetweenMatchesTwoPreds(const char* region, size_t region_len,
+                                  Scheme scheme, uint32_t param, uint32_t n,
+                                  bool is_unsigned, int64_t lo, int64_t hi,
+                                  uint64_t* eval_units_out = nullptr) {
+  std::vector<uint8_t> ge_match;
+  std::vector<uint8_t> le_match;
+  std::vector<uint8_t> between_match;
+
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(region, region_len, scheme, param, n,
+                                      is_unsigned, PaxPredOp::kGe, lo,
+                                      &ge_match));
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(region, region_len, scheme, param, n,
+                                      is_unsigned, PaxPredOp::kLe, hi,
+                                      &le_match));
+  ASSERT_TRUE(EvalPaxSubRegionIntBetween(region, region_len, scheme, param, n,
+                                         is_unsigned, lo, hi, &between_match,
+                                         eval_units_out));
+
+  ASSERT_EQ(between_match.size(), n);
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint8_t want = (ge_match[i] != 0U && le_match[i] != 0U) ? 1U : 0U;
+    ASSERT_EQ(between_match[i], want)
+        << "scheme=" << static_cast<unsigned>(scheme) << " n=" << n
+        << " unsigned=" << is_unsigned << " lo=" << lo << " hi=" << hi
+        << " i=" << i;
+  }
+}
+
+TEST(PaxChunkCodecsTest, IntBetweenHandlesGuardsAndUnsupportedSchemes) {
+  using namespace pax_detail;
+  const auto c_enc = EncConstI64(10);
+  std::vector<uint8_t> match(5, 1);
+  uint64_t units = 99;
+
+  EXPECT_FALSE(EvalPaxSubRegionIntBetween(c_enc.buf.data(), c_enc.buf.size(),
+                                          Scheme::kConst, 0, 1, false, 0, 20,
+                                          nullptr));
+  EXPECT_FALSE(EvalPaxSubRegionIntBetween(nullptr, 0, Scheme::kConst, 0, 1,
+                                          false, 0, 20, &match));
+  ASSERT_TRUE(EvalPaxSubRegionIntBetween(nullptr, 0, Scheme::kConst, 0, 0,
+                                         false, 20, 0, &match, &units));
+
+  EXPECT_TRUE(match.empty());
+  EXPECT_EQ(units, 0U);
+
+  for (const Scheme unsupported :
+       {Scheme::kPlain, Scheme::kBitWeave, Scheme::kDeltaFp, Scheme::kFsst,
+        Scheme::kAlp, Scheme::kChimp128}) {
+    const std::array<char, 64> buf{};
+    EXPECT_FALSE(EvalPaxSubRegionIntBetween(buf.data(), buf.size(), unsupported,
+                                            0, 4, false, 0, 10, &match));
+    EXPECT_FALSE(EvalPaxSubRegionIntBetween(buf.data(), buf.size(), unsupported,
+                                            0, 4, false, 10, 0, &match));
+  }
+}
+
+TEST(PaxChunkCodecsTest, IntBetweenConstAndRleMatchTwoPredsAndEdgeBounds) {
+  using namespace pax_detail;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  uint64_t units = 0;
+
+  const auto c_enc = EncConstI64(-42);
+  for (const auto [lo, hi] :
+       std::vector<std::pair<int64_t, int64_t>>{{-42, -42},
+                                                {-50, -40},
+                                                {-41, 0},
+                                                {-100, -43},
+                                                {10, -10},
+                                                {kMin, kMax}}) {
+    ExpectBetweenMatchesTwoPreds(c_enc.buf.data(), c_enc.buf.size(),
+                                 Scheme::kConst, 0, 13, false, lo, hi, &units);
+    EXPECT_EQ(units, 1U);
+  }
+  ExpectBetweenMatchesTwoPreds(c_enc.buf.data(), c_enc.buf.size(),
+                               Scheme::kConst, 0, 13, true,
+                               static_cast<int64_t>(UINT64_MAX - 100),
+                               static_cast<int64_t>(UINT64_MAX), &units);
+  EXPECT_EQ(units, 1U);
+  std::vector<uint8_t> match;
+  EXPECT_FALSE(EvalPaxSubRegionIntBetween(c_enc.buf.data(), 7, Scheme::kConst,
+                                          0, 4, false, 10, 0, &match));
+
+  const std::vector<int64_t> rle_vals{kMin, kMin, kMin, -5,   -5,   0, 0, 0,
+                                      0,    12,   12,   kMax, kMax, 3, 3, 3};
+  const auto r_enc = EncRleI64(rle_vals);
+  for (const bool is_unsigned : {false, true}) {
+    const std::vector<std::pair<int64_t, int64_t>> bounds =
+        is_unsigned
+            ? std::vector<std::pair<int64_t, int64_t>>{
+                  {0, 12},
+                  {0, -1},
+                  {kMin, -1},
+                  {kMax, kMax},
+                  {10, 5},
+                  {-1, 0},
+              }
+            : std::vector<std::pair<int64_t, int64_t>>{
+                  {kMin, kMax},
+                  {kMin, kMin},
+                  {kMax, kMax},
+                  {-5, 12},
+                  {0, 0},
+                  {12, -5},
+                  {kMax, kMin},
+              };
+    for (const auto [lo, hi] : bounds) {
+      ExpectBetweenMatchesTwoPreds(
+          r_enc.buf.data(), r_enc.buf.size(), Scheme::kRle, r_enc.param,
+          static_cast<uint32_t>(rle_vals.size()), is_unsigned, lo, hi, &units);
+      const bool empty =
+          is_unsigned ? static_cast<uint64_t>(lo) > static_cast<uint64_t>(hi)
+                      : lo > hi;
+      EXPECT_EQ(units, empty ? 1U : static_cast<uint64_t>(r_enc.param));
+    }
+  }
+
+  auto bad_rle = r_enc.buf;
+  bad_rle.back() = 0;
+  EXPECT_FALSE(EvalPaxSubRegionIntBetween(
+      bad_rle.data(), bad_rle.size(), Scheme::kRle, r_enc.param,
+      static_cast<uint32_t>(rle_vals.size()), false, 10, 0, &match));
+}
+
+TEST(PaxChunkCodecsTest, IntBetweenForBpCoversWidthsNegBaseWrapAndBounds) {
+  using namespace pax_detail;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  auto rng = SeededTestRng<std::mt19937_64>(0xBE7EE401ULL);
+  std::vector<uint8_t> match;
+  uint64_t units = 0;
+
+  const std::array<char, 16> zero_bp{};
+  EXPECT_FALSE(EvalPaxSubRegionIntBetween(zero_bp.data(), zero_bp.size(),
+                                          Scheme::kForBp, 0, 4, false, 0, 10,
+                                          &match));
+  EXPECT_FALSE(EvalPaxSubRegionIntBetween(zero_bp.data(), zero_bp.size(),
+                                          Scheme::kForBp, 65, 4, false, 0, 10,
+                                          &match));
+
+  constexpr std::array<unsigned, 6> kWidths = {1U, 7U, 8U, 16U, 32U, 64U};
+  constexpr std::array<uint32_t, 5> kCounts = {1U, 7U, 63U, 1024U, 1025U};
+  for (const unsigned bw : kWidths) {
+    const uint64_t mask =
+        bw == 64U ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1ULL);
+    const std::vector<int64_t> bases =
+        bw == 64U ? std::vector<int64_t>{kMin, 0}
+                  : std::vector<int64_t>{-500, 1000, kMax - 2};
+    for (const int64_t base : bases) {
+      const auto base_u = static_cast<uint64_t>(base);
+      for (const uint32_t n : kCounts) {
+        if (n == 1U && bw > 1U) continue;
+        std::vector<int64_t> vals(n);
+        std::vector<uint64_t> deltas(n);
+        for (uint32_t i = 0; i < n; ++i) {
+          const uint64_t d =
+              i == 0U ? 0ULL : (i + 1U == n ? mask : (rng() & mask));
+          deltas[i] = d;
+          vals[i] = static_cast<int64_t>(base_u + d);
+        }
+        EncodedCol enc;
+        if (base == kMax - 2 && bw < 64U) {
+          enc.scheme = Scheme::kForBp;
+          enc.param = bw;
+          AppendLE64(enc.buf, base_u);
+          const uint32_t ft = n / fastlanes::kTileSize;
+          const size_t tb = fastlanes::TileByteSize(bw);
+          const size_t payload = fastlanes::PackedByteSize(n, bw);
+          auto* dst = reinterpret_cast<uint8_t*>(BufTail(enc.buf, payload));
+          for (uint32_t t = 0; t < ft; ++t) {
+            fastlanes::PackTile1024U64(
+                deltas.data() + (t * fastlanes::kTileSize), bw,
+                dst + (static_cast<size_t>(t) * tb));
+          }
+          const uint32_t tr = ft * fastlanes::kTileSize;
+          if (n > tr) {
+            fastlanes::PackLeBitsU64(deltas.data() + tr, n - tr, bw,
+                                     dst + (static_cast<size_t>(ft) * tb));
+          }
+        } else {
+          enc = EncForBp(vals);
+        }
+        ASSERT_EQ(enc.scheme, Scheme::kForBp);
+        ASSERT_EQ(enc.param, bw);
+
+        const int64_t v_mid = vals[n / 2U];
+        const int64_t v_hi = vals[n - 1U];
+        for (const bool is_unsigned : {false, true}) {
+          const std::vector<std::pair<int64_t, int64_t>> bounds = {
+              {kMin, kMax},
+              {0, -1},
+              {base, v_hi},
+              {v_mid, v_mid},
+              {v_hi, base},
+              {static_cast<int64_t>(base_u - 10ULL),
+               static_cast<int64_t>(base_u - 1ULL)},
+              {base, static_cast<int64_t>(base_u + (mask >> 1U))},
+          };
+          for (const auto [lo, hi] : bounds) {
+            ExpectBetweenMatchesTwoPreds(enc.buf.data(), enc.buf.size(),
+                                         Scheme::kForBp, enc.param, n,
+                                         is_unsigned, lo, hi, &units);
+          }
+        }
+
+        if (base == -500 && bw == 7U && n == 63U) {
+          ExpectBetweenMatchesTwoPreds(enc.buf.data(), enc.buf.size(),
+                                       Scheme::kForBp, enc.param, n, false,
+                                       -600, -501, &units);
+          EXPECT_EQ(units, 1U);
+          ExpectBetweenMatchesTwoPreds(enc.buf.data(), enc.buf.size(),
+                                       Scheme::kForBp, enc.param, n, false,
+                                       -372, -300, &units);
+          EXPECT_EQ(units, 1U);
+          ExpectBetweenMatchesTwoPreds(enc.buf.data(), enc.buf.size(),
+                                       Scheme::kForBp, enc.param, n, false,
+                                       -500, -373, &units);
+          EXPECT_EQ(units, 1U);
+          ExpectBetweenMatchesTwoPreds(enc.buf.data(), enc.buf.size(),
+                                       Scheme::kForBp, enc.param, n, false,
+                                       -400, -450, &units);
+          EXPECT_EQ(units, 1U);
+          ExpectBetweenMatchesTwoPreds(enc.buf.data(), enc.buf.size(),
+                                       Scheme::kForBp, enc.param, n, false,
+                                       kMin, kMax, &units);
+          EXPECT_EQ(units, 1U);
+          ExpectBetweenMatchesTwoPreds(enc.buf.data(), enc.buf.size(),
+                                       Scheme::kForBp, enc.param, n, true, 0,
+                                       -1, &units);
+          EXPECT_EQ(units, 1U);
+          EXPECT_FALSE(EvalPaxSubRegionIntBetween(
+              enc.buf.data(), enc.buf.size() - 1, Scheme::kForBp, enc.param, n,
+              false, 10, 0, &match));
+        }
+      }
+    }
+  }
+}
+
+TEST(PaxChunkCodecsTest, IntBetweenDictAndOpDictCoverSimdLargeAndCorrupt) {
+  using namespace pax_detail;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  uint64_t units = 0;
+
+  const auto make_pattern = [](uint32_t n, int64_t distinct_count) {
+    std::vector<int64_t> vals(n);
+    for (uint32_t i = 0; i < n; ++i) {
+      const int64_t k = static_cast<int64_t>(i % distinct_count);
+      if (distinct_count >= 3 && k == 0) {
+        vals[i] = kMin;
+      } else if (distinct_count >= 3 && k == 1) {
+        vals[i] = kMax;
+      } else {
+        vals[i] = (k * 10) - 40;
+      }
+    }
+    return vals;
+  };
+
+  for (const auto scheme : {Scheme::kDict, Scheme::kOpDict}) {
+    for (const auto [n, distinct] :
+         std::vector<std::pair<uint32_t, int64_t>>{{15U, 1},
+                                                   {16U, 3},
+                                                   {17U, 12},
+                                                   {65U, 16},
+                                                   {65U, 25},
+                                                   {1025U, 12},
+                                                   {1025U, 25}}) {
+      const std::vector<int64_t> vals = make_pattern(n, distinct);
+      const EncodedCol enc =
+          scheme == Scheme::kOpDict ? EncOpDictI64(vals) : EncDictI64(vals);
+      ASSERT_EQ(enc.scheme, scheme);
+      for (const bool is_unsigned : {false, true}) {
+        const std::vector<std::pair<int64_t, int64_t>> bounds = {
+            {kMin, kMax}, {0, -1}, {-1000, -500}, {500, 1000},
+            {-20, 40},    {0, 0},  {40, -20},     {-1, 0},
+        };
+        for (const auto [lo, hi] : bounds) {
+          ExpectBetweenMatchesTwoPreds(enc.buf.data(), enc.buf.size(), scheme,
+                                       enc.param, n, is_unsigned, lo, hi,
+                                       &units);
+        }
+      }
+    }
+
+    auto bad_small = EncDictI64({0, -1, 42, 0, 42, -1, 42, 0});
+    bad_small.buf[3] |= 3;
+    std::vector<uint8_t> match;
+    EXPECT_FALSE(EvalPaxSubRegionIntBetween(
+        bad_small.buf.data(), bad_small.buf.size(), scheme, bad_small.param, 8,
+        false, 0, 10, &match));
+    EXPECT_FALSE(EvalPaxSubRegionIntBetween(
+        bad_small.buf.data(), bad_small.buf.size(), scheme, bad_small.param, 8,
+        false, 10, 0, &match));
+
+    // >16 entries (17 entries => 5-bit codes): code 17 is representable but
+    // out of range and must fail closed on all-match, none-match, and lo > hi.
+    std::vector<int64_t> vals17(32);
+    for (size_t i = 0; i < vals17.size(); ++i) {
+      vals17[i] = static_cast<int64_t>(i % 17U) * 10;
+    }
+    auto bad_large =
+        scheme == Scheme::kOpDict ? EncOpDictI64(vals17) : EncDictI64(vals17);
+    ASSERT_EQ(bad_large.param, 17U);
+    bad_large.buf[2] = static_cast<char>(17U);
+    EXPECT_FALSE(EvalPaxSubRegionIntBetween(
+        bad_large.buf.data(), bad_large.buf.size(), scheme, bad_large.param, 32,
+        false, kMin, kMax, &match));
+    EXPECT_FALSE(EvalPaxSubRegionIntBetween(
+        bad_large.buf.data(), bad_large.buf.size(), scheme, bad_large.param, 32,
+        false, 999, 1000, &match));
+    EXPECT_FALSE(EvalPaxSubRegionIntBetween(
+        bad_large.buf.data(), bad_large.buf.size(), scheme, bad_large.param, 32,
+        false, 10, 0, &match));
+  }
+}
+
+TEST(PaxChunkCodecsTest, IntBetweenSubRegionSliceRespectsNullMask) {
+  using namespace pax_detail;
+  const std::vector<int64_t> vals{1, 5, 10, 15, 20, 25, 30, 35, 40};
+  const auto enc = EncForBp(vals);
+  constexpr uint32_t kOverlapBegin = 2;
+  constexpr uint32_t kOverlapEnd = 8;
+  constexpr uint32_t kTake = kOverlapEnd - kOverlapBegin;
+  std::array<uint8_t, kTake> nulls{0, 1, 0, 1, 0, 0};
+  std::vector<uint8_t> sub_match;
+  std::array<uint8_t, kTake> out_mask{};
+
+  ASSERT_TRUE(EvalPaxSubRegionIntBetween(
+      enc.buf.data(), enc.buf.size(), enc.scheme, enc.param,
+      static_cast<uint32_t>(vals.size()), false, 10, 30, &sub_match));
+  for (uint32_t r = 0; r < kTake; ++r) {
+    out_mask[r] =
+        (nulls[r] == 0U && sub_match[kOverlapBegin + r] != 0U) ? 1U : 0U;
+  }
+
+  EXPECT_EQ(out_mask, (std::array<uint8_t, kTake>{1, 0, 1, 0, 1, 0}));
+}
+
 }  // namespace
 }  // namespace tinylamb

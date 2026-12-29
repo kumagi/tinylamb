@@ -335,10 +335,7 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
       !predicate->AsBinaryExpression().Right()) {
     return std::nullopt;
   }
-  ExpressionRewriter rewriter(
-      ContainsNotOfOrderedDoubleComparison(predicate, schema)
-          ? NotComparisonFreeRules()
-          : ExpressionRuleSet::Default());
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
   rewriter.set_schema(&schema);
   StatusOr<Expr> folded_or =
       rewriter.TryRewrite(predicate, RewriteContext::kPredicate);

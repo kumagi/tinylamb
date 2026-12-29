@@ -1323,6 +1323,34 @@ struct GraceBloom {
   size_t count{};
 };
 
+struct GraceStagedTileChunk {
+  TileView tile;
+  size_t est_bytes{0};
+};
+
+// R19-2: Per-bucket grant-billed columnar staging buffer used by
+// `GraceBucketRef::AppendTile` to coalesce small scattered slices into dense
+// tiles before calling `WriteTile`.
+struct GraceTileStage {
+  std::optional<TileArena> arena;
+  std::vector<GraceStagedTileChunk> chunks;
+  uint32_t rows{0};
+  size_t est_bytes{0};
+  size_t charged_bytes{0};
+  size_t col_count{0};
+  size_t last_frame_cap{0};
+  [[nodiscard]] bool Empty() const noexcept { return rows == 0; }
+  void Clear() noexcept {
+    chunks.clear();
+    if (arena) arena->ReleaseAll();
+    rows = 0;
+    est_bytes = 0;
+    charged_bytes = 0;
+    col_count = 0;
+    last_frame_cap = 0;
+  }
+};
+
 struct OocHashProbeStats {
   size_t jit_probe_batches{0};
   // Probe keys answered by the compiled `JitHtProbeStage` (F1/L7).
@@ -1398,9 +1426,53 @@ struct OocHashJoinContext {
   std::optional<TileView> build_tile;
   std::optional<ooc::TupleDataCollection> build_tuples;
   std::vector<const uint8_t*> build_tuple_ptrs;
-  std::vector<uint32_t> tuple_ht_heads;
-  std::vector<uint32_t> tuple_ht_next;
-  std::vector<uint16_t> tuple_ht_salt;
+  // K18a `ColocatedSaltedBlockTable` over `build_tuples`: tagged directory
+  // plus a 64 B-aligned inline-key record slab indexed by build row (layout
+  // in `JitHtProbeStage::TupleTable`). Both buffers are charged to
+  // `resident_grant_cache` (`charged_bytes`); a denied reservation keeps the
+  // tuple index unbuilt so the build falls back to the row/Grace paths.
+  struct TupleHashTable {
+    struct alignas(64) Line {
+      unsigned char bytes[64];
+    };
+    using Jit = JitHtProbeStage;
+    std::unique_ptr<uint64_t[]> dir;
+    std::unique_ptr<Line[]> slab;
+    size_t buckets{0};
+    size_t rows{0};
+    uint32_t stride{0};
+    uint32_t key_words{0};
+    size_t charged_bytes{0};
+    [[nodiscard]] static size_t Bytes(size_t buckets, size_t rows,
+                                      uint32_t stride) noexcept {
+      return buckets * sizeof(uint64_t) +
+             ((rows * stride + sizeof(Line) - 1) / sizeof(Line)) * sizeof(Line);
+    }
+    [[nodiscard]] bool Empty() const noexcept { return dir == nullptr; }
+    [[nodiscard]] size_t Mask() const noexcept { return buckets - 1; }
+    [[nodiscard]] uint8_t* Rec(uint32_t rid) const noexcept {
+      return reinterpret_cast<uint8_t*>(slab.get()) +
+             static_cast<size_t>(rid) * stride;
+    }
+    // Salt-filtered chain head for hash `h` (`kTupleNil` on a tag miss).
+    [[nodiscard]] uint32_t Head(uint64_t h) const noexcept {
+      return Jit::TupleDirHead(dir[HashSpec::Bucket(h, Mask())],
+                               HashSpec::Salt16(h));
+    }
+    [[nodiscard]] uint32_t RawHead(size_t bucket) const noexcept {
+      return static_cast<uint32_t>(dir[bucket]);
+    }
+    [[nodiscard]] uint32_t Next(uint32_t rid) const noexcept {
+      return Jit::TupleRecNext(Rec(rid));
+    }
+    [[nodiscard]] uint16_t Salt(uint32_t rid) const noexcept {
+      return Jit::TupleRecSalt(Rec(rid));
+    }
+    [[nodiscard]] Jit::TupleTable View() const noexcept {
+      return {dir.get(), Rec(0), Mask(), stride, key_words};
+    }
+  };
+  TupleHashTable tuple_table;
   std::vector<size_t> tuple_build_keys;
   std::vector<size_t> tuple_probe_keys;
   bool tuple_index_ready{false};
@@ -1619,6 +1691,7 @@ class OocHashBuildSink final : public PipelineSink {
   }
 
  public:
+  struct SwcJitCache;
   // Tracks whether all non-empty build tiles came from one single kDict
   // dictionary (enabling C7 kDirectCodeCompare on self/CTE joins).
   struct BuildDictSnapshot {
@@ -1664,11 +1737,13 @@ class OocHashBuildSink final : public PipelineSink {
     std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers;
     std::vector<BucketBatch> bucket_batches;
     std::vector<size_t> bucket_batch_bytes;
+    std::vector<GraceTileStage> bucket_tile_stages;
     std::vector<uint64_t> bucket_row_counts;
     std::vector<uint64_t> bucket_est_bytes;
     size_t bucket_total_batch_bytes{0};
     std::string key_scratch;
     std::string codec_scratch;
+    std::unique_ptr<SwcJitCache> swc_jit;
   };
   void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
   [[nodiscard]] bool CanGrowBudget(const PipelineContext* ctx,
@@ -1706,12 +1781,14 @@ class OocHashBuildSink final : public PipelineSink {
   std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers_;
   std::vector<BucketBatch> bucket_batches_;
   std::vector<size_t> bucket_batch_bytes_;
+  std::vector<GraceTileStage> bucket_tile_stages_;
   std::vector<uint64_t> bucket_row_counts_;
   std::vector<uint64_t> bucket_est_bytes_;
   size_t bucket_total_batch_bytes_{0};
   std::unique_ptr<QueryMemoryGrant::LocalBatchCache> spill_grant_cache_;
   std::string key_scratch_;
   std::string codec_scratch_;
+  std::unique_ptr<SwcJitCache> swc_jit_;
   std::unique_ptr<PipelineJoinHashIndex> semi_seen_keys_;
   size_t semi_seen_bytes_{0};
   bool semi_seen_capped_{false};
@@ -2228,6 +2305,13 @@ class OocDhjLookupSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return label_; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
+  [[nodiscard]] bool ProbeSourceOpenAttempted() const noexcept {
+    return probe_source_open_attempted_;
+  }
+  [[nodiscard]] const std::shared_ptr<PipelineSource>& ProbeSource()
+      const noexcept {
+    return probe_source_;
+  }
 
  private:
   void RenderTree(std::ostream& out, int indent, bool is_dump) const;
@@ -2236,8 +2320,10 @@ class OocDhjLookupSource final : public PipelineSource {
   std::shared_ptr<PipelineSource> probe_source_;
   std::vector<std::shared_ptr<PipelineOperator>> probe_ops_;
   std::optional<JitBatchKernel> probe_ops_kernel_;
+  std::optional<JitHtProbeStage> flat_heads_jit_;
   std::string label_;
   bool opened_{false};
+  bool probe_source_open_attempted_{false};
   bool probe_eof_{false};
   TileArena probe_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
   TileView op_scratch_;
@@ -2278,6 +2364,7 @@ class OocDhjExpandSource final : public PipelineSource {
   }
   void ReplaceUpstream(std::shared_ptr<PipelineSource> new_upstream,
                        Schema new_lookup_schema);
+  [[nodiscard]] bool InnermostProbeOpenAttempted() const noexcept;
 
  private:
   void RebuildSlotMaps();

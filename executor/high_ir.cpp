@@ -697,8 +697,12 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
         };
         // L1a inside PipelineRunner already handles sealed-vs-sealed equi-inner
         // build-side flipping in a single graph without extra materialization.
-        if (!(prod.AllowBuildSideFlip() && left_breaker != nullptr &&
-              right_breaker != nullptr)) {
+        // In-memory dynamic-filter joins add RequirePublication on the probe
+        // side, which blocks L1a prefetch, so keep L1b wave cutting enabled.
+        const bool effective_df =
+            df && prod.GetHashJoinMode() != HashJoinMode::kHybrid;
+        if (!(prod.AllowBuildSideFlip() && !effective_df &&
+              left_breaker != nullptr && right_breaker != nullptr)) {
           auto check_side = [&](const Plan& side, const PlanBase* breaker,
                                 bool is_left) {
             if (breaker == nullptr) {

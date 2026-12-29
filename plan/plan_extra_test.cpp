@@ -1662,7 +1662,7 @@ TEST(PlanExtraTest, DistinctPlanDoesNotYaoShrinkKeyNdv) {
   EXPECT_EQ(d1.GetStats().Column(0).NullCount(), 1U);
   EXPECT_EQ(d1.GetStats().Column(0).NonNullCount(), 100U);
   EXPECT_EQ(d1.GetStats().Column(0).Distinct(), 100U);
-  EXPECT_TRUE(d1.GetStats().Column(0).NormsExactUpper());
+  EXPECT_FALSE(d1.GetStats().Column(0).NormsExactUpper());
   EXPECT_FALSE(d1.GetStats().Column(0).IsNonDecreasing());
   EXPECT_DOUBLE_EQ(d1.GetStats().Column(0).DegreeLinfNorm(), 1.0);
   EXPECT_DOUBLE_EQ(d1.GetStats().Column(0).DegreeL2Norm(), 10.0);
@@ -1676,7 +1676,7 @@ TEST(PlanExtraTest, DistinctPlanDoesNotYaoShrinkKeyNdv) {
   EXPECT_EQ(d2.GetStats().Column(1).Distinct(),
             std::min<size_t>(50U, d2.GetStats().Rows()));
   EXPECT_EQ(d_on.GetStats().Column(0).Distinct(), 50U);
-  EXPECT_TRUE(d_on.GetStats().Column(0).NormsExactUpper());
+  EXPECT_FALSE(d_on.GetStats().Column(0).NormsExactUpper());
   EXPECT_LT(d_on.GetStats().Column(1).Distinct(), 50U);
   EXPECT_EQ(d_null.GetStats().Column(0).NonNullCount(), 0U);
   EXPECT_EQ(d_null.GetStats().Column(0).Distinct(), 0U);
@@ -2579,10 +2579,16 @@ TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapFunctionalDeps) {
                                        {}, {}, 0.0, 0.0, 0.0, 8.0)},
             0, true);
   st.SetFunctionalDepsForTesting(
-      {stats::FunctionalDependencyStat{
-           .determinant_cols = {2}, .dependent_col = 1, .degree = 1.0},
-       stats::FunctionalDependencyStat{
-           .determinant_cols = {3}, .dependent_col = 1, .degree = 1.0}});
+      {stats::FunctionalDependencyStat{.determinant_cols = {2},
+                                       .dependent_col = 1,
+                                       .degree = 1.0,
+                                       .support_rows = 4000,
+                                       .exact_full_scan = true},
+       stats::FunctionalDependencyStat{.determinant_cols = {3},
+                                       .dependent_col = 1,
+                                       .degree = 1.0,
+                                       .support_rows = 4000,
+                                       .exact_full_scan = true}});
   const auto full = std::make_shared<FullScanPlan>(tbl, st);
   const Index idx("t_city_state", std::vector<slot_t>{2, 1}, 0);
 
@@ -2613,6 +2619,8 @@ TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapFunctionalDeps) {
             (std::vector<size_t>{1}));
   EXPECT_EQ((*narrowed->GetStats().FunctionalDeps())[0].dependent_col, 0U);
   EXPECT_DOUBLE_EQ((*narrowed->GetStats().FunctionalDeps())[0].degree, 1.0);
+  EXPECT_EQ((*narrowed->GetStats().FunctionalDeps())[0].support_rows, 4000U);
+  EXPECT_TRUE((*narrowed->GetStats().FunctionalDeps())[0].exact_full_scan);
   EXPECT_EQ(distinct_narrowed.EmitRowCount(), 50U);
   EXPECT_EQ(single_col.GetStats().FunctionalDeps(), nullptr);
   ASSERT_NE(ios.GetStats().FunctionalDeps(), nullptr);
@@ -2620,15 +2628,278 @@ TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapFunctionalDeps) {
   EXPECT_EQ((*ios.GetStats().FunctionalDeps())[0].determinant_cols,
             (std::vector<size_t>{0}));
   EXPECT_EQ((*ios.GetStats().FunctionalDeps())[0].dependent_col, 1U);
+  EXPECT_EQ((*ios.GetStats().FunctionalDeps())[0].support_rows, 4000U);
+  EXPECT_TRUE((*ios.GetStats().FunctionalDeps())[0].exact_full_scan);
   ASSERT_NE(proj_reordered.GetStats().FunctionalDeps(), nullptr);
   ASSERT_EQ(proj_reordered.GetStats().FunctionalDeps()->size(), 1U);
   EXPECT_EQ((*proj_reordered.GetStats().FunctionalDeps())[0].determinant_cols,
             (std::vector<size_t>{0}));
   EXPECT_EQ((*proj_reordered.GetStats().FunctionalDeps())[0].dependent_col, 1U);
+  EXPECT_EQ((*proj_reordered.GetStats().FunctionalDeps())[0].support_rows,
+            4000U);
+  EXPECT_TRUE((*proj_reordered.GetStats().FunctionalDeps())[0].exact_full_scan);
   EXPECT_DOUBLE_EQ(proj_reordered.GetStats().EstimateDistinctRows({0, 1}),
                    50.0);
   EXPECT_EQ(proj_computed.GetStats().FunctionalDeps(), nullptr);
   EXPECT_EQ(proj_dropped.GetStats().FunctionalDeps(), nullptr);
+
+  // An exact FD with a NOT NULL determinant survives projection into a
+  // null-supplying outer-join side via JoinedStats.
+  const Schema right_sc(
+      "r", {Column("city", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("state", ValueType::kInt64)});
+  TableStatistics right_st(right_sc);
+  right_st.Assign(4000,
+                  {ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 50, {},
+                                             {}, {}, {}, 0.0, 0.0, 0.0, 8.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 10, {},
+                                             {}, {}, {}, 0.0, 0.0, 0.0, 8.0)},
+                  0, true);
+  right_st.SetFunctionalDepsForTesting(
+      {stats::FunctionalDependencyStat{.determinant_cols = {0},
+                                       .dependent_col = 1,
+                                       .degree = 1.0,
+                                       .support_rows = 4000,
+                                       .exact_full_scan = true}});
+  Table right_tbl(right_sc, 2);
+  const auto right_proj = std::make_shared<ProjectionPlan>(
+      std::make_shared<FullScanPlan>(right_tbl, right_st),
+      std::vector<ColumnName>{ColumnName("r", "city"),
+                              ColumnName("r", "state")});
+  const TableStatistics joined = plan_detail::JoinedStats(
+      proj_reordered.GetStats(), proj_reordered.GetSchema(),
+      right_proj->GetStats(), right_proj->GetSchema(), JoinKind::kLeftOuter,
+      4000, {ColumnName("t", "city")}, {ColumnName("r", "city")});
+  ASSERT_NE(joined.FunctionalDeps(), nullptr);
+  ASSERT_EQ(joined.FunctionalDeps()->size(), 2U);
+  EXPECT_EQ((*joined.FunctionalDeps())[0].support_rows, 4000U);
+  EXPECT_TRUE((*joined.FunctionalDeps())[0].exact_full_scan);
+  EXPECT_EQ((*joined.FunctionalDeps())[1].determinant_cols,
+            (std::vector<size_t>{2}));
+  EXPECT_EQ((*joined.FunctionalDeps())[1].dependent_col, 3U);
+  EXPECT_EQ((*joined.FunctionalDeps())[1].support_rows, 4000U);
+  EXPECT_TRUE((*joined.FunctionalDeps())[1].exact_full_scan);
+}
+
+TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapIndexStats) {
+  const Schema sc(
+      "t", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+            Column("b", ValueType::kInt64), Column("c", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  TableStatistics st(sc);
+  st.Assign(4000,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 4000, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 10, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 50, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 200, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0)},
+            0, true);
+  IndexStats idx_ab;
+  idx_ab.index_name = "idx_ab";
+  idx_ab.kind = IndexStatKind::kLsm;
+  idx_ab.is_unique = false;
+  idx_ab.root_pid = 10;
+  idx_ab.prefix_ndv = {10, 60};
+  idx_ab.key_cols = {1, 2};
+  IndexStats idx_abc_u;
+  idx_abc_u.index_name = "idx_abc_u";
+  idx_abc_u.kind = IndexStatKind::kLsm;
+  idx_abc_u.is_unique = true;
+  idx_abc_u.root_pid = 11;
+  idx_abc_u.prefix_ndv = {10, 60, 4000};
+  idx_abc_u.key_cols = {1, 2, 3};
+  IndexStats idx_search;
+  idx_search.index_name = "idx_search";
+  idx_search.kind = IndexStatKind::kBigramSearch;
+  idx_search.root_pid = 12;
+  idx_search.prefix_ndv = {10, 60};
+  idx_search.key_cols = {1, 2};
+  st.SetIndexStats({idx_ab, idx_abc_u, idx_search});
+  auto find_idx = [](const TableStatistics& ts,
+                     std::string_view name) -> const IndexStats* {
+    if (ts.Indexes() == nullptr) {
+      return nullptr;
+    }
+    for (const IndexStats& is : *ts.Indexes()) {
+      if (is.index_name == name) {
+        return &is;
+      }
+    }
+    return nullptr;
+  };
+  const auto full = std::make_shared<FullScanPlan>(tbl, st);
+  const auto full_with_peek = std::make_shared<FullScanPlan>(
+      tbl, st,
+      std::vector<IntegerPeekCompare>{
+          IntegerPeekCompare{1, BinaryOperation::kEquals, 3}});
+  const auto full_limited = std::make_shared<FullScanPlan>(tbl, st, 100);
+  const auto full_with_search = std::make_shared<FullScanPlan>(tbl, st);
+  full_with_search->SetSearchIndexChoice(FullScanPlan::SearchIndexChoice{
+      .index_pos = 0, .index_name = "idx_search", .query = "abc"});
+
+  const FullScanPlan narrowed_ab(*full, std::vector<slot_t>{1, 2});
+  const FullScanPlan narrowed_ac(*full, std::vector<slot_t>{1, 3});
+  const FullScanPlan narrowed_bc(*full, std::vector<slot_t>{2, 3});
+  const FullScanPlan narrowed_single(*full, std::vector<slot_t>{1});
+  const FullScanPlan narrowed_peek(*full_with_peek, std::vector<slot_t>{1, 2});
+  const FullScanPlan narrowed_limited(*full_limited, std::vector<slot_t>{1, 2});
+  const FullScanPlan narrowed_search(*full_with_search,
+                                     std::vector<slot_t>{1, 2});
+  FullScanPlan pos_unfiltered(tbl, st);
+  pos_unfiltered.SetEmitRowPositionColumns("_pid", "_slot");
+  FullScanPlan pos_peek(tbl, st,
+                        std::vector<IntegerPeekCompare>{IntegerPeekCompare{
+                            1, BinaryOperation::kEquals, 3}});
+  pos_peek.SetEmitRowPositionColumns("_pid", "_slot");
+  const ProjectionPlan proj_ba(
+      full,
+      std::vector<ColumnName>{ColumnName("t", "b"), ColumnName("t", "a")});
+  const ProjectionPlan proj_abc(
+      full, std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b"),
+                                    ColumnName("t", "c")});
+  const ProjectionPlan proj_dup(
+      full, std::vector<NamedExpression>{
+                NamedExpression("a1", ColumnValueExp(ColumnName("t", "a"))),
+                NamedExpression("a2", ColumnValueExp(ColumnName("t", "a"))),
+                NamedExpression("b", ColumnValueExp(ColumnName("t", "b")))});
+  const ProjectionPlan proj_dup_only(
+      full, std::vector<NamedExpression>{
+                NamedExpression("a1", ColumnValueExp(ColumnName("t", "a"))),
+                NamedExpression("a2", ColumnValueExp(ColumnName("t", "a")))});
+  const ProjectionPlan proj_comp_first(
+      full,
+      std::vector<NamedExpression>{
+          NamedExpression("a_plus", BinaryExpressionExp(
+                                        ColumnValueExp(ColumnName("t", "a")),
+                                        BinaryOperation::kAdd,
+                                        ConstantValueExp(Value(int64_t{1})))),
+          NamedExpression("b", ColumnValueExp(ColumnName("t", "b")))});
+  const ProjectionPlan proj_comp_second(
+      full,
+      std::vector<NamedExpression>{
+          NamedExpression("a", ColumnValueExp(ColumnName("t", "a"))),
+          NamedExpression("b_plus", BinaryExpressionExp(
+                                        ColumnValueExp(ColumnName("t", "b")),
+                                        BinaryOperation::kAdd,
+                                        ConstantValueExp(Value(int64_t{1}))))});
+  const ProjectionPlan proj_ab_and_comp(
+      full,
+      std::vector<NamedExpression>{
+          NamedExpression("a", ColumnValueExp(ColumnName("t", "a"))),
+          NamedExpression("b", ColumnValueExp(ColumnName("t", "b"))),
+          NamedExpression("a_plus", BinaryExpressionExp(
+                                        ColumnValueExp(ColumnName("t", "a")),
+                                        BinaryOperation::kAdd,
+                                        ConstantValueExp(Value(int64_t{1}))))});
+  const auto filtered = std::make_shared<SelectionPlan>(
+      full, BinaryExpressionExp(ColumnValueExp(ColumnName("t", "a")),
+                                BinaryOperation::kEquals,
+                                ConstantValueExp(Value(int64_t{1}))));
+  const ProjectionPlan proj_filtered(
+      filtered,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+
+  const IndexStats* n_ab = find_idx(narrowed_ab.GetStats(), "idx_ab");
+  ASSERT_NE(n_ab, nullptr);
+  EXPECT_EQ(n_ab->key_cols, (std::vector<uint16_t>{0U, 1U}));
+  EXPECT_EQ(n_ab->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_FALSE(n_ab->is_unique);
+  const IndexStats* n_abc = find_idx(narrowed_ab.GetStats(), "idx_abc_u");
+  ASSERT_NE(n_abc, nullptr);
+  EXPECT_EQ(n_abc->key_cols, (std::vector<uint16_t>{0U, 1U}));
+  EXPECT_EQ(n_abc->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_FALSE(n_abc->is_unique);
+  EXPECT_EQ(find_idx(narrowed_ab.GetStats(), "idx_search"), nullptr);
+  EXPECT_DOUBLE_EQ(narrowed_ab.GetStats().EstimateDistinctRows({0, 1}), 60.0);
+  EXPECT_DOUBLE_EQ(narrowed_ab.GetStats().EstimateDistinctRows({1, 0}), 60.0);
+
+  EXPECT_EQ(narrowed_ac.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_bc.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_single.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_peek.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_limited.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_search.GetStats().Indexes(), nullptr);
+  EXPECT_NE(find_idx(pos_unfiltered.GetStats(), "idx_ab"), nullptr);
+  EXPECT_DOUBLE_EQ(pos_unfiltered.GetStats().EstimateDistinctRows({1, 2}),
+                   60.0);
+  EXPECT_EQ(pos_peek.GetStats().Indexes(), nullptr);
+
+  const IndexStats* p_ba = find_idx(proj_ba.GetStats(), "idx_ab");
+  ASSERT_NE(p_ba, nullptr);
+  EXPECT_EQ(p_ba->key_cols, (std::vector<uint16_t>{1U, 0U}));
+  EXPECT_EQ(p_ba->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_DOUBLE_EQ(proj_ba.GetStats().EstimateDistinctRows({0, 1}), 60.0);
+  EXPECT_DOUBLE_EQ(proj_ba.GetStats().EstimateDistinctRows({1, 0}), 60.0);
+  const IndexStats* p_ba_u = find_idx(proj_ba.GetStats(), "idx_abc_u");
+  ASSERT_NE(p_ba_u, nullptr);
+  EXPECT_FALSE(p_ba_u->is_unique);
+
+  const IndexStats* p_abc_u = find_idx(proj_abc.GetStats(), "idx_abc_u");
+  ASSERT_NE(p_abc_u, nullptr);
+  EXPECT_EQ(p_abc_u->key_cols, (std::vector<uint16_t>{0U, 1U, 2U}));
+  EXPECT_EQ(p_abc_u->prefix_ndv, (std::vector<uint64_t>{10U, 60U, 4000U}));
+  EXPECT_TRUE(p_abc_u->is_unique);
+
+  const IndexStats* p_dup = find_idx(proj_dup.GetStats(), "idx_ab");
+  ASSERT_NE(p_dup, nullptr);
+  EXPECT_EQ(p_dup->key_cols, (std::vector<uint16_t>{0U, 2U}));
+  EXPECT_EQ(p_dup->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_DOUBLE_EQ(proj_dup.GetStats().EstimateDistinctRows({0, 2}), 60.0);
+
+  EXPECT_EQ(proj_dup_only.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(proj_comp_first.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(proj_comp_second.GetStats().Indexes(), nullptr);
+  const IndexStats* p_ab_comp = find_idx(proj_ab_and_comp.GetStats(), "idx_ab");
+  ASSERT_NE(p_ab_comp, nullptr);
+  EXPECT_EQ(p_ab_comp->key_cols, (std::vector<uint16_t>{0U, 1U}));
+  EXPECT_EQ(p_ab_comp->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_EQ(proj_filtered.GetStats().Indexes(), nullptr);
+
+  // Un-narrowed limited / peeked / search-indexed scans must drop IndexStats
+  // directly and must not leak them through ProjectionPlan.
+  EXPECT_EQ(full_with_peek->GetStats().Indexes(), nullptr);
+  EXPECT_EQ(full_limited->GetStats().Indexes(), nullptr);
+  EXPECT_EQ(full_with_search->GetStats().Indexes(), nullptr);
+  const ProjectionPlan proj_peek(
+      full_with_peek,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+  const ProjectionPlan proj_limited(
+      full_limited,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+  const ProjectionPlan proj_search(
+      full_with_search,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+  EXPECT_EQ(proj_peek.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(proj_limited.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(proj_search.GetStats().Indexes(), nullptr);
+
+  // Narrowing before SetSearchIndexChoice (matching BuildFullScanAlt) and
+  // SetEmitRowPositionColumns before SetSearchIndexChoice must both clear
+  // IndexStats on stats_, projected_stats_, and pos_stats_.
+  auto narrowed_then_search =
+      std::make_shared<FullScanPlan>(*full, std::vector<slot_t>{1, 2});
+  ASSERT_NE(find_idx(narrowed_then_search->GetStats(), "idx_ab"), nullptr);
+  narrowed_then_search->SetSearchIndexChoice(FullScanPlan::SearchIndexChoice{
+      .index_pos = 0, .index_name = "idx_search", .query = "abc"});
+  EXPECT_EQ(narrowed_then_search->GetStats().Indexes(), nullptr);
+  const ProjectionPlan proj_narrowed_then_search(
+      narrowed_then_search,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+  EXPECT_EQ(proj_narrowed_then_search.GetStats().Indexes(), nullptr);
+  narrowed_then_search->SetSearchIndexChoice(std::nullopt);
+  EXPECT_EQ(narrowed_then_search->GetStats().Indexes(), nullptr);
+  narrowed_then_search->SetEmitRowPositionColumns("_pid", "_slot");
+  EXPECT_EQ(narrowed_then_search->GetStats().Indexes(), nullptr);
+
+  FullScanPlan pos_then_search(tbl, st);
+  pos_then_search.SetEmitRowPositionColumns("_pid", "_slot");
+  ASSERT_NE(find_idx(pos_then_search.GetStats(), "idx_ab"), nullptr);
+  pos_then_search.SetSearchIndexChoice(FullScanPlan::SearchIndexChoice{
+      .index_pos = 0, .index_name = "idx_search", .query = "abc"});
+  EXPECT_EQ(pos_then_search.GetStats().Indexes(), nullptr);
 }
 
 TEST(PlanExtraTest, MarkSingleSchemaStatsAndCardinalityCap) {
@@ -4631,6 +4902,50 @@ TEST(PlanExtraTest, IndexJoinTwoColIntervalUsesBoundsAndInclusionExclusion) {
   EXPECT_LT(c_null_l, c_7);
 
   ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
+TEST(PlanExtraTest, MergeJoinOrderIsMeasuredPropagatesFromEitherChild) {
+  const std::string path = "mj_meas_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(
+            ctx, Schema("MeasMj", {Column("id", ValueType::kInt64,
+                                          Constraint(Constraint::kPrimaryKey)),
+                                   Column("v", ValueType::kInt64)})));
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "MeasMj"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("MeasMj"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("MeasMj"));
+  auto measured = std::make_shared<FullScanPlan>(*tbl, *stats);
+  auto unmeasured = std::make_shared<FullScanPlan>(*tbl, *stats);
+  unmeasured->DisableClusteredOrder();
+  ASSERT_TRUE(measured->OrderIsMeasured());
+  ASSERT_FALSE(unmeasured->OrderIsMeasured());
+  const ColumnName id_col("MeasMj", "id");
+
+  const MergeJoinPlan mj_left(measured, {id_col}, unmeasured, {id_col});
+  const MergeJoinPlan mj_right(unmeasured, {id_col}, measured, {id_col});
+  const MergeJoinPlan mj_none(unmeasured, {id_col}, unmeasured, {id_col});
+
+  EXPECT_TRUE(mj_left.OrderIsMeasured());
+  EXPECT_TRUE(mj_right.OrderIsMeasured());
+  EXPECT_FALSE(mj_none.OrderIsMeasured());
+  ASSERT_SUCCESS(ctx.Abort());
   db->DeleteAll();
 }
 

@@ -93,6 +93,11 @@ class FullScanPlan : public PlanBase {
   void SetSearchIndexChoice(std::optional<SearchIndexChoice> choice) {
     search_index_choice_ = std::move(choice);
     search_index_decided_ = true;
+    if (search_index_choice_.has_value()) {
+      stats_.SetIndexStats({});
+      projected_stats_.SetIndexStats({});
+      pos_stats_.SetIndexStats({});
+    }
   }
   [[nodiscard]] const std::optional<SearchIndexChoice>& SearchIndex()
       const noexcept {

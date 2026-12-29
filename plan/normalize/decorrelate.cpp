@@ -380,7 +380,8 @@ bool SubtreeHasVolatileOrSample(
       (e.predicate && ExprHasVolatile(*e.predicate)) ||
       (e.demand_guard && ExprHasVolatile(*e.demand_guard)) ||
       ExprHasVolatile(e.sample_size) ||
-      (e.sample_seed && ExprHasVolatile(*e.sample_seed))) {
+      (e.sample_seed && ExprHasVolatile(*e.sample_seed)) ||
+      (e.vector_search && ExprHasVolatile(e.vector_search->pushed_where))) {
     return true;
   }
   if (rg::any_of(e.target_list, [](const NamedExpression& ne) {
@@ -421,7 +422,10 @@ bool SubtreeHasQueryOrParam(
   const LE& e = node.expr;
   if (ExprHasQueryOrParam(node.scan_filter) ||
       (e.predicate && ExprHasQueryOrParam(*e.predicate)) ||
-      (e.demand_guard && ExprHasQueryOrParam(*e.demand_guard))) {
+      (e.demand_guard && ExprHasQueryOrParam(*e.demand_guard)) ||
+      ExprHasQueryOrParam(e.sample_size) ||
+      (e.sample_seed && ExprHasQueryOrParam(*e.sample_seed)) ||
+      (e.vector_search && ExprHasQueryOrParam(e.vector_search->pushed_where))) {
     return true;
   }
   if (rg::any_of(e.target_list, [](const NamedExpression& ne) {
@@ -445,7 +449,9 @@ bool SubtreeCannotThrow(const LogicalNode& node,  // NOLINT(misc-no-recursion)
   if (node.sample_barrier || e.operation == LO::kSample ||
       e.operation == LO::kDerivedPlan || e.derived_plan != nullptr ||
       e.operation == LO::kCteAnchor || e.operation == LO::kCteProducer ||
-      e.operation == LO::kCteConsumer || e.operation == LO::kApply ||
+      e.operation == LO::kCteConsumer || e.operation == LO::kUnnest ||
+      e.operation == LO::kRecursiveCte || e.operation == LO::kVectorSearch ||
+      e.vector_search != nullptr || e.operation == LO::kApply ||
       (e.operation == LO::kJoin &&
        e.join_type == static_cast<uint8_t>(JoinKind::kSingle)) ||
       e.relational_statement != nullptr) {
@@ -2688,6 +2694,67 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
   return true;
 }
 
+bool IsUnboundedZeroOffsetLimit(const LE& le) {
+  return le.operation == LO::kLimit && !le.limit_count.has_value() &&
+         le.limit_offset == 0 && !le.with_ties;
+}
+
+bool CanRewriteLimitViaRankingWindow(std::optional<size_t> limit_count,
+                                     size_t limit_offset, bool with_ties,
+                                     bool has_order) {
+  constexpr size_t kMaxInt64 =
+      static_cast<size_t>(std::numeric_limits<int64_t>::max());
+  if (with_ties && (!has_order || limit_offset > 0)) {
+    return false;
+  }
+  if (limit_count.has_value()) {
+    return *limit_count > 0 && limit_offset <= kMaxInt64 &&
+           *limit_count <= kMaxInt64 - limit_offset;
+  }
+  return !with_ties && limit_offset > 0 && limit_offset <= kMaxInt64;
+}
+
+NodePtr WrapWithRankingWindowLimit(NodePtr child, Exprs part_exprs,
+                                   std::vector<WindowOrderTerm> order_terms,
+                                   std::optional<size_t> limit_count,
+                                   size_t limit_offset, bool with_ties,
+                                   const char* win_tag,
+                                   const char* filter_tag) {
+  const std::optional<size_t> keep =
+      limit_count.has_value()
+          ? std::optional<size_t>(limit_offset + *limit_count)
+          : std::nullopt;
+  auto win_fn = std::make_shared<WindowFunctionCallExpression>();
+  win_fn->function = with_ties ? "RANK" : "ROW_NUMBER";
+  win_fn->partition_by = std::move(part_exprs);
+  win_fn->order_by = std::move(order_terms);
+  const Str rn_name = NextMagicTag("__corr_rn_");
+  NodePtr win_node = MakeUnaryLogicalNode(
+      LE{.operation = LO::kWindow,
+         .target_list = {NamedExpression(rn_name, std::move(win_fn))},
+         .ranking_limit = keep,
+         .ranking_limit_slot =
+             keep.has_value() ? std::optional<size_t>{0} : std::nullopt},
+      std::move(child), win_tag);
+  Expr rn_pred;
+  if (keep.has_value()) {
+    rn_pred = BinaryExpressionExp(
+        ColumnValueExp(Col("", rn_name)), BO::kLessThanEquals,
+        ConstantValueExp(Value(static_cast<int64_t>(*keep))));
+  }
+  if (limit_offset > 0) {
+    Expr gt_pred = BinaryExpressionExp(
+        ColumnValueExp(Col("", rn_name)), BO::kGreaterThan,
+        ConstantValueExp(Value(static_cast<int64_t>(limit_offset))));
+    rn_pred = rn_pred ? BinaryExpressionExp(std::move(rn_pred), BO::kAnd,
+                                            std::move(gt_pred))
+                      : std::move(gt_pred);
+  }
+  return MakeUnaryLogicalNode(
+      LE{.operation = LO::kSelection, .predicate = std::move(rn_pred)},
+      std::move(win_node), filter_tag);
+}
+
 bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
                                const cascades::Memo* ctx_memo,
                                const DecorrelateOptions& options,
@@ -2795,11 +2862,15 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   for (const WindowOrderTerm& wt : order_terms) {
     order_exprs.push_back(wt.expression);
   }
+  if (!AllSafeForPushdown(ctx_memo, order_exprs) ||
+      !SubtreeCannotThrow(*(*below)->kids[0], ctx_memo) ||
+      SubtreeHasVolatileOrSample(*inner) || SubtreeHasQueryOrParam(*inner)) {
+    return false;
+  }
   if ((kind == JoinKind::kSemi || kind == JoinKind::kAnti) &&
-      limit_offset == 0 &&
+      !rd::HasPred(node->expr) && limit_offset == 0 &&
       (lop == LO::kLimit ? (!limit_count.has_value() || *limit_count >= 1)
-                         : (limit_count.has_value() && *limit_count >= 1)) &&
-      AllSafeForPushdown(ctx_memo, order_exprs)) {
+                         : (limit_count.has_value() && *limit_count >= 1))) {
     NodePtr base = std::move((*below)->kids[0]);
     if (!local_conjs.empty()) {
       base =
@@ -2807,8 +2878,7 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
                                   .predicate = CombineConjuncts(local_conjs)},
                                std::move(base), "decorr_local");
     }
-    const Expr jpred = CombinePreds(CombineConjuncts(corr_conjs),
-                                    node->expr.predicate.value_or(nullptr));
+    const Expr jpred = CombineConjuncts(corr_conjs);
     auto [op, jt] = EncodeJoinOp(kind, jpred != nullptr);
     node->expr.operation = op;
     node->expr.join_type = jt;
@@ -2820,14 +2890,14 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
     return true;
   }
 
-  // Finite LIMIT/OFFSET (+ WITH TIES via RANK when OFFSET == 0) -> per-group
-  // ranking window. WITH TIES + OFFSET > 0 cannot be expressed with RANK()
-  // alone (e.g. [1,1,2] LIMIT 1 OFFSET 1 WITH TIES has RANK [1,1,3]).
-  constexpr size_t kMaxInt64 =
-      static_cast<size_t>(std::numeric_limits<int64_t>::max());
-  if (!limit_count.has_value() || *limit_count == 0 ||
-      limit_offset > kMaxInt64 || *limit_count > kMaxInt64 - limit_offset ||
-      (with_ties && (order_terms.empty() || limit_offset > 0))) {
+  // Finite LIMIT/OFFSET (+ WITH TIES via RANK when OFFSET == 0) or unbounded
+  // OFFSET (> 0, without WITH TIES) -> per-group ranking window.
+  // WITH TIES + OFFSET > 0 cannot be expressed with RANK() alone (e.g.
+  // [1,1,2] LIMIT 1 OFFSET 1 WITH TIES has RANK [1,1,3]).
+  if (!CanRewriteLimitViaRankingWindow(limit_count, limit_offset, with_ties,
+                                       !order_terms.empty()) ||
+      (rd::HasPred(node->expr) &&
+       !ExprCannotThrow(ctx_memo, *node->expr.predicate))) {
     return false;
   }
   const bool exposes_rhs = kind == JoinKind::kInner ||
@@ -2849,37 +2919,16 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
     part_exprs.push_back(eq->inner_expr);
     eqs.push_back(std::move(*eq));
   }
-  const size_t keep = limit_offset + *limit_count;
   NodePtr base = std::move((*below)->kids[0]);
   if (!local_conjs.empty()) {
     base = MakeUnaryLogicalNode(LE{.operation = LO::kSelection,
                                    .predicate = CombineConjuncts(local_conjs)},
                                 std::move(base), "decorr_local");
   }
-  auto win_fn = std::make_shared<WindowFunctionCallExpression>();
-  win_fn->function = with_ties ? "RANK" : "ROW_NUMBER";
-  win_fn->partition_by = std::move(part_exprs);
-  win_fn->order_by = std::move(order_terms);
-  const Str rn_name = NextMagicTag("__corr_rn_");
-  NodePtr win_node =
-      MakeUnaryLogicalNode(LE{.operation = LO::kWindow,
-                              .target_list = {NamedExpression(rn_name, win_fn)},
-                              .ranking_limit = keep,
-                              .ranking_limit_slot = size_t{0}},
-                           std::move(base), "decorr_limit_win");
-  Expr rn_pred =
-      BinaryExpressionExp(ColumnValueExp(Col("", rn_name)), BO::kLessThanEquals,
-                          ConstantValueExp(Value(static_cast<int64_t>(keep))));
-  if (limit_offset > 0) {
-    rn_pred = BinaryExpressionExp(
-        rn_pred, BO::kAnd,
-        BinaryExpressionExp(
-            ColumnValueExp(Col("", rn_name)), BO::kGreaterThan,
-            ConstantValueExp(Value(static_cast<int64_t>(limit_offset)))));
-  }
-  NodePtr filtered = MakeUnaryLogicalNode(
-      LE{.operation = LO::kSelection, .predicate = std::move(rn_pred)},
-      std::move(win_node), "decorr_limit_filter");
+  NodePtr filtered = WrapWithRankingWindowLimit(
+      std::move(base), std::move(part_exprs), std::move(order_terms),
+      limit_count, limit_offset, with_ties, "decorr_limit_win",
+      "decorr_limit_filter");
   const bool wrap_is_true =
       (options.mark_null_aware && kind == JoinKind::kMark) ||
       kind == JoinKind::kNullAwareAnti;
@@ -3586,12 +3635,9 @@ bool CanPushDependentJoin(const LogicalNode& e,  // NOLINT(misc-no-recursion)
                CanPushDependentJoin(*e.kids[0], corr_cols, ctx_memo, depth + 1,
                                     guard_throws);
       }
-      constexpr size_t kMaxInt64 =
-          static_cast<size_t>(std::numeric_limits<int64_t>::max());
-      if (!le.limit_count.has_value() || *le.limit_count == 0 ||
-          le.limit_offset > kMaxInt64 ||
-          *le.limit_count > kMaxInt64 - le.limit_offset) {
-        return false;
+      if (IsUnboundedZeroOffsetLimit(le)) {
+        return CanPushDependentJoin(*e.kids[0], corr_cols, ctx_memo, depth + 1,
+                                    guard_throws);
       }
       const LogicalNode* base = e.kids[0].get();
       bool has_order = (op == LO::kTopN && !le.target_list.empty());
@@ -3600,7 +3646,8 @@ bool CanPushDependentJoin(const LogicalNode& e,  // NOLINT(misc-no-recursion)
         has_order = !base->expr.target_list.empty();
         base = base->kids[0].get();
       }
-      if (le.with_ties && (!has_order || le.limit_offset > 0)) {
+      if (!CanRewriteLimitViaRankingWindow(le.limit_count, le.limit_offset,
+                                           le.with_ties, has_order)) {
         return false;
       }
       return CanPushDependentJoin(*base, corr_cols, ctx_memo, depth + 1,
@@ -4024,6 +4071,10 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
                                        std::move(ch.node), "djoin_lim0_empty"),
           .d_cols = std::move(ch.d_cols)};
     }
+    if (IsUnboundedZeroOffsetLimit(e->expr)) {
+      return PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo,
+                               guard_throws);
+    }
     std::vector<WindowOrderTerm> order_terms;
     NodePtr base = std::move(e->kids[0]);
     if (op == LO::kTopN) {
@@ -4058,33 +4109,15 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
     for (WindowOrderTerm& wt : order_terms) {
       wt.expression = SubstituteExprCols(wt.expression, corr_cols, ch.d_cols);
     }
-    const size_t keep = limit_offset + *limit_count;
-    auto win_fn = std::make_shared<WindowFunctionCallExpression>();
-    win_fn->function = with_ties ? "RANK" : "ROW_NUMBER";
+    Exprs part_exprs;
+    part_exprs.reserve(ch.d_cols.size());
     for (const Col& dc : ch.d_cols) {
-      win_fn->partition_by.push_back(ColumnValueExp(dc));
+      part_exprs.push_back(ColumnValueExp(dc));
     }
-    win_fn->order_by = std::move(order_terms);
-    const Str rn_name = NextMagicTag("__corr_rn_");
-    NodePtr win_node = MakeUnaryLogicalNode(
-        LE{.operation = LO::kWindow,
-           .target_list = {NamedExpression(rn_name, std::move(win_fn))},
-           .ranking_limit = keep,
-           .ranking_limit_slot = size_t{0}},
-        std::move(ch.node), "djoin_limit_win");
-    Expr rn_pred = BinaryExpressionExp(
-        ColumnValueExp(Col("", rn_name)), BO::kLessThanEquals,
-        ConstantValueExp(Value(static_cast<int64_t>(keep))));
-    if (limit_offset > 0) {
-      rn_pred = BinaryExpressionExp(
-          rn_pred, BO::kAnd,
-          BinaryExpressionExp(
-              ColumnValueExp(Col("", rn_name)), BO::kGreaterThan,
-              ConstantValueExp(Value(static_cast<int64_t>(limit_offset)))));
-    }
-    NodePtr filtered = MakeUnaryLogicalNode(
-        LE{.operation = LO::kSelection, .predicate = std::move(rn_pred)},
-        std::move(win_node), "djoin_limit_filter");
+    NodePtr filtered = WrapWithRankingWindowLimit(
+        std::move(ch.node), std::move(part_exprs), std::move(order_terms),
+        limit_count, limit_offset, with_ties, "djoin_limit_win",
+        "djoin_limit_filter");
     return PushResult{.node = std::move(filtered),
                       .d_cols = std::move(ch.d_cols)};
   }
@@ -4861,7 +4894,8 @@ bool DecorrelateApplyNodeImpl(
   // existence as long as dropped ORDER BY expressions and the inner subtree
   // cannot throw.
   if ((kind == JoinKind::kSemi || kind == JoinKind::kAnti) &&
-      !eff.demand_guard && !node->kids[1]->sample_barrier) {
+      !eff.demand_guard && !rd::HasPred(node->expr) &&
+      !node->kids[1]->sample_barrier) {
     LogicalNode& rhs = *node->kids[1];
     const LO rop = rhs.expr.operation;
     if ((rop == LO::kLimit || rop == LO::kTopN) && rhs.kids.size() == 1 &&
@@ -4883,7 +4917,8 @@ bool DecorrelateApplyNodeImpl(
         base_slot = &(*base_slot)->kids[0];
       }
       if (AllSafeForPushdown(context_memo, dropped_order) &&
-          SubtreeCannotThrow(**base_slot, context_memo)) {
+          SubtreeCannotThrow(**base_slot, context_memo) &&
+          !SubtreeHasVolatileOrSample(rhs) && !SubtreeHasQueryOrParam(rhs)) {
         const bool bl = rhs.branch_local;
         const bool sb = rhs.sample_barrier;
         node->kids[1] = std::move(*base_slot);

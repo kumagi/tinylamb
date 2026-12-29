@@ -12,11 +12,13 @@
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/swc_buffer.hpp"
 #include "expression/jit.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/tier_c0.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
@@ -341,6 +343,7 @@ RecursivePartitioner::RecursivePartitioner(Options options, RowHashFn hash_fn)
                        : SpillStore::LifetimeTokenHandle{}),
       hash_fn_(std::move(hash_fn)) {
   InitGrantCache();
+  InitSwcJit();
 }
 
 RecursivePartitioner::RecursivePartitioner(Options options,
@@ -351,6 +354,7 @@ RecursivePartitioner::RecursivePartitioner(Options options,
                        : SpillStore::LifetimeTokenHandle{}),
       tile_hash_fn_(std::move(tile_hash_fn)) {
   InitGrantCache();
+  InitSwcJit();
 }
 
 void RecursivePartitioner::InitGrantCache() noexcept {
@@ -363,6 +367,12 @@ void RecursivePartitioner::InitGrantCache() noexcept {
             : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
     grant_cache_.emplace(options_.grant, refill);
   }
+}
+
+void RecursivePartitioner::InitSwcJit() noexcept {
+  swc_jit_enabled_ = JitInt64Kernels::Available() &&
+                     !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+                     StageEvalEnabled();
 }
 
 RecursivePartitioner::~RecursivePartitioner() { CleanupInternal(); }
@@ -456,6 +466,9 @@ void RecursivePartitioner::CleanupInternal() noexcept {
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
   }
+  for (auto& k : swc_jit_kernels_) {
+    k.reset();
+  }
 }
 
 void RecursivePartitioner::Reset() noexcept {
@@ -463,6 +476,7 @@ void RecursivePartitioner::Reset() noexcept {
   if (!grant_cache_.has_value()) {
     InitGrantCache();
   }
+  InitSwcJit();
   input_mode_ = InputMode::kUnset;
   peak_mem_bytes_ = 0;
   last_reported_peak_bytes_ = 0;
@@ -667,8 +681,9 @@ Status RecursivePartitioner::ScatterTileToBuckets(
         // L8b/L23: Use JitSwcScatterStage only within K14's 16-bit radix slice
         // [48..63]; deeper offsets remix via MixHashWithDepth in
         // RadixBucketAtOffset and fall back to ScatterRowIndicesWithSwc.
+        bool force_stack_chunk = false;
         const bool jit_swc_eligible =
-            n >= ooc::kSwcRadixMinRows &&
+            swc_jit_enabled_ && n >= ooc::kSwcRadixMinRows &&
             fanout_bits >= SwcScatterDesc::kMinFanoutBits &&
             fanout_bits <= SwcScatterDesc::kMaxFanoutBits &&
             bit_offset <= HashSpec::kRadixBits - fanout_bits;
@@ -687,41 +702,61 @@ Status RecursivePartitioner::ScatterTileToBuckets(
           if (out_reserved && ooc::SwcPolicy::TryReserve(
                                   1, fanout, options_.grant, &swc_cache)) {
             const bool has_phys = has_sel && base_sel != nullptr;
-            const auto kernel =
-                JitSwcScatterStage::SelectKernel(/*has_bloom=*/false, has_phys);
-            if (const auto jit = JitSwcScatterStage::Acquire(kernel)) {
+            const size_t k_idx = has_phys ? 1U : 0U;
+            if (!swc_jit_kernels_[k_idx].has_value()) {
+              const auto kernel = JitSwcScatterStage::SelectKernel(
+                  /*has_bloom=*/false, has_phys);
+              swc_jit_kernels_[k_idx] = JitSwcScatterStage::Acquire(kernel);
+            }
+            if (swc_jit_kernels_[k_idx].has_value()) {
+              const JitSwcScatterStage& jit = *swc_jit_kernels_[k_idx];
               std::unique_ptr<SwcScatterLine[]> swc_lines(
                   new (std::nothrow) SwcScatterLine[fanout]);
               if (swc_lines != nullptr &&
                   (reinterpret_cast<uintptr_t>(swc_lines.get()) &
                    (ooc::SwcPolicy::kCacheLineBytes - 1U)) == 0U) {
-                std::vector<uint32_t> scattered_vec(n);
-                std::array<uint32_t, kMaxSwcFanout + 1> counts_u32{};
-                std::array<uint32_t, kMaxSwcFanout> cursors_u32{};
-                std::array<uint32_t, kMaxSwcFanout> swc_counts_u32{};
-                const uint32_t shift =
-                    static_cast<uint32_t>(64U - bit_offset - fanout_bits);
-                const SwcScatterDesc desc{
-                    .hashes = hashes.data(),
-                    .phys_rows = has_phys ? base_sel : nullptr,
-                    .bloom_words = nullptr,
-                    .bloom_mask = 0,
-                    .counts = counts_u32.data(),
-                    .cursors = cursors_u32.data(),
-                    .scattered_out = scattered_vec.data(),
-                    .swc_lines = swc_lines[0].values.data(),
-                    .swc_counts = swc_counts_u32.data(),
-                    .out_rejected = nullptr,
-                    .count = n,
-                    .fanout_bits = fanout_bits,
-                    .bit_offset = shift,
+                auto run_jit = [&](uint32_t* scattered_ptr) -> Status {
+                  std::array<uint32_t, kMaxSwcFanout + 1> counts_u32{};
+                  std::array<uint32_t, kMaxSwcFanout> cursors_u32{};
+                  std::array<uint32_t, kMaxSwcFanout> swc_counts_u32{};
+                  const uint32_t shift =
+                      static_cast<uint32_t>(64U - bit_offset - fanout_bits);
+                  const SwcScatterDesc desc{
+                      .hashes = hashes.data(),
+                      .phys_rows = has_phys ? base_sel : nullptr,
+                      .bloom_words = nullptr,
+                      .bloom_mask = 0,
+                      .counts = counts_u32.data(),
+                      .cursors = cursors_u32.data(),
+                      .scattered_out = scattered_ptr,
+                      .swc_lines = swc_lines[0].values.data(),
+                      .swc_counts = swc_counts_u32.data(),
+                      .out_rejected = nullptr,
+                      .count = n,
+                      .fanout_bits = fanout_bits,
+                      .bit_offset = shift,
+                  };
+                  (void)jit.Scatter(desc);
+                  swc_lines.reset();
+                  swc_cache.reset();
+                  return emit_buckets(scattered_ptr,
+                                      [&](size_t b) noexcept -> size_t {
+                                        return counts_u32[b];
+                                      });
                 };
-                (void)jit->Scatter(desc);
-                swc_lines.reset();
-                swc_cache.reset();
-                return emit_buckets(
-                    scattered_vec.data(),
-                    [&](size_t b) noexcept -> size_t { return counts_u32[b]; });
+                if (n <= kDefaultVectorSize) {
+                  std::array<uint32_t, kDefaultVectorSize> scattered_arr{};
+                  return run_jit(scattered_arr.data());
+                }
+                std::vector<uint32_t> scattered_vec;
+                try {
+                  scattered_vec.resize(n);
+                } catch (const std::bad_alloc&) {
+                  force_stack_chunk = true;
+                }
+                if (!force_stack_chunk) {
+                  return run_jit(scattered_vec.data());
+                }
               }
             }
           }
@@ -771,15 +806,15 @@ Status RecursivePartitioner::ScatterTileToBuckets(
                 : row_scratch_bytes + fanout_scratch_bytes;
 
         std::optional<QueryMemoryGrant::LocalBatchCache> scratch_cache;
-        bool reserved = (options_.grant == nullptr);
-        if (options_.grant != nullptr) {
+        bool reserved = !force_stack_chunk && (options_.grant == nullptr);
+        if (!force_stack_chunk && options_.grant != nullptr) {
           scratch_cache.emplace(options_.grant, /*refill_bytes=*/0);
           reserved = scratch_cache->Reserve(scratch_bytes);
           if (!reserved) {
             scratch_cache.reset();
           }
         }
-        if (!reserved) {
+        if (force_stack_chunk || !reserved) {
           if (fanout > kMaxSwcFanout) {
             return StatusError(
                 StatusCode::kMemoryLimitExceeded,

@@ -278,6 +278,11 @@ struct IndexStats {
   bool has_clustering_stats{false};
   uint64_t leaf_page_count{0};
   double clustering_factor_val{0.0};
+  // Transient (not serialized in TLSTMT10, excluded from operator==): leading
+  // table column slots corresponding to `prefix_ndv` when collations match,
+  // columns are measured, and each prefix length >= 2 carries a measured joint
+  // NDV.
+  std::vector<uint16_t> key_cols;
 
   [[nodiscard]] double BloatRatio() const noexcept {
     return static_cast<double>(entry_count) /
@@ -290,7 +295,18 @@ struct IndexStats {
     return clustering_factor_val;
   }
   [[nodiscard]] uint64_t leaf_pages() const noexcept { return leaf_page_count; }
-  bool operator==(const IndexStats&) const = default;
+  bool operator==(const IndexStats& other) const {
+    return index_name == other.index_name && kind == other.kind &&
+           is_unique == other.is_unique && root_pid == other.root_pid &&
+           entry_count == other.entry_count &&
+           live_entries == other.live_entries &&
+           tombstone_count == other.tombstone_count &&
+           run_count == other.run_count && level_count == other.level_count &&
+           size_bytes == other.size_bytes && prefix_ndv == other.prefix_ndv &&
+           has_clustering_stats == other.has_clustering_stats &&
+           leaf_page_count == other.leaf_page_count &&
+           clustering_factor_val == other.clustering_factor_val;
+  }
 };
 
 enum class ExtendedStatKind : uint8_t {

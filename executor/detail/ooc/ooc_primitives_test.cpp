@@ -5,15 +5,20 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/scope_exit.hpp"
@@ -31,6 +36,8 @@
 #include "executor/detail/query_memory.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/jit.hpp"
+#include "expression/jit_runtime.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/tier_c0.hpp"
 #include "expression/tile_view.hpp"
 #include "transaction/transaction.hpp"
@@ -6936,6 +6943,172 @@ TEST(RecursivePartitionerTest, TileSwcScatterTightGrantFallsBackWithoutLeak) {
   EXPECT_EQ(grant.UsedBytes(), kSiblingHeld);
   EXPECT_EQ(store.Stats().live_segments, 0U);
   grant.ReleaseConsumed(kSiblingHeld);
+}
+
+TEST(RecursivePartitionerTest,
+     DisableStageJitSkipsSwcScatterAndCoversLargeTile) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP();
+  }
+
+  TempDirGuard dir("ooc_part_swc_disable");
+  TempDirGuard dump_dir("ooc_part_swc_dump");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(4ULL << 20, 4ULL << 20));
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+
+  ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR", dump_dir.path.c_str());
+  jit_detail::ScopedJitCompileTierForTest tier_guard(
+      jit_detail::JitCompileTier::kTierB);
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  constexpr uint32_t kFanoutBits = 6;
+  constexpr uint32_t kFanout = uint32_t{1} << kFanoutBits;
+
+  auto read_tag_executed = [&](std::string_view tag) -> uint64_t {
+    const std::filesystem::path stats_path =
+        dump_dir.path /
+        ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+    std::ifstream ifs(stats_path);
+    if (!ifs.is_open()) {
+      return 0U;
+    }
+    const std::string content((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+    const std::string needle = "\"tag\":\"" + std::string(tag) + "\"";
+    uint64_t total = 0U;
+    size_t pos = 0U;
+    while ((pos = content.find(needle, pos)) != std::string::npos) {
+      const size_t obj_end = content.find('}', pos);
+      const size_t exec_pos = content.find("\"executed\":", pos);
+      if (exec_pos != std::string::npos &&
+          (obj_end == std::string::npos || exec_pos < obj_end)) {
+        total += std::strtoull(content.c_str() + exec_pos + 11U, nullptr, 10);
+      }
+      pos += needle.size();
+    }
+    return total;
+  };
+
+  auto run_and_verify =
+      [&](const std::vector<std::pair<uint32_t, bool>>& tiles) {
+        RecursivePartitioner part(
+            RecursivePartitioner::Options{
+                .spill_store = &store,
+                .memory_budget_bytes = 4ULL << 20,
+                .grant = &grant,
+                .force_spill = true,
+                .fixed_root_fanout_bits = kFanoutBits,
+            },
+            [](const TileView&, uint64_t*) {});
+        std::vector<std::vector<int64_t>> expected(kFanout);
+        for (size_t ti = 0; ti < tiles.size(); ++ti) {
+          const auto [count, use_sel] = tiles[ti];
+          const uint32_t backing_rows = use_sel ? (count * 2U + 3U) : count;
+          TileBuilder builder;
+          builder.ResetUntyped(arena, 1, backing_rows);
+          for (uint32_t i = 0; i < backing_rows; ++i) {
+            ASSERT_SUCCESS(builder.AppendRow(
+                Row({Value(static_cast<int64_t>(ti * 10000U + i))})));
+          }
+          TileView tile;
+          ASSERT_SUCCESS(builder.Finish(&tile));
+          std::vector<uint32_t> sel;
+          if (use_sel) {
+            sel.resize(count);
+            for (uint32_t i = 0; i < count; ++i) {
+              sel[i] = backing_rows - 1U - (i * 2U);
+            }
+            tile.SetSelection(sel.data(), count);
+          }
+          std::vector<uint64_t> hashes(count);
+          for (uint32_t i = 0; i < count; ++i) {
+            hashes[i] = SplitMix64(uint64_t{ti} * 997U + uint64_t{i} * 131U);
+          }
+          ASSERT_SUCCESS(part.AddTile(tile, hashes));
+
+          std::vector<uint32_t> bucket_ids(count);
+          std::vector<uint32_t> phys_rows(count);
+          for (uint32_t i = 0; i < count; ++i) {
+            bucket_ids[i] = RecursivePartitioner::RadixBucketAtOffset(
+                hashes[i], 0, kFanoutBits);
+            phys_rows[i] = use_sel ? sel[i] : i;
+          }
+          std::vector<size_t> ref_counts(kFanout + 1, 0);
+          std::vector<size_t> ref_cursor(kFanout + 1, 0);
+          std::vector<uint32_t> ref_scattered(count);
+          (void)ooc::ScatterRowIndicesWithSwc(
+              kFanout, bucket_ids, phys_rows, &grant, ref_counts.data(),
+              ref_cursor.data(), ref_scattered.data());
+          for (uint32_t b = 0; b < kFanout; ++b) {
+            for (size_t k = ref_counts[b]; k < ref_counts[b + 1]; ++k) {
+              expected[b].push_back(
+                  static_cast<int64_t>(ti * 10000U + ref_scattered[k]));
+            }
+          }
+        }
+        PartitionLeafSet leaves;
+        ASSERT_SUCCESS(part.Finalize(&leaves));
+        std::vector<std::vector<int64_t>> actual(kFanout);
+        for (size_t li = 0; li < leaves.leaves.size(); ++li) {
+          const PartitionLeaf& leaf = leaves.leaves[li];
+          ASSERT_TRUE(leaf.has_root_bucket);
+          ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+              &store, leaf, [&](TileView&& out_tile) -> Status {
+                for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+                  actual[leaf.root_bucket].push_back(
+                      out_tile.RowAt(r)[0].AsInt64());
+                }
+                return Status::kSuccess;
+              }));
+          leaves.DropLeaf(li);
+        }
+        EXPECT_EQ(actual, expected);
+        EXPECT_EQ(grant.UsedBytes(), 0U);
+        EXPECT_EQ(store.Stats().live_segments, 0U);
+        arena.Reset();
+      };
+
+  const std::vector<std::pair<uint32_t, bool>> tile_cases = {
+      {static_cast<uint32_t>(kDefaultVectorSize), false},
+      {static_cast<uint32_t>(kDefaultVectorSize + 1U), false},
+      {static_cast<uint32_t>(kDefaultVectorSize + 1U), true},
+  };
+
+  ScopedEnvVar disable_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+  const uint64_t compiles_before = jit_detail::TotalJitCompilesForTest();
+  run_and_verify(tile_cases);
+  jit_detail::FlushJitStatsForTest();
+
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before);
+  EXPECT_EQ(read_tag_executed("tinylamb_swc_scatter_id"), 0U);
+  EXPECT_EQ(read_tag_executed("tinylamb_swc_scatter_phys"), 0U);
+
+  disable_stage.Set("0");
+  {
+    SetStageEvalDisabledForProcess(true);
+    const ScopeExit restore_stage(
+        []() noexcept { SetStageEvalDisabledForProcess(false); });
+    run_and_verify(tile_cases);
+    jit_detail::FlushJitStatsForTest();
+
+    EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before);
+    EXPECT_EQ(read_tag_executed("tinylamb_swc_scatter_id"), 0U);
+    EXPECT_EQ(read_tag_executed("tinylamb_swc_scatter_phys"), 0U);
+  }
+
+  run_and_verify(tile_cases);
+  jit_detail::FlushJitStatsForTest();
+
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before + 2U);
+  EXPECT_EQ(read_tag_executed("tinylamb_swc_scatter_id"), 2U);
+  EXPECT_EQ(read_tag_executed("tinylamb_swc_scatter_phys"), 1U);
 }
 
 }  // namespace tinylamb

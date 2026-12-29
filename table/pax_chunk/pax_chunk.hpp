@@ -205,6 +205,18 @@ enum class PaxPredOp : uint8_t {
     uint32_t param, uint32_t n, bool is_unsigned, PaxPredOp op, int64_t target,
     std::vector<uint8_t>* match_out, uint64_t* eval_units_out = nullptr);
 
+// C3: inclusive integer BETWEEN pushdown (`lo <= x && x <= hi`) over kConst,
+// kRle (1x per run), kForBp (overflow-free Int128 bounds short-circuit and
+// unsigned delta range test), and kDict/kOpDict (1x per entry via
+// ApplyPaxDictFunctor16 for <= 16 entries, rejects out-of-range codes).
+// Returns false for unsupported schemes or invalid/truncated regions.
+// Sub-regions carry no NULL bitmap; callers apply NULL masking (3VL) and any
+// [overlap_begin, overlap_end) slice, matching EvalPaxSubRegionIntPred.
+[[nodiscard]] bool EvalPaxSubRegionIntBetween(
+    const char* region, size_t region_len, PaxChunk::Scheme scheme,
+    uint32_t param, uint32_t n, bool is_unsigned, int64_t lo, int64_t hi,
+    std::vector<uint8_t>* match_out, uint64_t* eval_units_out = nullptr);
+
 // C3: ALP binary64 predicate pushdown (LN-15): evaluates inner scheme under
 // IEEE-754 semantics and individually re-evaluates every exception patch.
 [[nodiscard]] bool EvalPaxSubRegionAlpDoublePred(

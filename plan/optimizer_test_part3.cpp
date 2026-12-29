@@ -34,7 +34,9 @@
 #include "plan/sample_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/sort_distinct_plan.hpp"
+#include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "plan/vector_search_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "table/lstable_bridge.hpp"
 #include "type/collation.hpp"
@@ -12431,6 +12433,153 @@ TEST_F(OptimizerTest, TopDownColumnPruningEndToEndSql) {
   EXPECT_EQ(cte_rows.size(), 5U);
 
   EXPECT_EQ(normalize::DefaultLogicalRboPassNames().size(), 17U);
+}
+
+TEST_F(OptimizerTest, StreamingUnionAllAndVectorSearchExcludedFromBlockingOps) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(setup,
+                         Schema("bo_t", {Column("id", ValueType::kInt64),
+                                         Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 4; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(setup.txn_, Row({Value(i), Value(4 - i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+
+  using LE = cascades::LogicalExpression;
+  using LO = cascades::LogicalOperator;
+  auto make_scan = [](const std::string& alias) {
+    return normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = alias}, {}, {alias});
+  };
+  auto make_sort = [](std::unique_ptr<normalize::LogicalNode> child,
+                      const std::string& col) {
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSort,
+           .target_list = {NamedExpression("", ColumnValueExp(col))},
+           .sort_ascending = {true},
+           .sort_nulls_first = {std::nullopt}},
+        std::move(child));
+  };
+  auto find_sort_budget = [](const Plan& root) -> std::optional<size_t> {
+    std::vector<const PlanBase*> stack;
+    if (root != nullptr) {
+      stack.push_back(root.get());
+    }
+    while (!stack.empty()) {
+      const PlanBase* cur = stack.back();
+      stack.pop_back();
+      if (cur->NodeKind() == PlanKind::kSort) {
+        return static_cast<const SortPlan*>(cur)->Memory().memory_budget_bytes;
+      }
+      for (const PlanBase* kid : cur->PlanChildren()) {
+        if (kid != nullptr) {
+          stack.push_back(kid);
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  constexpr size_t kQueryBudget = size_t{8} << 20;
+  OptimizerOptions opts;
+  opts.query_memory_budget_bytes = kQueryBudget;
+
+  // Chained kUnionAll nodes are streaming: only kSort counts toward
+  // blocking_ops.
+  {
+    auto u01 = normalize::MakeLogicalNode(
+        LE{.operation = LO::kUnionAll},
+        std::vector<std::unique_ptr<normalize::LogicalNode>>{}, {"a", "b"});
+    u01->kids.push_back(make_scan("a"));
+    u01->kids.push_back(make_scan("b"));
+    auto u23 = normalize::MakeLogicalNode(
+        LE{.operation = LO::kUnionAll},
+        std::vector<std::unique_ptr<normalize::LogicalNode>>{}, {"c", "d"});
+    u23->kids.push_back(make_scan("c"));
+    u23->kids.push_back(make_scan("d"));
+    auto u_all = normalize::MakeLogicalNode(
+        LE{.operation = LO::kUnionAll},
+        std::vector<std::unique_ptr<normalize::LogicalNode>>{},
+        {"a", "b", "c", "d"});
+    u_all->kids.push_back(std::move(u01));
+    u_all->kids.push_back(std::move(u23));
+
+    LogicalQuery lq;
+    lq.tree.root = make_sort(std::move(u_all), "v");
+    lq.base_tables = {
+        {"a", "bo_t"}, {"b", "bo_t"}, {"c", "bo_t"}, {"d", "bo_t"}};
+
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx, opts));
+    const auto budget = find_sort_budget(res.plan);
+    ASSERT_TRUE(budget.has_value());
+    EXPECT_EQ(*budget, kQueryBudget);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+
+  // kVectorSearch is a streaming index leaf: only kSort counts toward
+  // blocking_ops.
+  {
+    const Schema base_sc("bo_t", {Column("id", ValueType::kInt64),
+                                  Column("v", ValueType::kInt64)});
+    const Schema vs_sc = VectorSearchPlan::BuildOutputSchema(base_sc, "vs");
+    auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+        cascades::VectorSearchLogicalSpec{
+            .table = "vs",
+            .index_name = "idx_vs",
+            .vector_column = "v",
+            .vector_col_idx = 1,
+            .query_vector = Value(),
+            .top_k = 4,
+            .ef_search = 0,
+            .pushed_where = nullptr,
+        });
+    auto vs_node =
+        normalize::MakeLogicalNode(LE{.operation = LO::kVectorSearch,
+                                      .table = "vs",
+                                      .vector_search = std::move(spec),
+                                      .output_schema = vs_sc},
+                                   {}, {"vs"});
+
+    LogicalQuery lq;
+    lq.tree.root = make_sort(std::move(vs_node), "id");
+    lq.base_tables = {{"vs", "bo_t"}};
+
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx, opts));
+    const auto budget = find_sort_budget(res.plan);
+    ASSERT_TRUE(budget.has_value());
+    EXPECT_EQ(*budget, kQueryBudget);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+
+  // kUnion (DISTINCT) remains blocking, so Sort + Union splits the budget in 2.
+  {
+    auto u = normalize::MakeLogicalNode(
+        LE{.operation = LO::kUnion},
+        std::vector<std::unique_ptr<normalize::LogicalNode>>{}, {"a", "b"});
+    u->kids.push_back(make_scan("a"));
+    u->kids.push_back(make_scan("b"));
+
+    LogicalQuery lq;
+    lq.tree.root = make_sort(std::move(u), "v");
+    lq.base_tables = {{"a", "bo_t"}, {"b", "bo_t"}};
+
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx, opts));
+    const auto budget = find_sort_budget(res.plan);
+    ASSERT_TRUE(budget.has_value());
+    EXPECT_EQ(*budget, kQueryBudget / 2U);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
 }
 
 }  // namespace tinylamb

@@ -121,8 +121,15 @@ struct PipelineExecutionMetrics {
   size_t effective_dop{1};
   size_t permitted_dop{1};
   uint64_t subquery_cache_hits{0};
+  // Whole-stage native count (JitBatchKernel::Native()).
   size_t native_stages{0};
+  // Non-Native() stage count (native_stages + interpreted_stages == stages).
   size_t interpreted_stages{0};
+  // Subset of interpreted_stages that ran >= 1 per-operator/sink Lamb JIT batch
+  // (exact for single-stage blocking waves and the root stage; concurrent
+  // multi-stage waves are excluded because PipelineContext counters are
+  // shared).
+  size_t jit_kernel_stages{0};
   size_t fused_reduce_stages{0};
   size_t multi_consumer_fanout_groups{0};
   size_t multi_consumer_fanout_branches{0};
@@ -406,6 +413,7 @@ class PipelineContext {
   size_t permitted_dop{1};
   size_t native_stages{0};
   size_t interpreted_stages{0};
+  std::atomic<size_t> jit_kernel_stages{0};
   size_t fused_reduce_stages{0};
   size_t multi_consumer_fanout_groups{0};
   size_t multi_consumer_fanout_branches{0};
@@ -445,6 +453,23 @@ class PipelineContext {
       return {};
     }
     return {&jit_compile_ns, &jit_compiles};
+  }
+  // Sum of counters that represent actually executed Lamb JIT batches
+  // (excludes lamb_agg_batches and lamb_agg_jit_attempts, which include
+  // non-JIT fallbacks and failed attempts).
+  [[nodiscard]] uint64_t TotalLambJitBatches() const noexcept {
+    return lamb_select_jit_batches.load(std::memory_order_relaxed) +
+           lamb_for_jit_batches.load(std::memory_order_relaxed) +
+           lamb_dict_jit_batches.load(std::memory_order_relaxed) +
+           lamb_rle_jit_batches.load(std::memory_order_relaxed) +
+           lamb_encoded_jit_batches.load(std::memory_order_relaxed) +
+           lamb_project_jit_batches.load(std::memory_order_relaxed) +
+           lamb_fused_jit_batches.load(std::memory_order_relaxed) +
+           lamb_agg_fused_batches.load(std::memory_order_relaxed) +
+           lamb_group_jit_batches.load(std::memory_order_relaxed) +
+           fused_filter_reduce_batches.load(std::memory_order_relaxed) +
+           fused_map_group_agg_batches.load(std::memory_order_relaxed) +
+           fused_star_group_agg_batches.load(std::memory_order_relaxed);
   }
   // Optional subquery/CTE executor injected by upper layers (e.g. SqlEngine).
   SubqueryExecuteFn subquery_executor;
@@ -1503,6 +1528,9 @@ class PipelineRunner final {
                          const PipelineExecutionMetrics& metrics) const;
   std::optional<JitBatchKernel> local_root_code_;
   const JitBatchKernel* root_code_{};
+  uint64_t root_jit_batches_before_{0};
+  uint64_t root_nested_jit_batches_{0};
+  bool root_jit_stage_counted_{false};
   friend struct PipelineContext::SubqueryExecuteFn;
   [[nodiscard]] Status StageBatches(
       const PipelineContext::SubqueryExecuteFn::BatchMap&);

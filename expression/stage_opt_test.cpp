@@ -6,12 +6,18 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
 
 #include "common/hash.hpp"
 #include "common/platform/process.hpp"
+#include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
+#include "common/test_util.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
@@ -4758,6 +4764,1054 @@ TEST(StageOptTest, E21DoubleRangeIeee754AndKnownBitsAndNoLaundering) {
   EXPECT_TRUE(r_idiv.facts[2].double_range.IsFiniteNoNan());
   EXPECT_EQ(r_idiv.facts[2].double_range.lo, 5.0);
   EXPECT_EQ(r_idiv.facts[2].double_range.hi, 5.0);
+}
+
+TEST(StageOptTest, EncodedStageBridgesDoubleRangeFactAndPreservesEdges) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT disabled";
+  namespace fs = std::filesystem;
+  const fs::path dump_dir =
+      fs::temp_directory_path() / ("s11-enc-dbl-" + RandomString());
+  ASSERT_TRUE(fs::create_directory(dump_dir));
+  const ScopeExit cleanup([&] {
+    std::error_code ignored;
+    fs::remove_all(dump_dir, ignored);
+  });
+  const ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR",
+                              dump_dir.string().c_str());
+  const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", "a");
+
+  const LambScalar prog({{Kind::kInput, 0, 0, {}, VT::kDouble},
+                         {Kind::kInput, 1, 0, {}, VT::kDouble},
+                         {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble}});
+  const std::array<StageProgram::EncodedReadSpec, 2> specs{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+  };
+  ZoneMap zm_a;
+  zm_a.AddNulls(1);
+  zm_a.AddDouble(-1e308);
+  zm_a.AddDouble(1e308);
+  const std::array<Guard<const ZoneMap*>, 2> zms{
+      Guard<const ZoneMap*>{&zm_a},
+      Guard<const ZoneMap*>{nullptr},
+  };
+  const StageInputGuards guards{.zone_maps = zms};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const auto guarded =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards);
+  ASSERT_TRUE(guarded.has_value());
+  EXPECT_FALSE(
+      JitEncodedStage::Lookup(prog, specs, /*is_filter=*/false).has_value());
+  EXPECT_TRUE(JitEncodedStage::Lookup(prog, specs, /*is_filter=*/false, &guards)
+                  .has_value());
+
+  auto run_add = [](const JitEncodedStage& stg, const std::vector<double>& a,
+                    const std::vector<double>& b, uint64_t null_a,
+                    uint64_t null_b, std::vector<double>* out,
+                    uint64_t* out_nulls) {
+    out->assign(a.size(), 0.0);
+    *out_nulls = 0;
+    const std::array<EncodedColRuntime, 2> cols{
+        EncodedColRuntime{.data = a.data(),
+                          .null_bm = &null_a,
+                          .phys_rows = static_cast<uint32_t>(a.size())},
+        EncodedColRuntime{.data = b.data(),
+                          .null_bm = &null_b,
+                          .phys_rows = static_cast<uint32_t>(b.size())},
+    };
+    size_t out_n = 0;
+    const bool ok =
+        stg.Run(cols, nullptr, nullptr, a.size(), nullptr,
+                reinterpret_cast<uint64_t*>(out->data()), out_nulls, &out_n);
+    if (ok) EXPECT_EQ(out_n, a.size());
+    return ok;
+  };
+
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> a{1.5, -0.0, 0.0, 1.0, 1.0, 1.0};
+  const std::vector<double> b{2.5, -0.0, 5.0, 0.0, kInf, kNan};
+  std::vector<double> out;
+  uint64_t out_nulls = 0;
+
+  ASSERT_TRUE(run_add(*guarded, a, b, /*null_a=*/1ULL << 2,
+                      /*null_b=*/1ULL << 3, &out, &out_nulls));
+  EXPECT_EQ(out[0], 4.0);
+  EXPECT_EQ(out[1], 0.0);
+  EXPECT_TRUE(std::signbit(out[1]));
+  EXPECT_TRUE((out_nulls & (1ULL << 2)) != 0);
+  EXPECT_TRUE((out_nulls & (1ULL << 3)) != 0);
+  EXPECT_TRUE(std::isinf(out[4]) && out[4] > 0);
+  EXPECT_TRUE(std::isnan(out[5]));
+  // Finite + finite overflow to Inf must still fail closed.
+  EXPECT_FALSE(run_add(*guarded, {1e308}, {1e308}, 0, 0, &out, &out_nulls));
+
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump_dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  ASSERT_TRUE(fs::exists(stats_path));
+  std::ifstream ifs(stats_path);
+  const std::string stats_json((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+  EXPECT_NE(stats_json.find("\"double_range_proven\":"), std::string::npos)
+      << stats_json;
+  EXPECT_EQ(stats_json.find("\"double_range_proven\":0"), std::string::npos)
+      << stats_json;
+
+  // Unguarded compile preserves NaN/Inf/overflow identically.
+  const auto unguarded =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false);
+  ASSERT_TRUE(unguarded.has_value());
+  ASSERT_TRUE(
+      run_add(*unguarded, {kNan, kInf}, {1.0, 1.0}, 0, 0, &out, &out_nulls));
+  EXPECT_TRUE(std::isnan(out[0]));
+  EXPECT_TRUE(std::isinf(out[1]));
+  EXPECT_FALSE(run_add(*unguarded, {1e308}, {1e308}, 0, 0, &out, &out_nulls));
+
+  // ZoneMap containing NaN or Inf must not create a distinct finite-guarded
+  // cache entry or suppress Inf/NaN semantics.
+  ZoneMap zm_nan;
+  zm_nan.AddDouble(1.0);
+  zm_nan.AddDouble(kNan);
+  const std::array<Guard<const ZoneMap*>, 2> zms_nan{
+      Guard<const ZoneMap*>{&zm_nan}, Guard<const ZoneMap*>{nullptr}};
+  const StageInputGuards guards_nan{.zone_maps = zms_nan};
+  const auto nan_stg =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_nan);
+  ASSERT_TRUE(nan_stg.has_value());
+  ASSERT_TRUE(
+      run_add(*nan_stg, {kNan, kInf}, {1.0, 1.0}, 0, 0, &out, &out_nulls));
+  EXPECT_TRUE(std::isnan(out[0]));
+  EXPECT_TRUE(std::isinf(out[1]));
+
+  ZoneMap zm_inf;
+  zm_inf.AddDouble(-1.0);
+  zm_inf.AddDouble(kInf);
+  const std::array<Guard<const ZoneMap*>, 2> zms_inf{
+      Guard<const ZoneMap*>{&zm_inf}, Guard<const ZoneMap*>{nullptr}};
+  const StageInputGuards guards_inf{.zone_maps = zms_inf};
+  const auto inf_stg =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_inf);
+  ASSERT_TRUE(inf_stg.has_value());
+  ASSERT_TRUE(run_add(*inf_stg, {kInf}, {1.0}, 0, 0, &out, &out_nulls));
+  EXPECT_TRUE(std::isinf(out[0]));
+
+  // Tier D oracle ignores seeded facts and matches every edge value.
+  const ScopedEnvVar tier_d("TINYLAMB_JIT_TIER", "d");
+  const auto tier_d_stg =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards);
+  ASSERT_TRUE(tier_d_stg.has_value());
+  ASSERT_TRUE(run_add(*tier_d_stg, a, b, /*null_a=*/1ULL << 2,
+                      /*null_b=*/1ULL << 3, &out, &out_nulls));
+  EXPECT_EQ(out[0], 4.0);
+  EXPECT_TRUE(std::signbit(out[1]));
+  EXPECT_TRUE((out_nulls & (1ULL << 2)) != 0);
+  EXPECT_TRUE((out_nulls & (1ULL << 3)) != 0);
+  EXPECT_TRUE(std::isinf(out[4]) && out[4] > 0);
+  EXPECT_TRUE(std::isnan(out[5]));
+  EXPECT_FALSE(run_add(*tier_d_stg, {1e308}, {1e308}, 0, 0, &out, &out_nulls));
+}
+
+TEST(StageOptTest, EncodedStagePreservesDerivedDoubleFactsAndEdges) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT disabled";
+  namespace fs = std::filesystem;
+  const fs::path dump_dir =
+      fs::temp_directory_path() / ("s1p11-enc-drv-" + RandomString());
+  ASSERT_TRUE(fs::create_directory(dump_dir));
+  const ScopeExit cleanup([&] {
+    std::error_code ignored;
+    fs::remove_all(dump_dir, ignored);
+  });
+  const ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR",
+                              dump_dir.string().c_str());
+  const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", "a");
+
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  const std::array<StageProgram::EncodedReadSpec, 2> specs2{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+  };
+  const std::array<StageProgram::EncodedReadSpec, 3> specs3{
+      specs2[0], specs2[1], specs2[0]};
+
+  // 1. `a / b` with finite ZoneMaps `a in [0, 10], b in [1, 10]`:
+  // `seed_stage_facts` attaches a finite DoubleRange to `kFDiv`, which must
+  // survive `RunLatticeFoldPass` so `IsInf(a / b)` folds away.
+  const LambScalar div_prog({{Kind::kInput, 0, 0, {}, VT::kDouble},
+                             {Kind::kInput, 1, 0, {}, VT::kDouble},
+                             {Kind::kBinary, 0, 1, Op::kDivide, VT::kDouble}});
+  // 2. `(a + b) IS DISTINCT FROM c` with finite ZoneMaps `a, b in [0, 10]`:
+  // `seed_stage_facts` attaches a finite DoubleRange to `kFAdd`, which must
+  // survive `RunLatticeFoldPass` so `IsNaN(a + b)` folds away.
+  const LambScalar add_dist_prog(
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kInput, 1, 0, {}, VT::kDouble},
+       {Kind::kInput, 2, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble},
+       {Kind::kBinary, 3, 2, Op::kIsDistinctFrom, VT::kInt64}});
+
+  ZoneMap zm_a;
+  zm_a.AddDouble(0.0);
+  zm_a.AddDouble(10.0);
+  ZoneMap zm_b_pos;
+  zm_b_pos.AddDouble(1.0);
+  zm_b_pos.AddDouble(10.0);
+  ZoneMap zm_b_zero;
+  zm_b_zero.AddDouble(0.0);
+  zm_b_zero.AddDouble(10.0);
+  ZoneMap zm_nan;
+  zm_nan.AddDouble(0.0);
+  zm_nan.AddDouble(kNan);
+  ZoneMap zm_inf;
+  zm_inf.AddDouble(0.0);
+  zm_inf.AddDouble(kInf);
+
+  const std::array<Guard<const ZoneMap*>, 2> zms_div_fin{
+      Guard<const ZoneMap*>{&zm_a}, Guard<const ZoneMap*>{&zm_b_pos}};
+  const std::array<Guard<const ZoneMap*>, 3> zms_add_fin{
+      Guard<const ZoneMap*>{&zm_a}, Guard<const ZoneMap*>{&zm_b_zero},
+      Guard<const ZoneMap*>{nullptr}};
+  const StageInputGuards g_div_fin{.zone_maps = zms_div_fin};
+  const StageInputGuards g_add_fin{.zone_maps = zms_add_fin};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const auto div_stg =
+      JitEncodedStage::Compile(div_prog, specs2, false, &g_div_fin);
+  const auto add_stg =
+      JitEncodedStage::Compile(add_dist_prog, specs3, false, &g_add_fin);
+  ASSERT_TRUE(div_stg.has_value());
+  ASSERT_TRUE(add_stg.has_value());
+
+  auto run_div = [](const JitEncodedStage& stg, const std::vector<double>& a,
+                    const std::vector<double>& b, uint64_t null_a,
+                    uint64_t null_b, std::vector<double>* out,
+                    uint64_t* out_nulls) {
+    out->assign(a.size(), 0.0);
+    *out_nulls = 0;
+    const std::array<EncodedColRuntime, 2> cols{
+        EncodedColRuntime{.data = a.data(),
+                          .null_bm = &null_a,
+                          .phys_rows = static_cast<uint32_t>(a.size())},
+        EncodedColRuntime{.data = b.data(),
+                          .null_bm = &null_b,
+                          .phys_rows = static_cast<uint32_t>(b.size())},
+    };
+    size_t out_n = 0;
+    const bool ok =
+        stg.Run(cols, nullptr, nullptr, a.size(), nullptr,
+                reinterpret_cast<uint64_t*>(out->data()), out_nulls, &out_n);
+    if (ok) EXPECT_EQ(out_n, a.size());
+    return ok;
+  };
+  auto run_add_dist =
+      [](const JitEncodedStage& stg, const std::vector<double>& a,
+         const std::vector<double>& b, const std::vector<double>& c,
+         std::vector<uint64_t>* out, uint64_t* out_nulls) {
+        out->assign(a.size(), 0);
+        *out_nulls = 0;
+        const uint64_t zero_bm = 0;
+        const std::array<EncodedColRuntime, 3> cols{
+            EncodedColRuntime{.data = a.data(),
+                              .null_bm = &zero_bm,
+                              .phys_rows = static_cast<uint32_t>(a.size())},
+            EncodedColRuntime{.data = b.data(),
+                              .null_bm = &zero_bm,
+                              .phys_rows = static_cast<uint32_t>(b.size())},
+            EncodedColRuntime{.data = c.data(),
+                              .null_bm = &zero_bm,
+                              .phys_rows = static_cast<uint32_t>(c.size())},
+        };
+        size_t out_n = 0;
+        const bool ok = stg.Run(cols, nullptr, nullptr, a.size(), nullptr,
+                                out->data(), out_nulls, &out_n);
+        if (ok) EXPECT_EQ(out_n, a.size());
+        return ok;
+      };
+
+  std::vector<double> div_out;
+  std::vector<uint64_t> dist_out;
+  uint64_t out_nulls = 0;
+  ASSERT_TRUE(run_div(*div_stg, {6.0, 0.0, 5.0}, {2.0, 4.0, 2.0}, 0, 1ULL << 2,
+                      &div_out, &out_nulls));
+  EXPECT_EQ(div_out[0], 3.0);
+  EXPECT_EQ(div_out[1], 0.0);
+  EXPECT_TRUE((out_nulls & (1ULL << 2)) != 0);
+  ASSERT_TRUE(run_add_dist(*add_stg, {1.0, 2.0, 0.0}, {2.0, 3.0, 0.0},
+                           {3.0, 6.0, -0.0}, &dist_out, &out_nulls));
+  EXPECT_EQ(dist_out[0], 0ULL);
+  EXPECT_EQ(dist_out[1], 1ULL);
+  EXPECT_EQ(dist_out[2], 0ULL);
+
+  // Guarded finite compiles must record proven double-range folds.
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump_dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  ASSERT_TRUE(fs::exists(stats_path));
+  std::ifstream ifs(stats_path);
+  const std::string stats_json((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+  const std::string key = "\"double_range_proven\":";
+  const size_t pos = stats_json.find(key);
+  ASSERT_NE(pos, std::string::npos) << stats_json;
+  const uint64_t proven =
+      std::strtoull(stats_json.c_str() + pos + key.size(), nullptr, 10);
+  // Both `a / b` (`IsFinite(a)`, `IsFinite(b)`, `IsInf(a/b)`) and
+  // `(a + b) IS DISTINCT FROM c` (`IsNaN(a+b)`) fold.
+  EXPECT_GE(proven, 4U) << stats_json;
+
+  // Inf / NaN ZoneMaps stay un-folded and preserve exact IEEE-754 semantics.
+  const std::array<Guard<const ZoneMap*>, 2> zms_div_inf{
+      Guard<const ZoneMap*>{&zm_inf}, Guard<const ZoneMap*>{&zm_b_pos}};
+  const std::array<Guard<const ZoneMap*>, 2> zms_div_nan{
+      Guard<const ZoneMap*>{&zm_nan}, Guard<const ZoneMap*>{&zm_b_pos}};
+  const std::array<Guard<const ZoneMap*>, 3> zms_add_nan{
+      Guard<const ZoneMap*>{&zm_nan}, Guard<const ZoneMap*>{&zm_b_zero},
+      Guard<const ZoneMap*>{nullptr}};
+  const StageInputGuards g_div_inf{.zone_maps = zms_div_inf};
+  const StageInputGuards g_div_nan{.zone_maps = zms_div_nan};
+  const StageInputGuards g_add_nan{.zone_maps = zms_add_nan};
+  const auto div_inf =
+      JitEncodedStage::Compile(div_prog, specs2, false, &g_div_inf);
+  const auto div_nan =
+      JitEncodedStage::Compile(div_prog, specs2, false, &g_div_nan);
+  const auto add_nan =
+      JitEncodedStage::Compile(add_dist_prog, specs3, false, &g_add_nan);
+  ASSERT_TRUE(div_inf.has_value() && div_nan.has_value() &&
+              add_nan.has_value());
+  ASSERT_TRUE(
+      run_div(*div_inf, {kInf, 1.0}, {2.0, 2.0}, 0, 0, &div_out, &out_nulls));
+  EXPECT_TRUE(std::isinf(div_out[0]) && div_out[0] > 0);
+  EXPECT_EQ(div_out[1], 0.5);
+  EXPECT_FALSE(run_div(*div_inf, {1e308}, {0.5}, 0, 0, &div_out, &out_nulls));
+  ASSERT_TRUE(run_div(*div_nan, {kNan}, {2.0}, 0, 0, &div_out, &out_nulls));
+  EXPECT_TRUE(std::isnan(div_out[0]));
+  ASSERT_TRUE(run_add_dist(*add_nan, {kNan, kNan}, {1.0, 1.0}, {kNan, 1.0},
+                           &dist_out, &out_nulls));
+  EXPECT_EQ(dist_out[0], 0ULL);
+  EXPECT_EQ(dist_out[1], 1ULL);
+}
+
+TEST(StageOptTest, EncodedStageWidenedIntRangeCacheKeysAndTierDParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT disabled";
+  const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", "a");
+
+  const LambScalar prog({{Kind::kInput, 0, 0, {}, VT::kInt64},
+                         {Kind::kImm, 0, 0, {}, VT::kInt64},
+                         {Kind::kBinary, 0, 1, Op::kLessThan, VT::kInt64}},
+                        {}, {}, {}, {1000});
+  const std::array<StageProgram::EncodedReadSpec, 1> specs{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .has_nulls = true},
+  };
+  ZoneMap zm_i8;
+  zm_i8.AddNulls(1);
+  zm_i8.AddIntRange(0, 100, 4);
+  ZoneMap zm_i16;
+  zm_i16.AddNulls(1);
+  zm_i16.AddIntRange(0, 5000, 4);
+  const std::array<Guard<const ZoneMap*>, 1> g_i8{
+      Guard<const ZoneMap*>{&zm_i8}};
+  const std::array<Guard<const ZoneMap*>, 1> g_i16{
+      Guard<const ZoneMap*>{&zm_i16}};
+  const StageInputGuards guards_i8{.zone_maps = g_i8};
+  const StageInputGuards guards_i16{.zone_maps = g_i16};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const auto stg_i8 =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_i8);
+  ASSERT_TRUE(stg_i8.has_value());
+  EXPECT_FALSE(
+      JitEncodedStage::Lookup(prog, specs, false, &guards_i16).has_value());
+  EXPECT_FALSE(JitEncodedStage::Lookup(prog, specs, false).has_value());
+
+  const auto stg_i16 =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_i16);
+  ASSERT_TRUE(stg_i16.has_value());
+  const auto stg_none = JitEncodedStage::Compile(prog, specs, false);
+  ASSERT_TRUE(stg_none.has_value());
+
+  auto run_lt = [](const JitEncodedStage& stg, const std::vector<int64_t>& in,
+                   uint64_t null_in, std::vector<uint64_t>* out,
+                   uint64_t* out_nulls) {
+    out->assign(in.size(), 99);
+    *out_nulls = 0;
+    const std::array<EncodedColRuntime, 1> cols{
+        EncodedColRuntime{.data = in.data(),
+                          .null_bm = &null_in,
+                          .phys_rows = static_cast<uint32_t>(in.size())}};
+    size_t out_n = 0;
+    ASSERT_TRUE(stg.Run(cols, nullptr, nullptr, in.size(), nullptr, out->data(),
+                        out_nulls, &out_n));
+    EXPECT_EQ(out_n, in.size());
+  };
+
+  std::vector<uint64_t> out;
+  uint64_t out_nulls = 0;
+  run_lt(*stg_i8, {0, 50, 0, 100}, 1ULL << 2, &out, &out_nulls);
+  EXPECT_EQ(out, (std::vector<uint64_t>{1, 1, 0, 1}));
+  EXPECT_EQ(out_nulls, 1ULL << 2);
+
+  run_lt(*stg_i16, {500, 1000, 0, 2000}, 1ULL << 2, &out, &out_nulls);
+  EXPECT_EQ(out, (std::vector<uint64_t>{1, 0, 0, 0}));
+  EXPECT_EQ(out_nulls, 1ULL << 2);
+
+  run_lt(*stg_none, {500, 1000, 0, 2000, INT64_MAX}, 1ULL << 2, &out,
+         &out_nulls);
+  EXPECT_EQ(out, (std::vector<uint64_t>{1, 0, 0, 0, 0}));
+  EXPECT_EQ(out_nulls, 1ULL << 2);
+
+  const ScopedEnvVar tier_d("TINYLAMB_JIT_TIER", "d");
+  const auto stg_d =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_i8);
+  ASSERT_TRUE(stg_d.has_value());
+  run_lt(*stg_d, {500, 1000, 0, 2000}, 1ULL << 2, &out, &out_nulls);
+  EXPECT_EQ(out, (std::vector<uint64_t>{1, 0, 0, 0}));
+  EXPECT_EQ(out_nulls, 1ULL << 2);
+}
+
+TEST(StageOptTest, EncodedStageConstNullDoubleAndDateNullRowsRemainSound) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT disabled";
+  const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", "a");
+
+  const LambScalar dbl_prog({{Kind::kInput, 0, 0, {}, VT::kDouble},
+                             {Kind::kInput, 1, 0, {}, VT::kDouble},
+                             {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble}});
+  const std::array<StageProgram::EncodedReadSpec, 2> dbl_specs{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kConst,
+          .width_spec = 8,
+          .is_f64 = true,
+          .const_is_null = true},
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+  };
+  ZoneMap zm_b;
+  zm_b.AddDouble(-10.0);
+  zm_b.AddDouble(10.0);
+  const std::array<Guard<const ZoneMap*>, 2> zms{Guard<const ZoneMap*>{nullptr},
+                                                 Guard<const ZoneMap*>{&zm_b}};
+  const StageInputGuards dbl_guards{.zone_maps = zms};
+  const auto dbl_stg =
+      JitEncodedStage::Compile(dbl_prog, dbl_specs, false, &dbl_guards);
+  ASSERT_TRUE(dbl_stg.has_value());
+  const std::vector<double> b{1.0, 2.0, std::numeric_limits<double>::infinity(),
+                              std::numeric_limits<double>::quiet_NaN()};
+  uint64_t null_b = 1ULL << 1;
+  std::vector<uint64_t> out(b.size(), 123);
+  uint64_t out_nulls = 0;
+  size_t out_n = 0;
+  const std::array<EncodedColRuntime, 2> dbl_cols{
+      EncodedColRuntime{.phys_rows = static_cast<uint32_t>(b.size())},
+      EncodedColRuntime{.data = b.data(),
+                        .null_bm = &null_b,
+                        .phys_rows = static_cast<uint32_t>(b.size())},
+  };
+  ASSERT_TRUE(dbl_stg->Run(dbl_cols, nullptr, nullptr, b.size(), nullptr,
+                           out.data(), &out_nulls, &out_n));
+  EXPECT_EQ(out_n, b.size());
+  EXPECT_EQ(out_nulls, 0xFULL);
+
+  // DATE with guarded [kDateMinDays, kDateMaxDays] and NULL rows.
+  const LambScalar date_prog({{Kind::kInput, 0, 0, {}, VT::kDate},
+                              {Kind::kImm, 0, 0, {}, VT::kInt64},
+                              {Kind::kBinary, 0, 1, Op::kAdd, VT::kDate}},
+                             {}, {}, {}, {0});
+  ASSERT_TRUE(date_prog.Valid());
+  const std::array<StageProgram::EncodedReadSpec, 1> date_specs{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .has_nulls = true},
+  };
+  ZoneMap zm_d;
+  zm_d.AddNulls(1);
+  zm_d.AddDateRange(kDateMinDays, kDateMaxDays, 4);
+  const std::array<Guard<const ZoneMap*>, 1> g_d{Guard<const ZoneMap*>{&zm_d}};
+  const StageInputGuards date_guards{.zone_maps = g_d};
+  const auto date_stg =
+      JitEncodedStage::Compile(date_prog, date_specs, false, &date_guards);
+  ASSERT_TRUE(date_stg.has_value());
+  const std::vector<int64_t> days{kDateMinDays, 0, 12345, kDateMaxDays};
+  uint64_t null_d = 1ULL << 1;
+  out.assign(days.size(), 0);
+  out_nulls = 0;
+  const std::array<EncodedColRuntime, 1> date_cols{
+      EncodedColRuntime{.data = days.data(),
+                        .null_bm = &null_d,
+                        .phys_rows = static_cast<uint32_t>(days.size())}};
+  ASSERT_TRUE(date_stg->Run(date_cols, nullptr, nullptr, days.size(), nullptr,
+                            out.data(), &out_nulls, &out_n));
+  EXPECT_EQ(out_n, days.size());
+  EXPECT_EQ(static_cast<int64_t>(out[0]), kDateMinDays);
+  EXPECT_EQ(out_nulls, 1ULL << 1);
+  EXPECT_EQ(static_cast<int64_t>(out[2]), 12345);
+  EXPECT_EQ(static_cast<int64_t>(out[3]), kDateMaxDays);
+}
+
+namespace {
+
+std::vector<int64_t> PackStrWords(std::string_view sv) {
+  const size_t wc = (sv.size() + 7U) / 8U;
+  std::vector<int64_t> words(wc, 0);
+  if (!sv.empty()) {
+    std::memcpy(words.data(), sv.data(), sv.size());
+  }
+  return words;
+}
+
+LambScalar MakeStrCaseArm(std::string_view day, ValueType val_type,
+                          std::optional<int64_t> else_i64,
+                          bool else_double_zero = false,
+                          bool else_neg_zero = false) {
+  const auto words = PackStrWords(day);
+  const auto len = static_cast<uint32_t>(day.size());
+  std::vector<Inst> ops = {
+      {Kind::kInput, 0, 0, {}, VT::kVarChar},  // 0: d_day_name
+      {Kind::kInput, 1, 0, {}, val_type},      // 1: price
+      {Kind::kImm, 0, len, {}, VT::kVarChar},  // 2: '<day>'
+  };
+  uint32_t else_id = 3;
+  std::vector<int64_t> imms = words;
+  if (else_i64.has_value()) {
+    ops.push_back(
+        {Kind::kImm, static_cast<uint32_t>(imms.size()), 0, {}, VT::kInt64});
+    imms.push_back(*else_i64);
+  } else if (else_double_zero || else_neg_zero) {
+    ops.push_back(
+        {Kind::kImm, static_cast<uint32_t>(imms.size()), 0, {}, VT::kDouble});
+    imms.push_back(std::bit_cast<int64_t>(else_neg_zero ? -0.0 : 0.0));
+  } else {
+    ops.push_back({Kind::kNull, 0, 0, {}, val_type});
+  }
+  ops.push_back({Kind::kBinary, 0, 2, Op::kEquals});   // 4
+  ops.push_back({Kind::kSelect, 4, 0, {}, val_type});  // 5
+  LambScalar prog{std::move(ops), {}, {}, {1, else_id}, std::move(imms)};
+  return prog;
+}
+
+}  // namespace
+
+TEST(StageOptTest, E23DiscriminantDispatchSevenDayQ59AndElseModes) {
+  const std::array<std::string_view, 7> kDays = {
+      "Sunday",   "Monday", "Tuesday",  "Wednesday",
+      "Thursday", "Friday", "Saturday",
+  };
+  std::vector<LambScalar> progs;
+  progs.reserve(kDays.size());
+  for (const auto d : kDays) {
+    progs.push_back(MakeStrCaseArm(d, VT::kDouble, std::nullopt));
+    ASSERT_TRUE(progs.back().Valid());
+  }
+  std::vector<DiscriminantArmCandidate> cands;
+  for (size_t i = 0; i < kDays.size(); ++i) {
+    cands.push_back(DiscriminantArmCandidate{
+        .program = &progs[i],
+        .agg_index = i,
+        .agg_kind = ConditionalAggKind::kSum,
+    });
+  }
+
+  const auto groups = TryExtractDiscriminantDispatchGroups(cands);
+
+  ASSERT_EQ(groups.size(), 1U);
+  EXPECT_EQ(groups[0].disc_column, 0U);
+  EXPECT_EQ(groups[0].disc_type, VT::kVarChar);
+  EXPECT_FALSE(groups[0].disc_is_unsigned);
+  EXPECT_EQ(groups[0].collation, Collation::kNone);
+  ASSERT_EQ(groups[0].arms.size(), 7U);
+  for (size_t i = 0; i < 7; ++i) {
+    EXPECT_EQ(groups[0].arms[i].agg_index, i);
+    EXPECT_TRUE(groups[0].arms[i].has_value_expr);
+    EXPECT_FALSE(groups[0].arms[i].is_count_one);
+    EXPECT_FALSE(groups[0].arms[i].zero_on_false);
+    EXPECT_FALSE(groups[0].arms[i].empty_is_zero);
+    ASSERT_EQ(groups[0].arms[i].keys.size(), 1U);
+    EXPECT_EQ(groups[0].arms[i].keys[0].str_val, kDays[i]);
+  }
+
+  // ELSE 0 / ELSE +0.0 vs ELSE NULL; -0.0 rejected.
+  const LambScalar arm_zero_i = MakeStrCaseArm("Mon", VT::kInt64, 0);
+  const LambScalar arm_zero_d =
+      MakeStrCaseArm("Tue", VT::kDouble, std::nullopt, true, false);
+  const LambScalar arm_null = MakeStrCaseArm("Wed", VT::kInt64, std::nullopt);
+  const LambScalar arm_neg_zero =
+      MakeStrCaseArm("Thu", VT::kDouble, std::nullopt, false, true);
+  ASSERT_TRUE(arm_zero_i.Valid());
+  ASSERT_TRUE(arm_zero_d.Valid());
+  ASSERT_TRUE(arm_null.Valid());
+  ASSERT_TRUE(arm_neg_zero.Valid());
+  const std::array<DiscriminantArmCandidate, 3> else_cands{{
+      {.program = &arm_zero_i,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_zero_d,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_null,
+       .agg_index = 2,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  const auto else_groups = TryExtractDiscriminantDispatchGroups(else_cands);
+  ASSERT_EQ(else_groups.size(), 1U);
+  ASSERT_EQ(else_groups[0].arms.size(), 3U);
+  EXPECT_TRUE(else_groups[0].arms[0].zero_on_false);
+  EXPECT_TRUE(else_groups[0].arms[1].zero_on_false);
+  EXPECT_FALSE(else_groups[0].arms[2].zero_on_false);
+
+  const std::array<DiscriminantArmCandidate, 2> neg_zero_cands{{
+      {.program = &arm_zero_d,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_neg_zero,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(neg_zero_cands).empty());
+}
+
+TEST(StageOptTest, E23DiscriminantDispatchOverlapCollationAndDictLut) {
+  const LambScalar arm_a1 = MakeStrCaseArm("a", VT::kInt64, std::nullopt);
+  const LambScalar arm_a2 = MakeStrCaseArm("a", VT::kInt64, std::nullopt);
+  const std::array<DiscriminantArmCandidate, 2> overlap{{
+      {.program = &arm_a1,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_a2,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(overlap).empty());
+
+  // und:ci rejects 'Monday' vs 'MONDAY'.
+  const LambScalar mon1 = MakeStrCaseArm("Monday", VT::kInt64, std::nullopt);
+  const LambScalar mon2 = MakeStrCaseArm("MONDAY", VT::kInt64, std::nullopt);
+  const std::array<DiscriminantArmCandidate, 2> ci_collide{{
+      {.program = &mon1,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+      {.program = &mon2,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(ci_collide).empty());
+
+  // und:ci accepts 'Monday' and 'Tuesday', and Dict LUT folds case.
+  const LambScalar tue = MakeStrCaseArm("Tuesday", VT::kInt64, std::nullopt);
+  const std::array<DiscriminantArmCandidate, 2> ci_ok{{
+      {.program = &mon1,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+      {.program = &tue,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+  }};
+  const auto ci_groups = TryExtractDiscriminantDispatchGroups(ci_ok);
+  ASSERT_EQ(ci_groups.size(), 1U);
+  EXPECT_EQ(ci_groups[0].collation, Collation::kCaseInsensitive);
+
+  const Value v_mon(std::string("monday"));
+  const Value v_tue(std::string("TUESDAY"));
+  const Value v_null;
+  const Value v_other(std::string("other"));
+  const Value v_bin =
+      Value(std::string("monday"))
+          .WithCollation(static_cast<uint8_t>(Collation::kBinary));
+  const std::array<Value, 5> dict_vals = {v_mon, v_tue, v_null, v_other, v_bin};
+  std::array<int16_t, 5> lut{};
+  BuildDiscriminantDictLut(ci_groups[0], dict_vals, lut);
+  EXPECT_EQ(lut[0], 0);
+  EXPECT_EQ(lut[1], 1);
+  EXPECT_EQ(lut[2], -1);
+  EXPECT_EQ(lut[3], -1);
+  EXPECT_EQ(lut[4], -1);
+
+  // Mixed collation across arms targeting the same column is rejected.
+  const std::array<DiscriminantArmCandidate, 2> mixed_coll{{
+      {.program = &mon1,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+      {.program = &tue,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kNone},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(mixed_coll).empty());
+}
+
+TEST(StageOptTest,
+     E23DiscriminantDispatchRejectsInvalidShapesAndAcceptsIntDate) {
+  // k == 1 -> rejected.
+  const LambScalar one_arm = MakeStrCaseArm("Mon", VT::kInt64, std::nullopt);
+  const std::array<DiscriminantArmCandidate, 1> single{{
+      {.program = &one_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(single).empty());
+
+  // Mixed discriminant columns (d1 vs d2) -> rejected.
+  const LambScalar arm_b = MakeStrCaseArm("Tue", VT::kInt64, std::nullopt);
+  const std::array<size_t, 2> cols_a = {0, 2};
+  const std::array<size_t, 2> cols_b = {1, 2};
+  const std::array<DiscriminantArmCandidate, 2> diff_cols{{
+      {.program = &one_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .input_columns = cols_a},
+      {.program = &arm_b,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .input_columns = cols_b},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(diff_cols).empty());
+
+  // d = NULL -> rejected.
+  const LambScalar eq_null{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 3, 0}},
+      {},
+      {},
+      {1, 2},
+      {},
+  };
+  ASSERT_TRUE(eq_null.Valid());
+  const std::array<DiscriminantArmCandidate, 2> with_null{{
+      {.program = &eq_null,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_b, .agg_index = 1, .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(with_null).empty());
+
+  // Volatile/opaque/parameter flag -> rejected.
+  const std::array<DiscriminantArmCandidate, 2> opaque_cands{{
+      {.program = &one_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .has_opaque_or_param = true},
+      {.program = &arm_b, .agg_index = 1, .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(opaque_cands).empty());
+
+  // Throwing discriminant expression (d % 2 = 0) -> rejected.
+  const LambScalar throwing_disc{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kModulo},
+       {Kind::kBinary, 5, 3, Op::kEquals},
+       {Kind::kSelect, 6, 0}},
+      {},
+      {},
+      {1, 4},
+      {2, 0},
+  };
+  ASSERT_TRUE(throwing_disc.Valid());
+  const LambScalar int_arm0{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {1, 3},
+      {10},
+  };
+  ASSERT_TRUE(int_arm0.Valid());
+  const std::array<DiscriminantArmCandidate, 2> throw_cands{{
+      {.program = &throwing_disc,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &int_arm0,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(throw_cands).empty());
+
+  // Unbound ParameterSlot / kFrameSlot without frame_literals -> rejected.
+  const LambScalar frame_arm{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kFrameSlot, 0, 0},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {1, 3},
+      {},
+  };
+  ASSERT_TRUE(frame_arm.Valid());
+  const std::array<DiscriminantArmCandidate, 2> no_lits{{
+      {.program = &frame_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &int_arm0,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(no_lits).empty());
+
+  // INT64 discriminant succeeds (incl. frame_literals and OR arm).
+  const LambScalar int_arm1{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kBinary, 0, 3, Op::kEquals},
+       {Kind::kBinary, 5, 6, Op::kOr},
+       {Kind::kSelect, 7, 0}},
+      {},
+      {},
+      {1, 4},
+      {20, 30},
+  };
+  ASSERT_TRUE(int_arm1.Valid());
+  const std::array<DiscriminantArmCandidate, 2> int_cands{{
+      {.program = &int_arm0,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &int_arm1,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  const auto int_groups = TryExtractDiscriminantDispatchGroups(int_cands);
+  ASSERT_EQ(int_groups.size(), 1U);
+  EXPECT_EQ(int_groups[0].disc_type, VT::kInt64);
+  const std::array<Value, 5> int_dict = {Value(int64_t{10}), Value(int64_t{20}),
+                                         Value(int64_t{30}), Value(int64_t{99}),
+                                         Value()};
+  std::array<int16_t, 5> int_lut{};
+  BuildDiscriminantDictLut(int_groups[0], int_dict, int_lut);
+  EXPECT_EQ(int_lut[0], 0);
+  EXPECT_EQ(int_lut[1], 1);
+  EXPECT_EQ(int_lut[2], 1);
+  EXPECT_EQ(int_lut[3], -1);
+  EXPECT_EQ(int_lut[4], -1);
+
+  // DATE discriminant succeeds.
+  const LambScalar date_arm0{
+      {{Kind::kInput, 0, 0, {}, VT::kDate},
+       {Kind::kInput, 1, 0, {}, VT::kInt64},
+       {Kind::kImm, 0, 0, {}, VT::kDate},
+       {Kind::kNull, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {1, 3},
+      {20000},
+  };
+  const LambScalar date_arm1{
+      {{Kind::kInput, 0, 0, {}, VT::kDate},
+       {Kind::kInput, 1, 0, {}, VT::kInt64},
+       {Kind::kImm, 0, 0, {}, VT::kDate},
+       {Kind::kNull, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {1, 3},
+      {20001},
+  };
+  ASSERT_TRUE(date_arm0.Valid());
+  ASSERT_TRUE(date_arm1.Valid());
+  const std::array<DiscriminantArmCandidate, 2> date_cands{{
+      {.program = &date_arm0,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &date_arm1,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  const auto date_groups = TryExtractDiscriminantDispatchGroups(date_cands);
+  ASSERT_EQ(date_groups.size(), 1U);
+  EXPECT_EQ(date_groups[0].disc_type, VT::kDate);
+  const std::array<Value, 3> date_dict = {Value::DateFromDays(20000),
+                                          Value::DateFromDays(20001),
+                                          Value::DateFromDays(20002)};
+  std::array<int16_t, 3> date_lut{};
+  BuildDiscriminantDictLut(date_groups[0], date_dict, date_lut);
+  EXPECT_EQ(date_lut[0], 0);
+  EXPECT_EQ(date_lut[1], 1);
+  EXPECT_EQ(date_lut[2], -1);
+
+  // Hash path (total_keys > 32) for INT64 and VARCHAR, plus kFrameSlot
+  // literals.
+  std::vector<LambScalar> many_int_progs;
+  std::vector<DiscriminantArmCandidate> many_int_cands;
+  many_int_progs.reserve(40);
+  for (int64_t k = 0; k < 40; ++k) {
+    many_int_progs.push_back(LambScalar{
+        {{Kind::kInput, 0},
+         {Kind::kInput, 1},
+         {Kind::kImm, 0},
+         {Kind::kNull, 0},
+         {Kind::kBinary, 0, 2, Op::kEquals},
+         {Kind::kSelect, 4, 0}},
+        {},
+        {},
+        {1, 3},
+        {k * 3},
+    });
+    ASSERT_TRUE(many_int_progs.back().Valid());
+    many_int_cands.push_back(DiscriminantArmCandidate{
+        .program = &many_int_progs.back(),
+        .agg_index = static_cast<size_t>(k),
+        .agg_kind = ConditionalAggKind::kSum,
+    });
+  }
+  const auto many_int_groups =
+      TryExtractDiscriminantDispatchGroups(many_int_cands);
+  ASSERT_EQ(many_int_groups.size(), 1U);
+  ASSERT_EQ(many_int_groups[0].arms.size(), 40U);
+  std::vector<Value> many_int_dict = {Value(int64_t{0}), Value(int64_t{21}),
+                                      Value(int64_t{117}), Value(int64_t{2}),
+                                      Value()};
+  std::array<int16_t, 5> many_int_lut{};
+  BuildDiscriminantDictLut(many_int_groups[0], many_int_dict, many_int_lut);
+  EXPECT_EQ(many_int_lut[0], 0);
+  EXPECT_EQ(many_int_lut[1], 7);
+  EXPECT_EQ(many_int_lut[2], 39);
+  EXPECT_EQ(many_int_lut[3], -1);
+  EXPECT_EQ(many_int_lut[4], -1);
+
+  std::vector<LambScalar> many_str_progs;
+  std::vector<std::vector<int64_t>> str_frames;
+  std::vector<DiscriminantArmCandidate> many_str_cands;
+  many_str_progs.reserve(36);
+  str_frames.reserve(36);
+  for (int i = 0; i < 36; ++i) {
+    const std::string label = "Day_" + std::to_string(i);
+    std::vector<int64_t> frame = {1, static_cast<int64_t>(label.size())};
+    const auto packed = PackStrWords(label);
+    frame.insert(frame.end(), packed.begin(), packed.end());
+    str_frames.push_back(std::move(frame));
+    many_str_progs.push_back(LambScalar{
+        {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+         {Kind::kInput, 1, 0, {}, VT::kInt64},
+         {Kind::kFrameSlot, 0, 0, {}, VT::kVarChar},
+         {Kind::kNull, 0, 0, {}, VT::kInt64},
+         {Kind::kBinary, 0, 2, Op::kEquals},
+         {Kind::kSelect, 4, 0}},
+        {},
+        {},
+        {1, 3},
+        {},
+    });
+    ASSERT_TRUE(many_str_progs.back().Valid());
+    many_str_cands.push_back(DiscriminantArmCandidate{
+        .program = &many_str_progs.back(),
+        .agg_index = static_cast<size_t>(i),
+        .agg_kind = ConditionalAggKind::kSum,
+        .collation = Collation::kCaseInsensitive,
+        .frame_literals = str_frames.back(),
+    });
+  }
+  const auto many_str_groups =
+      TryExtractDiscriminantDispatchGroups(many_str_cands);
+  ASSERT_EQ(many_str_groups.size(), 1U);
+  ASSERT_EQ(many_str_groups[0].arms.size(), 36U);
+  const std::array<Value, 4> many_str_dict = {
+      Value(std::string("day_0")), Value(std::string("DAY_35")),
+      Value(std::string("day_99")), Value()};
+  std::array<int16_t, 4> many_str_lut{};
+  BuildDiscriminantDictLut(many_str_groups[0], many_str_dict, many_str_lut);
+  EXPECT_EQ(many_str_lut[0], 0);
+  EXPECT_EQ(many_str_lut[1], 35);
+  EXPECT_EQ(many_str_lut[2], -1);
+  EXPECT_EQ(many_str_lut[3], -1);
+
+  // kFrameSlot INT64 literal resolves cleanly when frame_literals is supplied.
+  const std::array<int64_t, 1> lit_a = {42};
+  const std::array<int64_t, 1> lit_b = {43};
+  const std::array<DiscriminantArmCandidate, 2> frame_ok{{
+      {.program = &frame_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .frame_literals = lit_a},
+      {.program = &frame_arm,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .frame_literals = lit_b},
+  }};
+  const auto frame_groups = TryExtractDiscriminantDispatchGroups(frame_ok);
+  ASSERT_EQ(frame_groups.size(), 1U);
+  EXPECT_EQ(frame_groups[0].arms[0].keys[0].int_val, 42);
+  EXPECT_EQ(frame_groups[0].arms[1].keys[0].int_val, 43);
+
+  // kSliceHeader8 derived descriptor (emitted for real SQL VARCHAR equality)
+  // is accepted; other derived kinds remain rejected.
+  LambScalar slice_hdr_arm{
+      {Inst::MakeDerived(LambScalar::DerivedKind::kSliceHeader8, 0, 0,
+                         VT::kVarChar),
+       {Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kInput, 1, 0, {}, VT::kInt64},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kVarChar},
+       {Kind::kNull, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 1, 3, Op::kEquals},
+       {Kind::kSelect, 5, 0}},
+      {},
+      {},
+      {2, 4},
+      {},
+  };
+  ASSERT_TRUE(slice_hdr_arm.Valid());
+  const std::array<int64_t, 2> sh_lit0 = {1, 0};
+  const std::vector<int64_t> sh_lit1 = [] {
+    std::vector<int64_t> f = {1, 3};
+    const auto w = PackStrWords("Mon");
+    f.insert(f.end(), w.begin(), w.end());
+    return f;
+  }();
+  const std::array<DiscriminantArmCandidate, 2> sh_cands{{
+      {.program = &slice_hdr_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .frame_literals = sh_lit0},
+      {.program = &slice_hdr_arm,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .frame_literals = sh_lit1},
+  }};
+  ASSERT_EQ(TryExtractDiscriminantDispatchGroups(sh_cands).size(), 1U);
 }
 
 }  // namespace

@@ -10724,7 +10724,7 @@ TEST(PipelineP3aTest, FlatPairsL25L26L8aAmacSerialCollisionsNullAndParity) {
   auto check_kernel = [&](const std::optional<JitHtProbeStage>& jit,
                           const char* label) {
     // Small L1 (1 KiB & 8 KiB, serial), exact 2 MiB boundary (serial), and
-    // 4 MiB (AMAC).
+    // 4 MiB (serial; kFlatPairsAmacMinBytes is 512 MiB).
     for (const size_t mask :
          {size_t{63}, size_t{511}, size_t{131071}, size_t{262143}}) {
       std::vector<FlatAoS16Slot> slots(mask + 1U);

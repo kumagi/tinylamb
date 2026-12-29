@@ -3,6 +3,7 @@
 #define TINYLAMB_PLAN_CASCADES_HPP
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -431,9 +432,17 @@ class Memo {
   [[nodiscard]] size_t PatternMatchTruncations() const noexcept {
     return pattern_match_truncations_;
   }
+  static constexpr size_t kMaxTrackedRules = 128;
+
   void MarkRuleApplied(GroupId group, size_t expr_index,
                        size_t rule_index) noexcept {
-    if (rule_index >= 128 || group >= groups_.size()) {
+    static_assert(
+        std::tuple_size_v<decltype(LogicalExpression::applied_rules_mask)> *
+            64 ==
+        kMaxTrackedRules);
+    assert(rule_index < kMaxTrackedRules &&
+           "applied_rules_mask supports at most 128 rules");
+    if (rule_index >= kMaxTrackedRules || group >= groups_.size()) {
       return;
     }
     group = FindGroup(group);
@@ -448,7 +457,9 @@ class Memo {
   }
   [[nodiscard]] bool IsRuleApplied(GroupId group, size_t expr_index,
                                    size_t rule_index) const noexcept {
-    if (rule_index >= 128 || group >= groups_.size()) {
+    assert(rule_index < kMaxTrackedRules &&
+           "applied_rules_mask supports at most 128 rules");
+    if (rule_index >= kMaxTrackedRules || group >= groups_.size()) {
       return false;
     }
     group = FindGroup(group);
@@ -1415,6 +1426,8 @@ class SearchEngine {
       GroupId group, const Plan& plan, const PhysicalProperties& props,
       const std::vector<Expression>& req_ord, const std::vector<bool>& req_asc,
       uint32_t req_state);
+  bool EraseGroupBestEntries(GroupId group);
+  void PutBest(const GroupPropKey& key, MemoizedBest value);
   void InvalidateGroupCaches(GroupId group);
 
   Memo memo_;
@@ -1422,6 +1435,7 @@ class SearchEngine {
   std::unordered_map<GroupId, size_t> next_expression_;
   std::unordered_map<GroupId, std::unordered_set<GroupId>> dirty_children_;
   FlatHashMap<GroupPropKey, MemoizedBest, GroupPropKeyHash> best_;
+  FlatHashMap<GroupId, std::vector<GroupPropKey>> group_best_keys_;
   std::vector<double> group_min_lb_;
   std::vector<double> group_min_startup_lb_;
   std::vector<uint8_t> group_explored_;

@@ -12202,6 +12202,33 @@ TEST(JitTest, UnifiedGroupedAggStageDenseKeyAndL11MissRows) {
     EXPECT_EQ(exec_fn.find("llvm.licm.disable"), std::string::npos);
     EXPECT_NE(dense_fn.find("dk.miss"), std::string::npos);
     EXPECT_NE(dense_fn.find("dk.mst:"), std::string::npos);
+
+    const auto opts = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+    std::string dense_opt_ir, dense_opt_fn, miss_opt_fn;
+    for (const auto& ir : opts) {
+      const std::string fn = ExtractIrFunction(ir, "tinylamb_group_agg_dense");
+      if (!fn.empty()) {
+        dense_opt_ir = ir;
+        dense_opt_fn = fn;
+        miss_opt_fn = ExtractIrFunction(ir, "dk.miss.slow");
+        break;
+      }
+    }
+    ASSERT_FALSE(dense_opt_fn.empty());
+    ASSERT_FALSE(miss_opt_fn.empty());
+    EXPECT_EQ(dense_opt_fn.find("llvm.licm.disable"), std::string::npos);
+    EXPECT_EQ(dense_opt_fn.find("load volatile"), std::string::npos);
+    EXPECT_NE(dense_opt_fn.find("dereferenceable(64)"), std::string::npos);
+    EXPECT_NE(dense_opt_fn.find("dereferenceable(40)"), std::string::npos);
+    EXPECT_NE(dense_opt_fn.find("dereferenceable(8192)"), std::string::npos);
+    EXPECT_NE(dense_opt_fn.find("call preserve_mostcc i1 @dk.miss.slow"),
+              std::string::npos);
+    EXPECT_NE(miss_opt_fn.find("define internal preserve_mostcc i1 "
+                               "@dk.miss.slow"),
+              std::string::npos);
+    EXPECT_NE(miss_opt_fn.find("dereferenceable(40)"), std::string::npos);
+    EXPECT_NE(dense_opt_ir.find("cold "), std::string::npos);
+    EXPECT_NE(dense_opt_ir.find("noinline "), std::string::npos);
   }
 
   auto k = JitInt64Kernels::CompileGroupedAggStage(low_card);
@@ -12661,6 +12688,368 @@ TEST(JitTest, UnifiedGroupedAggStageDenseKeyAndL11MissRows) {
               0U);
     EXPECT_EQ(keys[0], 100);
   }
+}
+
+TEST(JitTest, GroupAggDenseHotColdMultiTileParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  const JitGroupAggSpec specs[] = {
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+  };
+  auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(k);
+
+  constexpr size_t kOff = 5;
+  constexpr size_t kCnt = 1500;
+  constexpr size_t kPhys = kOff + kCnt + 32;
+  std::vector<int64_t> keys(kPhys), v1(kPhys);
+  std::vector<double> v2(kPhys, 1.0);
+  std::vector<uint64_t> key_nulls((kPhys + 63U) / 64U, 0);
+  std::vector<uint32_t> mapping(kOff + kCnt);
+  std::vector<uint32_t> dense_gids = {0, 1, 2, 3, 4, 5, 6, UINT32_MAX};
+  for (size_t i = 0; i < kPhys; ++i) {
+    keys[i] = 100 + static_cast<int64_t>(i % 7);
+    v1[i] = static_cast<int64_t>(i % 13) - 6;
+  }
+  for (size_t i = 0; i < mapping.size(); ++i) {
+    mapping[i] = static_cast<uint32_t>((i * 3U + 1U) % kPhys);
+  }
+  // Place misses in both tile 1 (<1024) and tile 2 (>=1024), plus a NULL hit.
+  keys[mapping[kOff + 10]] = 99;
+  keys[mapping[kOff + 1023]] = 108;
+  keys[mapping[kOff + 1024]] = 98;
+  keys[mapping[kOff + 1200]] = 107;  // UINT32_MAX slot
+  keys[mapping[kOff + 1400]] = 109;
+  const uint32_t null_phys = mapping[kOff + 1100];
+  key_nulls[null_phys >> 6U] |= uint64_t{1} << (null_phys & 63U);
+  const int64_t* cv[] = {nullptr, v1.data(),
+                         reinterpret_cast<const int64_t*>(v2.data())};
+
+  auto ref_misses = [&](size_t n, AggStateBuf* st_out) {
+    std::vector<uint16_t> out;
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t pr = mapping[kOff + i];
+      const bool is_n = ((key_nulls[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL;
+      uint32_t gid = UINT32_MAX;
+      if (is_n) {
+        gid = 7;
+      } else if (keys[pr] >= 100 && keys[pr] < 108) {
+        gid = dense_gids[static_cast<size_t>(keys[pr] - 100)];
+      }
+      if (gid == UINT32_MAX) {
+        out.push_back(static_cast<uint16_t>(i));
+      } else if (st_out != nullptr) {
+        const uint32_t m1 = pr;
+        EXPECT_EQ(k->RunGroupedAggStage({.gids = &gid,
+                                         .col_vals = cv,
+                                         .state_buf = st_out->data(),
+                                         .mapping = &m1,
+                                         .count = 1}),
+                  1U);
+      }
+    }
+    return out;
+  };
+
+  AggStateBuf st_dense(k->AggLayout(), 8), st_ref(k->AggLayout(), 8);
+  const std::vector<uint16_t> exp_all = ref_misses(kCnt, &st_ref);
+  std::vector<uint16_t> miss_rows(32, 0xFFFFU);
+  uint32_t miss_cnt = 99;
+
+  const size_t done = k->RunGroupedAggStage({
+      .dense_keys = keys.data(),
+      .dense_key_nulls = key_nulls.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = dense_gids.size(),
+      .dense_null_gid = 7,
+      .miss_rows = miss_rows.data(),
+      .miss_cap = static_cast<uint32_t>(miss_rows.size()),
+      .miss_count = &miss_cnt,
+      .col_vals = cv,
+      .state_buf = st_dense.data(),
+      .mapping = mapping.data(),
+      .offset = kOff,
+      .count = kCnt,
+  });
+
+  ASSERT_EQ(done, kCnt);
+  ASSERT_EQ(miss_cnt, exp_all.size());
+  for (size_t i = 0; i < exp_all.size(); ++i) {
+    EXPECT_EQ(miss_rows[i], exp_all[i]);
+  }
+  EXPECT_EQ(st_dense.words, st_ref.words);
+
+  // Stop mid-tile-2 when miss_cap is exhausted, with no premature miss writes.
+  ASSERT_GE(exp_all.size(), 4U);
+  const uint32_t cap = static_cast<uint32_t>(exp_all.size() - 1U);
+  AggStateBuf st_cap(k->AggLayout(), 8);
+  std::vector<uint16_t> miss_cap(cap, 0xFFFFU);
+  uint32_t cap_cnt = 99;
+
+  const size_t done_cap = k->RunGroupedAggStage({
+      .dense_keys = keys.data(),
+      .dense_key_nulls = key_nulls.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = dense_gids.size(),
+      .dense_null_gid = 7,
+      .miss_rows = miss_cap.data(),
+      .miss_cap = cap,
+      .miss_count = &cap_cnt,
+      .col_vals = cv,
+      .state_buf = st_cap.data(),
+      .mapping = mapping.data(),
+      .offset = kOff,
+      .count = kCnt,
+  });
+
+  EXPECT_EQ(done_cap, exp_all.back());
+  EXPECT_EQ(cap_cnt, cap);
+  for (size_t i = 0; i < cap; ++i) {
+    EXPECT_EQ(miss_cap[i], exp_all[i]);
+  }
+
+  // TwoSum promotion in tile 2 stops at the exact row when unpromoted.
+  keys[mapping[kOff + 1150]] = 100;
+  keys[mapping[kOff + 1151]] = 100;
+  v2[mapping[kOff + 1150]] = 1e100;
+  v2[mapping[kOff + 1151]] = 1.0;
+  AggStateBuf st_ts(k->AggLayout(), 8);
+  std::vector<uint16_t> miss_ts(32, 0xFFFFU);
+  uint32_t ts_cnt = 99;
+
+  const size_t done_ts = k->RunGroupedAggStage({
+      .dense_keys = keys.data(),
+      .dense_key_nulls = key_nulls.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = dense_gids.size(),
+      .dense_null_gid = 7,
+      .miss_rows = miss_ts.data(),
+      .miss_cap = static_cast<uint32_t>(miss_ts.size()),
+      .miss_count = &ts_cnt,
+      .col_vals = cv,
+      .state_buf = st_ts.data(),
+      .mapping = mapping.data(),
+      .offset = kOff,
+      .count = kCnt,
+  });
+
+  EXPECT_EQ(done_ts, 1150U);
+  EXPECT_EQ(miss_ts[0], 10U);
+  EXPECT_EQ(ts_cnt, ref_misses(1150U, nullptr).size());
+
+  // Miss past UINT16_MAX stops at exact index without uint16_t truncation.
+  constexpr size_t kBig = 65540U;
+  std::vector<int64_t> big_keys(kBig, 100), big_v1(kBig, 1);
+  std::vector<double> big_v2(kBig, 1.0);
+  big_keys[65536] = 999;
+  const int64_t* big_cv[] = {nullptr, big_v1.data(),
+                             reinterpret_cast<const int64_t*>(big_v2.data())};
+  AggStateBuf st_big(k->AggLayout(), 8);
+  std::vector<uint16_t> big_miss(8, 0xFFFFU);
+  uint32_t big_mc = 77;
+
+  const size_t done_big = k->RunGroupedAggStage({
+      .dense_keys = big_keys.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = dense_gids.size(),
+      .miss_rows = big_miss.data(),
+      .miss_cap = static_cast<uint32_t>(big_miss.size()),
+      .miss_count = &big_mc,
+      .col_vals = big_cv,
+      .state_buf = st_big.data(),
+      .count = kBig,
+  });
+
+  EXPECT_EQ(done_big, 65536U);
+  EXPECT_EQ(big_mc, 0U);
+  EXPECT_EQ(big_miss[0], 0xFFFFU);
+
+  // DECIMAL64 dense aggregation reads col_scales from GroupAggDenseColdCtx.
+  const JitGroupAggSpec d64_specs[] = {
+      {.kind = Agg::kSumInt64,
+       .meta_kind_byte = 7,
+       .nullable = true,
+       .needs_count = true,
+       .polymorphic = true,
+       .needs_scale = true},
+      {.kind = Agg::kCountStar, .needs_count = true},
+  };
+  auto kd64 = JitInt64Kernels::CompileGroupedAggStage(d64_specs);
+  ASSERT_TRUE(kd64);
+  constexpr size_t kDN = 1100U;
+  std::vector<int64_t> d_keys(kDN, 100), d_vals(kDN, 25);
+  std::vector<uint64_t> d_nulls((kDN + 63U) / 64U, 0);
+  d_nulls[0] |= uint64_t{1} << 3U;
+  d_nulls[16] |= uint64_t{1} << 5U;  // row 1029 in tile 2
+  const uint8_t d_scales[] = {2U, 0U};
+  const int64_t* d_cv[] = {d_vals.data(), nullptr};
+  const uint64_t* d_cn[] = {d_nulls.data(), nullptr};
+  AggStateBuf st_d64(kd64->AggLayout(), 1);
+  std::vector<uint16_t> d_miss(4, 0);
+  uint32_t d_mc = 0;
+
+  const size_t d_done = kd64->RunGroupedAggStage({
+      .dense_keys = d_keys.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = 1,
+      .miss_rows = d_miss.data(),
+      .miss_cap = static_cast<uint32_t>(d_miss.size()),
+      .miss_count = &d_mc,
+      .col_vals = d_cv,
+      .col_nulls = d_cn,
+      .col_scales = d_scales,
+      .state_buf = st_d64.data(),
+      .count = kDN,
+  });
+
+  const auto& d_f0 = kd64->AggLayout().fields[0];
+  const auto& d_f1 = kd64->AggLayout().fields[1];
+  ASSERT_EQ(d_done, kDN);
+  EXPECT_EQ(d_mc, 0U);
+  EXPECT_EQ(st_d64.words[d_f0.value_offset / 8U],
+            static_cast<uint64_t>((kDN - 2U) * 25U));
+  EXPECT_EQ(st_d64.words[d_f0.count_offset / 8U], kDN - 2U);
+  EXPECT_EQ(st_d64.words[d_f1.count_offset / 8U], kDN);
+  EXPECT_EQ(st_d64.data()[d_f0.scale_offset], 2U);
+}
+
+TEST(JitTest, GroupAggDenseInlineExactF64WindowBitExact) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  const JitGroupAggSpec specs[] = {
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+  };
+  constexpr uint32_t kG0 = 0U;
+  std::vector<double> vals;
+  vals.push_back(1e200);
+  vals.push_back(1.0);
+  for (int i = 0; i < 1025; ++i) vals.push_back(0.125);
+  vals.push_back(-1e200);
+  vals.push_back(-0.0);
+  vals.push_back(std::numeric_limits<double>::denorm_min());
+  const std::vector<double> special_tails = {
+      0.0,
+      -0.0,
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::quiet_NaN(),
+  };
+
+  ExactF64Sum ref;
+  for (const double v : vals) ref.Add(v);
+  const uint64_t exp_bits = std::bit_cast<uint64_t>(ref.Round());
+
+  auto run_tier = [&](jit_detail::JitCompileTier tier, bool check_ir) {
+    const jit_detail::ScopedJitCompileTierForTest scoped(tier);
+    IrDumpCapture dump;
+    auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k);
+    std::vector<int64_t> keys(vals.size(), 10);
+    const int64_t* cv[] = {nullptr,
+                           reinterpret_cast<const int64_t*>(vals.data())};
+    ExactF64Sum pool[4];
+    size_t used = 0;
+    std::pair<ExactF64Sum*, size_t*> ctx{pool, &used};
+    auto alloc_cb = [](void* raw, size_t n,
+                       ExactF64Sum** out) noexcept -> bool {
+      auto* p = static_cast<std::pair<ExactF64Sum*, size_t*>*>(raw);
+      if (*p->second + n > 4U) return false;
+      for (size_t i = 0; i < n; ++i) out[i] = &p->first[(*p->second)++];
+      return true;
+    };
+    AggStateBuf sb(k->AggLayout(), 1);
+    std::vector<uint16_t> miss(4, 0);
+    uint32_t mc = 0;
+
+    const size_t done = k->RunGroupedAggStage({
+        .dense_keys = keys.data(),
+        .dense_gids = &kG0,
+        .dense_base = 10,
+        .dense_span = 1,
+        .miss_rows = miss.data(),
+        .miss_cap = static_cast<uint32_t>(miss.size()),
+        .miss_count = &mc,
+        .col_vals = cv,
+        .state_buf = sb.data(),
+        .count = vals.size(),
+        .alloc_exact_sums = alloc_cb,
+        .alloc_exact_sums_ctx = &ctx,
+    });
+
+    ASSERT_EQ(done, vals.size());
+    ASSERT_EQ(used, 1U);
+    EXPECT_EQ(mc, 0U);
+    const auto& f1 = k->AggLayout().fields[1];
+    auto* ex = reinterpret_cast<ExactF64Sum*>(sb.words[f1.value_offset / 8U]);
+    ASSERT_EQ(ex, &pool[0]);
+    EXPECT_EQ(std::bit_cast<uint64_t>(ex->Round()), exp_bits);
+
+    // Exercise special OOW tails (-0.0, +/-Inf, NaN) on the promoted group.
+    ExactF64Sum sref = *ex;
+    for (const double s : special_tails) sref.Add(s);
+    std::vector<int64_t> skeys(special_tails.size(), 10);
+    const int64_t* scv[] = {
+        nullptr, reinterpret_cast<const int64_t*>(special_tails.data())};
+
+    const size_t sdone = k->RunGroupedAggStage({
+        .dense_keys = skeys.data(),
+        .dense_gids = &kG0,
+        .dense_base = 10,
+        .dense_span = 1,
+        .col_vals = scv,
+        .state_buf = sb.data(),
+        .count = special_tails.size(),
+        .alloc_exact_sums = alloc_cb,
+        .alloc_exact_sums_ctx = &ctx,
+    });
+
+    ASSERT_EQ(sdone, special_tails.size());
+    EXPECT_EQ(std::bit_cast<uint64_t>(ex->Round()),
+              std::bit_cast<uint64_t>(sref.Round()));
+
+    if (check_ir) {
+      const auto opts = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+      std::string dense_ir;
+      for (const auto& ir : opts) {
+        const std::string fn =
+            ExtractIrFunction(ir, "tinylamb_group_agg_dense");
+        if (!fn.empty()) {
+          dense_ir = fn;
+          break;
+        }
+      }
+      ASSERT_FALSE(dense_ir.empty());
+      size_t dk_p2_count = 0;
+      std::istringstream ir_lines(dense_ir);
+      std::string ir_line;
+      while (std::getline(ir_lines, ir_line)) {
+        if (ir_line.starts_with("dk.p2") &&
+            ir_line.find(':') != std::string::npos) {
+          ++dk_p2_count;
+        }
+      }
+      EXPECT_EQ(dk_p2_count, 1U);
+      EXPECT_NE(dense_ir.find("ex.win"), std::string::npos);
+      EXPECT_EQ(dense_ir.find("@TinylambBcExactAddBits("), std::string::npos);
+    }
+  };
+
+  run_tier(jit_detail::JitCompileTier::kTierA, /*check_ir=*/true);
+  run_tier(jit_detail::JitCompileTier::kTierD, /*check_ir=*/false);
 }
 
 TEST(JitTest, LogicalAndOrShortCircuitsNonBoolRhsInScalarAndSimd) {
@@ -25051,6 +25440,63 @@ TEST(JitTest, HtProbeDirectFusedRingAndStarStepDirectPrefetchAndAliasScope) {
   }
 }
 
+// K18a colocated tuple table (`JitHtProbeStage::TupleTable`) for the tuple
+// probe tests: rows are linked in order through `TupleDirLink` (head
+// insertion, so chains keep the former `heads`/`next` order). `salt_fn(i, h)`
+// may override a record salt to build salt-collision decoys.
+struct TupleTableForTest {
+  std::vector<uint64_t> dir;
+  std::vector<uint64_t> slab;
+  uint64_t mask{0};
+  uint32_t key_words{0};
+  [[nodiscard]] uint8_t* Rec(uint32_t rid) {
+    return reinterpret_cast<uint8_t*>(slab.data()) +
+           size_t{rid} * JitHtProbeStage::TupleRecordStride(key_words);
+  }
+  void Link(uint32_t rid, uint64_t bucket, uint16_t salt,
+            std::span<const uint64_t> words) {
+    using J = JitHtProbeStage;
+    uint8_t* rec = Rec(rid);
+    std::memcpy(rec + J::kTupleRecSaltOff, &salt, sizeof(salt));
+    for (uint32_t k = 0; k < key_words; ++k) {
+      std::memcpy(rec + J::kTupleRecKeyOff + 8U * k, &words[k], 8);
+    }
+    J::TupleDirLink(&dir[bucket & mask], rec, salt, rid);
+  }
+  [[nodiscard]] JitHtProbeStage::TupleTable View() const {
+    return {
+        dir.data(),
+        slab.empty() ? nullptr : reinterpret_cast<const uint8_t*>(slab.data()),
+        mask, JitHtProbeStage::TupleRecordStride(key_words), key_words};
+  }
+};
+
+TupleTableForTest EmptyTupleTableForTest(size_t mask, uint32_t key_words,
+                                         size_t rows) {
+  TupleTableForTest t;
+  t.mask = mask;
+  t.key_words = key_words;
+  t.dir.assign(mask + 1, JitHtProbeStage::kTupleDirEmpty);
+  t.slab.assign(rows * JitHtProbeStage::TupleRecordStride(key_words) / 8, 0);
+  return t;
+}
+
+// `word_fn(i, k)` is the inline compare word of key `k` (raw INT64 keys;
+// dictionary keys store 0 and compare `build_codes`).
+template <typename HashFn, typename WordFn>
+TupleTableForTest MakeTupleTableForTest(size_t mask, uint32_t key_words,
+                                        size_t rows, HashFn&& hash_fn,
+                                        WordFn&& word_fn) {
+  TupleTableForTest t = EmptyTupleTableForTest(mask, key_words, rows);
+  std::vector<uint64_t> words(key_words);
+  for (uint32_t i = 0; i < rows; ++i) {
+    for (uint32_t k = 0; k < key_words; ++k) words[k] = word_fn(i, k);
+    const uint64_t h = hash_fn(i);
+    t.Link(i, h, HashSpec::Salt16(h), words);
+  }
+  return t;
+}
+
 TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using K = JitHtProbeStage::Kernel;
@@ -25059,9 +25505,8 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   constexpr uint32_t kNil = UINT32_MAX;
   const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
 
-  // Build a small salted tuple table with 32-byte rows holding:
-  //   off 0: int64 k0, off 8: int64 k1, off 16: int64 k2, dict code in
-  //   `bcodes`.
+  // Build a small salted tuple table with packed inline-key records holding
+  // raw INT64 keys (k0, k1, k2); dict codes live in `bcodes`.
   // Includes duplicates (1:N chain) and a deliberate bucket/salt collision.
   const std::vector<std::string_view> bdict{"alpha", "beta", "gamma"};
   std::vector<uint64_t> dhash(bdict.size());
@@ -25076,29 +25521,16 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
       {1, 20, 100, 1}, {4, 40, 400, 0}, {-5, 0, 9, 2},
   };
   const size_t bn = brows.size();
-  std::vector<uint8_t> rbuf(bn * 24 + 8, 0);
-  std::vector<const uint8_t*> bptrs(bn);
   std::vector<uint32_t> bcodes(bn);
-  for (size_t i = 0; i < bn; ++i) {
-    // Shift by 1 byte to exercise unaligned tuple loads.
-    uint8_t* p = rbuf.data() + i * 24 + 1;
-    bptrs[i] = p;
-    std::memcpy(p + 0, &brows[i].k0, 8);
-    std::memcpy(p + 8, &brows[i].k1, 8);
-    std::memcpy(p + 16, &brows[i].k2, 8);
-    bcodes[i] = brows[i].d;
-  }
-  auto build_ht = [&](size_t mask, auto hash_fn) {
-    std::vector<uint32_t> heads(mask + 1, kNil), next(bn, kNil);
-    std::vector<uint16_t> salt(bn, 0);
-    for (uint32_t i = 0; i < bn; ++i) {
-      const uint64_t h = hash_fn(i);
-      salt[i] = HashSpec::Salt16(h);
-      const size_t b = h & mask;
-      next[i] = heads[b];
-      heads[b] = i;
-    }
-    return std::tuple{heads, next, salt};
+  for (size_t i = 0; i < bn; ++i) bcodes[i] = brows[i].d;
+  // Inline key words: `key_of(i, c)` is build column `c` (k0, k1, k2).
+  auto key_of = [&](uint32_t i, uint32_t c) {
+    const int64_t v =
+        c == 0 ? brows[i].k0 : (c == 1 ? brows[i].k1 : brows[i].k2);
+    return static_cast<uint64_t>(v);
+  };
+  auto build_ht = [&](size_t mask, uint32_t kw, auto hash_fn, auto word_fn) {
+    return MakeTupleTableForTest(mask, kw, bn, hash_fn, word_fn);
   };
 
   constexpr size_t kP = 12;
@@ -25132,8 +25564,11 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
       const std::string& ir = irs.back();
       EXPECT_NE(ir.find("!alias.scope"), std::string::npos) << pfx;
       EXPECT_NE(ir.find("@llvm.prefetch"), std::string::npos) << pfx;
+      // K18a: `multi_i64`'s pass-A row loop is small enough for LLVM to
+      // unswitch on `sel != null`, so its sel load leaves `htc.sel.t` (the
+      // per-line tag check above still covers it).
       const bool check_sel_bb =
-          std::string_view(pfx) != "tinylamb_ht_probe_u128-";
+          std::string_view(pfx) == "tinylamb_ht_probe_composite-";
       bool in_fn = false;
       bool in_sel_t = false;
       bool saw_sel_load = false;
@@ -25174,20 +25609,21 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
       }
     }
     // Out-of-range dict code returns SIZE_MAX.
-    auto [ch, cn, cs] = build_ht(15, [&](uint32_t i) {
-      return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k0));
-    });
+    const auto ct = build_ht(
+        15, 1,
+        [&](uint32_t i) {
+          return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k0));
+        },
+        [&](uint32_t i, uint32_t) { return key_of(i, 0); });
     const uint8_t bad_code = 4;
     const CCol cols[2]{
-        {1, &bad_code, nullptr, remap.data(), 4, 0, dhash.data(),
-         bcodes.data()},
-        {8, pk0.data(), nullptr, nullptr, 0, 0, nullptr, nullptr},
+        {1, &bad_code, nullptr, remap.data(), 4, dhash.data(), bcodes.data()},
+        {8, pk0.data(), nullptr, nullptr, 0, nullptr, nullptr},
     };
     uint32_t op = 0, ob = 0;
     size_t cc = 0;
-    EXPECT_EQ(kc->ProbeTupleComposite(
-                  M::kInner, ch.data(), cn.data(), cs.data(), bptrs.data(), 15,
-                  cols, 2, nullptr, 0, 1, &op, &ob, nullptr, nullptr, &cc),
+    EXPECT_EQ(kc->ProbeTupleComposite(M::kInner, ct.View(), cols, 2, nullptr, 0,
+                                      1, &op, &ob, nullptr, nullptr, &cc),
               SIZE_MAX);
   }
 
@@ -25200,9 +25636,13 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
 
     // 1. kTupleU128 (both small mask=3 with collisions and large mask=4095).
     for (const size_t mask : {size_t{3}, size_t{4095}}) {
-      auto [h, nx, s] = build_ht(mask, [&](uint32_t i) {
-        return HashCombine64(HashInt64(brows[i].k0), HashInt64(brows[i].k1));
-      });
+      const auto t = build_ht(
+          mask, 2,
+          [&](uint32_t i) {
+            return HashCombine64(HashInt64(brows[i].k0),
+                                 HashInt64(brows[i].k1));
+          },
+          key_of);
       for (const M mode :
            {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
         const bool pair = mode == M::kInner || mode == M::kProbeOuter;
@@ -25210,15 +25650,15 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
             rcn{};
         size_t jcc = 0, rcc = 0;
         const size_t jn = ku->ProbeTupleU128(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, 0, 8,
-            pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0, sel.size(),
-            jp.data(), pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
-            pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
+            mode, t.View(), pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0,
+            sel.size(), jp.data(), pair ? jb.data() : nullptr,
+            pair ? jcp.data() : nullptr, pair ? jcn.data() : nullptr,
+            pair ? &jcc : nullptr);
         const size_t rn = km->ProbeTupleU128(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, 0, 8,
-            pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0, sel.size(),
-            rp.data(), pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
-            pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
+            mode, t.View(), pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0,
+            sel.size(), rp.data(), pair ? rb.data() : nullptr,
+            pair ? rcp.data() : nullptr, pair ? rcn.data() : nullptr,
+            pair ? &rcc : nullptr);
         ASSERT_EQ(jn, rn) << tier << " mask=" << mask;
         EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
                   std::vector(rp.begin(), rp.begin() + rn));
@@ -25236,12 +25676,14 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
 
     // 2. kTupleMultiInt64 (3 keys).
     {
-      auto [h, nx, s] = build_ht(3, [&](uint32_t i) {
-        return HashCombine64(
-            HashCombine64(HashInt64(brows[i].k0), HashInt64(brows[i].k1)),
-            HashInt64(brows[i].k2));
-      });
-      const std::array<uint32_t, 3> offs{0, 8, 16};
+      const auto t = build_ht(
+          3, 3,
+          [&](uint32_t i) {
+            return HashCombine64(
+                HashCombine64(HashInt64(brows[i].k0), HashInt64(brows[i].k1)),
+                HashInt64(brows[i].k2));
+          },
+          key_of);
       const std::array<const int64_t*, 3> cols{pk0.data(), pk1.data(),
                                                pk2.data()};
       const std::array<const uint64_t*, 3> nms{&n0, &n1, nullptr};
@@ -25252,14 +25694,12 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
             rcn{};
         size_t jcc = 0, rcc = 0;
         const size_t jn = km->ProbeTupleMultiInt64(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), 3, 3,
-            offs.data(), cols.data(), nms.data(), nullptr, 0, kP, jp.data(),
-            pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
+            mode, t.View(), 3, cols.data(), nms.data(), nullptr, 0, kP,
+            jp.data(), pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
             pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
         const size_t rn = ku->ProbeTupleMultiInt64(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), 3, 3,
-            offs.data(), cols.data(), nms.data(), nullptr, 0, kP, rp.data(),
-            pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
+            mode, t.View(), 3, cols.data(), nms.data(), nullptr, 0, kP,
+            rp.data(), pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
             pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
         ASSERT_EQ(jn, rn) << tier;
         EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
@@ -25275,13 +25715,16 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
     // 3. kTupleComposite (dict-code + int64, incl. ('missing', NULL) for
     //    kNullAwareAnti at row 10!).
     {
-      auto [h, nx, s] = build_ht(7, [&](uint32_t i) {
-        return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k1));
-      });
+      const auto t = build_ht(
+          7, 1,
+          [&](uint32_t i) {
+            return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k1));
+          },
+          [&](uint32_t i, uint32_t) { return key_of(i, 1); });
       const CCol cols[2]{
-          {1, pd8.data(), nullptr, remap.data(), 4, 0, dhash.data(),
+          {1, pd8.data(), nullptr, remap.data(), 4, dhash.data(),
            bcodes.data()},
-          {8, pk1.data(), &n1, nullptr, 0, 8, nullptr, nullptr},
+          {8, pk1.data(), &n1, nullptr, 0, nullptr, nullptr},
       };
       for (const M mode :
            {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
@@ -25290,15 +25733,13 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
             rcn{};
         size_t jcc = 0, rcc = 0;
         const size_t jn = kc->ProbeTupleComposite(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), 7, cols, 2,
-            nullptr, 0, kP, jp.data(), pair ? jb.data() : nullptr,
-            pair ? jcp.data() : nullptr, pair ? jcn.data() : nullptr,
-            pair ? &jcc : nullptr);
+            mode, t.View(), cols, 2, nullptr, 0, kP, jp.data(),
+            pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
+            pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
         const size_t rn = ku->ProbeTupleComposite(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), 7, cols, 2,
-            nullptr, 0, kP, rp.data(), pair ? rb.data() : nullptr,
-            pair ? rcp.data() : nullptr, pair ? rcn.data() : nullptr,
-            pair ? &rcc : nullptr);
+            mode, t.View(), cols, 2, nullptr, 0, kP, rp.data(),
+            pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
+            pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
         ASSERT_EQ(jn, rn) << tier << " mode=" << static_cast<int>(mode);
         EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
                   std::vector(rp.begin(), rp.begin() + rn));
@@ -25319,11 +25760,10 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   }
 }
 
-TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
+TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using K = JitHtProbeStage::Kernel;
   using M = JitHtProbeStage::CompositeMode;
-  constexpr uint32_t kNil = UINT32_MAX;
   const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
 
   {
@@ -25336,14 +25776,23 @@ TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
     const auto pre_irs =
         dump.ReadMatching("tinylamb_ht_probe_u128-", ".pre.ll");
     ASSERT_FALSE(pre_irs.empty());
-    EXPECT_NE(pre_irs.back().find("l26_amac"), std::string::npos);
-    EXPECT_NE(pre_irs.back().find("l26_serial"), std::string::npos);
+    EXPECT_EQ(pre_irs.back().find("l26_amac"), std::string::npos);
 
     const auto irs = dump.ReadMatching("tinylamb_ht_probe_u128-", ".ll");
     ASSERT_FALSE(irs.empty());
     const std::string& ir = irs.back();
-    EXPECT_NE(ir.find("!\"tinylamb.l25.amac\""), std::string::npos);
-    EXPECT_NE(ir.find("@llvm.prefetch"), std::string::npos);
+    EXPECT_EQ(ir.find("!\"tinylamb.l25.amac\""), std::string::npos);
+    EXPECT_NE(ir.find("u128.h"), std::string::npos);
+    EXPECT_NE(ir.find("u128.hd"), std::string::npos);
+    EXPECT_NE(ir.find("u128.r"), std::string::npos);
+    size_t pf_calls = 0;
+    size_t pos = 0;
+    while ((pos = ir.find("call void @llvm.prefetch", pos)) !=
+           std::string::npos) {
+      ++pf_calls;
+      pos += 24;
+    }
+    EXPECT_GE(pf_calls, 3U);  // dir lookahead + head + next record.
     EXPECT_NE(ir.find("!alias.scope"), std::string::npos);
     EXPECT_NE(ir.find("!noalias"), std::string::npos);
     EXPECT_EQ(ir.find(" = alloca "), std::string::npos);
@@ -25389,9 +25838,8 @@ TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
   }
 
   auto run_and_check = [&](const char* tier, const JitHtProbeStage& ku,
-                           const JitHtProbeStage& ref, const uint32_t* heads,
-                           const uint32_t* next, const uint16_t* salt,
-                           const uint8_t* const* bptrs, size_t mask,
+                           const JitHtProbeStage& ref,
+                           const JitHtProbeStage::TupleTable& table,
                            const std::string& label,
                            std::initializer_list<size_t> counts) {
     for (const size_t count : counts) {
@@ -25399,46 +25847,51 @@ TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
         for (const M mode : {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti,
                              M::kProbeOuter}) {
           const bool pair = mode == M::kInner || mode == M::kProbeOuter;
-          std::vector<uint32_t> jp(count), jb(count), jcp(count), jcn(count),
-              rp(count), rb(count), rcp(count), rcn(count);
-          size_t jcc = 0, rcc = 0;
-          const size_t jn = ku.ProbeTupleU128(
-              mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
-              null0.data(), pk1.data(), null1.data(),
-              use_sel ? sel.data() : nullptr, 0, count, jp.data(),
-              pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
-              pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
-          const size_t rn = ref.ProbeTupleU128(
-              mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
-              null0.data(), pk1.data(), null1.data(),
-              use_sel ? sel.data() : nullptr, 0, count, rp.data(),
-              pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
-              pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
-          ASSERT_EQ(jn, rn)
-              << tier << " " << label << " count=" << count
-              << " sel=" << use_sel << " mode=" << static_cast<int>(mode);
-          EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
-                    std::vector(rp.begin(), rp.begin() + rn))
-              << tier << " " << label;
-          if (pair) {
-            EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
-                      std::vector(rb.begin(), rb.begin() + rn))
+          const auto cont_opts = pair ? std::initializer_list<bool>{true, false}
+                                      : std::initializer_list<bool>{false};
+          for (const bool with_cont : cont_opts) {
+            std::vector<uint32_t> jp(count), jb(count), jcp(count), jcn(count),
+                rp(count), rb(count), rcp(count), rcn(count);
+            size_t jcc = 0, rcc = 0;
+            const size_t jn = ku.ProbeTupleU128(
+                mode, table, pk0.data(), null0.data(), pk1.data(), null1.data(),
+                use_sel ? sel.data() : nullptr, 0, count, jp.data(),
+                pair ? jb.data() : nullptr, with_cont ? jcp.data() : nullptr,
+                with_cont ? jcn.data() : nullptr, with_cont ? &jcc : nullptr);
+            const size_t rn = ref.ProbeTupleU128(
+                mode, table, pk0.data(), null0.data(), pk1.data(), null1.data(),
+                use_sel ? sel.data() : nullptr, 0, count, rp.data(),
+                pair ? rb.data() : nullptr, with_cont ? rcp.data() : nullptr,
+                with_cont ? rcn.data() : nullptr, with_cont ? &rcc : nullptr);
+            ASSERT_EQ(jn, rn)
+                << tier << " " << label << " count=" << count
+                << " sel=" << use_sel << " mode=" << static_cast<int>(mode)
+                << " cont=" << with_cont;
+            EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
+                      std::vector(rp.begin(), rp.begin() + rn))
                 << tier << " " << label;
-            ASSERT_EQ(jcc, rcc) << tier << " " << label;
-            EXPECT_EQ(std::vector(jcp.begin(), jcp.begin() + jcc),
-                      std::vector(rcp.begin(), rcp.begin() + rcc))
-                << tier << " " << label;
-            EXPECT_EQ(std::vector(jcn.begin(), jcn.begin() + jcc),
-                      std::vector(rcn.begin(), rcn.begin() + rcc))
-                << tier << " " << label;
+            if (pair) {
+              EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
+                        std::vector(rb.begin(), rb.begin() + rn))
+                  << tier << " " << label;
+              if (with_cont) {
+                ASSERT_EQ(jcc, rcc) << tier << " " << label;
+                EXPECT_EQ(std::vector(jcp.begin(), jcp.begin() + jcc),
+                          std::vector(rcp.begin(), rcp.begin() + rcc))
+                    << tier << " " << label;
+                EXPECT_EQ(std::vector(jcn.begin(), jcn.begin() + jcc),
+                          std::vector(rcn.begin(), rcn.begin() + rcc))
+                    << tier << " " << label;
+              }
+            }
           }
         }
       }
     }
   };
 
-  constexpr size_t kLargeMask = 262143;  // 262144 * 16 = 4 MiB > L3 (AMAC).
-  std::vector<uint32_t> heads(kLargeMask + 1, kNil);
+  constexpr size_t kLargeMask =
+      262143;  // 262144 buckets (>= kPrefetchMinMask).
 
   for (const char* tier : {"A", "B", "D"}) {
     const ScopedEnvVar te("TINYLAMB_JIT_TIER", tier);
@@ -25447,62 +25900,49 @@ TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
     const auto ref = JitHtProbeStage::Acquire(K::kTupleMultiInt64);
     ASSERT_TRUE(ku && ref) << tier;
 
-    // Empty HT with null entry pointers (must never dereference or prefetch
-    // salt/bptrs on either l26_serial or l26_amac paths).
-    std::fill(heads.begin(), heads.begin() + 64, kNil);
-    run_and_check(tier, *ku, *ref, heads.data(), nullptr, nullptr, nullptr, 63,
-                  "empty_serial", {0, 1, 15, 64, 513});
-    std::fill(heads.begin(), heads.begin() + kLargeMask + 1, kNil);
-    run_and_check(tier, *ku, *ref, heads.data(), nullptr, nullptr, nullptr,
-                  kLargeMask, "empty_amac", {0, 1, 15, 64, 513});
+    // Empty HT with a null record slab (must never dereference or prefetch
+    // records on either small or large masks).
+    run_and_check(tier, *ku, *ref, EmptyTupleTableForTest(63, 2, 0).View(),
+                  "empty_small", {0, 1, 15, 64, 513});
+    run_and_check(tier, *ku, *ref,
+                  EmptyTupleTableForTest(kLargeMask, 2, 0).View(),
+                  "empty_large", {0, 1, 15, 64, 513});
 
     for (const size_t mask :
          {size_t{63}, size_t{4095}, size_t{131071}, kLargeMask}) {
-      std::fill(heads.begin(), heads.begin() + mask + 1, kNil);
       for (const size_t chain_len :
            {size_t{1}, size_t{2}, size_t{8}, size_t{64}}) {
         // Reserve room for chain_len + duplicate match + half-collision + extra
         // rows.
         const size_t bn = chain_len + 4;
-        std::vector<uint8_t> rbuf(bn * 16 + 8, 0);
-        std::vector<const uint8_t*> bptrs(bn);
-        std::vector<uint32_t> next(bn, kNil);
-        std::vector<uint16_t> salt(bn, 0);
-        auto put_row = [&](size_t idx, int64_t k0, int64_t k1) {
-          uint8_t* p = rbuf.data() + idx * 16 + 1;  // Unaligned tuple pointer.
-          bptrs[idx] = p;
-          std::memcpy(p, &k0, 8);
-          std::memcpy(p + 8, &k1, 8);
+        TupleTableForTest t = EmptyTupleTableForTest(mask, 2, bn);
+        auto put_row = [&](size_t idx, int64_t k0, int64_t k1, uint64_t bucket,
+                           uint16_t salt) {
+          const std::array<uint64_t, 2> words{static_cast<uint64_t>(k0),
+                                              static_cast<uint64_t>(k1)};
+          t.Link(static_cast<uint32_t>(idx), bucket, salt, words);
         };
 
         const uint64_t h_target = HashCombine64(HashInt64(100), HashInt64(200));
         const size_t b_target = h_target & mask;
         const uint16_t ws_target = HashSpec::Salt16(h_target);
 
-        uint32_t prev = kNil;
         // Tail entry is the matching (100, 200) row.
-        put_row(0, 100, 200);
-        salt[0] = ws_target;
-        next[0] = prev;
-        prev = 0;
+        put_row(0, 100, 200, b_target, ws_target);
 
         for (size_t i = 1; i < chain_len; ++i) {
           // Alternate matching-salt half-collisions and mismatching-salt
           // decoys to exercise both salt filtering and full 128-bit compare.
           if ((i % 3) == 0) {
-            put_row(i, 100, 200);  // Duplicate key for continuation lists.
-            salt[i] = ws_target;
+            // Duplicate key for continuation lists.
+            put_row(i, 100, 200, b_target, ws_target);
           } else if ((i % 2) == 0) {
-            put_row(i, 100, 201);
-            salt[i] = ws_target;
+            put_row(i, 100, 201, b_target, ws_target);
           } else {
-            put_row(i, 101, 200);
-            salt[i] = static_cast<uint16_t>(ws_target ^ 1U);
+            put_row(i, 101, 200, b_target,
+                    static_cast<uint16_t>(ws_target ^ 1U));
           }
-          next[i] = prev;
-          prev = static_cast<uint32_t>(i);
         }
-        heads[b_target] = prev;
 
         // Also insert an independent match for (300, 400) and (-7, 99999).
         size_t extra_id = chain_len;
@@ -25510,12 +25950,8 @@ TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
                                        {-7, 99999},
                                        {100, 201},
                                        {101, 200}}) {
-          put_row(extra_id, ek0, ek1);
           const uint64_t eh = HashCombine64(HashInt64(ek0), HashInt64(ek1));
-          const size_t eb = eh & mask;
-          salt[extra_id] = HashSpec::Salt16(eh);
-          next[extra_id] = heads[eb];
-          heads[eb] = static_cast<uint32_t>(extra_id);
+          put_row(extra_id, ek0, ek1, eh & mask, HashSpec::Salt16(eh));
           ++extra_id;
         }
 
@@ -25525,18 +25961,7 @@ TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
             (chain_len == 64 && mask == kLargeMask)
                 ? std::initializer_list<size_t>{0, 1, 15, 64, 513}
                 : std::initializer_list<size_t>{15, 513};
-        run_and_check(tier, *ku, *ref, heads.data(), next.data(), salt.data(),
-                      bptrs.data(), mask, label, counts);
-
-        // Clear modified buckets before the next chain length.
-        heads[b_target] = kNil;
-        for (const auto& [ek0, ek1] : {std::pair<int64_t, int64_t>{300, 400},
-                                       {-7, 99999},
-                                       {100, 201},
-                                       {101, 200}}) {
-          const uint64_t eh = HashCombine64(HashInt64(ek0), HashInt64(ek1));
-          heads[eh & mask] = kNil;
-        }
+        run_and_check(tier, *ku, *ref, t.View(), label, counts);
       }
     }
   }
@@ -25708,20 +26133,15 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   constexpr size_t kP = 18;
   const std::array<uint64_t, 4> dhash{HashBytes64("a"), HashBytes64("b"),
                                       HashBytes64("c"), HashBytes64("d")};
-  std::vector<uint8_t> rbuf(kB * kMaxK * 8 + 8, 0);
-  std::vector<const uint8_t*> bptrs(kB);
   std::array<std::vector<uint32_t>, kMaxK> bcodes;
   std::array<std::array<int64_t, kMaxK>, kB> bints{};
   for (size_t k = 0; k < kMaxK; ++k) bcodes[k].resize(kB);
   for (size_t i = 0; i < kB; ++i) {
-    uint8_t* p = rbuf.data() + i * kMaxK * 8 + 1;
-    bptrs[i] = p;
     for (size_t k = 0; k < kMaxK; ++k) {
       // Rows 0 and 1 duplicate to exercise 1:N continuation chains.
       const size_t src = (i == 1) ? 0 : i;
       bints[i][k] = static_cast<int64_t>((src * 3 + k) % 4);
       bcodes[k][i] = static_cast<uint32_t>((src + k) % 3);
-      std::memcpy(p + k * 8, &bints[i][k], 8);
     }
   }
 
@@ -25749,40 +26169,43 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   }
 
   auto build_ht = [&](size_t mask, const CCol* cols, uint32_t nk) {
-    std::vector<uint32_t> heads(mask + 1, kNil), next(kB, kNil);
-    std::vector<uint16_t> salt(kB, 0);
-    for (uint32_t i = 0; i < kB; ++i) {
-      uint64_t h = 0;
-      for (uint32_t k = 0; k < nk; ++k) {
-        const uint64_t hk = cols[k].code_bytes == 8 ? HashInt64(bints[i][k])
-                                                    : dhash[bcodes[k][i]];
-        h = (k == 0) ? hk : HashCombine64(h, hk);
-      }
-      salt[i] = HashSpec::Salt16(h);
-      const size_t b = h & mask;
-      next[i] = heads[b];
-      heads[b] = i;
+    std::vector<uint32_t> inline_cols;
+    for (uint32_t k = 0; k < nk; ++k) {
+      if (cols[k].code_bytes == 8) inline_cols.push_back(k);
     }
-    return std::tuple{heads, next, salt};
+    return MakeTupleTableForTest(
+        mask, static_cast<uint32_t>(inline_cols.size()), kB,
+        [&](uint32_t i) {
+          uint64_t h = 0;
+          for (uint32_t k = 0; k < nk; ++k) {
+            const uint64_t hk = cols[k].code_bytes == 8 ? HashInt64(bints[i][k])
+                                                        : dhash[bcodes[k][i]];
+            h = (k == 0) ? hk : HashCombine64(h, hk);
+          }
+          return h;
+        },
+        [&](uint32_t i, uint32_t slot) {
+          return static_cast<uint64_t>(bints[i][inline_cols[slot]]);
+        });
   };
 
   auto check_case = [&](const char* label, M mode, const CCol* cols,
                         uint32_t nk, size_t mask, const uint32_t* use_sel,
                         bool with_cont, size_t cnt) {
-    auto [h, nx, s] = build_ht(mask, cols, nk);
+    const auto t = build_ht(mask, cols, nk);
     const bool pair = mode == M::kInner || mode == M::kProbeOuter;
     for (int pass = 0; pass < 2; ++pass) {
       std::array<uint32_t, kP> jp{}, jb{}, jcp{}, jcn{}, rp{}, rb{}, rcp{},
           rcn{};
       size_t jcc = 0, rcc = 0;
       const size_t jn = kc->ProbeTupleComposite(
-          mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, cols, nk,
-          use_sel, 0, cnt, jp.data(), pair ? jb.data() : nullptr,
+          mode, t.View(), cols, nk, use_sel, 0, cnt, jp.data(),
+          pair ? jb.data() : nullptr,
           (pair && with_cont) ? jcp.data() : nullptr,
           (pair && with_cont) ? jcn.data() : nullptr, pair ? &jcc : nullptr);
       const size_t rn = ref->ProbeTupleComposite(
-          mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, cols, nk,
-          use_sel, 0, cnt, rp.data(), pair ? rb.data() : nullptr,
+          mode, t.View(), cols, nk, use_sel, 0, cnt, rp.data(),
+          pair ? rb.data() : nullptr,
           (pair && with_cont) ? rcp.data() : nullptr,
           (pair && with_cont) ? rcn.data() : nullptr, pair ? &rcc : nullptr);
       ASSERT_EQ(jn, rn) << label << " pass=" << pass;
@@ -25809,7 +26232,7 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   // 1-key dict (1B, no remap), 2-key mixed, 3-key mixed (IR target), 8-key
   // specialized boundary, and 9-key generic fallback across all 5 join modes.
   {
-    const CCol c1[1]{{1, pd1[0].data(), nullptr, nullptr, 4, 0, dhash.data(),
+    const CCol c1[1]{{1, pd1[0].data(), nullptr, nullptr, 4, dhash.data(),
                       bcodes[0].data()}};
     check_case("1k_dict1_empty", M::kInner, c1, 1, 1, nullptr, true, 0);
     check_case("1k_dict1_one", M::kInner, c1, 1, 1, nullptr, true, 1);
@@ -25817,9 +26240,9 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   }
   {
     const CCol c2[2]{
-        {2, pd2[0].data(), &pnulls[0], remap.data(), 4, 0, dhash.data(),
+        {2, pd2[0].data(), &pnulls[0], remap.data(), 4, dhash.data(),
          bcodes[0].data()},
-        {8, pints[1].data(), &pnulls[1], nullptr, 0, 8, nullptr, nullptr},
+        {8, pints[1].data(), &pnulls[1], nullptr, 0, nullptr, nullptr},
     };
     for (const M mode :
          {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
@@ -25829,11 +26252,10 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   }
   {
     const CCol c3[3]{
-        {1, pd1[0].data(), nullptr, remap.data(), 4, 0, dhash.data(),
+        {1, pd1[0].data(), nullptr, remap.data(), 4, dhash.data(),
          bcodes[0].data()},
-        {2, pd2[1].data(), nullptr, nullptr, 4, 0, dhash.data(),
-         bcodes[1].data()},
-        {8, pints[2].data(), nullptr, nullptr, 0, 16, nullptr, nullptr},
+        {2, pd2[1].data(), nullptr, nullptr, 4, dhash.data(), bcodes[1].data()},
+        {8, pints[2].data(), nullptr, nullptr, 0, nullptr, nullptr},
     };
     check_case("3k_mixed_ir", M::kInner, c3, 3, 1, nullptr, true, kP);
   }
@@ -25849,7 +26271,6 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
                  (k == 0) ? &pnulls[k] : nullptr,
                  (k % 4 == 0) ? remap.data() : nullptr,
                  4,
-                 0,
                  dhash.data(),
                  bcodes[k].data()};
       } else {
@@ -25858,7 +26279,6 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
                  (k == 1) ? &pnulls[k] : nullptr,
                  nullptr,
                  0,
-                 k * 8U,
                  nullptr,
                  nullptr};
       }
@@ -25871,11 +26291,11 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   {
     std::array<CCol, 9> c9{};
     for (uint32_t k = 0; k < 9; ++k) {
-      c9[k] = (k % 3 == 0)
-                  ? CCol{4, pd4[k].data(), &pnulls[k],      remap.data(), 4,
-                         0, dhash.data(),  bcodes[k].data()}
-                  : CCol{8, pints[k].data(), nullptr, nullptr,
-                         0, k * 8U,          nullptr, nullptr};
+      c9[k] =
+          (k % 3 == 0)
+              ? CCol{4, pd4[k].data(), &pnulls[k],      remap.data(),
+                     4, dhash.data(),  bcodes[k].data()}
+              : CCol{8, pints[k].data(), nullptr, nullptr, 0, nullptr, nullptr};
     }
     check_case("9k_fallback_inner", M::kInner, c9.data(), 9, 1, nullptr, true,
                kP);
@@ -25889,17 +26309,16 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
     const uint8_t miss_code = 1;  // remap[1] == kNil
     const uint8_t bad_code = 4;   // >= dict_size (4)
     const CCol cbad[2]{
-        {1, &miss_code, nullptr, remap.data(), 4, 0, dhash.data(),
+        {1, &miss_code, nullptr, remap.data(), 4, dhash.data(),
          bcodes[0].data()},
-        {1, &bad_code, nullptr, nullptr, 4, 0, dhash.data(), bcodes[1].data()},
+        {1, &bad_code, nullptr, nullptr, 4, dhash.data(), bcodes[1].data()},
     };
-    auto [h, nx, s] = build_ht(1, cbad, 2);
+    const auto t = build_ht(1, cbad, 2);
     for (int pass = 0; pass < 2; ++pass) {
       uint32_t op = 0, ob = 0;
       size_t cc = 0;
-      EXPECT_EQ(kc->ProbeTupleComposite(
-                    M::kInner, h.data(), nx.data(), s.data(), bptrs.data(), 1,
-                    cbad, 2, nullptr, 0, 1, &op, &ob, nullptr, nullptr, &cc),
+      EXPECT_EQ(kc->ProbeTupleComposite(M::kInner, t.View(), cbad, 2, nullptr,
+                                        0, 1, &op, &ob, nullptr, nullptr, &cc),
                 SIZE_MAX);
     }
   }
@@ -25928,24 +26347,23 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   // Cache-key isolation across flipped remap, null_bm, sel, code_bytes, mode,
   // and out_cont_probe.
   const CCol iso_no_remap[2]{
-      {1, pd1[0].data(), nullptr, nullptr, 4, 0, dhash.data(),
-       bcodes[0].data()},
-      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+      {1, pd1[0].data(), nullptr, nullptr, 4, dhash.data(), bcodes[0].data()},
+      {8, pints[1].data(), nullptr, nullptr, 0, nullptr, nullptr},
   };
   const CCol iso_with_remap[2]{
-      {1, pd1[0].data(), nullptr, remap.data(), 4, 0, dhash.data(),
+      {1, pd1[0].data(), nullptr, remap.data(), 4, dhash.data(),
        bcodes[0].data()},
-      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+      {8, pints[1].data(), nullptr, nullptr, 0, nullptr, nullptr},
   };
   const CCol iso_with_null[2]{
-      {1, pd1[0].data(), &pnulls[0], remap.data(), 4, 0, dhash.data(),
+      {1, pd1[0].data(), &pnulls[0], remap.data(), 4, dhash.data(),
        bcodes[0].data()},
-      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+      {8, pints[1].data(), nullptr, nullptr, 0, nullptr, nullptr},
   };
   const CCol iso_u16[2]{
-      {2, pd2[0].data(), nullptr, remap.data(), 4, 0, dhash.data(),
+      {2, pd2[0].data(), nullptr, remap.data(), 4, dhash.data(),
        bcodes[0].data()},
-      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+      {8, pints[1].data(), nullptr, nullptr, 0, nullptr, nullptr},
   };
   check_case("iso_no_remap", M::kInner, iso_no_remap, 2, 1, nullptr, true, kP);
   check_case("iso_with_remap", M::kInner, iso_with_remap, 2, 1, nullptr, true,
@@ -26679,6 +27097,260 @@ TEST(JitTest, P12cFusedStarGroupedAggLayoutsNullsAndBail) {
   ASSERT_TRUE(k1);
 }
 
+TEST(JitTest, FusedStarHashMultiKeySumDoubleAndAntiNullSel) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+
+  // 1a. k_star == 1, hash (non-dense), ng == 2 (covers split_hash_p1 guard).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 1> s1{{
+        {.layout = StageProgram::HtLayout::kDirectArray, .key_source = 0},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 2> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 1},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{1, 0};
+    const std::array<StageAggBinding, 2> aggs{{
+        {.spec = {.kind = JitStageAggKind::kSumInt64,
+                  .meta_kind_byte = 1,
+                  .needs_count = true},
+         .expr_index = StageAggBinding::kDirectInput},
+        {.spec = {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+         .expr_index = StageAggBinding::kDirectInput},
+    }};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, s1, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& sl = kern->AggLayout();
+
+    // dim0: fk 10 -> row 0 (k1=100, w=5), fk 11 -> row 1 (k1=200, w=9), fk 12
+    // -> miss.
+    const std::array<uint32_t, 3> da_heads{0, 1, UINT32_MAX};
+    const std::array<int64_t, 2> d0_k1{100, 200};
+    const std::array<int64_t, 2> d0_w{5, 9};
+    const std::array<int64_t, 4> fk{10, 12, 11, 10};
+    const std::array<int64_t, 4> g_k0{1, 1, 2, 3};  // (3,100) misses HT
+    // Insert groups (1,100)->0, (2,200)->1 into an 8-slot open-address table.
+    struct Bucket {
+      uint32_t gid{UINT32_MAX};
+      uint16_t salt{0};
+      uint16_t pad{0};
+    };
+    std::array<Bucket, 8> htab{};
+    const std::array<int64_t, 4> stored_keys{1, 100, 2, 200};
+    const std::array<uint16_t, 2> stored_nulls{0, 0};
+    auto put = [&](int64_t a, int64_t b, uint32_t gid) {
+      uint64_t h = 0x9E3779B97F4A7C15ULL;
+      h = HashCombine64(h, HashInt64(a));
+      h = HashCombine64(h, HashInt64(b));
+      h = HashUint64(h);
+      size_t idx = h & 7U;
+      while (htab[idx].gid != UINT32_MAX) idx = (idx + 1U) & 7U;
+      htab[idx] = {gid, static_cast<uint16_t>((h >> 32) & 0xFFFFU), 0};
+    };
+    put(1, 100, 0);
+    put(2, 200, 1);
+
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 1> rt{{
+        {da_heads.data(), 10, 2, nullptr, fk.data(), nullptr},
+    }};
+    const std::array<const int64_t*, 2> dk{g_k0.data(), d0_k1.data()};
+    const std::array<const int64_t*, 2> da{d0_w.data(), nullptr};
+    std::vector<uint8_t> state(2 * sl.record_bytes, 0);
+    std::array<uint16_t, 8> miss{};
+    uint32_t miss_n = 0;
+    std::array<uint64_t, 1> hits{};
+    std::array<uint64_t, 1> nrej{};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da.data();
+    args.buckets = reinterpret_cast<const uint64_t*>(htab.data());
+    args.bucket_mask = 7;
+    args.stored_keys = stored_keys.data();
+    args.stored_key_nulls = stored_nulls.data();
+    args.miss_rows = miss.data();
+    args.miss_cap = 8;
+    args.miss_count = &miss_n;
+    args.state_buf = state.data();
+    args.num_groups = 2;
+    args.count = 4;
+    args.star_steps = rt.data();
+    args.num_star_steps = 1;
+    args.out_step_hits = hits.data();
+    args.out_step_null_rej = nrej.data();
+
+    EXPECT_EQ(kern->RunFusedGroupedAggStage(args), 4U);
+
+    EXPECT_EQ(hits[0], 3U);
+    EXPECT_EQ(nrej[0], 0U);
+    ASSERT_EQ(miss_n, 1U);
+    EXPECT_EQ(miss[0], 3U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(state.data(), sl.fields[0]), 5);
+    EXPECT_EQ(AggStateLayout::LoadI64(state.data(), sl.fields[1].count_offset),
+              1);
+    const uint8_t* r1 = state.data() + sl.record_bytes;
+    EXPECT_EQ(AggStateLayout::LoadInt128(r1, sl.fields[0]), 9);
+    EXPECT_EQ(AggStateLayout::LoadI64(r1, sl.fields[1].count_offset), 1);
+  }
+
+  // 1b. k_star == 1, hash (non-dense), ng == 1, SUM(DOUBLE).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 1> s1{{
+        {.layout = StageProgram::HtLayout::kDirectArray, .key_source = 0},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 1> agg_srcs{1};
+    const std::array<StageAggBinding, 1> aggs{{
+        {.spec = {.kind = JitStageAggKind::kSumDouble,
+                  .meta_kind_byte = 2,
+                  .needs_count = true,
+                  .lazy_exact_f64 = true},
+         .expr_index = StageAggBinding::kDirectInput},
+    }};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, s1, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& sl = kern->AggLayout();
+
+    const std::array<uint32_t, 3> da_heads{0, 1, UINT32_MAX};
+    const std::array<int64_t, 2> d0_w{std::bit_cast<int64_t>(1.5),
+                                      std::bit_cast<int64_t>(2.25)};
+    const std::array<int64_t, 3> fk{10, 12, 11};
+    const std::array<int64_t, 3> g_k0{7, 7, 7};
+    struct Bucket {
+      uint32_t gid{UINT32_MAX};
+      uint16_t salt{0};
+      uint16_t pad{0};
+    };
+    std::array<Bucket, 8> htab{};
+    const uint64_t h =
+        HashUint64(HashCombine64(0x9E3779B97F4A7C15ULL, HashInt64(7)));
+    htab[h & 7U] = {0, static_cast<uint16_t>((h >> 32) & 0xFFFFU), 0};
+    const std::array<int64_t, 1> stored_keys{7};
+    const std::array<uint16_t, 1> stored_nulls{0};
+
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 1> rt{{
+        {da_heads.data(), 10, 2, nullptr, fk.data(), nullptr},
+    }};
+    const std::array<const int64_t*, 1> dk{g_k0.data()};
+    const std::array<const int64_t*, 1> da{d0_w.data()};
+    std::vector<uint8_t> state(sl.record_bytes, 0);
+    std::array<uint16_t, 4> miss{};
+    uint32_t miss_n = 0;
+    std::array<uint64_t, 1> hits{};
+    std::array<uint64_t, 1> nrej{};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da.data();
+    args.buckets = reinterpret_cast<const uint64_t*>(htab.data());
+    args.bucket_mask = 7;
+    args.stored_keys = stored_keys.data();
+    args.stored_key_nulls = stored_nulls.data();
+    args.miss_rows = miss.data();
+    args.miss_cap = 4;
+    args.miss_count = &miss_n;
+    args.state_buf = state.data();
+    args.num_groups = 1;
+    args.count = 3;
+    args.star_steps = rt.data();
+    args.num_star_steps = 1;
+    args.out_step_hits = hits.data();
+    args.out_step_null_rej = nrej.data();
+
+    EXPECT_EQ(kern->RunFusedGroupedAggStage(args), 3U);
+
+    EXPECT_EQ(hits[0], 2U);
+    EXPECT_EQ(nrej[0], 0U);
+    EXPECT_EQ(miss_n, 0U);
+    EXPECT_EQ(AggStateLayout::LoadI64(state.data(), sl.fields[0].count_offset),
+              2);
+    EXPECT_EQ(std::bit_cast<double>(AggStateLayout::LoadI64(
+                  state.data(), sl.fields[0].value_offset)),
+              3.75);
+  }
+
+  // 2. k_star == 2, step[0].is_anti with selection[i] == kNullRowIndex and
+  // step[1].key_source == 0 must reject safely without OOB read/SIGSEGV.
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 2> steps{{
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_anti = true},
+        {.layout = StageProgram::HtLayout::kDirectArray,
+         .key_source = 0,
+         .key_nullable = true},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{0, 0};
+    const std::array<StageAggBinding, 2> aggs{{
+        {.spec = {.kind = JitStageAggKind::kSumInt64,
+                  .meta_kind_byte = 1,
+                  .needs_count = true},
+         .expr_index = StageAggBinding::kDirectInput},
+        {.spec = {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+         .expr_index = StageAggBinding::kDirectInput},
+    }};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, steps, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& sl = kern->AggLayout();
+
+    const uint64_t bs_word = 1ULL << 2;  // base=10 -> key 12 present (dropped)
+    const std::array<uint32_t, 3> da_heads{0, 1, UINT32_MAX};  // base=20
+    const std::array<int64_t, 3> k0{11, 12, 13};
+    const std::array<int64_t, 3> k1{20, 21, 22};
+    const std::array<int64_t, 3> vals{100, 200, 300};
+    const std::array<int64_t, 3> g_keys{0, 0, 0};
+    const std::array<uint32_t, 4> sel{0, kNullRowIndex, 1, 2};
+    const std::array<uint32_t, 1> dgids{0};
+    const uint64_t zero_nulls = 0;
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 2> rt{{
+        {&bs_word, 10, 63, nullptr, k0.data(), nullptr},
+        {da_heads.data(), 20, 2, nullptr, k1.data(), &zero_nulls},
+    }};
+    const std::array<const int64_t*, 1> dk{g_keys.data()};
+    const std::array<const int64_t*, 2> da{vals.data(), nullptr};
+    std::vector<uint8_t> state(sl.record_bytes, 0);
+    std::array<uint64_t, 2> hits{};
+    std::array<uint64_t, 2> nrej{};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da.data();
+    args.selection = sel.data();
+    args.is_dense = true;
+    args.dense_gids = dgids.data();
+    args.dense_base = 0;
+    args.dense_span = 1;
+    args.state_buf = state.data();
+    args.num_groups = 1;
+    args.count = sel.size();
+    args.star_steps = rt.data();
+    args.num_star_steps = 2;
+    args.out_step_hits = hits.data();
+    args.out_step_null_rej = nrej.data();
+
+    EXPECT_EQ(kern->RunFusedGroupedAggStage(args), sel.size());
+
+    // sel[0]=0 passes anti & hits da -> counted; sel[1]=kNullRowIndex passes
+    // anti (null_rej[0]=1) and is null-rejected in step[1] (null_rej[1]=1);
+    // sel[2]=1 dropped by anti; sel[3]=2 passes anti and misses da.
+    EXPECT_EQ(hits, (std::array<uint64_t, 2>{3, 1}));
+    EXPECT_EQ(nrej, (std::array<uint64_t, 2>{1, 1}));
+    EXPECT_EQ(AggStateLayout::LoadInt128(state.data(), sl.fields[0]), 100);
+    EXPECT_EQ(AggStateLayout::LoadI64(state.data(), sl.fields[1].count_offset),
+              1);
+  }
+}
+
 TEST(JitTest, SingleGroupAggSimdMinMaxDoubleZeroSignAndNan) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
@@ -27381,6 +28053,11 @@ TEST(JitTest, FusedGroupedAggDeferredLoadInAllMemOpsTagged) {
   ASSERT_FALSE(irs.empty());
   for (const std::string& ir : irs) {
     ASSERT_NE(ir.find("!alias.scope"), std::string::npos);
+    EXPECT_EQ(ir.find("load volatile"), std::string::npos);
+    EXPECT_NE(ir.find("define internal preserve_mostcc i1 @fg.miss.slow("),
+              std::string::npos);
+    EXPECT_NE(ir.find("dereferenceable(88)"), std::string::npos);
+    EXPECT_NE(ir.find("dereferenceable(24)"), std::string::npos);
     bool in_fn = false;
     std::istringstream iss(ir);
     std::string line;
@@ -29505,16 +30182,12 @@ TEST(JitTest, Phase1W3BNoVolatileLoadsAndK17StatsEmitted) {
   }
 
   const std::array<uint64_t, 2> dhash{HashBytes64("x"), HashBytes64("y")};
-  std::vector<uint8_t> bbuf(16, 0);
   const int64_t bk0 = 5;
-  std::memcpy(bbuf.data(), &bk0, sizeof(bk0));
-  const std::array<const uint8_t*, 1> bptrs{bbuf.data()};
   const std::array<uint32_t, 1> bcodes{0};
-  std::vector<uint32_t> cheads(16, UINT32_MAX);
   const uint64_t ch = HashCombine64(HashInt64(bk0), dhash[0]);
-  cheads[ch & 15U] = 0;
-  const std::array<uint32_t, 1> cnext{UINT32_MAX};
-  const std::array<uint16_t, 1> csalt{HashSpec::Salt16(ch)};
+  const auto ctable = MakeTupleTableForTest(
+      15, 1, 1, [&](uint32_t) { return ch; },
+      [&](uint32_t, uint32_t) { return static_cast<uint64_t>(bk0); });
   const std::array<int64_t, 4> pk0{5, 6, 5, 5};
   const std::array<uint8_t, 4> pk1{0, 0, 1, 0};
   const std::array<CCol, 2> cols{{
@@ -29523,7 +30196,6 @@ TEST(JitTest, Phase1W3BNoVolatileLoadsAndK17StatsEmitted) {
        .null_bm = nullptr,
        .remap = nullptr,
        .dict_size = 0,
-       .build_offset = 0,
        .dict_hashes = nullptr,
        .build_codes = nullptr},
       {.code_bytes = 1,
@@ -29531,23 +30203,19 @@ TEST(JitTest, Phase1W3BNoVolatileLoadsAndK17StatsEmitted) {
        .null_bm = nullptr,
        .remap = nullptr,
        .dict_size = 2,
-       .build_offset = 0,
        .dict_hashes = dhash.data(),
        .build_codes = bcodes.data()},
   }};
   for (int pass = 0; pass < 2; ++pass) {
     std::array<uint32_t, 4> op{}, ob{};
     size_t cc = 0;
-    ASSERT_EQ(comp->ProbeTupleComposite(
-                  M::kInner, cheads.data(), cnext.data(), csalt.data(),
-                  bptrs.data(), 15, cols.data(), 2, nullptr, 0, 4, op.data(),
-                  ob.data(), nullptr, nullptr, &cc),
+    ASSERT_EQ(comp->ProbeTupleComposite(M::kInner, ctable.View(), cols.data(),
+                                        2, nullptr, 0, 4, op.data(), ob.data(),
+                                        nullptr, nullptr, &cc),
               2U);
   }
 
-  // Direct-input dense BuildFusedGroupAggSsa must also emit zero load volatile.
-  // (Deferred expression-input hash fused agg retains jit_scalar.cpp:3190
-  // pin_defer until LICM preserves register pressure on wide scalar loops.)
+  // BuildFusedGroupAggSsa must emit zero load volatile across Hot/Cold ABI.
   const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> gkeys{{
       {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput},
   }};
@@ -29686,22 +30354,17 @@ TEST(JitTest, Phase1W3BGuardedNullInputsAndTierParityWithMicroBuffer) {
   std::vector<int64_t> oob_keys(kRows, 5);
   std::vector<uint32_t> heads(20000, UINT32_MAX);
   heads[5] = 99U;
-  std::vector<uint8_t> bbuf(8, 0);
   const int64_t bk0 = 5;
-  std::memcpy(bbuf.data(), &bk0, sizeof(bk0));
-  const std::array<const uint8_t*, 1> bptrs{bbuf.data()};
-  std::vector<uint32_t> cheads(16, UINT32_MAX);
   const uint64_t ch = HashInt64(bk0);
-  cheads[ch & 15U] = 0;
-  const std::array<uint32_t, 1> cnext{UINT32_MAX};
-  const std::array<uint16_t, 1> csalt{HashSpec::Salt16(ch)};
+  const auto ctable = MakeTupleTableForTest(
+      15, 1, 1, [&](uint32_t) { return ch; },
+      [&](uint32_t, uint32_t) { return static_cast<uint64_t>(bk0); });
   const std::array<CCol, 1> ccols{{
       {.code_bytes = 8,
        .data = oob_keys.data(),
        .null_bm = nullptr,
        .remap = nullptr,
        .dict_size = 0,
-       .build_offset = 0,
        .dict_hashes = nullptr,
        .build_codes = nullptr},
   }};
@@ -29752,13 +30415,11 @@ TEST(JitTest, Phase1W3BGuardedNullInputsAndTierParityWithMicroBuffer) {
 
       std::vector<uint32_t> jcp(kRows), rcp(kRows);
       const size_t jcn = comp->ProbeTupleComposite(
-          M::kSemi, cheads.data(), cnext.data(), csalt.data(), bptrs.data(), 15,
-          ccols.data(), 1, nullptr, 0, kRows, jcp.data(), nullptr, nullptr,
-          nullptr, nullptr);
+          M::kSemi, ctable.View(), ccols.data(), 1, nullptr, 0, kRows,
+          jcp.data(), nullptr, nullptr, nullptr, nullptr);
       const size_t rcn = ref->ProbeTupleComposite(
-          M::kSemi, cheads.data(), cnext.data(), csalt.data(), bptrs.data(), 15,
-          ccols.data(), 1, nullptr, 0, kRows, rcp.data(), nullptr, nullptr,
-          nullptr, nullptr);
+          M::kSemi, ctable.View(), ccols.data(), 1, nullptr, 0, kRows,
+          rcp.data(), nullptr, nullptr, nullptr, nullptr);
       ASSERT_EQ(jcn, rcn) << tier;
       jcp.resize(jcn);
       rcp.resize(rcn);
@@ -32146,6 +32807,1526 @@ TEST(JitTest, SwcScatterParityAcrossTiersAndIrGates) {
           EXPECT_EQ(ir.find("nsz "), std::string::npos) << prefix;
         }
       }
+    }
+  }
+}
+
+TEST(JitTest, SingleRleEncodedStageLoopRunParityAndIrGate) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using EK = StageProgram::EncodedReadKind;
+
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  const char* ext_dump = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR");
+  const bool has_ext_dump = ext_dump != nullptr && ext_dump[0] != '\0';
+
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const int64_t lit_thresh = 10;
+  const int64_t lit_factor = 3;
+  const auto ast_filter =
+      BinaryExpressionExp(ColumnValueExp("x"), BO::kGreaterThanEquals,
+                          ConstantValueExp(Value(lit_thresh)));
+  const auto ast_proj = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("x"), BO::kMultiply,
+                          ConstantValueExp(Value(lit_factor))),
+      BO::kAdd, ConstantValueExp(Value(int64_t{5})));
+
+  // Single predicate stays on Path B (`single_rle`, SsaRegionKind::kLoopRun)
+  // rather than the multi-conjunct Path S1/S2 (`es.tile`).
+  LambScalar filter_prog(
+      {{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+       {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
+       {K::kBinary, 0, 1, BO::kGreaterThanEquals, ValueType::kInt64}});
+  filter_prog.SyncSlotCounts();
+
+  LambScalar proj_prog({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+                        {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
+                        {K::kBinary, 0, 1, BO::kMultiply, ValueType::kInt64},
+                        {K::kImm, 0, 0, BO::kAdd, ValueType::kInt64},
+                        {K::kBinary, 2, 3, BO::kAdd, ValueType::kInt64}},
+                       {}, {}, {}, {5});
+  proj_prog.SyncSlotCounts();
+
+  struct RleCase {
+    const char* name;
+    size_t count;
+    bool has_nulls;
+    std::vector<int64_t> vals;
+    std::vector<uint32_t> ends;
+    std::vector<uint64_t> null_bm;
+  };
+
+  std::vector<int64_t> many_vals(66, 0);
+  std::vector<uint32_t> many_ends(66, 0);
+  std::vector<uint64_t> many_nulls(2, 0);
+  for (size_t r = 0; r < 66U; ++r) {
+    many_vals[r] = static_cast<int64_t>((r % 5U) * 4U);
+    many_ends[r] = static_cast<uint32_t>((r + 1U) * 2U);
+    if (r == 0U || r == 31U || r == 64U) {
+      many_nulls[r >> 6U] |= uint64_t{1} << (r & 63U);
+    }
+  }
+  many_ends.back() = 140U;
+
+  const std::vector<RleCase> cases{
+      {"empty_zero_runs", 0, false, {}, {}, {}},
+      {"empty_nonzero_runs", 0, true, {10, 20}, {5, 10}, {0}},
+      {"single_run_pass", 1, false, {12}, {1}, {}},
+      {"single_run_fail", 7, false, {9}, {7}, {}},
+      {"single_run_null", 65, true, {42}, {65}, {1}},
+      {"single_run_tail_63", 63, true, {10}, {100}, {0}},
+      {"multi_run_mixed_64_boundary",
+       64,
+       true,
+       {10, 5, 99, 15, 0},
+       {3, 3, 61, 63, 64},
+       {uint64_t{1} << 2U}},
+      {"multi_run_unaligned_131",
+       131,
+       true,
+       {10, 25, 99, 5, 40, -7, 100},
+       {1, 64, 66, 66, 127, 130, 150},
+       {(uint64_t{1} << 2U) | (uint64_t{1} << 5U)}},
+      {"multi_run_word1_nulls_135", 135, true, std::move(many_vals),
+       std::move(many_ends), std::move(many_nulls)},
+  };
+
+  auto decode_row = [](const RleCase& tc, uint32_t row_idx,
+                       bool* is_null) -> int64_t {
+    uint32_t prev = 0;
+    for (size_t r = 0; r < tc.ends.size(); ++r) {
+      if (row_idx >= prev && row_idx < tc.ends[r]) {
+        const bool nul = tc.has_nulls && r < tc.null_bm.size() * 64U &&
+                         ((tc.null_bm[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+        *is_null = nul;
+        return nul ? 0 : tc.vals[r];
+      }
+      prev = tc.ends[r];
+    }
+    *is_null = true;
+    return 0;
+  };
+
+  const std::vector<uint32_t> sel_131{0, 2, 63, 64, 65, 66, 126, 127, 130};
+  const std::array<const char*, 3> tiers{"A", "b", "D"};
+
+  for (const char* tier : tiers) {
+    for (const bool has_nulls : {false, true}) {
+      for (const bool is_filter : {true, false}) {
+        const StageProgram::EncodedReadSpec spec{
+            .kind = EK::kRle, .width_spec = 8, .has_nulls = has_nulls};
+        const LambScalar& prog = is_filter ? filter_prog : proj_prog;
+        const int64_t lit = is_filter ? lit_thresh : lit_factor;
+
+        std::optional<IrDumpCapture> dump;
+        if (!has_ext_dump) {
+          dump.emplace();
+        } else {
+          (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+        }
+        const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+        const auto stage =
+            JitEncodedStage::Compile(prog, std::span(&spec, 1), is_filter);
+        ASSERT_TRUE(stage.has_value())
+            << "tier=" << tier << " nulls=" << has_nulls
+            << " filter=" << is_filter;
+
+        if (dump.has_value()) {
+          const auto pre_irs =
+              dump->ReadMatching("tinylamb_encoded_stage-", ".pre.ll");
+          const auto opt_irs =
+              dump->ReadMatching("tinylamb_encoded_stage-", ".ll");
+          ASSERT_FALSE(pre_irs.empty()) << tier;
+          ASSERT_FALSE(opt_irs.empty()) << tier;
+          const std::string& pre = pre_irs.back();
+          EXPECT_NE(pre.find("es.rle.h:"), std::string::npos) << tier;
+          EXPECT_NE(pre.find("es.rle.b:"), std::string::npos) << tier;
+          EXPECT_NE(pre.find("es.rle.iv"), std::string::npos) << tier;
+          EXPECT_NE(pre.find("es.rrun"), std::string::npos) << tier;
+          EXPECT_EQ(pre.find("es.tile.b:"), std::string::npos) << tier;
+          EXPECT_EQ(pre.find("es.sc.h:"), std::string::npos) << tier;
+
+          const std::string& opt = opt_irs.back();
+          EXPECT_EQ(opt.find("alloca "), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("load volatile"), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("store volatile"), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("inttoptr"), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("fast "), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("reassoc "), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("contract "), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("nsz "), std::string::npos) << tier;
+        }
+
+        for (const RleCase& tc : cases) {
+          if (tc.has_nulls != has_nulls) continue;
+          const EncodedColRuntime col{
+              .data = tc.vals.empty() ? nullptr : tc.vals.data(),
+              .null_bm = (has_nulls && !tc.null_bm.empty()) ? tc.null_bm.data()
+                                                            : nullptr,
+              .aux_ptr = tc.ends.empty() ? nullptr : tc.ends.data(),
+              .param1 = tc.vals.size(),
+              .phys_rows = static_cast<uint32_t>(tc.count)};
+
+          const std::vector<const std::vector<uint32_t>*> sel_modes =
+              std::string_view(tc.name) == "multi_run_unaligned_131"
+                  ? std::vector<const std::vector<uint32_t>*>{nullptr, &sel_131}
+                  : std::vector<const std::vector<uint32_t>*>{nullptr};
+
+          for (const auto* sel_ptr : sel_modes) {
+            const uint32_t* sel_raw = sel_ptr ? sel_ptr->data() : nullptr;
+            const size_t cnt = sel_ptr ? sel_ptr->size() : tc.count;
+            const size_t nw = (cnt + 63U) / 64U;
+
+            if (is_filter) {
+              std::vector<uint32_t> jr(cnt), cr(cnt), ast_rows;
+              size_t jn = 0, cn = 0;
+              ASSERT_TRUE(stage->Run(std::span(&col, 1), &lit, sel_raw, cnt,
+                                     jr.data(), nullptr, nullptr, &jn))
+                  << tc.name << " tier=" << tier;
+              ASSERT_TRUE(ExecuteEncodedStageTierC0(
+                  prog, std::span(&spec, 1), std::span(&col, 1), &lit, sel_raw,
+                  cnt, true, cr.data(), nullptr, nullptr, &cn))
+                  << tc.name << " tier=" << tier;
+              for (size_t i = 0; i < cnt; ++i) {
+                const uint32_t row_idx =
+                    sel_raw ? sel_raw[i] : static_cast<uint32_t>(i);
+                bool nul = false;
+                const int64_t val = decode_row(tc, row_idx, &nul);
+                const Row row({nul ? Value() : Value(val)});
+                const auto ev = ast_filter->TryEvaluate(row, schema);
+                ASSERT_TRUE(ev.HasValue()) << tc.name;
+                if (!ev.Value().IsNull() && ev.Value().AsInt64() != 0) {
+                  ast_rows.push_back(static_cast<uint32_t>(i));
+                }
+              }
+              jr.resize(jn);
+              cr.resize(cn);
+              EXPECT_EQ(jr, ast_rows) << tc.name << " tier=" << tier
+                                      << " sel=" << (sel_raw != nullptr);
+              EXPECT_EQ(cr, ast_rows) << tc.name << " tier=" << tier
+                                      << " sel=" << (sel_raw != nullptr);
+            } else {
+              std::vector<uint64_t> jv(cnt), jn_bm(nw, ~uint64_t{0});
+              std::vector<uint64_t> cv(cnt), cn_bm(nw, ~uint64_t{0});
+              size_t jn = 0, cn = 0;
+              ASSERT_TRUE(stage->Run(std::span(&col, 1), &lit, sel_raw, cnt,
+                                     nullptr, jv.data(), jn_bm.data(), &jn))
+                  << tc.name << " tier=" << tier;
+              ASSERT_TRUE(ExecuteEncodedStageTierC0(
+                  prog, std::span(&spec, 1), std::span(&col, 1), &lit, sel_raw,
+                  cnt, false, nullptr, cv.data(), cn_bm.data(), &cn))
+                  << tc.name << " tier=" << tier;
+              ASSERT_EQ(jn, cnt) << tc.name << " tier=" << tier;
+              ASSERT_EQ(cn, cnt) << tc.name << " tier=" << tier;
+              EXPECT_EQ(jn_bm, cn_bm) << tc.name << " tier=" << tier;
+              for (size_t i = 0; i < cnt; ++i) {
+                const uint32_t row_idx =
+                    sel_raw ? sel_raw[i] : static_cast<uint32_t>(i);
+                bool nul = false;
+                const int64_t val = decode_row(tc, row_idx, &nul);
+                const Row row({nul ? Value() : Value(val)});
+                const auto ev = ast_proj->TryEvaluate(row, schema);
+                ASSERT_TRUE(ev.HasValue()) << tc.name;
+                const bool j_null =
+                    ((jn_bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+                const bool c_null =
+                    ((cn_bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+                EXPECT_EQ(j_null, ev.Value().IsNull())
+                    << tc.name << " tier=" << tier << " i=" << i;
+                EXPECT_EQ(c_null, ev.Value().IsNull())
+                    << tc.name << " tier=" << tier << " i=" << i;
+                if (!ev.Value().IsNull()) {
+                  EXPECT_EQ(static_cast<int64_t>(jv[i]), ev.Value().AsInt64())
+                      << tc.name << " tier=" << tier << " i=" << i;
+                  EXPECT_EQ(static_cast<int64_t>(cv[i]), ev.Value().AsInt64())
+                      << tc.name << " tier=" << tier << " i=" << i;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(JitTest, M14TierAVecPostLicmEarlyCseCollapsesDuplicateGeps) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  const JitGroupAggSpec ga_specs[] = {{.kind = JitStageAggKind::kSumDouble,
+                                       .meta_kind_byte = 3,
+                                       .nullable = false,
+                                       .lazy_exact_f64 = true}};
+  constexpr size_t kN = 64;
+  std::vector<double> vals(kN, 1.5);
+  const int64_t* col_vals[] = {reinterpret_cast<const int64_t*>(vals.data())};
+  const uint64_t* col_nulls[] = {nullptr};
+
+  IrDumpCapture dump;
+  {
+    const ScopedTier force_a(Tier::kTierA);
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(ga_specs);
+    ASSERT_TRUE(kern);
+    AggStateBuf st(kern->AggLayout(), 1);
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.col_vals = col_vals;
+    args.col_nulls = col_nulls;
+    args.state_buf = st.data();
+    args.state_bytes = static_cast<size_t>(kern->AggLayout().record_bytes);
+    args.count = kN;
+
+    ASSERT_EQ(kern->RunGroupedAggStage(args), kN);
+  }
+
+  const auto opt_files = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+  ASSERT_FALSE(opt_files.empty());
+  bool saw_k5b_preheader = false;
+  for (size_t i = 0; i < opt_files.size(); ++i) {
+    const std::string& ir = opt_files[i];
+    ExpectCommonIrInvariants(ir, "m14_group_agg_" + std::to_string(i));
+    std::set<std::string> block_geps;
+    std::istringstream iss(ir);
+    std::string line;
+    std::string cur_block;
+    while (std::getline(iss, line)) {
+      const size_t first = line.find_first_not_of(" \t");
+      if (first == std::string::npos) continue;
+      const std::string_view s = std::string_view(line).substr(first);
+      if (s.starts_with("define ")) {
+        cur_block.clear();
+        block_geps.clear();
+      } else if (first == 0 && !s.starts_with(';') &&
+                 s.find(':') != std::string_view::npos && !s.starts_with("}") &&
+                 !s.starts_with("!")) {
+        cur_block.assign(s.substr(0, s.find(':')));
+        if (cur_block == "ga.k5b.tile.b.lr.ph") saw_k5b_preheader = true;
+        block_geps.clear();
+      } else {
+        const size_t eq = s.find("= getelementptr ");
+        if (eq == std::string_view::npos) continue;
+        std::string_view rhs = s.substr(eq + 2);
+        const size_t meta = rhs.find(", !");
+        if (meta != std::string_view::npos) rhs = rhs.substr(0, meta);
+        EXPECT_TRUE(block_geps.emplace(rhs).second)
+            << "duplicate same-block GEP in " << cur_block << ": " << rhs;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_k5b_preheader);
+}
+
+TEST(JitTest, S1R2FusedGroupedAggTileScratchPoisonAndFallback) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  constexpr uint32_t kPoison = 0xDEADBEEFU;
+  constexpr size_t kTileRows = 1024U;
+  struct alignas(64) Line {
+    uint32_t w[16];
+  };
+  auto run_with_scratch = [&](const JitInt64Kernels& kern,
+                              JitInt64Kernels::FusedGroupedAggArgs args,
+                              const AggStateLayout& sl,
+                              std::vector<uint8_t>* expected_state,
+                              std::array<uint64_t, 3>* expected_hits,
+                              std::array<uint64_t, 3>* expected_nrej,
+                              uint32_t* expected_miss,
+                              std::array<uint16_t, 8>* expected_miss_rows) {
+    const size_t need = kern.FusedGroupedAggTileWords(args.is_dense);
+    ASSERT_GT(need, 0U);
+    ASSERT_EQ(need % kTileRows, 0U);
+    const size_t lines = (need + 15U) / 16U + 1U;
+    auto buf = std::make_unique_for_overwrite<Line[]>(lines);
+    auto fill_poison = [&] { std::fill_n(buf[0].w, lines * 16U, kPoison); };
+    auto check_result = [&](const std::string& label) {
+      std::vector<uint8_t> st(args.num_groups * sl.record_bytes, 0);
+      std::array<uint64_t, 3> hits{};
+      std::array<uint64_t, 3> nrej{};
+      std::array<uint16_t, 8> miss_rows{};
+      uint32_t miss_n = 0;
+      args.state_buf = st.data();
+      args.out_step_hits = args.num_star_steps > 0 ? hits.data() : nullptr;
+      args.out_step_null_rej = args.num_star_steps > 0 ? nrej.data() : nullptr;
+      args.miss_rows = miss_rows.data();
+      args.miss_cap = static_cast<uint32_t>(miss_rows.size());
+      args.miss_count = &miss_n;
+      ASSERT_EQ(kern.RunFusedGroupedAggStage(args), args.count) << label;
+      EXPECT_EQ(st, *expected_state) << label;
+      EXPECT_EQ(hits, *expected_hits) << label;
+      EXPECT_EQ(nrej, *expected_nrej) << label;
+      EXPECT_EQ(miss_n, *expected_miss) << label;
+      EXPECT_EQ(miss_rows, *expected_miss_rows) << label;
+    };
+
+    // Baseline (null scratch).
+    args.tile_scratch = nullptr;
+    args.tile_scratch_words = 0;
+    expected_state->assign(args.num_groups * sl.record_bytes, 0);
+    expected_hits->fill(0);
+    expected_nrej->fill(0);
+    expected_miss_rows->fill(0);
+    *expected_miss = 0;
+    args.state_buf = expected_state->data();
+    args.out_step_hits =
+        args.num_star_steps > 0 ? expected_hits->data() : nullptr;
+    args.out_step_null_rej =
+        args.num_star_steps > 0 ? expected_nrej->data() : nullptr;
+    args.miss_rows = expected_miss_rows->data();
+    args.miss_cap = static_cast<uint32_t>(expected_miss_rows->size());
+    args.miss_count = expected_miss;
+    ASSERT_EQ(kern.RunFusedGroupedAggStage(args), args.count);
+
+    // Valid 64B-aligned poisoned scratch must be used and yield exact results.
+    fill_poison();
+    args.tile_scratch = buf[0].w;
+    args.tile_scratch_words = need;
+    check_result("aligned_poison");
+    if (args.count > *expected_miss) {
+      EXPECT_NE(buf[0].w[0], kPoison);
+    }
+
+    // Undersized poisoned scratch must fall back cleanly without touching buf.
+    fill_poison();
+    args.tile_scratch = buf[0].w;
+    args.tile_scratch_words = need - 1U;
+    check_result("undersized_fallback");
+    EXPECT_TRUE(std::all_of(buf[0].w, buf[0].w + lines * 16U,
+                            [](uint32_t w) { return w == kPoison; }));
+
+    // Misaligned poisoned scratch must fall back cleanly without touching buf.
+    fill_poison();
+    args.tile_scratch = buf[0].w + 1U;
+    args.tile_scratch_words = need;
+    check_result("misaligned_fallback");
+    EXPECT_TRUE(std::all_of(buf[0].w, buf[0].w + lines * 16U,
+                            [](uint32_t w) { return w == kPoison; }));
+  };
+
+  struct HashBucket {
+    uint32_t gid{UINT32_MAX};
+    uint16_t salt{0};
+    uint16_t pad{0};
+  };
+  auto build_hash_table = [&](const std::vector<int64_t>& stored_keys,
+                              const std::vector<uint16_t>& stored_nulls,
+                              size_t ng, std::vector<HashBucket>* buckets) {
+    buckets->assign(16, HashBucket{});
+    const size_t num_groups = stored_nulls.size();
+    for (size_t g = 0; g < num_groups; ++g) {
+      uint64_t h = 0x9E3779B97F4A7C15ULL ^ uint64_t { stored_nulls[g] };
+      for (size_t k = 0; k < ng; ++k) {
+        const uint64_t kh = HashInt64(stored_keys[g * ng + k]);
+        h ^= kh + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+      }
+      h = HashInt64(static_cast<int64_t>(h));
+      size_t idx = static_cast<size_t>(h) & 15U;
+      while ((*buckets)[idx].gid != UINT32_MAX) idx = (idx + 1U) & 15U;
+      (*buckets)[idx] = {static_cast<uint32_t>(g),
+                         static_cast<uint16_t>((h >> 32) & 0xFFFFU), 0};
+    }
+  };
+  const std::array<StageAggBinding, 2> aggs{{
+      {.spec = {.kind = JitStageAggKind::kSumInt64,
+                .meta_kind_byte = 1,
+                .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+      {.spec = {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+  }};
+  const std::array<int64_t, 5> k0{1, 2, 1, 9, 2};
+  const std::array<int64_t, 5> k1{10, 20, 10, 90, 20};
+  const std::array<int64_t, 5> vals{11, 22, 33, 44, 55};
+  const std::array<const int64_t*, 2> da_vals{vals.data(), nullptr};
+  std::vector<uint8_t> exp_state;
+  std::array<uint64_t, 3> exp_hits{};
+  std::array<uint64_t, 3> exp_nrej{};
+  std::array<uint16_t, 8> exp_miss_rows{};
+  uint32_t exp_miss = 0;
+
+  // 1) Hash (k_star == 0, ng == 1) and 2) Dense (k_star == 0, ng == 1).
+  {
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(keys, aggs);
+    ASSERT_TRUE(kern);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/false),
+              8U * kTileRows);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/true),
+              2U * kTileRows);
+    const std::vector<int64_t> sk{1, 2};
+    const std::vector<uint16_t> sn{0, 0};
+    std::vector<HashBucket> buckets;
+    build_hash_table(sk, sn, 1, &buckets);
+    const std::array<const int64_t*, 1> dk{k0.data()};
+    JitInt64Kernels::FusedGroupedAggArgs hash_args{};
+    hash_args.direct_key_vals = dk.data();
+    hash_args.direct_agg_vals = da_vals.data();
+    hash_args.buckets = buckets.data();
+    hash_args.bucket_mask = 15U;
+    hash_args.stored_keys = sk.data();
+    hash_args.stored_key_nulls = sn.data();
+    hash_args.num_groups = 2;
+    hash_args.count = k0.size();
+    run_with_scratch(*kern, hash_args, kern->AggLayout(), &exp_state, &exp_hits,
+                     &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_miss, 1U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              44);
+
+    const std::array<uint32_t, 3> dgids{UINT32_MAX, 0, 1};
+    JitInt64Kernels::FusedGroupedAggArgs dense_args{};
+    dense_args.direct_key_vals = dk.data();
+    dense_args.direct_agg_vals = da_vals.data();
+    dense_args.is_dense = true;
+    dense_args.dense_gids = dgids.data();
+    dense_args.dense_base = 0;
+    dense_args.dense_span = dgids.size();
+    dense_args.num_groups = 2;
+    dense_args.count = k0.size();
+    run_with_scratch(*kern, dense_args, kern->AggLayout(), &exp_state,
+                     &exp_hits, &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_miss, 1U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              44);
+  }
+
+  // 3) k_star == 1, hash, ng == 1, !any_sum_double -> exact 3 planes (3072).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 1> steps{{
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_anti = true},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{0, 0};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, steps, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/false),
+              3U * kTileRows);
+    const uint64_t bs_word = 1ULL << 2;  // reject key 2
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 1> rt{{
+        {&bs_word, 0, 63, nullptr, k0.data(), nullptr},
+    }};
+    const std::vector<int64_t> sk{1, 2};
+    const std::vector<uint16_t> sn{0, 0};
+    std::vector<HashBucket> buckets;
+    build_hash_table(sk, sn, 1, &buckets);
+    const std::array<const int64_t*, 1> dk{k0.data()};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da_vals.data();
+    args.buckets = buckets.data();
+    args.bucket_mask = 15U;
+    args.stored_keys = sk.data();
+    args.stored_key_nulls = sn.data();
+    args.num_groups = 2;
+    args.count = k0.size();
+    args.star_steps = rt.data();
+    args.num_star_steps = 1;
+    run_with_scratch(*kern, args, kern->AggLayout(), &exp_state, &exp_hits,
+                     &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_hits[0], 3U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              44);
+  }
+
+  // 4) k_star == 1, hash, ng == 2 (split_star_p0 && split_hash_p1).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 1> steps{{
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_semi = true},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 2> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{0, 0};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, steps, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/false),
+              12U * kTileRows);
+    const uint64_t bs_word = (1ULL << 1) | (1ULL << 2);
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 1> rt{{
+        {&bs_word, 0, 63, nullptr, k0.data(), nullptr},
+    }};
+    const std::vector<int64_t> sk{1, 10, 2, 20};
+    const std::vector<uint16_t> sn{0, 0};
+    std::vector<HashBucket> buckets;
+    build_hash_table(sk, sn, 2, &buckets);
+    const std::array<const int64_t*, 2> dk{k0.data(), k1.data()};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da_vals.data();
+    args.buckets = buckets.data();
+    args.bucket_mask = 15U;
+    args.stored_keys = sk.data();
+    args.stored_key_nulls = sn.data();
+    args.num_groups = 2;
+    args.count = k0.size();
+    args.star_steps = rt.data();
+    args.num_star_steps = 1;
+    run_with_scratch(*kern, args, kern->AggLayout(), &exp_state, &exp_hits,
+                     &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_hits[0], 4U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              44);
+    EXPECT_EQ(AggStateLayout::LoadInt128(
+                  exp_state.data() + kern->AggLayout().record_bytes,
+                  kern->AggLayout().fields[0]),
+              77);
+  }
+
+  // 5) k_star == 3 with is_anti, is_semi, and a live DirectArray step
+  // (exercises skipped semi/anti planes across P0/P1a/P1b/P2).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 3> steps{{
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_anti = true},
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_semi = true},
+        {.layout = StageProgram::HtLayout::kDirectArray, .key_source = 0},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{3, 0};
+    const std::array<int64_t, 3> dim_vals{100, 200, 300};
+    const std::array<const int64_t*, 2> star_da_vals{dim_vals.data(), nullptr};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, steps, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/false),
+              12U * kTileRows);
+    const uint64_t anti_bs = 1ULL << 9;  // reject key 9
+    const uint64_t semi_bs = 1ULL << 1;  // accept key 1 only
+    const std::array<uint32_t, 3> da_heads{UINT32_MAX, 2, 0};
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 3> rt{{
+        {&anti_bs, 0, 63, nullptr, k0.data(), nullptr},
+        {&semi_bs, 0, 63, nullptr, k0.data(), nullptr},
+        {da_heads.data(), 0, 2, nullptr, k0.data(), nullptr},
+    }};
+    const std::vector<int64_t> sk{1};
+    const std::vector<uint16_t> sn{0};
+    std::vector<HashBucket> buckets;
+    build_hash_table(sk, sn, 1, &buckets);
+    const std::array<const int64_t*, 1> dk{k0.data()};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = star_da_vals.data();
+    args.buckets = buckets.data();
+    args.bucket_mask = 15U;
+    args.stored_keys = sk.data();
+    args.stored_key_nulls = sn.data();
+    args.num_groups = 1;
+    args.count = k0.size();
+    args.star_steps = rt.data();
+    args.num_star_steps = 3;
+    run_with_scratch(*kern, args, kern->AggLayout(), &exp_state, &exp_hits,
+                     &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_hits, (std::array<uint64_t, 3>{4, 2, 2}));
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              600);
+    EXPECT_EQ(AggStateLayout::LoadI64(exp_state.data(),
+                                      kern->AggLayout().fields[1].count_offset),
+              2);
+  }
+}
+
+TEST(JitTest, K19NonSoaExactF64WindowAndOowBitExact) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+  auto check_bits = [](double got, double want) {
+    if (std::isnan(want)) {
+      EXPECT_TRUE(std::isnan(got));
+      return;
+    }
+    EXPECT_EQ(std::bit_cast<uint64_t>(got), std::bit_cast<uint64_t>(want));
+  };
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double snan = std::numeric_limits<double>::signaling_NaN();
+  const double pinf = std::numeric_limits<double>::infinity();
+  const double ninf = -pinf;
+  const double dmin = std::numeric_limits<double>::denorm_min();
+
+  const std::vector<std::vector<double>> edge_seqs{
+      {-0.0},
+      {-0.0, -0.0},
+      {-0.0, +0.0},
+      {+0.0},
+      {qnan},
+      {snan},
+      {1.0, qnan, -1.0},
+      {pinf},
+      {ninf},
+      {pinf, ninf},
+      {dmin, -dmin, dmin},
+      {dmin, dmin, dmin, 1e200, -1e200},
+      {1e200, 1.0, -1e200},
+      {1e300, 1e-300, -1e300},
+      {-0.0, 0.1, 0.2, -0.3},
+  };
+  constexpr size_t kEdgeGroups = 15U;
+  ASSERT_EQ(edge_seqs.size(), kEdgeGroups);
+
+  auto run_shape = [&](const char* label,
+                       std::span<const JitGroupAggSpec> specs,
+                       std::span<const size_t> sum_cols, bool check_ir_labels) {
+    SCOPED_TRACE(label);
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& layout = kern->AggLayout();
+
+    std::vector<uint32_t> gids;
+    std::vector<double> vals;
+    std::vector<ExactF64Sum> refs(kEdgeGroups);
+    for (size_t g = 0; g < kEdgeGroups; ++g) {
+      for (const double v : edge_seqs[g]) {
+        gids.push_back(static_cast<uint32_t>(g));
+        vals.push_back(v);
+        refs[g].Add(v);
+      }
+    }
+
+    // Window flush boundaries (1023, 1024, 1025, 2048) + >64 OOW rows (200
+    // and 1500) in a single call on promoted ExactF64Sum* slots.
+    const std::array<size_t, 4> boundary_lens{1023U, 1024U, 1025U, 2048U};
+    const size_t oow_200_gid = kEdgeGroups + boundary_lens.size();
+    const size_t oow_1500_gid = oow_200_gid + 1U;
+    const size_t num_groups = oow_1500_gid + 1U;
+    refs.resize(num_groups);
+    for (size_t b = 0; b < boundary_lens.size(); ++b) {
+      const auto gid = static_cast<uint32_t>(kEdgeGroups + b);
+      for (size_t i = 0; i < boundary_lens[b]; ++i) {
+        const double v = (i == 500U) ? 1e200 : ((i == 501U) ? -1e200 : 0.25);
+        gids.push_back(gid);
+        vals.push_back(v);
+        refs[gid].Add(v);
+      }
+    }
+    for (size_t i = 0; i < 200U; ++i) {
+      const double v = (i % 2U == 0U) ? 1e200 : dmin;
+      gids.push_back(static_cast<uint32_t>(oow_200_gid));
+      vals.push_back(v);
+      refs[oow_200_gid].Add(v);
+    }
+    for (size_t i = 0; i < 1500U; ++i) {
+      const double v =
+          (i % 3U == 0U) ? 1e200 : ((i % 3U == 1U) ? -1e200 : (1.0 + i * 1e-9));
+      gids.push_back(static_cast<uint32_t>(oow_1500_gid));
+      vals.push_back(v);
+      refs[oow_1500_gid].Add(v);
+    }
+
+    std::vector<int64_t> col_i64(vals.size());
+    std::vector<int64_t> int_col(vals.size(), 1);
+    std::vector<uint64_t> null_bm((vals.size() + 63U) / 64U, 0);
+    for (size_t i = 0; i < vals.size(); ++i) col_i64[i] = bits(vals[i]);
+    std::vector<const int64_t*> vp(specs.size(), int_col.data());
+    std::vector<const uint64_t*> np(specs.size(), null_bm.data());
+    for (const size_t a : sum_cols) vp[a] = col_i64.data();
+
+    for (const bool use_tier_d : {false, true}) {
+      SCOPED_TRACE(use_tier_d ? "tier_d" : "tier_a");
+      const jit_detail::ScopedJitCompileTierForTest scoped_tier(
+          use_tier_d ? jit_detail::JitCompileTier::kTierD
+                     : jit_detail::JitCompileTier::kTierA);
+      IrDumpCapture dump;
+      const auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+      ASSERT_TRUE(k);
+      AggStateBuf st(layout, num_groups);
+      std::vector<ExactF64Sum> accs(num_groups * sum_cols.size());
+      for (size_t g = 0; g < num_groups; ++g) {
+        for (size_t si = 0; si < sum_cols.size(); ++si) {
+          st.SetExact(g, sum_cols[si], &accs[g * sum_cols.size() + si]);
+          st.SetNonEmpty(g, sum_cols[si]);
+        }
+      }
+      JitInt64Kernels::GroupedAggStageArgs args{};
+      args.gids = gids.data();
+      args.col_vals = vp.data();
+      args.col_nulls = np.data();
+      args.state_buf = st.data();
+      args.state_bytes = 0;  // Force non-SoA `kExec` path.
+      args.count = gids.size();
+
+      const size_t done = k->RunGroupedAggStage(args);
+
+      ASSERT_EQ(done, gids.size());
+      for (size_t g = 0; g < num_groups; ++g) {
+        for (size_t si = 0; si < sum_cols.size(); ++si) {
+          const double got = accs[g * sum_cols.size() + si].Round();
+          const double want = refs[g].Round();
+          check_bits(got, want);
+        }
+      }
+      if (!use_tier_d && check_ir_labels) {
+        const auto irs = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+        ASSERT_FALSE(irs.empty());
+        EXPECT_EQ(irs.front().find("@TinylambBcExactAddBits("),
+                  std::string::npos);
+        EXPECT_EQ(irs.front().find("ex.win"), std::string::npos);
+        EXPECT_NE(irs.front().find("@TinylambExactAddBits("),
+                  std::string::npos);
+        EXPECT_NE(irs.front().find("ga.ul.ae"), std::string::npos);
+        EXPECT_NE(irs.front().find("ga.ul.xw"), std::string::npos);
+      }
+    }
+  };
+
+  // 1) 7x uniform lazy SUM(DOUBLE) -> `EmitRowAtomicLazySumsSsa` (`ga.ul.ae` +
+  //    rolled `ga.ul.xw` delegating to cold `TinylambExactAddBits` above
+  //    `kMaxInlineExactWinSums`).
+  const std::vector<JitGroupAggSpec> row_atomic_specs(7,
+                                                      {.kind = Agg::kSumDouble,
+                                                       .meta_kind_byte = 3,
+                                                       .nullable = true,
+                                                       .lazy_exact_f64 = true});
+  const std::array<size_t, 7> ra_cols{0, 1, 2, 3, 4, 5, 6};
+  run_shape("row_atomic_7sum", row_atomic_specs, ra_cols,
+            /*check_ir_labels=*/true);
+
+  // 2) 6-spec `tile_split_lazy` -> `ga.lx`.
+  const std::array<JitGroupAggSpec, 6> tile_split_specs{{
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1},
+      {.kind = Agg::kMinInt64, .meta_kind_byte = 1},
+      {.kind = Agg::kMaxInt64, .meta_kind_byte = 1},
+  }};
+  const std::array<size_t, 2> ts_cols{1, 2};
+  run_shape("tile_split_2sum", tile_split_specs, ts_cols,
+            /*check_ir_labels=*/false);
+
+  // 3) 3-spec non-tile-split `kExec` (uses `EmitColdExactAddSsa`).
+  const std::array<JitGroupAggSpec, 3> narrow_specs{{
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1},
+  }};
+  const std::array<size_t, 1> n_cols{1};
+  run_shape("narrow_1sum", narrow_specs, n_cols, /*check_ir_labels=*/false);
+
+  // 4) 9-sum uniform affine lazy SUM(DOUBLE) -> `!unrolled && !use_meta`
+  //    (verifies `ga.ul.xw` emits `@ga.lz` and compiles cleanly).
+  const std::vector<JitGroupAggSpec> rolled_affine_specs(
+      9, {.kind = Agg::kSumDouble,
+          .meta_kind_byte = 3,
+          .nullable = true,
+          .lazy_exact_f64 = true});
+  const std::array<size_t, 9> ra9_cols{0, 1, 2, 3, 4, 5, 6, 7, 8};
+  run_shape("row_atomic_9sum_affine", rolled_affine_specs, ra9_cols,
+            /*check_ir_labels=*/false);
+}
+
+TEST(JitTest, K19WideDenseLogicalCompactTileSingleCall) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+
+  const std::vector<JitGroupAggSpec> specs{
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = false,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = false,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kCountStar, .needs_count = true},
+  };
+  const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(kern);
+  const AggStateLayout& layout = kern->AggLayout();
+
+  constexpr size_t kGroups = 4U;
+  constexpr size_t kOffset = 7U;
+  constexpr size_t kRows = 512U;
+  constexpr size_t kPhys = kOffset + kRows * 2U;
+  std::vector<int64_t> dense_keys(kPhys, 999);
+  std::vector<uint32_t> mapping(kOffset + kRows, 0);
+  std::vector<int64_t> log_col(kOffset + kRows, 0);
+  std::vector<int64_t> phys_col(kPhys, 0);
+  std::vector<uint64_t> null_bm((kPhys + 63U) / 64U, 0);
+  const std::array<uint32_t, kGroups> dense_gids{0, 1, 2, 3};
+  std::array<ExactF64Sum, kGroups> want_log, want_phys;
+  std::array<int64_t, kGroups> want_cnt{};
+  size_t want_misses = 0;
+
+  for (size_t i = 0; i < kRows; ++i) {
+    const size_t lrow = kOffset + i;
+    const size_t prow = kPhys - 1U - i * 2U;
+    mapping[lrow] = static_cast<uint32_t>(prow);
+    const bool is_miss = (i % 3U == 1U);
+    dense_keys[prow] = is_miss ? 99 : static_cast<int64_t>(i % kGroups);
+    const double lv =
+        (i % 17U == 0U) ? 1e200 : ((i % 17U == 1U) ? -1e200 : 0.1);
+    const double pv = static_cast<double>(i + 1U) * 0.2;
+    log_col[lrow] = bits(lv);
+    phys_col[prow] = bits(pv);
+    if (!is_miss) {
+      const size_t g = i % kGroups;
+      want_log[g].Add(lv);
+      want_phys[g].Add(pv);
+      ++want_cnt[g];
+    } else {
+      ++want_misses;
+    }
+  }
+
+  for (const bool use_mapping : {false, true}) {
+    SCOPED_TRACE(use_mapping ? "mapped" : "direct");
+    // When `use_mapping == false`, keys sit at `lrow` so both `logical` and
+    // physical specs read `lrow` while misses scatter every 3rd row.
+    std::vector<int64_t> keys_direct(kOffset + kRows, 999);
+    std::vector<int64_t> phys_direct(kOffset + kRows, 0);
+    if (!use_mapping) {
+      for (size_t i = 0; i < kRows; ++i) {
+        const size_t lrow = kOffset + i;
+        keys_direct[lrow] =
+            (i % 3U == 1U) ? 99 : static_cast<int64_t>(i % kGroups);
+        phys_direct[lrow] = bits(static_cast<double>(i + 1U) * 0.2);
+      }
+    }
+    const int64_t* vp[] = {
+        log_col.data(), use_mapping ? phys_col.data() : phys_direct.data(),
+        log_col.data(), use_mapping ? phys_col.data() : phys_direct.data(),
+        log_col.data(), nullptr};
+    const uint64_t* np[] = {null_bm.data(), null_bm.data(), null_bm.data(),
+                            null_bm.data(), null_bm.data(), nullptr};
+    AggStateBuf st(layout, kGroups);
+    std::array<ExactF64Sum, kGroups * 5U> accs;
+    for (size_t g = 0; g < kGroups; ++g) {
+      for (size_t a = 0; a < 5U; ++a) {
+        st.SetExact(g, a, &accs[g * 5U + a]);
+        st.SetNonEmpty(g, a);
+      }
+    }
+    std::vector<uint16_t> miss(kRows, 0);
+    uint32_t miss_cnt = 0;
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.dense_keys = use_mapping ? dense_keys.data() : keys_direct.data();
+    args.dense_gids = dense_gids.data();
+    args.dense_base = 0;
+    args.dense_span = kGroups;
+    args.miss_rows = miss.data();
+    args.miss_cap = static_cast<uint32_t>(miss.size());
+    args.miss_count = &miss_cnt;
+    args.col_vals = vp;
+    args.col_nulls = np;
+    args.mapping = use_mapping ? mapping.data() : nullptr;
+    args.offset = kOffset;
+    args.state_buf = st.data();
+    args.state_bytes = 0;  // Force wide dense-key tile path.
+    args.count = kRows;
+
+    const size_t done = kern->RunGroupedAggStage(args);
+
+    ASSERT_EQ(done, kRows);
+    EXPECT_EQ(miss_cnt, want_misses);
+    for (size_t g = 0; g < kGroups; ++g) {
+      EXPECT_EQ(st.Count(g, 5), want_cnt[g]);
+      for (const size_t a : {size_t{0}, size_t{2}, size_t{4}}) {
+        EXPECT_EQ(std::bit_cast<uint64_t>(accs[g * 5U + a].Round()),
+                  std::bit_cast<uint64_t>(want_log[g].Round()));
+      }
+      for (const size_t a : {size_t{1}, size_t{3}}) {
+        EXPECT_EQ(std::bit_cast<uint64_t>(accs[g * 5U + a].Round()),
+                  std::bit_cast<uint64_t>(want_phys[g].Round()));
+      }
+    }
+  }
+
+  // All-`logical` shape with `mapping != nullptr` and scattered misses
+  // directly exercises `logical_in.all && has_compact_log` in
+  // `EmitRowAtomicLazySumsSsa`.
+  const std::vector<JitGroupAggSpec> all_log_specs(7, {.kind = Agg::kSumDouble,
+                                                       .meta_kind_byte = 3,
+                                                       .nullable = true,
+                                                       .logical = true,
+                                                       .lazy_exact_f64 = true});
+  const auto al_kern = JitInt64Kernels::CompileGroupedAggStage(all_log_specs);
+  ASSERT_TRUE(al_kern);
+  const AggStateLayout& al_layout = al_kern->AggLayout();
+  const std::array<const int64_t*, 7> al_vp{
+      log_col.data(), log_col.data(), log_col.data(), log_col.data(),
+      log_col.data(), log_col.data(), log_col.data()};
+  const std::array<const uint64_t*, 7> al_np{
+      null_bm.data(), null_bm.data(), null_bm.data(), null_bm.data(),
+      null_bm.data(), null_bm.data(), null_bm.data()};
+  AggStateBuf al_st(al_layout, kGroups);
+  std::array<ExactF64Sum, kGroups * 7U> al_accs;
+  for (size_t g = 0; g < kGroups; ++g) {
+    for (size_t a = 0; a < 7U; ++a) {
+      al_st.SetExact(g, a, &al_accs[g * 7U + a]);
+      al_st.SetNonEmpty(g, a);
+    }
+  }
+  std::vector<uint16_t> al_miss(kRows, 0);
+  uint32_t al_miss_cnt = 0;
+  JitInt64Kernels::GroupedAggStageArgs al_args{};
+  al_args.dense_keys = dense_keys.data();
+  al_args.dense_gids = dense_gids.data();
+  al_args.dense_base = 0;
+  al_args.dense_span = kGroups;
+  al_args.miss_rows = al_miss.data();
+  al_args.miss_cap = static_cast<uint32_t>(al_miss.size());
+  al_args.miss_count = &al_miss_cnt;
+  al_args.col_vals = al_vp.data();
+  al_args.col_nulls = al_np.data();
+  al_args.mapping = mapping.data();
+  al_args.offset = kOffset;
+  al_args.state_buf = al_st.data();
+  al_args.state_bytes = 0;
+  al_args.count = kRows;
+
+  const size_t al_done = al_kern->RunGroupedAggStage(al_args);
+
+  ASSERT_EQ(al_done, kRows);
+  EXPECT_EQ(al_miss_cnt, want_misses);
+  for (size_t g = 0; g < kGroups; ++g) {
+    for (size_t a = 0; a < 7U; ++a) {
+      EXPECT_EQ(std::bit_cast<uint64_t>(al_accs[g * 7U + a].Round()),
+                std::bit_cast<uint64_t>(want_log[g].Round()));
+    }
+  }
+}
+
+TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using EK = StageProgram::EncodedReadKind;
+  using RK = StageProgram::EncodedRfKind;
+
+  constexpr size_t kRows = 259;  // Non-multiple of 64 to cover word boundaries.
+  constexpr size_t kWords = (kRows + 63U) / 64U;
+
+  std::vector<int64_t> flat_v(kRows);
+  std::vector<int64_t> flat_div(kRows);
+  std::vector<uint64_t> flat_nulls(kWords, 0);
+  std::vector<uint64_t> fl_deltas(1024, 0);
+  std::vector<uint64_t> for_nulls(kWords, 0);
+  std::vector<uint8_t> dict_codes(kRows);
+  std::vector<uint64_t> dict_nulls(kWords, 0);
+  std::vector<int64_t> dict_vals(64);
+  for (size_t i = 0; i < dict_vals.size(); ++i) {
+    dict_vals[i] = static_cast<int64_t>(i * 7 + 3);
+  }
+  std::vector<int64_t> rle_vals{10, 20, 30, 40, 50};
+  std::vector<uint32_t> rle_ends{50, 110, 160, 220, 259};
+  const uint64_t rle_null_bm = uint64_t{1} << 2U;  // run 2 (rows 110..159) NULL
+
+  for (size_t i = 0; i < kRows; ++i) {
+    flat_v[i] = static_cast<int64_t>(i % 50) - 10;
+    flat_div[i] = static_cast<int64_t>((i % 9) + 1);
+    if (i % 13 == 0) {
+      flat_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+    }
+    fl_deltas[i] = i % 31;
+    if (i % 17 == 0) {
+      for_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+    }
+    dict_codes[i] = static_cast<uint8_t>(i % dict_vals.size());
+    if (i % 11 == 0) {
+      dict_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+    }
+  }
+  std::vector<uint8_t> fl_packed(fastlanes::TileByteSize(5));
+  fastlanes::PackTile1024U64(fl_deltas.data(), 5, fl_packed.data());
+
+  // Make inactive rows trigger div-by-zero if evaluated without active_mask.
+  std::vector<uint64_t> partial_mask(kWords, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    if (i == 0 || i == 63 || i == 64 || i == 127 || i == 128 || i == 258 ||
+        (i % 3 != 0 && i % 5 != 0)) {
+      partial_mask[i >> 6U] |= uint64_t{1} << (i & 63U);
+    } else {
+      flat_div[i] = 0;
+    }
+  }
+  const std::vector<uint64_t> empty_mask(kWords, 0);
+  std::vector<uint64_t> full_mask(kWords, ~uint64_t{0});
+  std::vector<int64_t> safe_div(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    safe_div[i] = static_cast<int64_t>((i % 9) + 1);
+  }
+  std::vector<uint32_t> sel;
+  for (size_t i = 0; i < kRows; i += 2) sel.push_back(static_cast<uint32_t>(i));
+  sel.push_back(63);
+  sel.push_back(64);
+  sel.push_back(127);
+  sel.push_back(128);
+  sel.push_back(kNullRowIndex);
+
+  auto bit_set = [](const uint64_t* bm, size_t idx) {
+    return bm != nullptr && ((bm[idx >> 6U] >> (idx & 63U)) & 1ULL) != 0ULL;
+  };
+  auto decode_rle = [&](size_t pr, int64_t* out) {
+    for (size_t r = 0; r < rle_ends.size(); ++r) {
+      if (pr < rle_ends[r]) {
+        if (bit_set(&rle_null_bm, r)) return false;
+        *out = rle_vals[r];
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Build canonical BlockedBloom (non-split-block 64-bit word), DenseBits, and
+  // MinMax filters (including an all-miss bloom and a false-positive test key).
+  std::vector<uint64_t> bloom_words(16, 0);
+  const uint64_t bloom_mask = bloom_words.size() - 1;
+  int64_t bloom_lo = std::numeric_limits<int64_t>::max();
+  int64_t bloom_hi = std::numeric_limits<int64_t>::min();
+  for (int64_t k : {int64_t{10}, int64_t{31}, int64_t{59}, int64_t{101},
+                    int64_t{136}, int64_t{213}, int64_t{304}}) {
+    const uint64_t z = BlockedBloomRuntimeFilter::MixKey(k);
+    bloom_words[(z >> 32U) & bloom_mask] |=
+        BlockedBloomRuntimeFilter::WordMask(z);
+    bloom_lo = std::min(bloom_lo, k);
+    bloom_hi = std::max(bloom_hi, k);
+  }
+  const std::vector<uint64_t> empty_bloom(16, 0);
+  // Set all bits in bloom to verify false-positive-safe pass-through.
+  const std::vector<uint64_t> all_ones_bloom(16, ~uint64_t{0});
+
+  constexpr int64_t kDenseLo = 100;
+  constexpr int64_t kDenseHi = 300;
+  std::vector<uint64_t> dense_words(((kDenseHi - kDenseLo) >> 6U) + 1U, 0);
+  for (int64_t k = kDenseLo; k <= kDenseHi; k += 20) {
+    const uint64_t off = static_cast<uint64_t>(k - kDenseLo);
+    dense_words[off >> 6U] |= uint64_t{1} << (off & 63U);
+  }
+
+  // Filter: (c0 / c1 >= -5) AND (c2 = 7)
+  LambScalar flt;
+  auto push = [&](LambScalar::Inst ins) {
+    const auto id = static_cast<uint32_t>(flt.code.size());
+    flt.code.push_back(ins);
+    return id;
+  };
+  const uint32_t i_c0 = push({K::kInput, 0, 0, BO::kAdd, ValueType::kInt64});
+  const uint32_t i_c1 = push({K::kInput, 1, 0, BO::kAdd, ValueType::kInt64});
+  const uint32_t i_c2 = push({K::kInput, 2, 0, BO::kAdd, ValueType::kInt64});
+  auto imm = [&](int64_t v) {
+    const auto w = static_cast<uint32_t>(flt.imm_words.size());
+    flt.imm_words.push_back(v);
+    return push({K::kImm, w, 0, BO::kAdd, ValueType::kInt64});
+  };
+  const uint32_t q0 =
+      push({K::kBinary, i_c0, i_c1, BO::kModulo, ValueType::kInt64});
+  const uint32_t p0 = push(
+      {K::kBinary, q0, imm(-5), BO::kGreaterThanEquals, ValueType::kInt64});
+  const uint32_t p1 =
+      push({K::kBinary, i_c2, imm(7), BO::kEquals, ValueType::kInt64});
+  (void)push({K::kBinary, p0, p1, BO::kAnd, ValueType::kInt64});
+  flt.SyncSlotCounts();
+
+  // Columns: 0=Flat(nullable), 1=Flat(divisor), 2=Const(7),
+  //          3=Dict(u8,nullable,RF-only), 4=ForBp(FL,nullable,RF-only),
+  //          5=Rle(nullable,RF-only), 6=Const(NULL,RF-only)
+  const std::vector<StageProgram::EncodedReadSpec> specs{
+      {.kind = EK::kFlat, .width_spec = 8, .has_nulls = true},
+      {.kind = EK::kFlat, .width_spec = 8},
+      {.kind = EK::kConst, .width_spec = 8},
+      {.kind = EK::kDict, .width_spec = 1, .has_nulls = true},
+      {.kind = EK::kForBp,
+       .width_spec = 5,
+       .fastlanes = true,
+       .has_nulls = true},
+      {.kind = EK::kRle, .width_spec = 8, .has_nulls = true},
+      {.kind = EK::kConst, .width_spec = 8, .const_is_null = true},
+  };
+  auto make_cols = [&](const std::vector<int64_t>& divs) {
+    return std::vector<EncodedColRuntime>{
+        {.data = flat_v.data(),
+         .null_bm = flat_nulls.data(),
+         .phys_rows = kRows},
+        {.data = divs.data(), .phys_rows = kRows},
+        {.param0 = 7, .phys_rows = kRows},
+        {.data = dict_codes.data(),
+         .null_bm = dict_nulls.data(),
+         .aux_ptr = dict_vals.data(),
+         .param1 = dict_vals.size(),
+         .phys_rows = kRows},
+        {.data = fl_packed.data(),
+         .null_bm = for_nulls.data(),
+         .param0 = 100,
+         .param1 = 10,
+         .first_row = 0,
+         .phys_rows = kRows},
+        {.data = rle_vals.data(),
+         .null_bm = &rle_null_bm,
+         .aux_ptr = rle_ends.data(),
+         .param1 = rle_vals.size(),
+         .phys_rows = kRows},
+        {.phys_rows = kRows},
+    };
+  };
+
+  auto ref_eval_rf = [&](const StageProgram::EncodedRfSpec& rs,
+                         const EncodedRfRuntime& rt, size_t pr) -> bool {
+    int64_t v = 0;
+    if (rs.col_idx == 0) {
+      if (bit_set(flat_nulls.data(), pr)) return false;
+      v = flat_v[pr];
+    } else if (rs.col_idx == 2) {
+      v = 7;
+    } else if (rs.col_idx == 3) {
+      if (bit_set(dict_nulls.data(), pr)) return false;
+      v = dict_vals[dict_codes[pr]];
+    } else if (rs.col_idx == 4) {
+      if (bit_set(for_nulls.data(), pr)) return false;
+      v = static_cast<int64_t>(100 + fl_deltas[pr] * 10);
+    } else if (rs.col_idx == 5) {
+      if (!decode_rle(pr, &v)) return false;
+    } else {
+      return false;  // kConst NULL
+    }
+    if (rs.has_bounds && (v < rt.lo || v > rt.hi)) return false;
+    if (rs.kind == RK::kMinMax) return true;
+    if (rs.kind == RK::kDenseBits) {
+      const uint64_t off = static_cast<uint64_t>(v - rt.lo);
+      return ((rt.words[off >> 6U] >> (off & 63U)) & 1ULL) != 0ULL;
+    }
+    const uint64_t z = BlockedBloomRuntimeFilter::MixKey(v);
+    const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
+    return (rt.words[(z >> 32U) & rt.word_mask] & m) == m;
+  };
+
+  for (const char* tier_str : {"B", "D"}) {
+    SCOPED_TRACE(tier_str);
+    const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier_str);
+
+    // 1. active_mask only (partial/empty/full, dense + sel). Inactive rows hold
+    //    divisor 0, proving they are never evaluated.
+    {
+      const std::vector<StageProgram::EncodedReadSpec> m_specs(
+          specs.begin(), specs.begin() + 3);
+      const auto stg =
+          JitEncodedStage::Compile(flt, m_specs, /*is_filter=*/true, nullptr,
+                                   {}, /*has_active_mask=*/true);
+      ASSERT_TRUE(stg.has_value());
+      const auto cols_div0 = make_cols(flat_div);
+      const auto cols_safe = make_cols(safe_div);
+      const std::span<const EncodedColRuntime> m_div0(cols_div0.data(), 3);
+      const std::span<const EncodedColRuntime> m_safe(cols_safe.data(), 3);
+      for (const auto& [name, bm, use_safe, use_sel] :
+           std::vector<std::tuple<const char*, const uint64_t*, bool, bool>>{
+               {"partial", partial_mask.data(), false, false},
+               {"partial_sel", partial_mask.data(), false, true},
+               {"empty", empty_mask.data(), false, false},
+               {"full", full_mask.data(), true, false}}) {
+        SCOPED_TRACE(name);
+        const size_t cnt = use_sel ? sel.size() : kRows;
+        const uint32_t* sp = use_sel ? sel.data() : nullptr;
+        std::vector<uint32_t> got(cnt), want;
+        size_t out_n = 0;
+        ASSERT_TRUE(stg->Run(use_safe ? m_safe : m_div0, nullptr, sp, cnt,
+                             got.data(), nullptr, nullptr, &out_n, bm));
+        got.resize(out_n);
+        for (size_t i = 0; i < cnt; ++i) {
+          const uint32_t pr = use_sel ? sp[i] : static_cast<uint32_t>(i);
+          if (pr == kNullRowIndex || !bit_set(bm, pr)) continue;
+          if (bit_set(flat_nulls.data(), pr)) continue;
+          const int64_t d = use_safe ? safe_div[pr] : flat_div[pr];
+          ASSERT_NE(d, 0);
+          if (flat_v[pr] % d >= -5) want.push_back(static_cast<uint32_t>(i));
+        }
+        EXPECT_EQ(got, want);
+        if (std::string_view(name) == "empty") EXPECT_TRUE(got.empty());
+        if (std::string_view(name) == "partial") EXPECT_FALSE(got.empty());
+      }
+      // Null active_mask rejected cleanly when compiled with has_active_mask.
+      size_t out_n = 99;
+      std::vector<uint32_t> tmp(kRows);
+      EXPECT_FALSE(stg->Run(m_safe, nullptr, nullptr, kRows, tmp.data(),
+                            nullptr, nullptr, &out_n, nullptr));
+    }
+
+    // 2. active_mask in projection mode (inactive rows emit 0/NULL, no div0).
+    {
+      LambScalar proj({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+                       {K::kInput, 1, 0, BO::kAdd, ValueType::kInt64},
+                       {K::kBinary, 0, 1, BO::kModulo, ValueType::kInt64}});
+      const std::vector<StageProgram::EncodedReadSpec> p_specs(
+          specs.begin(), specs.begin() + 2);
+      const auto stg = JitEncodedStage::Compile(
+          proj, p_specs, /*is_filter=*/false, nullptr, {},
+          /*has_active_mask=*/true);
+      ASSERT_TRUE(stg.has_value());
+      const auto cols_div0 = make_cols(flat_div);
+      std::vector<uint64_t> vals(kRows, 123), nulls(kWords, 0);
+      size_t out_n = 0;
+      ASSERT_TRUE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+                           kRows, nullptr, vals.data(), nulls.data(), &out_n,
+                           partial_mask.data()));
+      ASSERT_EQ(out_n, kRows);
+      for (size_t i = 0; i < kRows; ++i) {
+        const bool is_null = bit_set(nulls.data(), i);
+        if (!bit_set(partial_mask.data(), i) || bit_set(flat_nulls.data(), i)) {
+          EXPECT_TRUE(is_null) << "row=" << i;
+          EXPECT_EQ(vals[i], 0ULL) << "row=" << i;
+        } else {
+          EXPECT_FALSE(is_null) << "row=" << i;
+          EXPECT_EQ(static_cast<int64_t>(vals[i]), flat_v[i] % flat_div[i])
+              << "row=" << i;
+        }
+      }
+      EXPECT_FALSE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+                            kRows, nullptr, vals.data(), nullptr, &out_n,
+                            partial_mask.data()));
+      EXPECT_FALSE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+                            kRows, nullptr, nullptr, nulls.data(), &out_n,
+                            partial_mask.data()));
+    }
+
+    // 3. RF only (reusing col 0 + RF-only Dict/ForBp/Rle) and both together,
+    //    plus all-miss bloom and false-positive-safe bloom.
+    {
+      const std::vector<StageProgram::EncodedRfSpec> rf_specs{
+          {.col_idx = 0, .kind = RK::kMinMax, .has_bounds = true},
+          {.col_idx = 3, .kind = RK::kBloomWord, .has_bounds = true},
+          {.col_idx = 4, .kind = RK::kDenseBits, .has_bounds = true},
+          {.col_idx = 5, .kind = RK::kBloomWord, .has_bounds = false},
+      };
+      const auto cols_div0 = make_cols(flat_div);
+      const auto cols_safe = make_cols(safe_div);
+      for (const bool with_mask : {false, true}) {
+        const auto stg = JitEncodedStage::Compile(
+            flt, specs, /*is_filter=*/true, nullptr, rf_specs, with_mask);
+        ASSERT_TRUE(stg.has_value());
+        for (const int mode : {0, 1, 2}) {  // normal, all-miss, all-ones FP
+          const auto& bvec = mode == 0
+                                 ? bloom_words
+                                 : (mode == 1 ? empty_bloom : all_ones_bloom);
+          for (const bool use_sel : {false, true}) {
+            const size_t cnt = use_sel ? sel.size() : kRows;
+            const uint32_t* sp = use_sel ? sel.data() : nullptr;
+            std::array<uint64_t, 4> got_rej{};
+            std::array<uint64_t, 4> want_rej{};
+            std::array<EncodedRfRuntime, 4> rts{{
+                {.lo = 0, .hi = 35, .rejected_out = &got_rej[0]},
+                {.words = bvec.data(),
+                 .word_mask = bloom_mask,
+                 .lo = bloom_lo,
+                 .hi = bloom_hi,
+                 .rejected_out = &got_rej[1]},
+                {.words = dense_words.data(),
+                 .word_mask = dense_words.size(),
+                 .lo = kDenseLo,
+                 .hi = kDenseHi,
+                 .rejected_out = &got_rej[2]},
+                {.words = bvec.data(),
+                 .word_mask = bloom_mask,
+                 .rejected_out = &got_rej[3]},
+            }};
+            std::vector<uint32_t> got(cnt), want;
+            size_t out_n = 0;
+            const uint64_t* am = with_mask ? partial_mask.data() : nullptr;
+            ASSERT_TRUE(stg->Run(with_mask ? cols_div0 : cols_safe, nullptr, sp,
+                                 cnt, got.data(), nullptr, nullptr, &out_n, am,
+                                 rts));
+            got.resize(out_n);
+            for (size_t i = 0; i < cnt; ++i) {
+              const uint32_t pr = use_sel ? sp[i] : static_cast<uint32_t>(i);
+              if (pr == kNullRowIndex) continue;
+              if (with_mask && !bit_set(am, pr)) continue;
+              if (bit_set(flat_nulls.data(), pr)) continue;
+              const int64_t d = with_mask ? flat_div[pr] : safe_div[pr];
+              if (flat_v[pr] % d < -5) continue;
+              bool pass = true;
+              for (size_t r = 0; r < rf_specs.size() && pass; ++r) {
+                if (!ref_eval_rf(rf_specs[r], rts[r], pr)) {
+                  ++want_rej[r];
+                  pass = false;
+                }
+              }
+              if (pass) want.push_back(static_cast<uint32_t>(i));
+            }
+            EXPECT_EQ(got, want) << "mask=" << with_mask << " mode=" << mode
+                                 << " sel=" << use_sel;
+            EXPECT_EQ(got_rej, want_rej)
+                << "mask=" << with_mask << " mode=" << mode
+                << " sel=" << use_sel;
+            if (mode == 1) EXPECT_TRUE(got.empty());
+          }
+        }
+      }
+      // Const NULL RF column always rejects every row.
+      const std::vector<StageProgram::EncodedRfSpec> null_rf{
+          {.col_idx = 6, .kind = RK::kMinMax, .has_bounds = true}};
+      const auto null_stg = JitEncodedStage::Compile(
+          flt, specs, /*is_filter=*/true, nullptr, null_rf, false);
+      ASSERT_TRUE(null_stg.has_value());
+      uint64_t nrej = 0;
+      const EncodedRfRuntime nrt{.lo = -100, .hi = 100, .rejected_out = &nrej};
+      std::vector<uint32_t> nout(kRows);
+      size_t ncnt = 99;
+      ASSERT_TRUE(null_stg->Run(cols_safe, nullptr, nullptr, kRows, nout.data(),
+                                nullptr, nullptr, &ncnt, nullptr,
+                                std::span(&nrt, 1)));
+      EXPECT_EQ(ncnt, 0U);
+      EXPECT_GT(nrej, 0U);
+
+      const auto rf_stg = JitEncodedStage::Compile(
+          flt, specs, /*is_filter=*/true, nullptr, rf_specs, false);
+      ASSERT_TRUE(rf_stg.has_value());
+      std::vector<uint8_t> bad_dict_codes = dict_codes;
+      size_t bad_row = kRows;
+      for (size_t i = 0; i < kRows; ++i) {
+        if (!bit_set(flat_nulls.data(), i) && !bit_set(dict_nulls.data(), i) &&
+            flat_v[i] % safe_div[i] >= -5 && flat_v[i] >= 0 &&
+            flat_v[i] <= 35) {
+          bad_row = i;
+          break;
+        }
+      }
+      ASSERT_LT(bad_row, kRows);
+      bad_dict_codes[bad_row] = static_cast<uint8_t>(dict_vals.size());
+      auto bad_cols = make_cols(safe_div);
+      bad_cols[3].data = bad_dict_codes.data();
+      std::array<EncodedRfRuntime, 4> bad_rts{{
+          {.lo = 0, .hi = 35},
+          {.words = bloom_words.data(),
+           .word_mask = bloom_mask,
+           .lo = bloom_lo,
+           .hi = bloom_hi},
+          {.words = dense_words.data(),
+           .word_mask = dense_words.size(),
+           .lo = kDenseLo,
+           .hi = kDenseHi},
+          {.words = bloom_words.data(), .word_mask = bloom_mask},
+      }};
+      size_t bad_out = 99;
+      EXPECT_FALSE(rf_stg->Run(bad_cols, nullptr, nullptr, kRows, nout.data(),
+                               nullptr, nullptr, &bad_out, nullptr, bad_rts));
+
+      for (const uint64_t bad_mask :
+           {uint64_t{UINT64_MAX}, (uint64_t{1} << 33U) - uint64_t{1}}) {
+        auto mask_rts = bad_rts;
+        mask_rts[3].word_mask = bad_mask;
+        EXPECT_FALSE(rf_stg->Run(cols_safe, nullptr, nullptr, kRows,
+                                 nout.data(), nullptr, nullptr, &bad_out,
+                                 nullptr, mask_rts));
+      }
+
+      const std::vector<StageProgram::EncodedReadSpec> bnd_specs(
+          specs.begin(), specs.begin() + 3);
+      const std::array<int64_t, 5> bnd_vals{
+          std::numeric_limits<int64_t>::min(),
+          std::numeric_limits<int64_t>::min() + 63,
+          std::numeric_limits<int64_t>::min() + 64,
+          std::numeric_limits<int64_t>::min() + 100,
+          std::numeric_limits<int64_t>::max(),
+      };
+      const std::array<int64_t, 5> bnd_divs{1, 1, 1, 1, 1};
+      const uint64_t bnd_nulls = 0ULL;
+      const std::array<EncodedColRuntime, 3> bnd_cols{{
+          {.data = bnd_vals.data(), .null_bm = &bnd_nulls, .phys_rows = 5},
+          {.data = bnd_divs.data(), .phys_rows = 5},
+          {.param0 = 7, .phys_rows = 5},
+      }};
+      const std::array<uint64_t, 2> bnd_dense_words{uint64_t{1}, uint64_t{1}};
+      const std::vector<StageProgram::EncodedRfSpec> bnd_dense_rf{
+          {.col_idx = 0, .kind = RK::kDenseBits, .has_bounds = true}};
+      const auto bnd_dense_stg = JitEncodedStage::Compile(
+          flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_dense_rf, false);
+      ASSERT_TRUE(bnd_dense_stg.has_value());
+      const EncodedRfRuntime bnd_dense_rt{
+          .words = bnd_dense_words.data(),
+          .word_mask = bnd_dense_words.size(),
+          .lo = std::numeric_limits<int64_t>::min(),
+          .hi = std::numeric_limits<int64_t>::min() + 100,
+      };
+      std::vector<uint32_t> bnd_out(5);
+      size_t bnd_n = 0;
+
+      ASSERT_TRUE(bnd_dense_stg->Run(bnd_cols, nullptr, nullptr, 5,
+                                     bnd_out.data(), nullptr, nullptr, &bnd_n,
+                                     nullptr, std::span(&bnd_dense_rt, 1)));
+      bnd_out.resize(bnd_n);
+      EXPECT_EQ(bnd_out, (std::vector<uint32_t>{0, 2}));
+
+      const std::vector<StageProgram::EncodedRfSpec> bnd_mm_rf{
+          {.col_idx = 0, .kind = RK::kMinMax, .has_bounds = true}};
+      const auto bnd_mm_stg = JitEncodedStage::Compile(
+          flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_mm_rf, false);
+      ASSERT_TRUE(bnd_mm_stg.has_value());
+      const EncodedRfRuntime bnd_mm_min{
+          .lo = std::numeric_limits<int64_t>::min(),
+          .hi = std::numeric_limits<int64_t>::min()};
+      bnd_out.resize(5);
+      bnd_n = 0;
+      ASSERT_TRUE(bnd_mm_stg->Run(bnd_cols, nullptr, nullptr, 5, bnd_out.data(),
+                                  nullptr, nullptr, &bnd_n, nullptr,
+                                  std::span(&bnd_mm_min, 1)));
+      bnd_out.resize(bnd_n);
+      EXPECT_EQ(bnd_out, (std::vector<uint32_t>{0}));
+
+      const EncodedRfRuntime bnd_mm_all{
+          .lo = std::numeric_limits<int64_t>::min(),
+          .hi = std::numeric_limits<int64_t>::max()};
+      bnd_out.resize(5);
+      bnd_n = 0;
+      ASSERT_TRUE(bnd_mm_stg->Run(bnd_cols, nullptr, nullptr, 5, bnd_out.data(),
+                                  nullptr, nullptr, &bnd_n, nullptr,
+                                  std::span(&bnd_mm_all, 1)));
+      bnd_out.resize(bnd_n);
+      EXPECT_EQ(bnd_out, (std::vector<uint32_t>{0, 1, 2, 3, 4}));
     }
   }
 }

@@ -295,12 +295,42 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [77](77-optimization-rules.md) の Scale-Up Phase 0 改訂（基準 `opt/unified-v3` `1c44a2a1b`）および [74 §6.9](74-lambir.md) に対応し、`check_jit_ir_gate.py` の診断・ゲートを拡張する。**Scale-Up Phase 0 ではレポート専用（exit code 非破壊）でベースラインを記録し、Scale-Up Phase 4 でハードエラー化する**（既存の `--gate G0..G5` 閾値は不変）。
 
-| 拡張検査項目 | 検査内容 | Scale-Up Phase 0 | Scale-Up Phase 4 |
+| 拡張検査項目 | 検査内容 | Scale-Up Phase 0 | Scale-Up Phase 4（`--strict-scale-up` 契約 / 実測） |
 |---|---|---:|---:|
-| `hot_loop_load_volatile` | ホットループ内の `load volatile` 命令数（`jit_agg.cpp`/`jit_probe.cpp` の `is_volatile=true` 由来を含む） | レポートのみ | **0** |
-| `unhoisted_descriptor_loads` | ループ内に残留する未巻上げ descriptor / ランタイム構造体ロード数（`deref_bytes=0` 由来を含む） | レポートのみ | **0** |
-| `l25_auto_amac_mbuf` | `L25` 自動 AMAC / N 段 Micro-Buffer 発火有無（`jit_stats` カウンタおよび `llvm.prefetch`・リング状態機械マーカー） | レポートのみ | **代表クエリで `> 0`** |
-| `dead_pass_counters` | 追跡対象 Scale-Up 規則（`L25`, `E21`, `E22`, `K16`, `K17`, `L12`）の発火カウンタ集計 | レポートのみ（`0` を `dead_passes` 列挙） | **代表クエリで各 `> 0`（死蔵パス 0）** |
+| `hot_loop_load_volatile` | ホットループ内の `load volatile` 命令数（`jit_agg.cpp`/`jit_probe.cpp` の `is_volatile=true` 由来を含む） | レポートのみ | 契約 **0**（実測: `e21_fub`/`c10_rle`/`swc_clean`/`groupagg_g5` は `0`、`sql_g5` は既存 `pin_defer` 由来の `2`） |
+| `unhoisted_descriptor_loads` | ループ内に残留する未巻上げ descriptor / ランタイム構造体ロード数（`dominates_latch`/`conditional_in_loop`/`in_cold_bb`/`non_tier_d_clobbered_*` を内訳出力） | レポートのみ | 契約 **0**（実測: `sql_g5` は `120`［`dom_latch=3, cond=117, cold_bb=3, clobbered=35(call=27,store=32)`］） |
+| `l25_auto_amac_mbuf` | `L25` 自動 AMAC / N 段 Micro-Buffer 発火有無（`jit_stats` カウンタおよび `ir_l25_marker_modules` 非空検証） | レポートのみ | 契約 **代表コーパス合算で `> 0` かつマーカー非空**（実測: `L25=3`, `ir_l25_marker_modules=2`［`pairs-1`, `pairs-3`］） |
+| `dead_pass_counters` | 追跡対象 Scale-Up 規則（`L25`, `E21`, `E22`, `K16`, `K17`, `L12`）のクロスコーパス発火カウンタ集計 | レポートのみ（`0` を `dead_passes` 列挙） | 契約 **合算で各 `> 0`（`dead_passes=[]`, `unavailable_rules=[]`）**（実測: **6/6 稼働**） |
+
+#### Phase 4 強化 G5 ゲート（`43c24edc9`）と実測エビデンス
+
+`scripts/check_jit_ir_gate.py`（`43c24edc9`）で以下の `P2-3` / `P2-4` 強化を実装し、既定のレポート専用動作を維持しつつ `--aggregate-scale-up` + `--strict-scale-up` を fail-closed 化した。
+
+- **`P2-3`（クロスコーパス集計と厳密性）**:
+  - 複数コーパスを `--aggregate-scale-up` で合算（個別コーパス単位の `dead_passes`/`unavailable_rules` は保持し、狭いコーパスの偽陽性を排除）。
+  - `E21` は `double_range_proven` のみを採用し、`stage_opt` の `unchecked_guarded` へは絶対に別名化しない。
+  - `L12` は `--explain-log`（または `--stats-log` の `partition_chains=<w>/<p>`）から取得し、明示 `L12` との二重計上を避ける。
+  - `--strict-scale-up` では `ir_l25_marker_modules` の非空・非空白を要求し、負のカウンタ（コーパス内 `negative_source_rules` 含む）、重複レポートパス、および欠落 `--explain-log` を拒否する。
+  - 未巻上げ descriptor load を `dominates_latch` / `conditional_in_loop` / `in_cold_bb` / `non_tier_d_clobbered_*` に分解して報告する。
+- **`P2-4`（呼び出し・エイリアス解析の厳密化）**:
+  - モジュールレベルの `attributes #N` および `declare`/`define` 関数属性を解析する。
+  - `written_obj_roots` を同一オブジェクトのポインタ派生に限定し、`written_indirect_slots` を別集合で追跡する。
+  - `noalias_readonly_roots` を別管理し、コールドな破壊的呼出しによって直接 0-hop ロードの検出が抑止されないようにする。
+  - `_is_clobbering_call` で operand bundle およびクォート文字列を除去し、属性/callee 名スプーフィングを修正した。
+
+- **Phase 4 `aggregate_strict_fu` 実測結果（`07317c5d1`、`sql` + `e21_fub` + `c10_rle` + `swc_clean`、`L12` は `sql_g5` の `l4_l12_explain.log`）**:
+  - **追跡規則 6/6 稼働**: `L25=3`, `E21=6`, `E22=13`, `K16=2`, `K17=2`, `L12=1`、`dead_passes=[]`、`unavailable_rules=[]`、`ir_l25_marker_modules=2`（`pairs-1`, `pairs-3`）、合算 `clobbered=47[call=39,store=44]`。
+  - 個別クリーンコーパス:
+    - `e21_fub`（`SELECT COUNT(*) FROM e21t WHERE (CAST(a AS DOUBLE) / b) > 0.5;`、4,096 行 `a:INT64, b:DOUBLE`、Tier B sync）: **PASS（`rc=0`）**、`mods=3 obj=3 rsp=0.0% alloca=0 vol=0 fmf=0 dead=0/3`、`E21=6`。
+    - `c10_rle_g5`（Tier B sync）: **PASS（`rc=0`）**、`mods=12 obj=12 rsp=3.4% rsp_tier_d=42.1%(obj=4) alloca=0 vol=0 fmf=0 dead_loops=0`、`es.rle` 12/12 `*.pre.ll`。
+    - `swc_clean`（`SELECT SUM(l_extendedprice) AS s FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE l_returnflag = 'R';`、`ALWAYS_SPILL=1`）: **PASS（`rc=0`）**、`mods=3 obj=3 rsp=0.0% alloca=0 vol=0 fmf=0 dead=0/3 dead_loops=0`、`tinylamb_swc_scatter_id$tl0=0/120 (0.00%)`、`reduce$tl2=0/287 (0.00%)`、`enc_dict_filter_u8$tl1=0/180 (0.00%)`。
+  - **終了コード**: `rc=1`（**下記の既存 `sql_g5` 2 障壁のみ**が原因；allowlist 隠蔽なし）。
+
+- **残存する実測 GPR 圧障壁（allowlist による隠蔽なし）**:
+  1. `expression/jit_scalar.cpp:pin_defer` — `sql_g5` の `hot_loop_load_volatile=2`（`fused_hash_nn`）。無効化すると `%rsp` が `20.05%` に悪化するため実測残置（`jit_scalar.cpp` の広ループ分割が別途必要）。
+  2. `tinylamb_ht_build_flat16`（`expression/jit_probe.cpp`、`deref_bytes=0`）— 撤去すると LLVM LICM により `%rsp` が `3.77% -> 8.54%` へ悪化し G5 上限 `8.00%` を超過するため実測残置。
+  3. `sql_g5` `unhoisted_descriptor_loads=120` — 内訳 `dom_latch=3, cond=117, cold_bb=3, clobbered=35[call=27,store=32]`。
+  4. `JitTest.*GroupAgg*`（`groupagg_g5`, `rc=1`, 既存 P2-1）— `dom_latch=0`（`43c24edc9` 強化後の `8714a3410` 時点で既に `0`、`clob=276[call=276,store=1]`）および `alloca=0`・`vol=0`・`fmf=0`・`dead_loops=0` を維持したまま、Phase 4 `07317c5d1` の `ga.chk.fp` ループ畳み込みで IR サイズ/スピル（`-20/-21` で `-36`）と `compile_max=41.19ms`（旧 `49.23ms`）を削減した一方、`mods=53 obj=53 rsp=6.60%`、worst `tinylamb_group_agg_exec$tl33=13.16%`、`cond=30, cold=0, clob=276[call=276,store=1]` が残存する。
 
 #### `L25` 自動 AMAC / Micro-Buffer の 4-way パリティと異常系検証
 

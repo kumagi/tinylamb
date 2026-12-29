@@ -1875,88 +1875,236 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
     const uint8_t a_row = b.AddAliasDomain("row", /*readonly=*/true);
     const uint8_t a_ob = b.AddAliasDomain("out_bits", /*readonly=*/false);
     const uint8_t a_on = b.AddAliasDomain("out_nulls", /*readonly=*/false);
-    // Keep `deref_bytes = 0`: with dereferenceable(sizeof(Desc)), LICM hoists
-    // all 12 descriptor fields and spills to %rsp (9.09%-11.93% > G5 8.00%).
     const SsaValueId darg = b.AddParam(SsaParam{
         .name = "desc",
         .type = SsaType::Ptr(a_desc),
         .align = alignof(void*),
-        .deref_bytes = 0U,
+        .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
         .nonnull = true,
         .noalias = true,
         .readonly = true,
         .nocapture = true,
     });
+
+    // Outlined `cold noinline preserve_most` helper filling default values and
+    // default `out_nulls` words for the LAG prefix `[lo, lo + split_rel)` or
+    // LEAD suffix `[lo + split_rel, hi)` with zero RMW. Returns the partial
+    // boundary word for LAG (0 for LEAD). Passing `split_rel` keeps `lo`/`hi`/
+    // `is_lag` dead across the hot loop in `tinylamb_win_nav`.
+    LambSsaBuilder sb("wn.slow", SsaType::I64(), "tinylamb.win_nav.slow");
+    sb.Program().is_internal = true;
+    sb.Program().cold = true;
+    sb.Program().preserve_most = true;
+    const uint8_t sa_desc = sb.AddAliasDomain("desc", /*readonly=*/true);
+    const uint8_t sa_ord = sb.AddAliasDomain("order", /*readonly=*/true);
+    const uint8_t sa_ob = sb.AddAliasDomain("out_bits", /*readonly=*/false);
+    const uint8_t sa_on = sb.AddAliasDomain("out_nulls", /*readonly=*/false);
+    const SsaValueId sdarg = sb.AddParam(SsaParam{
+        .name = "desc",
+        .type = SsaType::Ptr(sa_desc),
+        .align = alignof(void*),
+        .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
+        .nonnull = true,
+        .noalias = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId ssplit =
+        sb.AddParam(SsaParam{.name = "split_rel", .type = SsaType::I64()});
+    const SsaValueId sword_in =
+        sb.AddParam(SsaParam{.name = "word_in", .type = SsaType::I64()});
+    {
+      const SsaValueId sc0 = sb.ConstI64(0);
+      const SsaValueId sc1 = sb.ConstI64(1);
+      const SsaValueId sc6 = sb.ConstI64(6);
+      const SsaValueId sc63 = sb.ConstI64(63);
+      const SsaValueId s_flags =
+          sb.DescLoad(sdarg, offsetof(Desc, flags), SsaType::I64());
+      const SsaValueId s_is_lag =
+          sb.ICmp(SsaCmpPred::kNe, sb.And(s_flags, sc1), sc0);
+      const SsaValueId s_def_null =
+          sb.ICmp(SsaCmpPred::kNe, sb.And(s_flags, sb.ConstI64(2)), sc0);
+      const SsaValueId dv = sb.Select(
+          s_def_null, sc0,
+          sb.DescLoad(sdarg, offsetof(Desc, default_bits), SsaType::I64()));
+      const SsaValueId d_lo =
+          sb.DescLoad(sdarg, offsetof(Desc, lo), SsaType::I64());
+      const SsaValueId d_hi =
+          sb.DescLoad(sdarg, offsetof(Desc, hi), SsaType::I64());
+      const SsaValueId mid = sb.Add(d_lo, ssplit);
+      const SsaValueId slo = sb.Select(s_is_lag, d_lo, mid);
+      const SsaValueId shi = sb.Select(s_is_lag, mid, d_hi);
+      const SsaValueId s_ord =
+          sb.DescLoad(sdarg, offsetof(Desc, order), SsaType::Ptr(sa_ord));
+      const SsaValueId s_ob =
+          sb.DescLoad(sdarg, offsetof(Desc, out_bits), SsaType::Ptr(sa_ob));
+      auto dl = sb.BeginLoop(SsaRegionKind::kLoopVec, "wnsd", slo, shi, {}, 1,
+                             0, 0, true, true);
+      sb.StoreAt(s_ob, order_at(sb, s_ord, dl.iv), dv, 8);
+      (void)sb.EndLoop(dl, {});
+
+      const SsaValueId s_on =
+          sb.DescLoad(sdarg, offsetof(Desc, out_nulls), SsaType::Ptr(sa_on));
+      const SsaValueId def_word = sb.Select(s_def_null, sb.ConstI64(-1LL), sc0);
+      auto ih_lag = sb.BeginIf("wns.lag", s_is_lag, std::array{SsaType::I64()});
+      {
+        const SsaValueId fw = sb.LShr(ssplit, sc6);
+        const SsaValueId fb = sb.And(ssplit, sc63);
+        auto wl = sb.BeginLoop(SsaRegionKind::kLoopVec, "wnsl", sc0, fw, {}, 1,
+                               0, 0, true, false);
+        sb.StoreAt(s_on, wl.iv, def_word, 8);
+        (void)sb.EndLoop(wl, {});
+        const SsaValueId ret_w =
+            sb.Select(sb.And(s_def_null, sb.ICmp(SsaCmpPred::kNe, fb, sc0)),
+                      sb.Sub(sb.Shl(sc1, fb), sc1), sc0);
+        sb.BeginElse(ih_lag, std::array{ret_w});
+      }
+      {
+        const SsaValueId count = sb.Sub(d_hi, d_lo);
+        const SsaValueId nwords = sb.LShr(sb.Add(count, sc63), sc6);
+        const SsaValueId rem = sb.And(count, sc63);
+        const SsaValueId has_rem = sb.ICmp(SsaCmpPred::kNe, rem, sc0);
+        const SsaValueId sw = sb.LShr(ssplit, sc6);
+        const SsaValueId sb_pos = sb.And(ssplit, sc63);
+        const SsaValueId has_part = sb.ICmp(SsaCmpPred::kNe, sb_pos, sc0);
+        auto ih_p = sb.BeginIf("wns.p", has_part);
+        {
+          const SsaValueId avail = sb.Sub(sb.ConstI64(64), sb_pos);
+          const SsaValueId dlen = sb.Sub(count, ssplit);
+          const SsaValueId flen =
+              sb.Select(sb.ICmp(SsaCmpPred::kULt, avail, dlen), avail, dlen);
+          const SsaValueId fmask = sb.Select(
+              s_def_null, sb.Shl(sb.Sub(sb.Shl(sc1, flen), sc1), sb_pos), sc0);
+          sb.StoreAt(s_on, sw, sb.Or(sword_in, fmask), 8);
+        }
+        sb.EndIf(ih_p);
+        const SsaValueId next_w = sb.Select(has_part, sb.Add(sw, sc1), sw);
+        const SsaValueId tmask =
+            sb.Select(s_def_null, sb.Sub(sb.Shl(sc1, rem), sc1), sc0);
+        auto wl = sb.BeginLoop(SsaRegionKind::kLoopVec, "wnsr", next_w, nwords,
+                               {}, 1, 0, 0, true, false);
+        const SsaValueId is_last_part = sb.And(
+            has_rem, sb.ICmp(SsaCmpPred::kEq, sb.Add(wl.iv, sc1), nwords));
+        sb.StoreAt(s_on, wl.iv, sb.Select(is_last_part, tmask, def_word), 8);
+        (void)sb.EndLoop(wl, {});
+      }
+      sb.Return(sb.EndIf(ih_lag, std::array{sc0})[0]);
+    }
+    const uint32_t slow_idx = b.AddHelper(std::move(sb).Finish());
+
     const SsaValueId lo = b.DescLoad(darg, offsetof(Desc, lo), SsaType::I64());
     const SsaValueId hi = b.DescLoad(darg, offsetof(Desc, hi), SsaType::I64());
     const SsaValueId c0 = b.ConstI64(0);
+    const SsaValueId c6 = b.ConstI64(6);
+    const SsaValueId c63 = b.ConstI64(63);
 
     auto ih_skip = b.BeginIf("win.skip", b.ICmp(SsaCmpPred::kUGe, lo, hi), {},
                              SsaBranchHint::kUnlikely);
     b.Return();
     b.EndIf(ih_skip);
 
-    const SsaValueId order =
-        b.DescLoad(darg, offsetof(Desc, order), SsaType::Ptr(a_ord));
-    const SsaValueId out_bits =
-        b.DescLoad(darg, offsetof(Desc, out_bits), SsaType::Ptr(a_ob));
     const SsaValueId flags =
         b.DescLoad(darg, offsetof(Desc, flags), SsaType::I64());
     const SsaValueId is_lag =
         b.ICmp(SsaCmpPred::kNe, b.And(flags, b.ConstI64(1)), c0);
+    const SsaValueId dist =
+        b.DescLoad(darg, offsetof(Desc, nav_offset), SsaType::I64());
+    const SsaValueId base =
+        b.DescLoad(darg, offsetof(Desc, base), SsaType::I64());
+    const SsaValueId part_end =
+        b.DescLoad(darg, offsetof(Desc, part_end), SsaType::I64());
 
-    (void)emit_bitmask_loop_lazy(
-        b, lo, hi,
-        [&] {
-          return b.DescLoad(darg, offsetof(Desc, out_nulls),
-                            SsaType::Ptr(a_on));
-        },
-        c0, {}, "wn",
-        [&](SsaValueId i,
-            const vector<SsaValueId>&) -> pair<SsaValueId, vector<SsaValueId>> {
-          const SsaValueId dist =
-              b.DescLoad(darg, offsetof(Desc, nav_offset), SsaType::I64());
-          const SsaValueId in_def =
-              b.Select(is_lag,
-                       b.ICmp(SsaCmpPred::kULt,
-                              b.Sub(i, b.DescLoad(darg, offsetof(Desc, base),
-                                                  SsaType::I64())),
-                              dist),
-                       b.ICmp(SsaCmpPred::kULe,
-                              b.Sub(b.DescLoad(darg, offsetof(Desc, part_end),
-                                               SsaType::I64()),
-                                    i),
-                              dist));
-          auto ih = b.BeginIf("wn.d", in_def,
-                              std::array{SsaType::I64(), SsaType::Bool()});
-          const SsaValueId def_null =
-              b.ICmp(SsaCmpPred::kNe, b.And(flags, b.ConstI64(2)), c0);
-          const SsaValueId dv = b.Select(
-              def_null, c0,
-              b.DescLoad(darg, offsetof(Desc, default_bits), SsaType::I64()));
-          b.BeginElse(ih, std::array{dv, def_null});
-          const SsaValueId src_i =
-              b.Select(is_lag, b.Sub(i, dist), b.Add(i, dist));
-          const SsaValueId row_ptrs =
-              b.DescLoad(darg, offsetof(Desc, row_ptrs), SsaType::Ptr(a_rp));
-          const SsaValueId row = b.LoadAt(row_ptrs, order_at(b, order, src_i),
-                                          SsaType::Ptr(a_row), 8);
-          const SsaValueId nbit =
-              b.DescLoad(darg, offsetof(Desc, null_bit_idx), SsaType::I64());
-          const SsaValueId nb = b.Load(
-              b.Gep(row, b.LShr(nbit, b.ConstI64(3)), 1), SsaType::U8(), 1);
-          const SsaValueId nmask = b.Trunc(
-              b.Shl(b.ConstI64(1), b.And(nbit, b.ConstI64(7))), SsaType::U8());
-          const SsaValueId rn =
-              b.ICmp(SsaCmpPred::kNe, b.And(nb, nmask), b.ConstU8(0));
-          const SsaValueId col_off =
-              b.DescLoad(darg, offsetof(Desc, col_off), SsaType::I64());
-          const SsaValueId rv = b.Select(
-              rn, c0, b.Load(b.Gep(row, col_off, 1), SsaType::I64(), 1));
-          const auto out = b.EndIf(ih, std::array{rv, rn});
-          b.StoreAt(out_bits, order_at(b, order, i), out[0], 8);
-          return {out[1], {}};
-        });
+    const SsaValueId cut_lag = b.Select(
+        b.ICmp(SsaCmpPred::kULe, dist, b.Sub(hi, base)), b.Add(base, dist), hi);
+    const SsaValueId cut_lead = b.Select(
+        b.ICmp(SsaCmpPred::kULt, dist, part_end), b.Sub(part_end, dist), lo);
+    const SsaValueId cut_raw = b.Select(is_lag, cut_lag, cut_lead);
+    const SsaValueId cut0 =
+        b.Select(b.ICmp(SsaCmpPred::kULt, cut_raw, lo), lo, cut_raw);
+    const SsaValueId cut =
+        b.Select(b.ICmp(SsaCmpPred::kUGt, cut0, hi), hi, cut0);
+    const SsaValueId cut_rel = b.Sub(cut, lo);
+    const SsaValueId count = b.Sub(hi, lo);
+
+    auto ih_pre =
+        b.BeginIf("wn.pre", b.And(is_lag, b.ICmp(SsaCmpPred::kNe, cut_rel, c0)),
+                  std::array{SsaType::I64()}, SsaBranchHint::kUnlikely);
+    b.BeginElse(ih_pre, std::array{b.CallInternal(
+                            slow_idx, std::array{darg, cut_rel, c0})});
+    const SsaValueId init_w = b.EndIf(ih_pre, std::array{c0})[0];
+
+    const SsaValueId start_rel = b.Select(is_lag, cut_rel, c0);
+    const SsaValueId end_rel = b.Select(is_lag, count, cut_rel);
+    const SsaValueId out_nulls =
+        b.DescLoad(darg, offsetof(Desc, out_nulls), SsaType::Ptr(a_on));
+    const SsaValueId c1 = b.ConstI64(1);
+    const SsaValueId init_on_p =
+        b.Gep(out_nulls, b.LShr(start_rel, c6), sizeof(uint64_t));
+    // Guard the hot loop on `start_rel < end_rel` so `dst_order` and
+    // `src_order` are strictly inbounds `[base, part_end)` (never forming a
+    // negative/poison `lo - dist` base GEP when `LAG` crosses `lo < dist`).
+    auto ih_go =
+        b.BeginIf("wn.go", b.ICmp(SsaCmpPred::kULt, start_rel, end_rel),
+                  std::array{SsaType::I64(), SsaType::Ptr(a_on)});
+    {
+      const SsaValueId abs_start = b.Add(lo, start_rel);
+      const SsaValueId src_start =
+          b.Select(is_lag, b.Sub(abs_start, dist), b.Add(abs_start, dist));
+      const SsaValueId order =
+          b.DescLoad(darg, offsetof(Desc, order), SsaType::Ptr(a_ord));
+      const SsaValueId dst_order = b.Gep(order, abs_start, sizeof(uint32_t));
+      const SsaValueId src_order = b.Gep(order, src_start, sizeof(uint32_t));
+      const SsaValueId out_bits =
+          b.DescLoad(darg, offsetof(Desc, out_bits), SsaType::Ptr(a_ob));
+      const SsaValueId row_ptrs =
+          b.DescLoad(darg, offsetof(Desc, row_ptrs), SsaType::Ptr(a_rp));
+      const SsaValueId nbit =
+          b.DescLoad(darg, offsetof(Desc, null_bit_idx), SsaType::I64());
+      const SsaValueId nbyte = b.LShr(nbit, b.ConstI64(3));
+      const SsaValueId nmask =
+          b.Trunc(b.Shl(c1, b.And(nbit, b.ConstI64(7))), SsaType::U8());
+      const SsaValueId col_off =
+          b.DescLoad(darg, offsetof(Desc, col_off), SsaType::I64());
+      const SsaValueId init_bmask = b.Shl(c1, b.And(start_rel, c63));
+      const SsaValueId loop_n = b.Sub(end_rel, start_rel);
+      auto lh = b.BeginLoop(SsaRegionKind::kLoopVec, "wn", c0, loop_n,
+                            std::array{init_w, init_bmask, init_on_p}, 1, 0, 0,
+                            true, true);
+      const SsaValueId row = b.LoadAt(row_ptrs, order_at(b, src_order, lh.iv),
+                                      SsaType::Ptr(a_row), 8);
+      const SsaValueId nb = b.Load(b.Gep(row, nbyte, 1), SsaType::U8(), 1);
+      const SsaValueId rn =
+          b.ICmp(SsaCmpPred::kNe, b.And(nb, nmask), b.ConstU8(0));
+      const SsaValueId rv =
+          b.Select(rn, c0, b.Load(b.Gep(row, col_off, 1), SsaType::I64(), 1));
+      b.StoreAt(out_bits, order_at(b, dst_order, lh.iv), rv, 8);
+      const SsaValueId w1 =
+          b.Select(rn, b.Or(lh.carried[0], lh.carried[1]), lh.carried[0]);
+      const SsaValueId bm1 = b.Shl(lh.carried[1], c1);
+      const SsaValueId flush = b.ICmp(SsaCmpPred::kEq, bm1, c0);
+      auto ih_fl = b.BeginIf("wn.fl", flush, {}, SsaBranchHint::kUnlikely);
+      b.Store(lh.carried[2], w1, 8);
+      b.EndIf(ih_fl);
+      const auto wn_out = b.EndLoop(
+          lh, std::array{
+                  b.Select(flush, c0, w1), b.Select(flush, c1, bm1),
+                  b.Select(flush, b.Gep(lh.carried[2], c1, 8), lh.carried[2])});
+      b.BeginElse(ih_go, std::array{wn_out[0], wn_out[2]});
+    }
+    const auto go_out = b.EndIf(ih_go, std::array{init_w, init_on_p});
+    const SsaValueId final_w = go_out[0];
+    const SsaValueId final_on_p = go_out[1];
+
+    auto ih_post =
+        b.BeginIf("wn.post", b.ICmp(SsaCmpPred::kULt, end_rel, count), {},
+                  SsaBranchHint::kUnlikely);
+    b.CallInternal(slow_idx, std::array{darg, end_rel, final_w});
+    b.BeginElse(ih_post);
+    auto ih_tail =
+        b.BeginIf("wn.flt", b.ICmp(SsaCmpPred::kNe, b.And(count, c63), c0));
+    b.Store(final_on_p, final_w, 8);
+    b.EndIf(ih_tail);
+    b.EndIf(ih_post);
     b.Return();
     return std::move(b).Finish();
   }
@@ -2009,10 +2157,11 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
     };
 
     // Builds the outlined `noinline` `preserve_most` peer-group scanner for
-    // `frame_slot == 1` (`kRangeUnbounded`) returning `{packed_end_tag, fbits}`
-    // where `tag = packed & 3` (`0`=oom, `1`=bail, `2`=null, `3`=ok) and
-    // `peer_end = packed >> 2`. Isolating the TwoSum / ExactF64Sum / peer scan
-    // loop from the outer bitmask-and-scatter loop keeps both under 5% %rsp.
+    // `frame_slot == 1` (`kRangeUnbounded`) returning `{packed_end_tag,
+    // sum_bits}` where `tag = packed & 3` (`0`=oom, `1`=bail, `2`=null, `3`=ok)
+    // and `peer_end = packed >> 2`. Isolating the peer scan loop from the outer
+    // bitmask-and-scatter loop (and finalizing exact rounding / AVG in the
+    // caller) keeps both functions lean on GPRs with full `deref_bytes`.
     uint32_t peer_helper_idx = UINT32_MAX;
     if (is_range) {
       LambSsaBuilder pb(
@@ -2031,15 +2180,14 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
       uint32_t p_cold_add = 0, p_round = 0;
       if (is_dbl_scan) {
         std::tie(p_cold_add, p_round) = register_exact_specs(pb, pa_exact);
+        (void)p_round;
       }
 
-      // Keep `deref_bytes = 0`: hoisting all 15 `WinScanDesc` / state fields
-      // pushes `ws.dbl.peer` to 12.43% %rsp (> G5 8.00%).
       const SsaValueId pdarg = pb.AddParam(SsaParam{
           .name = "desc",
           .type = SsaType::Ptr(pa_desc),
           .align = alignof(void*),
-          .deref_bytes = 0U,
+          .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
           .nonnull = true,
           .noalias = true,
           .readonly = true,
@@ -2049,7 +2197,9 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
           .name = "state",
           .type = SsaType::Ptr(pa_st),
           .align = alignof(void*),
-          .deref_bytes = 0U,
+          .deref_bytes =
+              static_cast<uint32_t>(is_dbl_scan ? sizeof(WindowDoubleState)
+                                                : sizeof(WindowDabaState)),
           .nonnull = true,
           .noalias = true,
           .nocapture = true,
@@ -2066,12 +2216,17 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
           pb.DescLoad(pdarg, offsetof(Desc, nulls), SsaType::Ptr(pa_in));
       const SsaValueId p_rhi =
           pb.DescLoad(pdarg, offsetof(Desc, rel_hi), SsaType::I64());
+      const SsaValueId p_pm =
+          pb.DescLoad(pdarg, offsetof(Desc, peer_mask), SsaType::Ptr(pa_in));
+      const SsaValueId p_pbase =
+          pb.DescLoad(pdarg, offsetof(Desc, peer_base), SsaType::I64());
       const SsaValueId p_mf =
-          pb.DescLoad(pdarg, offsetof(Desc, mode_flags), SsaType::I64());
-      const SsaValueId p_sub = pb.And(pb.LShr(p_mf, pc2), pb.ConstI64(3));
-      const SsaValueId p_is_avg = is_dbl_scan
-                                      ? pb.ICmp(SsaCmpPred::kNe, p_sub, pc0)
-                                      : pb.ConstBool(false);
+          is_dbl_scan
+              ? kInvalidSsaValue
+              : pb.DescLoad(pdarg, offsetof(Desc, mode_flags), SsaType::I64());
+      const SsaValueId p_sub = is_dbl_scan
+                                   ? kInvalidSsaValue
+                                   : pb.And(pb.LShr(p_mf, pc2), pb.ConstI64(3));
       const SsaValueId p_ext_dbl = is_dbl_scan
                                        ? pb.ConstBool(false)
                                        : pb.ICmp(SsaCmpPred::kUGe, p_sub, pc2);
@@ -2088,19 +2243,20 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
                  8);
       };
 
-      const SsaValueId p_dflags =
+      const SsaValueId p_dflags_in =
           is_dbl_scan ? ld_pst(offsetof(WindowDoubleState, flags), 0)
                       : kInvalidSsaValue;
       const SsaValueId p_allow_ts =
-          is_dbl_scan ? pb.ICmp(SsaCmpPred::kNe, pb.And(p_dflags, pc1), pc0)
+          is_dbl_scan ? pb.ICmp(SsaCmpPred::kNe, pb.And(p_dflags_in, pc1), pc0)
                       : pb.ConstBool(false);
       const SsaValueId p_init_ex =
-          is_dbl_scan ? pb.ICmp(SsaCmpPred::kNe, pb.And(p_dflags, pc2), pc0)
+          is_dbl_scan ? pb.ICmp(SsaCmpPred::kNe, pb.And(p_dflags_in, pc2), pc0)
                       : pb.ConstBool(false);
       const SsaValueId p_init_av = ld_pst(offsetof(WindowDoubleState, sum_bits),
                                           offsetof(WindowDabaState, ext_bits));
       const SsaValueId p_init_ac = ld_pst(offsetof(WindowDoubleState, cnt),
                                           offsetof(WindowDabaState, has_val));
+      const SsaValueId p_has_pm = pb.IsNotNullPtr(p_pm);
       auto p_ld_exact = [&] {
         return pb.Load(
             pb.Gep(pst, pb.ConstI64(offsetof(WindowDoubleState, exact_sum)), 1),
@@ -2163,32 +2319,34 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
             std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
             SsaBranchHint::kLikely);
         const SsaValueId ac1 = pb.Add(nac, pc1);
+        const SsaValueId is_first = pb.ICmp(SsaCmpPred::kEq, nac, pc0);
+        // Compute TwoSum only when not yet promoted; route both `nex == true`
+        // and TwoSum failure through a single `p_call_exact(ev)` site so clang
+        // only saves call-argument registers once in the loop.
         auto ih_ex = pb.BeginIf(
             "ws.ex", nex,
-            std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
+            std::array{SsaType::I64(), SsaType::Bool(), SsaType::Bool()},
             SsaBranchHint::kUnlikely);
-        p_call_exact(ev);
-        pb.BeginElse(ih_ex, std::array{nav, ac1, pb.ConstBool(true)});
-        const SsaValueId is_first = pb.ICmp(SsaCmpPred::kEq, nac, pc0);
+        pb.BeginElse(ih_ex,
+                     std::array{nav, pb.ConstBool(true), pb.ConstBool(false)});
         const SsaValueId ts = pb.TwoSumAdd(pb.BitCast(nav, SsaType::F64()),
                                            pb.BitCast(ev, SsaType::F64()));
         const SsaValueId ts_ok = pb.RegionResult(ts, 1, SsaType::Bool());
         const SsaValueId nb = pb.Select(is_first, ev, ts);
         const SsaValueId ok =
             pb.And(p_allow_ts, pb.Select(is_first, pb.IsFinite(ev), ts_ok));
-        auto ih_ts = pb.BeginIf(
-            "ws.ts", ok,
-            std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
-            SsaBranchHint::kLikely);
-        pb.BeginElse(ih_ts, std::array{nb, ac1, pb.ConstBool(false)});
-        auto ih_sd = pb.BeginIf("ws.sd", pb.Not(is_first));
+        const auto ex_out =
+            pb.EndIf(ih_ex, std::array{nb, pb.Not(ok), pb.Not(is_first)});
+        auto ih_cold =
+            pb.BeginIf("ws.ec", ex_out[1], std::array{SsaType::I64()},
+                       SsaBranchHint::kUnlikely);
+        auto ih_sd = pb.BeginIf("ws.sd", ex_out[2]);
         p_call_exact(nav);
         pb.EndIf(ih_sd);
         p_call_exact(ev);
-        const auto ts_out =
-            pb.EndIf(ih_ts, std::array{pc0, ac1, pb.ConstBool(true)});
-        const auto ex_out = pb.EndIf(ih_ex, ts_out);
-        pb.BeginElse(ih_v, ex_out);
+        pb.BeginElse(ih_cold, std::array{pc0});
+        const SsaValueId res_av = pb.EndIf(ih_cold, std::array{ex_out[0]})[0];
+        pb.BeginElse(ih_v, std::array{res_av, ac1, ex_out[1]});
         const auto v_out = pb.EndIf(ih_v, std::array{nav, nac, nex});
         nav = v_out[0];
         nac = v_out[1];
@@ -2198,13 +2356,8 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
       const SsaValueId pi1 = pb.Add(pw.carried[0], pc1);
       pb.BreakIf(pb.ICmp(SsaCmpPred::kUGe, pi1, p_rhi),
                  std::array{pi1, nav, nac, nex});
-      const SsaValueId pm =
-          pb.DescLoad(pdarg, offsetof(Desc, peer_mask), SsaType::Ptr(pa_in));
-      auto ih_pm =
-          pb.BeginIf("ws.pm", pb.IsNotNullPtr(pm), std::array{SsaType::Bool()});
-      const SsaValueId pbase =
-          pb.DescLoad(pdarg, offsetof(Desc, peer_base), SsaType::I64());
-      const SsaValueId pm_b = pb.LoadBit(pm, pb.Add(pbase, pi1), 1, false);
+      auto ih_pm = pb.BeginIf("ws.pm", p_has_pm, std::array{SsaType::Bool()});
+      const SsaValueId pm_b = pb.LoadBit(p_pm, pb.Add(p_pbase, pi1), 1, false);
       pb.BeginElse(ih_pm, std::array{pm_b});
       const SsaValueId is_start =
           pb.EndIf(ih_pm, std::array{pb.ConstBool(false)})[0];
@@ -2218,34 +2371,18 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
       st_pst(p_out[1], offsetof(WindowDoubleState, sum_bits),
              offsetof(WindowDabaState, ext_bits));
       if (is_dbl_scan) {
-        const SsaValueId nf = pb.Or(pb.And(p_dflags, pb.ConstI64(~int64_t{2})),
-                                    pb.Select(p_out[3], pc2, pc0));
+        const SsaValueId p_dflags_out =
+            ld_pst(offsetof(WindowDoubleState, flags), 0);
+        const SsaValueId nf =
+            pb.Or(pb.And(p_dflags_out, pb.ConstI64(~int64_t{2})),
+                  pb.Select(p_out[3], pc2, pc0));
         st_pst(nf, offsetof(WindowDoubleState, flags), 0);
       }
 
       const SsaValueId nl = pb.ICmp(SsaCmpPred::kEq, p_out[2], pc0);
-      SsaValueId fbits = pc0;
-      if (!is_dbl_scan) {
-        fbits = pb.Select(nl, pc0, p_out[1]);
-      } else {
-        auto ih_fn = pb.BeginIf("ws.fn", nl, std::array{SsaType::I64()});
-        pb.BeginElse(ih_fn, std::array{pc0});
-        auto ih_fr = pb.BeginIf("ws.fr", p_out[3], std::array{SsaType::I64()},
-                                SsaBranchHint::kUnlikely);
-        const SsaValueId rb = pb.CallCold(p_round, std::array{p_ld_exact()});
-        pb.BeginElse(ih_fr, std::array{rb});
-        const SsaValueId sb = pb.EndIf(ih_fr, std::array{p_out[1]})[0];
-        auto ih_fa = pb.BeginIf("ws.fa", p_is_avg, std::array{SsaType::I64()});
-        const SsaValueId avg_b =
-            pb.BitCast(pb.FDiv(pb.BitCast(sb, SsaType::F64()),
-                               pb.UIToFP(p_out[2], SsaType::F64())),
-                       SsaType::I64());
-        pb.BeginElse(ih_fa, std::array{avg_b});
-        const SsaValueId res_b = pb.EndIf(ih_fa, std::array{sb})[0];
-        fbits = pb.EndIf(ih_fn, std::array{res_b})[0];
-      }
       const SsaValueId tag = pb.Select(nl, pc2, pb.ConstI64(3));
-      pb.Return2(pb.Or(pb.Shl(p_out[0], pc2), tag), fbits);
+      pb.Return2(pb.Or(pb.Shl(p_out[0], pc2), tag),
+                 pb.Select(nl, pc0, p_out[1]));
       peer_helper_idx = b.AddHelper(std::move(pb).Finish());
     }
 
@@ -2511,13 +2648,11 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
       step_helper_idx = b.AddHelper(std::move(sb).Finish());
     }
 
-    // Keep `deref_bytes = 0`: hoisting all 15 `WinScanDesc` / state fields
-    // pushes `win_double_{rows_u,whole}` to 11.05%-14.51% %rsp (> G5 8.00%).
     const SsaValueId darg = b.AddParam(SsaParam{
         .name = "desc",
         .type = SsaType::Ptr(a_desc),
         .align = alignof(void*),
-        .deref_bytes = 0U,
+        .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
         .nonnull = true,
         .noalias = true,
         .readonly = true,
@@ -2527,14 +2662,15 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
         .name = "state",
         .type = SsaType::Ptr(a_st),
         .align = alignof(void*),
-        .deref_bytes = 0U,
+        .deref_bytes = static_cast<uint32_t>(
+            is_dbl_scan ? sizeof(WindowDoubleState) : sizeof(WindowDabaState)),
         .nonnull = true,
         .noalias = true,
         .nocapture = true,
     });
 
     uint32_t cold_add_sp = 0, round_sp = 0;
-    if (is_dbl_scan && !is_bounded && !is_range) {
+    if (is_dbl_scan && !is_bounded && frame_slot != 0U) {
       std::tie(cold_add_sp, round_sp) = register_exact_specs(b, a_exact);
     }
 
@@ -2552,6 +2688,14 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
     if (is_range) {
       // Frame 1: kRangeUnbounded — outer bitmask/scatter loop calling the
       // outlined `preserve_most` peer-group scanner once per peer group.
+      const SsaValueId r_mf =
+          is_dbl_scan
+              ? b.DescLoad(darg, offsetof(Desc, mode_flags), SsaType::I64())
+              : kInvalidSsaValue;
+      const SsaValueId r_is_avg =
+          is_dbl_scan ? b.ICmp(SsaCmpPred::kNe,
+                               b.And(b.LShr(r_mf, c2), b.ConstI64(3)), c0)
+                      : b.ConstBool(false);
       (void)emit_bitmask_loop_lazy(
           b, rel_lo, rel_hi, ld_out_nulls, c0,
           std::array{rel_lo, c0, b.ConstBool(true)}, "ws.rg",
@@ -2562,7 +2706,7 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
                 std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()});
             const SsaValueId packed =
                 b.CallInternal(peer_helper_idx, std::array{darg, st, rel});
-            const SsaValueId fbits = b.RegionResult(packed, 1, SsaType::I64());
+            SsaValueId fbits = b.RegionResult(packed, 1, SsaType::I64());
             const SsaValueId tag = b.And(packed, b.ConstI64(3));
             auto ih_err =
                 b.BeginIf("ws.perr", b.ICmp(SsaCmpPred::kULt, tag, c2), {},
@@ -2572,6 +2716,36 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
             b.EndIf(ih_err);
             const SsaValueId pend = b.LShr(packed, c2);
             const SsaValueId fnl = b.ICmp(SsaCmpPred::kEq, tag, c2);
+            if (is_dbl_scan) {
+              auto ih_fn = b.BeginIf("ws.fn", fnl, std::array{SsaType::I64()});
+              b.BeginElse(ih_fn, std::array{c0});
+              const SsaValueId st_fl = b.Load(
+                  b.Gep(st, b.ConstI64(offsetof(WindowDoubleState, flags)), 1),
+                  SsaType::I64(), 8);
+              const SsaValueId is_ex =
+                  b.ICmp(SsaCmpPred::kNe, b.And(st_fl, c2), c0);
+              auto ih_fr = b.BeginIf("ws.fr", is_ex, std::array{SsaType::I64()},
+                                     SsaBranchHint::kUnlikely);
+              const SsaValueId ex_ptr = b.Load(
+                  b.Gep(st, b.ConstI64(offsetof(WindowDoubleState, exact_sum)),
+                        1),
+                  SsaType::Ptr(a_exact), 8);
+              const SsaValueId rb = b.CallCold(round_sp, std::array{ex_ptr});
+              b.BeginElse(ih_fr, std::array{rb});
+              const SsaValueId sb = b.EndIf(ih_fr, std::array{fbits})[0];
+              auto ih_fa =
+                  b.BeginIf("ws.fa", r_is_avg, std::array{SsaType::I64()});
+              const SsaValueId st_cnt = b.Load(
+                  b.Gep(st, b.ConstI64(offsetof(WindowDoubleState, cnt)), 1),
+                  SsaType::I64(), 8);
+              const SsaValueId avg_b =
+                  b.BitCast(b.FDiv(b.BitCast(sb, SsaType::F64()),
+                                   b.UIToFP(st_cnt, SsaType::F64())),
+                            SsaType::I64());
+              b.BeginElse(ih_fa, std::array{avg_b});
+              const SsaValueId res_b = b.EndIf(ih_fa, std::array{sb})[0];
+              fbits = b.EndIf(ih_fn, std::array{res_b})[0];
+            }
             b.BeginElse(ih_p, std::array{pend, fbits, fnl});
             const auto j = b.EndIf(ih_p, std::array{s[0], s[1], s[2]});
             const SsaValueId op =
@@ -2743,37 +2917,30 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
                     std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
                     SsaBranchHint::kLikely);
       const SsaValueId ac1 = b.Add(ac, c1);
-      auto ih_ex =
-          b.BeginIf("ws.ex", ex,
-                    std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
-                    SsaBranchHint::kUnlikely);
-      {
-        // Cold `preserve_most` call keeps TwoSum hot loop spill-free.
-        call_exact_cold(ev);
-        b.BeginElse(ih_ex, std::array{av, ac1, b.ConstBool(true)});
-      }
-      {
-        const SsaValueId is_first = b.ICmp(SsaCmpPred::kEq, ac, c0);
-        const SsaValueId ts = b.TwoSumAdd(b.BitCast(av, SsaType::F64()),
-                                          b.BitCast(ev, SsaType::F64()));
-        const SsaValueId ts_ok = b.RegionResult(ts, 1, SsaType::Bool());
-        const SsaValueId nb = b.Select(is_first, ev, ts);
-        const SsaValueId ok =
-            b.And(allow_ts, b.Select(is_first, b.IsFinite(ev), ts_ok));
-        auto ih_ts = b.BeginIf(
-            "ws.ts", ok,
-            std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
-            SsaBranchHint::kLikely);
-        b.BeginElse(ih_ts, std::array{nb, ac1, b.ConstBool(false)});
-        auto ih_sd = b.BeginIf("ws.sd", b.Not(is_first));
-        call_exact_cold(av);
-        b.EndIf(ih_sd);
-        call_exact_cold(ev);
-        const auto ts_out =
-            b.EndIf(ih_ts, std::array{c0, ac1, b.ConstBool(true)});
-        const auto ex_out = b.EndIf(ih_ex, ts_out);
-        b.BeginElse(ih_v, ex_out);
-      }
+      const SsaValueId is_first = b.ICmp(SsaCmpPred::kEq, ac, c0);
+      auto ih_ex = b.BeginIf(
+          "ws.ex", ex,
+          std::array{SsaType::I64(), SsaType::Bool(), SsaType::Bool()},
+          SsaBranchHint::kUnlikely);
+      b.BeginElse(ih_ex, std::array{av, b.ConstBool(true), b.ConstBool(false)});
+      const SsaValueId ts = b.TwoSumAdd(b.BitCast(av, SsaType::F64()),
+                                        b.BitCast(ev, SsaType::F64()));
+      const SsaValueId ts_ok = b.RegionResult(ts, 1, SsaType::Bool());
+      const SsaValueId nb = b.Select(is_first, ev, ts);
+      const SsaValueId ok =
+          b.And(allow_ts, b.Select(is_first, b.IsFinite(ev), ts_ok));
+      const auto ex_out =
+          b.EndIf(ih_ex, std::array{nb, b.Not(ok), b.Not(is_first)});
+      auto ih_cold = b.BeginIf("ws.ec", ex_out[1], std::array{SsaType::I64()},
+                               SsaBranchHint::kUnlikely);
+      // Single cold `preserve_most` call site keeps TwoSum hot loop spill-free.
+      auto ih_sd = b.BeginIf("ws.sd", ex_out[2]);
+      call_exact_cold(av);
+      b.EndIf(ih_sd);
+      call_exact_cold(ev);
+      b.BeginElse(ih_cold, std::array{c0});
+      const SsaValueId res_av = b.EndIf(ih_cold, std::array{ex_out[0]})[0];
+      b.BeginElse(ih_v, std::array{res_av, ac1, ex_out[1]});
       const auto v_out = b.EndIf(ih_v, std::array{av, ac, ex});
       return {v_out[0], v_out[1], v_out[2]};
     };
@@ -2814,8 +2981,258 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
       }
     };
 
-    if (frame_slot == 0U) {
-      // Frame 0: kRowsUnbounded.
+    if (frame_slot == 0U && is_dbl_scan) {
+      // Frame 0 (`kRowsUnbounded`, DOUBLE): keep the hot TwoSum loop completely
+      // call-free and outline ExactF64Sum continuation into a `cold noinline
+      // preserve_most` helper so both functions stay lean on GPRs with full
+      // `deref_bytes`.
+      LambSsaBuilder xb("ws.dbl.exact_tail", SsaType::I64(),
+                        "tinylamb.win_double.exact");
+      xb.Program().is_internal = true;
+      xb.Program().cold = true;
+      xb.Program().preserve_most = true;
+      const uint8_t xa_desc = xb.AddAliasDomain("desc", true);
+      const uint8_t xa_st = xb.AddAliasDomain("state", false);
+      const uint8_t xa_in = xb.AddAliasDomain("in", true);
+      const uint8_t xa_ob = xb.AddAliasDomain("out_bits", false);
+      const uint8_t xa_on = xb.AddAliasDomain("out_nulls", false);
+      const uint8_t xa_exact = xb.AddAliasDomain("exact", false, true);
+      const auto [x_add_sp, x_round_sp] = register_exact_specs(xb, xa_exact);
+      const SsaValueId xdarg = xb.AddParam(SsaParam{
+          .name = "desc",
+          .type = SsaType::Ptr(xa_desc),
+          .align = alignof(void*),
+          .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
+          .nonnull = true,
+          .noalias = true,
+          .readonly = true,
+          .nocapture = true,
+      });
+      const SsaValueId xst = xb.AddParam(SsaParam{
+          .name = "state",
+          .type = SsaType::Ptr(xa_st),
+          .align = alignof(void*),
+          .deref_bytes = static_cast<uint32_t>(sizeof(WindowDoubleState)),
+          .nonnull = true,
+          .noalias = true,
+          .nocapture = true,
+      });
+      const SsaValueId x_start =
+          xb.AddParam(SsaParam{.name = "start_rel", .type = SsaType::I64()});
+      const SsaValueId x_word0 =
+          xb.AddParam(SsaParam{.name = "init_word", .type = SsaType::I64()});
+      {
+        const SsaValueId xc0 = xb.ConstI64(0);
+        const SsaValueId xc1 = xb.ConstI64(1);
+        const SsaValueId xc2 = xb.ConstI64(2);
+        const SsaValueId xc6 = xb.ConstI64(6);
+        const SsaValueId xc63 = xb.ConstI64(63);
+        const SsaValueId x_vals =
+            xb.DescLoad(xdarg, offsetof(Desc, vals), SsaType::Ptr(xa_in));
+        const SsaValueId x_nulls =
+            xb.DescLoad(xdarg, offsetof(Desc, nulls), SsaType::Ptr(xa_in));
+        const SsaValueId x_op =
+            xb.DescLoad(xdarg, offsetof(Desc, order_p), SsaType::Ptr(xa_in));
+        const SsaValueId x_ob =
+            xb.DescLoad(xdarg, offsetof(Desc, out_bits), SsaType::Ptr(xa_ob));
+        const SsaValueId x_on =
+            xb.DescLoad(xdarg, offsetof(Desc, out_nulls), SsaType::Ptr(xa_on));
+        const SsaValueId x_rlo =
+            xb.DescLoad(xdarg, offsetof(Desc, rel_lo), SsaType::I64());
+        const SsaValueId x_rhi =
+            xb.DescLoad(xdarg, offsetof(Desc, rel_hi), SsaType::I64());
+        auto ih_xempty =
+            xb.BeginIf("wsx.emp", xb.ICmp(SsaCmpPred::kUGe, x_start, x_rhi), {},
+                       SsaBranchHint::kUnlikely);
+        xb.Return(xc1);
+        xb.EndIf(ih_xempty);
+        const SsaValueId x_is_avg = xb.ICmp(
+            SsaCmpPred::kNe,
+            xb.And(xb.LShr(xb.DescLoad(xdarg, offsetof(Desc, mode_flags),
+                                       SsaType::I64()),
+                           xc2),
+                   xb.ConstI64(3)),
+            xc0);
+        const SsaValueId x_seed0 = xb.ICmp(
+            SsaCmpPred::kNe,
+            xb.And(
+                xb.Load(
+                    xb.Gep(xst, xb.ConstI64(offsetof(WindowDoubleState, flags)),
+                           1),
+                    SsaType::I64(), 8),
+                xc2),
+            xc0);
+        const SsaValueId x_av0 = xb.Load(
+            xb.Gep(xst, xb.ConstI64(offsetof(WindowDoubleState, sum_bits)), 1),
+            SsaType::I64(), 8);
+        const SsaValueId x_ac0 = xb.Load(
+            xb.Gep(xst, xb.ConstI64(offsetof(WindowDoubleState, cnt)), 1),
+            SsaType::I64(), 8);
+        auto x_ex_ptr = [&] {
+          return xb.Load(
+              xb.Gep(xst, xb.ConstI64(offsetof(WindowDoubleState, exact_sum)),
+                     1),
+              SsaType::Ptr(xa_exact), 8);
+        };
+        auto x_add = [&](SsaValueId bits) {
+          const SsaValueId ok =
+              xb.CallCold(x_add_sp, std::array{x_ex_ptr(), bits, xc1});
+          auto ih = xb.BeginIf("wsx.oom", xb.ICmp(SsaCmpPred::kEq, ok, xc0), {},
+                               SsaBranchHint::kUnlikely);
+          xb.Return(xb.ConstI64(-1LL));
+          xb.EndIf(ih);
+        };
+        auto xl = xb.BeginLoop(SsaRegionKind::kLoopVec, "wsx", x_start, x_rhi,
+                               std::array{x_word0, x_ac0, x_seed0}, 1, 0, 0,
+                               true, true);
+        const SsaValueId valid =
+            xb.Not(xb.LoadBit(x_nulls, xl.iv, 1, /*maybe_absent=*/true));
+        auto ih_v = xb.BeginIf("wsx.v", valid,
+                               std::array{SsaType::I64(), SsaType::Bool()});
+        auto ih_sd = xb.BeginIf("wsx.sd", xb.Not(xl.carried[2]), {},
+                                SsaBranchHint::kUnlikely);
+        auto ih_nz =
+            xb.BeginIf("wsx.nz", xb.ICmp(SsaCmpPred::kNe, xl.carried[1], xc0));
+        x_add(x_av0);
+        xb.EndIf(ih_nz);
+        xb.EndIf(ih_sd);
+        x_add(xb.LoadAt(x_vals, xl.iv, SsaType::I64(), 8));
+        xb.BeginElse(
+            ih_v, std::array{xb.Add(xl.carried[1], xc1), xb.ConstBool(true)});
+        const auto v_out =
+            xb.EndIf(ih_v, std::array{xl.carried[1], xl.carried[2]});
+        const SsaValueId nl = xb.ICmp(SsaCmpPred::kEq, v_out[0], xc0);
+        auto ih_fn = xb.BeginIf("wsx.fn", nl, std::array{SsaType::I64()});
+        xb.BeginElse(ih_fn, std::array{xc0});
+        auto ih_fr = xb.BeginIf("wsx.fr", v_out[1], std::array{SsaType::I64()});
+        const SsaValueId rb = xb.CallCold(x_round_sp, std::array{x_ex_ptr()});
+        xb.BeginElse(ih_fr, std::array{rb});
+        const SsaValueId sb = xb.EndIf(ih_fr, std::array{x_av0})[0];
+        auto ih_fa = xb.BeginIf("wsx.fa", x_is_avg, std::array{SsaType::I64()});
+        const SsaValueId avg_b =
+            xb.BitCast(xb.FDiv(xb.BitCast(sb, SsaType::F64()),
+                               xb.UIToFP(v_out[0], SsaType::F64())),
+                       SsaType::I64());
+        xb.BeginElse(ih_fa, std::array{avg_b});
+        const SsaValueId res_b = xb.EndIf(ih_fa, std::array{sb})[0];
+        const SsaValueId fbits = xb.EndIf(ih_fn, std::array{res_b})[0];
+        auto ih_o = xb.BeginIf("wsx.o", xb.IsNotNullPtr(x_op),
+                               std::array{SsaType::I64()});
+        xb.BeginElse(ih_o, std::array{order_at(xb, x_op, xl.iv)});
+        const SsaValueId dst = xb.EndIf(ih_o, std::array{xl.iv})[0];
+        xb.StoreAt(x_ob, dst, fbits, 8);
+        const SsaValueId rel0 = xb.Sub(xl.iv, x_rlo);
+        const SsaValueId bpos = xb.And(rel0, xc63);
+        const SsaValueId w1 =
+            xb.Or(xl.carried[0], xb.Shl(xb.ZExt(nl, SsaType::I64()), bpos));
+        const SsaValueId flush = xb.ICmp(SsaCmpPred::kEq, bpos, xc63);
+        auto ih_fl = xb.BeginIf("wsx.fl", flush, {}, SsaBranchHint::kUnlikely);
+        xb.StoreAt(x_on, xb.LShr(rel0, xc6), w1, 8);
+        xb.EndIf(ih_fl);
+        const auto res = xb.EndLoop(
+            xl, std::array{xb.Select(flush, xc0, w1), v_out[0], v_out[1]});
+        const SsaValueId count = xb.Sub(x_rhi, x_rlo);
+        auto ih_tail = xb.BeginIf(
+            "wsx.flt", xb.ICmp(SsaCmpPred::kNe, xb.And(count, xc63), xc0));
+        xb.StoreAt(x_on, xb.LShr(count, xc6), res[0], 8);
+        xb.EndIf(ih_tail);
+        xb.Store(
+            xb.Gep(xst, xb.ConstI64(offsetof(WindowDoubleState, win_hi)), 1),
+            x_rhi, 8);
+        xb.Store(xb.Gep(xst, xb.ConstI64(offsetof(WindowDoubleState, cnt)), 1),
+                 res[1], 8);
+        xb.Store(
+            xb.Gep(xst, xb.ConstI64(offsetof(WindowDoubleState, sum_bits)), 1),
+            xb.Select(res[2], xc0, x_av0), 8);
+        const SsaValueId x_fl_post = xb.Load(
+            xb.Gep(xst, xb.ConstI64(offsetof(WindowDoubleState, flags)), 1),
+            SsaType::I64(), 8);
+        const SsaValueId nf = xb.Or(xb.And(x_fl_post, xb.ConstI64(~int64_t{2})),
+                                    xb.Select(res[2], xc2, xc0));
+        xb.Store(
+            xb.Gep(xst, xb.ConstI64(offsetof(WindowDoubleState, flags)), 1), nf,
+            8);
+        xb.Return(xc1);
+      }
+      const uint32_t exact_tail_idx = b.AddHelper(std::move(xb).Finish());
+
+      auto ih_go_ex = b.BeginIf("ws.goex", b.Or(b.Not(allow_ts), init_exact),
+                                {}, SsaBranchHint::kUnlikely);
+      b.Return(
+          b.CallInternal(exact_tail_idx, std::array{darg, st, rel_lo, c0}));
+      b.EndIf(ih_go_ex);
+
+      const SsaValueId c6 = b.ConstI64(6);
+      const SsaValueId c63 = b.ConstI64(63);
+      const SsaValueId order_p =
+          b.DescLoad(darg, offsetof(Desc, order_p), SsaType::Ptr(a_in));
+      const SsaValueId out_bits =
+          b.DescLoad(darg, offsetof(Desc, out_bits), SsaType::Ptr(a_ob));
+      const SsaValueId out_nulls =
+          b.DescLoad(darg, offsetof(Desc, out_nulls), SsaType::Ptr(a_on));
+      auto lh = b.BeginLoop(SsaRegionKind::kLoopVec, "ws.ru", rel_lo, rel_hi,
+                            std::array{c0, init_a_val, init_a_cnt}, 1, 0, 0,
+                            true, true);
+      const SsaValueId rel = lh.iv;
+      const SsaValueId rel0 = b.Sub(rel, rel_lo);
+      const SsaValueId valid =
+          b.Not(b.LoadBit(nulls, rel, 1, /*maybe_absent=*/true));
+      auto ih_v =
+          b.BeginIf("ws.v", valid, std::array{SsaType::I64(), SsaType::I64()},
+                    SsaBranchHint::kLikely);
+      const SsaValueId ev = b.LoadAt(vals, rel, SsaType::I64(), 8);
+      const SsaValueId is_first = b.ICmp(SsaCmpPred::kEq, lh.carried[2], c0);
+      const SsaValueId ts =
+          b.TwoSumAdd(b.BitCast(lh.carried[1], SsaType::F64()),
+                      b.BitCast(ev, SsaType::F64()));
+      const SsaValueId ts_ok = b.RegionResult(ts, 1, SsaType::Bool());
+      const SsaValueId ok = b.Select(is_first, b.IsFinite(ev), ts_ok);
+      auto ih_fail =
+          b.BeginIf("ws.tsf", b.Not(ok), {}, SsaBranchHint::kUnlikely);
+      st_st(lh.carried[1], offsetof(WindowDoubleState, sum_bits), 0);
+      st_st(lh.carried[2], offsetof(WindowDoubleState, cnt), 0);
+      b.Return(b.CallInternal(exact_tail_idx,
+                              std::array{darg, st, rel, lh.carried[0]}));
+      b.EndIf(ih_fail);
+      b.BeginElse(ih_v, std::array{b.Select(is_first, ev, ts),
+                                   b.Add(lh.carried[2], c1)});
+      const auto ns = b.EndIf(ih_v, std::array{lh.carried[1], lh.carried[2]});
+      const SsaValueId nl = b.ICmp(SsaCmpPred::kEq, ns[1], c0);
+      auto ih_fn = b.BeginIf("ws.fn", nl, std::array{SsaType::I64()});
+      b.BeginElse(ih_fn, std::array{c0});
+      auto ih_fa = b.BeginIf("ws.fa", is_avg, std::array{SsaType::I64()});
+      const SsaValueId avg_b =
+          b.BitCast(b.FDiv(b.BitCast(ns[0], SsaType::F64()),
+                           b.UIToFP(ns[1], SsaType::F64())),
+                    SsaType::I64());
+      b.BeginElse(ih_fa, std::array{avg_b});
+      const SsaValueId res_b = b.EndIf(ih_fa, std::array{ns[0]})[0];
+      const SsaValueId fbits = b.EndIf(ih_fn, std::array{res_b})[0];
+      auto ih_o = b.BeginIf("ws.o", b.IsNotNullPtr(order_p),
+                            std::array{SsaType::I64()});
+      b.BeginElse(ih_o, std::array{order_at(b, order_p, rel)});
+      const SsaValueId dst = b.EndIf(ih_o, std::array{rel})[0];
+      b.StoreAt(out_bits, dst, fbits, 8);
+      const SsaValueId bpos = b.And(rel0, c63);
+      const SsaValueId w1 =
+          b.Or(lh.carried[0], b.Shl(b.ZExt(nl, SsaType::I64()), bpos));
+      const SsaValueId flush = b.ICmp(SsaCmpPred::kEq, bpos, c63);
+      auto ih_fl = b.BeginIf("ws.ru.fl", flush, {}, SsaBranchHint::kUnlikely);
+      b.StoreAt(out_nulls, b.LShr(rel0, c6), w1, 8);
+      b.EndIf(ih_fl);
+      const auto r =
+          b.EndLoop(lh, std::array{b.Select(flush, c0, w1), ns[0], ns[1]});
+      const SsaValueId count = b.Sub(rel_hi, rel_lo);
+      auto ih_tail = b.BeginIf("ws.ru.flt",
+                               b.ICmp(SsaCmpPred::kNe, b.And(count, c63), c0));
+      b.StoreAt(out_nulls, b.LShr(count, c6), r[0], 8);
+      b.EndIf(ih_tail);
+      st_st(rel_hi, offsetof(WindowDoubleState, win_hi), 0);
+      st_st(r[2], offsetof(WindowDoubleState, cnt), 0);
+      st_st(r[1], offsetof(WindowDoubleState, sum_bits), 0);
+      b.Return(c1);
+    } else if (frame_slot == 0U) {
+      // Frame 0: kRowsUnbounded (DABA extremum).
       const auto r = emit_bitmask_loop_lazy(
           b, rel_lo, rel_hi, ld_out_nulls, c0,
           std::array{init_a_val, init_a_cnt, init_exact}, "ws.ru",
@@ -2831,80 +3248,225 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
       b.Return(c1);
     } else {
       // Frame 2: kWholePartition.
-      // When `peer_mask != nullptr`, treats `peer_mask` as a partition-boundary
-      // mask and sweeps ALL partitions in `[rel_lo, rel_hi)` in a single call
-      // (TwoSum / DABA inline fast path, returning 0 to fall back to per-part
-      // ExactF64Sum only on rare TwoSum promotion).
+      // Outline the multi-partition sweep (`peer_mask != nullptr`) into an
+      // internal `preserve_most` helper so single-partition exact accumulation
+      // and multi-partition TwoSum/DABA don't compete for GPRs.
+      LambSsaBuilder wb(
+          is_dbl_scan ? "ws.dbl.wmp" : "ws.daba.wmp", SsaType::I64(),
+          is_dbl_scan ? "tinylamb.win_double.wmp" : "tinylamb.win_daba.wmp");
+      wb.Program().is_internal = true;
+      wb.Program().no_inline = true;
+      wb.Program().preserve_most = true;
+      const uint8_t wa_desc = wb.AddAliasDomain("desc", true);
+      const uint8_t wa_st = wb.AddAliasDomain("state", false);
+      const uint8_t wa_in = wb.AddAliasDomain("in", true);
+      const uint8_t wa_ob = wb.AddAliasDomain("out_bits", false);
+      const uint8_t wa_on = wb.AddAliasDomain("out_nulls", false);
+      const SsaValueId wdarg = wb.AddParam(SsaParam{
+          .name = "desc",
+          .type = SsaType::Ptr(wa_desc),
+          .align = alignof(void*),
+          .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
+          .nonnull = true,
+          .noalias = true,
+          .readonly = true,
+          .nocapture = true,
+      });
+      const SsaValueId wst = wb.AddParam(SsaParam{
+          .name = "state",
+          .type = SsaType::Ptr(wa_st),
+          .align = alignof(void*),
+          .deref_bytes =
+              static_cast<uint32_t>(is_dbl_scan ? sizeof(WindowDoubleState)
+                                                : sizeof(WindowDabaState)),
+          .nonnull = true,
+          .noalias = true,
+          .nocapture = true,
+      });
+      {
+        const SsaValueId wc0 = wb.ConstI64(0);
+        const SsaValueId wc1 = wb.ConstI64(1);
+        const SsaValueId wc2 = wb.ConstI64(2);
+        const SsaValueId wc6 = wb.ConstI64(6);
+        const SsaValueId wc63 = wb.ConstI64(63);
+        const SsaValueId w_rlo =
+            wb.DescLoad(wdarg, offsetof(Desc, rel_lo), SsaType::I64());
+        const SsaValueId w_rhi =
+            wb.DescLoad(wdarg, offsetof(Desc, rel_hi), SsaType::I64());
+        // Natural nested partition loop separates read-phase fields (`vals`,
+        // `nulls`, `peer_mask`, `peer_base`, `allow_ts`) from fill-phase fields
+        // (`order_p`, `out_bits`, `out_nulls`, `word`).
+        auto out_w = wb.BeginWhile("ws.wmpo", std::array{w_rlo, wc0});
+        wb.BreakIf(wb.ICmp(SsaCmpPred::kUGe, out_w.carried[0], w_rhi),
+                   std::array{out_w.carried[0], out_w.carried[1]});
+        SsaValueId part_hi = out_w.carried[0];
+        SsaValueId p_av = wc0;
+        SsaValueId p_ac = wc0;
+        {
+          const SsaValueId w_vals =
+              wb.DescLoad(wdarg, offsetof(Desc, vals), SsaType::Ptr(wa_in));
+          const SsaValueId w_nulls =
+              wb.DescLoad(wdarg, offsetof(Desc, nulls), SsaType::Ptr(wa_in));
+          const SsaValueId w_pm = wb.DescLoad(wdarg, offsetof(Desc, peer_mask),
+                                              SsaType::Ptr(wa_in));
+          const SsaValueId w_pb =
+              wb.DescLoad(wdarg, offsetof(Desc, peer_base), SsaType::I64());
+          const SsaValueId w_sub =
+              wb.And(wb.LShr(wb.DescLoad(wdarg, offsetof(Desc, mode_flags),
+                                         SsaType::I64()),
+                             wc2),
+                     wb.ConstI64(3));
+          const SsaValueId w_ext_dbl =
+              is_dbl_scan ? wb.ConstBool(false)
+                          : wb.ICmp(SsaCmpPred::kUGe, w_sub, wc2);
+          const SsaValueId w_ext_max =
+              is_dbl_scan ? wb.ConstBool(false)
+                          : wb.ICmp(SsaCmpPred::kNe, wb.And(w_sub, wc1), wc0);
+          const SsaValueId w_allow_ts =
+              is_dbl_scan
+                  ? wb.ICmp(
+                        SsaCmpPred::kNe,
+                        wb.And(wb.Load(wb.Gep(wst,
+                                              wb.ConstI64(offsetof(
+                                                  WindowDoubleState, flags)),
+                                              1),
+                                       SsaType::I64(), 8),
+                               wc1),
+                        wc0)
+                  : wb.ConstBool(false);
+          auto pw =
+              wb.BeginWhile("ws.mph", std::array{out_w.carried[0], wc0, wc0});
+          const SsaValueId valid = wb.Not(
+              wb.LoadBit(w_nulls, pw.carried[0], 1, /*maybe_absent=*/true));
+          auto ih_lv = wb.BeginIf("ws.mplv", valid, std::array{SsaType::I64()});
+          const SsaValueId raw =
+              wb.LoadAt(w_vals, pw.carried[0], SsaType::I64(), 8);
+          if (!is_dbl_scan) {
+            auto ih_nan = wb.BeginIf(
+                "ws.mpok",
+                wb.And(w_ext_dbl, wb.IsNaN(wb.BitCast(raw, SsaType::F64()))),
+                {}, SsaBranchHint::kUnlikely);
+            wb.Return(wc0);
+            wb.EndIf(ih_nan);
+          }
+          wb.BeginElse(ih_lv, std::array{raw});
+          const SsaValueId ev = wb.EndIf(ih_lv, std::array{wc0})[0];
+          SsaValueId nav = pw.carried[1];
+          SsaValueId nac = pw.carried[2];
+          if (!is_dbl_scan) {
+            auto ih_v = wb.BeginIf("ws.mpv", valid,
+                                   std::array{SsaType::I64(), SsaType::I64()});
+            auto ih_ed =
+                wb.BeginIf("ws.mped", w_ext_dbl, std::array{SsaType::Bool()});
+            const SsaValueId cf = wb.BitCast(ev, SsaType::F64());
+            const SsaValueId rf = wb.BitCast(nav, SsaType::F64());
+            const SsaValueId fb =
+                wb.Select(w_ext_max, wb.FCmp(SsaCmpPred::kOGt, cf, rf),
+                          wb.FCmp(SsaCmpPred::kOLt, cf, rf));
+            wb.BeginElse(ih_ed, std::array{fb});
+            const SsaValueId ib =
+                wb.Select(w_ext_max, wb.ICmp(SsaCmpPred::kSGt, ev, nav),
+                          wb.ICmp(SsaCmpPred::kSLt, ev, nav));
+            const SsaValueId bet = wb.EndIf(ih_ed, std::array{ib})[0];
+            const SsaValueId take =
+                wb.Or(wb.ICmp(SsaCmpPred::kEq, nac, wc0), bet);
+            wb.BeginElse(ih_v, std::array{wb.Select(take, ev, nav), wc1});
+            const auto vo = wb.EndIf(ih_v, std::array{nav, nac});
+            nav = vo[0];
+            nac = vo[1];
+          } else {
+            auto ih_v = wb.BeginIf("ws.mpv", valid,
+                                   std::array{SsaType::I64(), SsaType::I64()});
+            const SsaValueId is_first = wb.ICmp(SsaCmpPred::kEq, nac, wc0);
+            const SsaValueId ts = wb.TwoSumAdd(wb.BitCast(nav, SsaType::F64()),
+                                               wb.BitCast(ev, SsaType::F64()));
+            const SsaValueId ts_ok = wb.RegionResult(ts, 1, SsaType::Bool());
+            const SsaValueId ok =
+                wb.And(w_allow_ts, wb.Select(is_first, wb.IsFinite(ev), ts_ok));
+            auto ih_ok =
+                wb.BeginIf("ws.mpok", wb.Not(ok), {}, SsaBranchHint::kUnlikely);
+            wb.Return(wc0);
+            wb.EndIf(ih_ok);
+            wb.BeginElse(ih_v, std::array{wb.Select(is_first, ev, ts),
+                                          wb.Add(nac, wc1)});
+            const auto vo = wb.EndIf(ih_v, std::array{nav, nac});
+            nav = vo[0];
+            nac = vo[1];
+          }
+          const SsaValueId pi1 = wb.Add(pw.carried[0], wc1);
+          wb.BreakIf(wb.ICmp(SsaCmpPred::kUGe, pi1, w_rhi),
+                     std::array{pi1, nav, nac});
+          const SsaValueId is_next =
+              wb.LoadBit(w_pm, wb.Add(w_pb, pi1), 1, false);
+          wb.BreakIf(is_next, std::array{pi1, nav, nac});
+          const auto p_out = wb.EndLoop(pw, std::array{pi1, nav, nac});
+          part_hi = p_out[0];
+          p_av = p_out[1];
+          p_ac = p_out[2];
+        }
+        const SsaValueId fnl = wb.ICmp(SsaCmpPred::kEq, p_ac, wc0);
+        SsaValueId fbits = wb.Select(fnl, wc0, p_av);
+        if (is_dbl_scan) {
+          const SsaValueId w_is_avg = wb.ICmp(
+              SsaCmpPred::kNe,
+              wb.And(wb.LShr(wb.DescLoad(wdarg, offsetof(Desc, mode_flags),
+                                         SsaType::I64()),
+                             wc2),
+                     wb.ConstI64(3)),
+              wc0);
+          auto ih_fn = wb.BeginIf("ws.mpfn", fnl, std::array{SsaType::I64()});
+          wb.BeginElse(ih_fn, std::array{wc0});
+          auto ih_fa =
+              wb.BeginIf("ws.mpfa", w_is_avg, std::array{SsaType::I64()});
+          const SsaValueId avg_b =
+              wb.BitCast(wb.FDiv(wb.BitCast(p_av, SsaType::F64()),
+                                 wb.UIToFP(p_ac, SsaType::F64())),
+                         SsaType::I64());
+          wb.BeginElse(ih_fa, std::array{avg_b});
+          const auto fa_o = wb.EndIf(ih_fa, std::array{p_av});
+          fbits = wb.EndIf(ih_fn, std::array{fa_o[0]})[0];
+        }
+        const SsaValueId w_op =
+            wb.DescLoad(wdarg, offsetof(Desc, order_p), SsaType::Ptr(wa_in));
+        const SsaValueId w_ob =
+            wb.DescLoad(wdarg, offsetof(Desc, out_bits), SsaType::Ptr(wa_ob));
+        const SsaValueId w_on =
+            wb.DescLoad(wdarg, offsetof(Desc, out_nulls), SsaType::Ptr(wa_on));
+        auto fl = wb.BeginLoop(
+            SsaRegionKind::kLoopVec, "ws.mpf", out_w.carried[0], part_hi,
+            std::array{out_w.carried[1]}, 1, 0, 0, true, true);
+        auto ih_o = wb.BeginIf("ws.mpo", wb.IsNotNullPtr(w_op),
+                               std::array{SsaType::I64()});
+        wb.BeginElse(ih_o, std::array{order_at(wb, w_op, fl.iv)});
+        const SsaValueId dst = wb.EndIf(ih_o, std::array{fl.iv})[0];
+        wb.StoreAt(w_ob, dst, fbits, 8);
+        const SsaValueId rel0 = wb.Sub(fl.iv, w_rlo);
+        const SsaValueId bpos = wb.And(rel0, wc63);
+        const SsaValueId w1 =
+            wb.Or(fl.carried[0], wb.Shl(wb.ZExt(fnl, SsaType::I64()), bpos));
+        const SsaValueId flush = wb.ICmp(SsaCmpPred::kEq, bpos, wc63);
+        auto ih_fl = wb.BeginIf("ws.mpfl", flush, {}, SsaBranchHint::kUnlikely);
+        wb.StoreAt(w_on, wb.LShr(rel0, wc6), w1, 8);
+        wb.EndIf(ih_fl);
+        const auto f_out =
+            wb.EndLoop(fl, std::array{wb.Select(flush, wc0, w1)});
+        const auto o_out = wb.EndLoop(out_w, std::array{part_hi, f_out[0]});
+        const SsaValueId count = wb.Sub(w_rhi, w_rlo);
+        auto ih_tail = wb.BeginIf(
+            "ws.mpflt", wb.ICmp(SsaCmpPred::kNe, wb.And(count, wc63), wc0));
+        wb.StoreAt(
+            wb.DescLoad(wdarg, offsetof(Desc, out_nulls), SsaType::Ptr(wa_on)),
+            wb.LShr(count, wc6), o_out[1], 8);
+        wb.EndIf(ih_tail);
+        wb.Return(wc1);
+      }
+      const uint32_t wmp_helper_idx = b.AddHelper(std::move(wb).Finish());
+
       const SsaValueId pm_w =
           b.DescLoad(darg, offsetof(Desc, peer_mask), SsaType::Ptr(a_in));
       auto ih_mp = b.BeginIf("ws.mp", b.IsNotNullPtr(pm_w), {},
                              SsaBranchHint::kUnlikely);
-      {
-        (void)emit_bitmask_loop_lazy(
-            b, rel_lo, rel_hi, ld_out_nulls, c0,
-            std::array{rel_lo, c0, b.ConstBool(true)}, "ws.wmp",
-            [&](SsaValueId rel, const vector<SsaValueId>& s)
-                -> pair<SsaValueId, vector<SsaValueId>> {
-              auto ih_p = b.BeginIf(
-                  "ws.mpg", b.ICmp(SsaCmpPred::kEq, rel, s[0]),
-                  std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()});
-              {
-                auto pw = b.BeginWhile("ws.mph", std::array{rel, c0, c0});
-                const auto [ev, ec] = read_elem(pw.carried[0]);
-                const SsaValueId valid = b.ICmp(SsaCmpPred::kNe, ec, c0);
-                SsaValueId nav = pw.carried[1];
-                SsaValueId nac = pw.carried[2];
-                if (!is_dbl_scan) {
-                  auto ih_v =
-                      b.BeginIf("ws.mpv", valid,
-                                std::array{SsaType::I64(), SsaType::I64()});
-                  const SsaValueId take = b.Or(b.ICmp(SsaCmpPred::kEq, nac, c0),
-                                               ext_better(ev, nav));
-                  b.BeginElse(ih_v, std::array{b.Select(take, ev, nav), c1});
-                  const auto vo = b.EndIf(ih_v, std::array{nav, nac});
-                  nav = vo[0];
-                  nac = vo[1];
-                } else {
-                  auto ih_v =
-                      b.BeginIf("ws.mpv", valid,
-                                std::array{SsaType::I64(), SsaType::I64()});
-                  const SsaValueId is_first = b.ICmp(SsaCmpPred::kEq, nac, c0);
-                  const SsaValueId ts =
-                      b.TwoSumAdd(b.BitCast(nav, SsaType::F64()),
-                                  b.BitCast(ev, SsaType::F64()));
-                  const SsaValueId ts_ok =
-                      b.RegionResult(ts, 1, SsaType::Bool());
-                  const SsaValueId ok = b.And(
-                      allow_ts, b.Select(is_first, b.IsFinite(ev), ts_ok));
-                  auto ih_ok = b.BeginIf("ws.mpok", b.Not(ok), {},
-                                         SsaBranchHint::kUnlikely);
-                  b.Return(c0);
-                  b.EndIf(ih_ok);
-                  b.BeginElse(ih_v, std::array{b.Select(is_first, ev, ts),
-                                               b.Add(nac, c1)});
-                  const auto vo = b.EndIf(ih_v, std::array{nav, nac});
-                  nav = vo[0];
-                  nac = vo[1];
-                }
-                const SsaValueId pi1 = b.Add(pw.carried[0], c1);
-                b.BreakIf(b.ICmp(SsaCmpPred::kUGe, pi1, rel_hi),
-                          std::array{pi1, nav, nac});
-                const SsaValueId pb =
-                    b.DescLoad(darg, offsetof(Desc, peer_base), SsaType::I64());
-                const SsaValueId is_next =
-                    b.LoadBit(pm_w, b.Add(pb, pi1), 1, false);
-                b.BreakIf(is_next, std::array{pi1, nav, nac});
-                const auto p_out = b.EndLoop(pw, std::array{pi1, nav, nac});
-                const auto [fbits, fnl] =
-                    finalize_val(p_out[1], p_out[2], b.ConstBool(false));
-                b.BeginElse(ih_p, std::array{p_out[0], fbits, fnl});
-              }
-              const auto j = b.EndIf(ih_p, std::array{s[0], s[1], s[2]});
-              store_out_val(rel, j[1]);
-              return {j[2], {j[0], j[1], j[2]}};
-            });
-        b.Return(c1);
-      }
+      b.Return(b.CallInternal(wmp_helper_idx, std::array{darg, st}));
       b.EndIf(ih_mp);
 
       // Single-partition kWholePartition (exact ExactF64Sum supported).

@@ -5618,6 +5618,7 @@ join_order::RelHyperGraph Memo::BuildRelHyperGraph(
     he.left = std::move(left);
     he.right = std::move(right);
     he.kind = JoinKind::kInner;
+    he.symmetric = loc.PopCount() >= 3;
     he.selectivity =
         EstimateEdgeSelectivity(*this, conjuncts_[i], lrows, rrows);
     size_t ec_node = std::numeric_limits<size_t>::max();
@@ -6066,9 +6067,8 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
                                            : def_mem;
     const bool has_explicit_ctx_mem =
         active_rc != nullptr && active_rc->operator_memory_budget_bytes > 0;
-    const size_t gl =
-        has_explicit_ctx_mem ? 0 : QueryMemoryBudget::Global().Limit();
-    mem_budget_bytes = gl > 0 ? std::min(bb, gl / 4) : bb;
+    mem_budget_bytes = cost_model::CapHashJoinMemoryBudgetBytes(
+        bb, QueryMemoryBudget::Global().Limit(), has_explicit_ctx_mem);
   }
   const double mem_budget = static_cast<double>(mem_budget_bytes);
   const size_t explicit_dop =
@@ -6101,13 +6101,13 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
     }
     const auto side_bytes = [&](const plan_ir::RelBitSet* bs) -> double {
       if (bs == nullptr || bs->Empty()) {
-        return 64.0;
+        return cost_model::kMinHashJoinRowBytes;
       }
       double bytes = 16.0;
       bs->ForEachBit([&](size_t idx) {
         bytes += idx < rel_payload_bytes.size() ? rel_payload_bytes[idx] : 48.0;
       });
-      return std::max(64.0, bytes);
+      return std::max(cost_model::kMinHashJoinRowBytes, bytes);
     };
     const double lb = side_bytes(in.lhs_rels);
     const double rb = side_bytes(in.rhs_rels);
@@ -6129,48 +6129,27 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
     const double bb = build_left ? lb : rb;
     const double pr = build_left ? rr : lr;
     const double pb = build_left ? rb : lb;
-    const double build_work =
-        br * w.hash_build_row * std::sqrt(std::max(1.0, bb / 128.0));
-    const double probe_work =
-        pr * w.hash_probe_row * std::sqrt(std::max(1.0, pb / 128.0));
     const double emit_excess =
         (std::isfinite(out) && out > (lr + rr)) ? (out - (lr + rr)) : 0.0;
     const double emit_work = emit_excess * w.seq_row_scan;
-    double cpu = build_work + probe_work + emit_work;
     const double work_rows = br + pr;
+    size_t step_dop = 1;
     if (dop_cap > 1 && work_rows >= 1024.0) {
-      const size_t step_dop =
-          scale_dop_by_work ? std::min(dop_cap, JoinCostWorkTasks(work_rows))
-                            : dop_cap;
-      if (step_dop > 1) {
-        cpu /= cost_model::ParallelSpeedup(step_dop, 0.88);
-      }
+      step_dop = scale_dop_by_work
+                     ? std::min(dop_cap, JoinCostWorkTasks(work_rows))
+                     : dop_cap;
     }
-    double spill = 0.0;
-    const double build_bytes = br * bb;
-    if (mem_budget > 0.0 && build_bytes > mem_budget) {
-      MemoryBudget mb;
-      mb.max_memory_bytes = mem_budget;
-      mb.row_size_bytes = bb;
-      // EstimateMemorySpillCost(kHashJoin) applies a 2x factor for callers that
-      // only pass the build side; price both explicit build and probe streams
-      // at the 1x per-stream kSort rate to match EstimateHashJoinSpillCost.
-      spill = EstimateMemorySpillCost(OperatorCostKind::kSort, br, mb);
-      if (std::isfinite(build_bytes) && pr > 0.0) {
-        const double spill_frac =
-            std::clamp((build_bytes - mem_budget) / build_bytes, 0.0, 1.0);
-        const double fan = std::clamp(mem_budget / 65536.0, 2.0, 32.0);
-        const double passes =
-            std::log(build_bytes / mem_budget) / std::log(fan);
-        const double probe_spill =
-            pr * pb * spill_frac * (1.0 + passes) * w.spill_byte_factor;
-        if (std::isfinite(probe_spill)) {
-          spill += probe_spill;
-        }
-      }
-      spill += br * 0.05;
-    }
-    double best_cost = cpu + spill;
+    double best_cost =
+        cost_model::EstimateHashJoinCost(cost_model::HashJoinCostInput{
+                                             .build_rows = br,
+                                             .probe_rows = pr,
+                                             .build_row_bytes = bb,
+                                             .probe_row_bytes = pb,
+                                             .emit_rows = out,
+                                             .mem_budget_bytes = mem_budget,
+                                             .dop = step_dop,
+                                         })
+            .total;
     if (in.lhs_rels != nullptr && in.rhs_rels != nullptr) {
       const auto try_index_join = [&](const plan_ir::RelBitSet* outer_rels,
                                       double outer_rows,

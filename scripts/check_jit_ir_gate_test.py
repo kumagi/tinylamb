@@ -2715,7 +2715,7 @@ ga.loop.b:
         "  %cond_ld = load ptr, ptr %f2\n"
         "  %chain_ld = load i64, ptr %cond_ld\n"
         "  %vl2 = load volatile i64, ptr %cond_ld\n"
-        "  %rc = call i64 @TinylambExactAddBits(ptr %cond_ld, i64 %chain_ld)\n"
+        "  %rc = call i64 @TinylambExactAddBits(ptr %cond_ld, i64 %chain_ld) readonly\n"
         "  br label %latch\n"
         "latch:\n"
         "  %ni = add i64 %i, 1\n"
@@ -3196,7 +3196,7 @@ ga.loop.b:
           any("dead_passes=['L25', 'E22', 'K17']" in e for e in strict_data["failures"])
       )
 
-      # Strict mode passes when all tracked rules fired and IR is clean.
+      # Strict mode fails when ir_l25_marker_modules is empty even if counters > 0.
       live_stats = d / "live_stats.json"
       live_stats.write_text(
           json.dumps({
@@ -3209,6 +3209,38 @@ ga.loop.b:
                   "L12": 1,
               }
           }),
+          encoding="utf-8",
+      )
+      rc_strict_no_marker = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--strict-scale-up",
+          "--stats-json",
+          str(live_stats),
+          "--json",
+          str(rep_json),
+      ])
+      self.assertEqual(rc_strict_no_marker, 1)
+      no_marker_data = json.loads(rep_json.read_text(encoding="utf-8"))
+      self.assertTrue(
+          any(
+              "ir_l25_marker_modules is empty" in e
+              for e in no_marker_data["failures"]
+          )
+      )
+
+      # Strict mode passes when all tracked rules fired, L25 IR marker exists,
+      # and IR is clean.
+      (d / "tinylamb_ht_probe_stage-1.ll").write_text(
+          "define i64 @tinylamb_ht_probe_stage(ptr readonly %0) {\n"
+          "entry:\n"
+          "  br label %p.am.go\n"
+          "p.am.go:\n"
+          "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+          "  ret i64 0\n"
+          "}\n",
           encoding="utf-8",
       )
       rc_strict_ok = jg.main([
@@ -3849,6 +3881,16 @@ ga.loop.b:
       )
 
       # Unrelated non-counter fields (including null / bool) remain valid.
+      (d / "tinylamb_ht_probe_stage-1.ll").write_text(
+          "define i64 @tinylamb_ht_probe_stage(ptr readonly %0) {\n"
+          "entry:\n"
+          "  br label %p.am.go\n"
+          "p.am.go:\n"
+          "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+          "  ret i64 0\n"
+          "}\n",
+          encoding="utf-8",
+      )
       ok_meta = d / "ok_meta.json"
       ok_meta.write_text(
           json.dumps({
@@ -3998,6 +4040,1356 @@ define i64 @tinylamb_ht_probe_composite_sZZ(ptr readonly %0) {
       dp = rep["scale_up_report"]["corpora"]["default"]["dead_pass_counters"]
       self.assertEqual(dp["counters"]["K17"], 2)
       self.assertNotIn("K17", dp["dead_passes"])
+
+  def test_p23_cross_corpus_aggregation_l25_markers_and_honest_e21_l12(
+      self,
+  ) -> None:
+    clean_ir = (
+        "define i64 @tinylamb_scalar_stage(ptr readonly %0) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    l25_ir = (
+        "define i64 @tinylamb_ht_probe_stage(ptr readonly %0) {\n"
+        "entry:\n"
+        "  br label %p.am.go\n"
+        "p.am.go:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      sql_dir = root / "sql"
+      jt_dir = root / "jit_test"
+      cd_dir = root / "const_div"
+      for p in (sql_dir, jt_dir, cd_dir):
+        p.mkdir()
+      (sql_dir / "tinylamb_ht_probe_stage-1.ll").write_text(
+          l25_ir, encoding="utf-8"
+      )
+      (jt_dir / "tinylamb_scalar_stage-0.ll").write_text(
+          clean_ir, encoding="utf-8"
+      )
+      (cd_dir / "tinylamb_scalar_stage-0.ll").write_text(
+          clean_ir, encoding="utf-8"
+      )
+
+      sql_stats = root / "sql_stats.json"
+      sql_stats.write_text(
+          json.dumps({
+              "scale_up": {
+                  "L25": 2,
+                  "E21": 0,
+                  "unchecked_guarded": 4,
+                  "E22": 1,
+                  "K16": 3,
+                  "K17": 1,
+              }
+          }),
+          encoding="utf-8",
+      )
+      jt_stats = root / "jt_stats.json"
+      jt_stats.write_text(
+          json.dumps({"scale_up": {"double_range_proven": 2}}),
+          encoding="utf-8",
+      )
+      explain_log = root / "explain.log"
+      explain_log.write_text("partition_chains=3/4\n", encoding="utf-8")
+      out_json = root / "multi.json"
+
+      # Multi-corpus --strict-scale-up succeeds when rules span sql + jit_test + explain.log,
+      # while narrow const_div contributes no counters and per-corpus dead_passes stay exact.
+      rc_ok = jg.main([
+          "--dump-dir",
+          f"sql={sql_dir}",
+          "--dump-dir",
+          f"jit_test={jt_dir}",
+          "--dump-dir",
+          f"const_div={cd_dir}",
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--strict-scale-up",
+          "--stats-json",
+          f"sql={sql_stats}",
+          "--stats-json",
+          f"jit_test={jt_stats}",
+          "--stats-log",
+          f"sql={explain_log}",
+          "--json",
+          str(out_json),
+      ])
+      self.assertEqual(rc_ok, 0)
+      rep = json.loads(out_json.read_text(encoding="utf-8"))["scale_up_report"]
+      self.assertEqual(rep["corpora"]["sql"]["dead_pass_counters"]["dead_passes"], ["E21"])
+      self.assertEqual(
+          rep["corpora"]["const_div"]["dead_pass_counters"]["unavailable_rules"],
+          list(jg.TRACKED_SCALE_UP_RULES),
+      )
+      agg = rep["aggregate"]
+      self.assertEqual(
+          agg["counters"],
+          {"L25": 2, "E21": 2, "E22": 1, "K16": 3, "K17": 1, "L12": 3},
+      )
+      self.assertEqual(agg["dead_passes"], [])
+      self.assertEqual(agg["unavailable_rules"], [])
+      self.assertEqual(
+          agg["ir_l25_marker_modules"], ["sql:tinylamb_ht_probe_stage-1"]
+      )
+      formatted = jg.format_scale_up_report(rep)
+      self.assertIn("[aggregate]", formatted)
+      self.assertIn("clobbered=", formatted)
+
+      # Cross-invocation --aggregate-scale-up works without --dump-dir, handles
+      # duplicate "default" labels, accepts standalone scale_up_report JSON, and
+      # folds unlabeled --stats-log (L12 via partition_chains).
+      r1 = root / "r1.json"
+      r2 = root / "r2.json"
+      self.assertEqual(
+          jg.main([
+              "--dump-dir",
+              str(sql_dir),
+              "--skip-source-scan",
+              "--skip-objdump",
+              "--scale-up-report",
+              "--stats-json",
+              str(sql_stats),
+              "--json",
+              str(r1),
+          ]),
+          0,
+      )
+      self.assertEqual(
+          jg.main([
+              "--dump-dir",
+              str(jt_dir),
+              "--skip-source-scan",
+              "--skip-objdump",
+              "--scale-up-report",
+              "--stats-json",
+              str(jt_stats),
+              "--json",
+              str(r2),
+          ]),
+          0,
+      )
+      r2_standalone = root / "r2_standalone.json"
+      r2_standalone.write_text(
+          json.dumps(json.loads(r2.read_text(encoding="utf-8"))["scale_up_report"]),
+          encoding="utf-8",
+      )
+      agg_json = root / "agg.json"
+      rc_agg_ok = jg.main([
+          "--aggregate-scale-up",
+          str(r1),
+          str(r2_standalone),
+          "--stats-log",
+          str(explain_log),
+          "--strict-scale-up",
+          "--json",
+          str(agg_json),
+      ])
+      self.assertEqual(rc_agg_ok, 0)
+      agg_rep = json.loads(agg_json.read_text(encoding="utf-8"))[
+          "scale_up_report"
+      ]
+      self.assertEqual(len(agg_rep["corpora"]), 2)
+      self.assertEqual(
+          agg_rep["aggregate"]["counters"],
+          {"L25": 2, "E21": 2, "E22": 1, "K16": 3, "K17": 1, "L12": 3},
+      )
+
+      # Global dead rule (L12 omitted) fails --strict-scale-up.
+      rc_agg_missing_l12 = jg.main([
+          "--aggregate-scale-up",
+          str(r1),
+          str(r2_standalone),
+          "--strict-scale-up",
+          "--json",
+          str(agg_json),
+      ])
+      self.assertEqual(rc_agg_missing_l12, 1)
+      self.assertTrue(
+          any(
+              "unavailable_rules=['L12']" in e
+              for e in json.loads(agg_json.read_text(encoding="utf-8"))[
+                  "failures"
+              ]
+          )
+      )
+
+      # Global 0 rule fails --strict-scale-up.
+      zero_log = root / "zero.log"
+      zero_log.write_text("partition_chains=0/4\n", encoding="utf-8")
+      rc_agg_zero = jg.main([
+          "--aggregate-scale-up",
+          str(r1),
+          str(r2_standalone),
+          "--stats-log",
+          str(zero_log),
+          "--strict-scale-up",
+          "--json",
+          str(agg_json),
+      ])
+      self.assertEqual(rc_agg_zero, 1)
+      self.assertTrue(
+          any(
+              "dead_passes=['L12']" in e
+              for e in json.loads(agg_json.read_text(encoding="utf-8"))[
+                  "failures"
+              ]
+          )
+      )
+
+      # Negative counter in one corpus cannot be masked by positive in another.
+      neg_stats = root / "neg_l25.json"
+      neg_stats.write_text(
+          json.dumps({"scale_up": {"L25": -1}}), encoding="utf-8"
+      )
+      rc_agg_neg = jg.main([
+          "--aggregate-scale-up",
+          str(r1),
+          str(r2_standalone),
+          "--stats-json",
+          str(neg_stats),
+          "--stats-log",
+          str(explain_log),
+          "--strict-scale-up",
+          "--json",
+          str(agg_json),
+      ])
+      self.assertEqual(rc_agg_neg, 1)
+      self.assertTrue(
+          any(
+              "negative_source_rules=['L25']" in e
+              for e in json.loads(agg_json.read_text(encoding="utf-8"))[
+                  "failures"
+              ]
+          )
+      )
+
+      # Empty ir_l25_marker_modules globally fails --strict-scale-up.
+      all_stats = root / "all_stats.json"
+      all_stats.write_text(
+          json.dumps({
+              "scale_up": {
+                  "L25": 2,
+                  "E21": 2,
+                  "E22": 1,
+                  "K16": 3,
+                  "K17": 1,
+                  "L12": 3,
+              }
+          }),
+          encoding="utf-8",
+      )
+      rc_no_markers = jg.main([
+          "--dump-dir",
+          f"jit_test={jt_dir}",
+          "--dump-dir",
+          f"const_div={cd_dir}",
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--strict-scale-up",
+          "--stats-json",
+          f"jit_test={all_stats}",
+          "--json",
+          str(agg_json),
+      ])
+      self.assertEqual(rc_no_markers, 1)
+      self.assertTrue(
+          any(
+              "ir_l25_marker_modules is empty" in e
+              for e in json.loads(agg_json.read_text(encoding="utf-8"))[
+                  "failures"
+              ]
+          )
+      )
+
+      # unchecked_guarded MUST NOT be aliased to E21 in JSON or logs.
+      ug_json = root / "ug.json"
+      ug_json.write_text(
+          json.dumps({"scale_up": {"L25": 1, "unchecked_guarded": 9, "E22": 1, "K16": 1, "K17": 1, "L12": 1}}),
+          encoding="utf-8",
+      )
+      ug_log = root / "ug.log"
+      ug_log.write_text("unchecked_guarded=7\n", encoding="utf-8")
+      rc_ug = jg.main([
+          "--dump-dir",
+          str(sql_dir),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--strict-scale-up",
+          "--stats-json",
+          str(ug_json),
+          "--stats-log",
+          str(ug_log),
+          "--json",
+          str(agg_json),
+      ])
+      self.assertEqual(rc_ug, 1)
+      ug_agg = json.loads(agg_json.read_text(encoding="utf-8"))[
+          "scale_up_report"
+      ]["aggregate"]
+      self.assertIsNone(ug_agg["counters"]["E21"])
+      self.assertEqual(ug_agg["unavailable_rules"], ["E21"])
+
+      # Malformed/missing --aggregate-scale-up files and --gate without --dump-dir fail closed (exit 2).
+      bad_rep = root / "bad_rep.json"
+      bad_rep.write_text('{"corpora": {}}', encoding="utf-8")
+      for bad_argv in (
+          ["--aggregate-scale-up", str(root / "missing.json")],
+          ["--aggregate-scale-up", str(bad_rep)],
+          ["--aggregate-scale-up", str(r1), "--gate", "G5"],
+      ):
+        self.assertEqual(jg.main(bad_argv), 2, str(bad_argv))
+
+      # Breakdown of dominates_latch vs conditional_in_loop vs in_cold_bb and
+      # volatile loads is preserved and strict mode never silently exempts them.
+      bd_dir = root / "breakdown"
+      bd_dir.mkdir()
+      (bd_dir / "tinylamb_ht_probe_stage-1.ll").write_text(
+          "define i64 @bd_fn(ptr readonly %desc, i64 %n) {\n"
+          "entry:\n"
+          "  %f0 = getelementptr i8, ptr %desc, i64 8\n"
+          "  %f1 = getelementptr i8, ptr %desc, i64 16\n"
+          "  br label %loop\n"
+          "loop:\n"
+          "  %i = phi i64 [ 0, %entry ], [ %ni, %latch ]\n"
+          "  %dom = load i64, ptr %f0\n"
+          "  %vol = load volatile i64, ptr %f0\n"
+          "  %c0 = icmp eq i64 %i, 0\n"
+          "  br i1 %c0, label %slow.bb, label %latch\n"
+          "slow.bb:\n"
+          "  %cold_ld = load i64, ptr %f1\n"
+          "  br label %latch\n"
+          "latch:\n"
+          "  %ni = add i64 %i, 1\n"
+          "  %c1 = icmp ult i64 %ni, %n\n"
+          "  br i1 %c1, label %loop, label %exit\n"
+          "exit:\n"
+          "  ret i64 %dom\n"
+          "}\n",
+          encoding="utf-8",
+      )
+      rc_bd = jg.main([
+          "--dump-dir",
+          str(bd_dir),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--strict-scale-up",
+          "--stats-json",
+          str(all_stats),
+          "--json",
+          str(agg_json),
+      ])
+      self.assertEqual(rc_bd, 1)
+      bd_data = json.loads(agg_json.read_text(encoding="utf-8"))
+      bd_ud = bd_data["scale_up_report"]["corpora"]["default"][
+          "unhoisted_descriptor_loads"
+      ]
+      self.assertEqual(bd_ud["total"], 2)
+      self.assertEqual(bd_ud["non_tier_d_dominates_latch"], 1)
+      self.assertEqual(bd_ud["non_tier_d_conditional_in_loop"], 1)
+      self.assertEqual(bd_ud["non_tier_d_in_cold_bb"], 1)
+      self.assertTrue(
+          any("dom_latch=1, cond=1, cold_bb=1" in e for e in bd_data["failures"])
+      )
+      self.assertTrue(
+          any("hot_loop_load_volatile=1" in e for e in bd_data["failures"])
+      )
+
+  def test_p24_unhoisted_descriptor_loads_calls_and_aliasing(self) -> None:
+    hdr = "define i64 @f(ptr readonly %desc, ptr %other, i64 %n, ptr %fn) {"
+
+    def _run(body: str) -> dict[str, object]:
+      return jg._find_unhoisted_descriptor_loads(hdr, body)
+
+    def _loop_body(
+        extra_entry: str = "",
+        extra_loop: str = "",
+        load_meta: str = "",
+        load_dst: str = "%dom",
+        load_ptr: str = "%f0",
+    ) -> str:
+      return (
+          "entry:\n"
+          "  %f0 = getelementptr i8, ptr %desc, i64 8\n"
+          "  %f1 = getelementptr i8, ptr %desc, i64 16\n"
+          f"{extra_entry}"
+          "  br label %loop\n"
+          "loop:\n"
+          "  %i = phi i64 [ 0, %entry ], [ %ni, %latch ]\n"
+          f"  {load_dst} = load i64, ptr {load_ptr}{load_meta}\n"
+          f"{extra_loop}"
+          "  br label %latch\n"
+          "latch:\n"
+          "  %ni = add i64 %i, 1\n"
+          "  %c = icmp ult i64 %ni, %n\n"
+          "  br i1 %c, label %loop, label %exit\n"
+          "exit:\n"
+          f"  ret i64 {load_dst}\n"
+      )
+
+    # 1. Mutating external calls (including param-only readonly, invoke,
+    #    memory(read, write), and indirect calls) suppress false positives.
+    for case_name, call_line in (
+        ("plain_call", "  call void @ext_mut(ptr %f0)\n"),
+        ("param_only_readonly", "  call void @ext_mut(ptr readonly %f0)\n"),
+        ("mem_read_write", "  call void @ext_mut(ptr %f0) memory(read, write)\n"),
+        ("indirect_call", "  %ir = call i64 %fn(ptr %f0)\n"),
+        ("memcpy_intrinsic", "  call void @llvm.memcpy.p0.p0.i64(ptr %other, ptr %f0, i64 8, i1 false)\n"),
+    ):
+      res = _run(_loop_body(extra_loop=call_line))
+      self.assertEqual(res["total"], 0, case_name)
+      self.assertEqual(res["clobbered_or_aliased"], 1, case_name)
+      self.assertEqual(res["clobbered_by_call"], 1, case_name)
+      self.assertEqual(res["aliased_by_store"], 0, case_name)
+
+    invoke_body = (
+        "entry:\n"
+        "  %f0 = getelementptr i8, ptr %desc, i64 8\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %ok ]\n"
+        "  %dom = load i64, ptr %f0\n"
+        "  %rv = invoke i64 @ext_inv(ptr %f0) to label %ok unwind label %lpad\n"
+        "ok:\n"
+        "  %ni = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %ni, %n\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "lpad:\n"
+        "  ret i64 0\n"
+        "exit:\n"
+        "  ret i64 %dom\n"
+    )
+    inv_res = _run(invoke_body)
+    self.assertEqual(inv_res["total"], 0)
+    self.assertEqual(inv_res["clobbered_by_call"], 1)
+
+    # 2. Non-clobbering calls & safe intrinsics do NOT suppress genuine loads.
+    for case_name, call_line in (
+        ("readonly", "  call void @ro_fn(ptr %f0) readonly\n"),
+        ("readnone", "  call void @rn_fn(ptr %f0) readnone\n"),
+        ("memory_none", "  call void @mn_fn(ptr %f0) memory(none)\n"),
+        ("memory_read", "  call void @mr_fn(ptr %f0) memory(read)\n"),
+        (
+            "memory_argmem_read",
+            "  call void @ma_fn(ptr %f0) memory(argmem: read, inaccessiblemem: none)\n",
+        ),
+        ("prefetch", "  call void @llvm.prefetch.p0(ptr %f0, i32 0, i32 1, i32 1)\n"),
+        ("lifetime_start", "  call void @llvm.lifetime.start.p0(i64 8, ptr %other)\n"),
+        ("lifetime_end", "  call void @llvm.lifetime.end.p0(i64 8, ptr %other)\n"),
+        ("assume", "  call void @llvm.assume(i1 true)\n"),
+        ("dbg_value", "  call void @llvm.dbg.value(metadata i64 %dom)\n"),
+        (
+            "noalias_scope_decl",
+            "  call void @llvm.experimental.noalias.scope.decl(metadata !1)\n",
+        ),
+    ):
+      res = _run(_loop_body(extra_loop=call_line))
+      self.assertEqual(res["total"], 1, case_name)
+      self.assertEqual(res["dominates_latch"], 1, case_name)
+      self.assertEqual(res["clobbered_or_aliased"], 0, case_name)
+
+    # 3. SSA name %call is NOT mistaken for a call instruction.
+    call_name_res = _run(_loop_body(load_dst="%call"))
+    self.assertEqual(call_name_res["total"], 1)
+    self.assertEqual(call_name_res["dominates_latch"], 1)
+
+    # 4. !invariant.load stays immune to mutating call and store aliasing.
+    inv_md_res = _run(
+        _loop_body(
+            extra_loop=(
+                "  call void @ext_mut(ptr %f0)\n"
+                "  store i64 %i, ptr %f1\n"
+            ),
+            load_meta=", !invariant.load !0",
+        )
+    )
+    self.assertEqual(inv_md_res["total"], 1)
+    self.assertEqual(inv_md_res["dominates_latch"], 1)
+    self.assertEqual(inv_md_res["clobbered_or_aliased"], 0)
+
+    # 5. Store aliasing through variable-index GEP + load_src indirection:
+    #    direct 0-hop load from %f0 stays flagged; indirect load through a
+    #    pointer reloaded from %f1 is marked aliased_by_store.
+    direct_ok_res = _run(
+        _loop_body(
+            extra_entry="  %arr = load ptr, ptr %f1\n",
+            extra_loop=(
+                "  %ep = getelementptr i64, ptr %arr, i64 %i\n"
+                "  store i64 %i, ptr %ep\n"
+            ),
+        )
+    )
+    self.assertEqual(direct_ok_res["total"], 1)
+    self.assertEqual(direct_ok_res["dominates_latch"], 1)
+    self.assertEqual(direct_ok_res["aliased_by_store"], 0)
+
+    indirect_var_gep_res = _run(
+        "entry:\n"
+        "  %f0 = getelementptr i8, ptr %desc, i64 8\n"
+        "  %f1 = getelementptr i8, ptr %desc, i64 16\n"
+        "  %arr = load ptr, ptr %f1\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %latch ]\n"
+        "  %dom = load i64, ptr %f0\n"
+        "  %arr2 = load ptr, ptr %f1\n"
+        "  %ind = load i64, ptr %arr2\n"
+        "  %ep = getelementptr i64, ptr %arr, i64 %i\n"
+        "  store i64 %i, ptr %ep\n"
+        "  br label %latch\n"
+        "latch:\n"
+        "  %ni = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %ni, %n\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "exit:\n"
+        "  ret i64 %ind\n"
+    )
+    self.assertEqual(indirect_var_gep_res["total"], 2)
+    self.assertEqual(indirect_var_gep_res["dominates_latch"], 2)
+    self.assertEqual(indirect_var_gep_res["aliased_by_store"], 1)
+
+    # 6. Volatile load indirection stored through aliases indirect load from
+    #    the same slot (%f1) without suppressing direct 0-hop load from %f0.
+    vol_src_res = _run(
+        "entry:\n"
+        "  %f0 = getelementptr i8, ptr %desc, i64 8\n"
+        "  %f1 = getelementptr i8, ptr %desc, i64 16\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %latch ]\n"
+        "  %dom = load i64, ptr %f0\n"
+        "  %p1 = load ptr, ptr %f1\n"
+        "  %ind = load i64, ptr %p1\n"
+        "  %vp = load volatile ptr, ptr %f1\n"
+        "  store i64 %i, ptr %vp\n"
+        "  br label %latch\n"
+        "latch:\n"
+        "  %ni = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %ni, %n\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "exit:\n"
+        "  ret i64 %dom\n"
+    )
+    self.assertEqual(vol_src_res["total"], 2)
+    self.assertEqual(vol_src_res["aliased_by_store"], 1)
+
+    # 7. Cycle-safe phi merge store aliasing.
+    phi_cycle_body = (
+        "entry:\n"
+        "  %f0 = getelementptr i8, ptr %desc, i64 8\n"
+        "  %f1 = getelementptr i8, ptr %desc, i64 16\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %latch ]\n"
+        "  %cur = phi ptr [ %f1, %entry ], [ %next, %latch ]\n"
+        "  %dom = load i64, ptr %f0\n"
+        "  store i64 %i, ptr %cur\n"
+        "  %next = getelementptr i8, ptr %cur, i64 8\n"
+        "  br label %latch\n"
+        "latch:\n"
+        "  %ni = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %ni, %n\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "exit:\n"
+        "  ret i64 %dom\n"
+    )
+    phi_res = _run(phi_cycle_body)
+    self.assertEqual(phi_res["total"], 0)
+    self.assertEqual(phi_res["aliased_by_store"], 1)
+
+    # 8. select merge store aliasing.
+    select_res = _run(
+        _loop_body(
+            extra_loop=(
+                "  %sc = icmp eq i64 %i, 0\n"
+                "  %mp = select i1 %sc, ptr %f1, ptr %other\n"
+                "  store i64 %i, ptr %mp\n"
+            ),
+        )
+    )
+    self.assertEqual(select_res["total"], 0)
+    self.assertEqual(select_res["aliased_by_store"], 1)
+
+    # 9. bitcast / addrspacecast store aliasing & cast-chained readonly load.
+    cast_store_res = _run(
+        _loop_body(
+            extra_loop=(
+                "  %bc = bitcast ptr %f1 to ptr\n"
+                "  %asc = addrspacecast ptr %bc to ptr\n"
+                "  store i64 %i, ptr %asc\n"
+            ),
+        )
+    )
+    self.assertEqual(cast_store_res["total"], 0)
+    self.assertEqual(cast_store_res["aliased_by_store"], 1)
+
+    cast_load_res = _run(
+        _loop_body(
+            extra_entry="  %f0_bc = bitcast ptr %f0 to ptr\n",
+            load_ptr="%f0_bc",
+        )
+    )
+    self.assertEqual(cast_load_res["total"], 1)
+    self.assertEqual(cast_load_res["dominates_latch"], 1)
+
+    # 10. Disjoint variable-index store to %other keeps genuine load flagged.
+    disjoint_res = _run(
+        _loop_body(
+            extra_loop=(
+                "  %ep = getelementptr i64, ptr %other, i64 %i\n"
+                "  store i64 %i, ptr %ep\n"
+            ),
+        )
+    )
+    self.assertEqual(disjoint_res["total"], 1)
+    self.assertEqual(disjoint_res["dominates_latch"], 1)
+    self.assertEqual(disjoint_res["clobbered_or_aliased"], 0)
+
+    # 11. Prefix/suffix spoofing in call/invoke MUST stay clobbering.
+    for case_name, call_line in (
+        ("lhs_readonly_ssa", "  %readonly = call i64 @ext_mut(ptr %f0)\n"),
+        ("callee_dot_readonly", "  call void @ext.readonly(ptr %f0)\n"),
+        ("quoted_attr_readonly", '  call void @ext_mut(ptr %f0) "k"="readonly"\n'),
+        (
+            "operand_bundle_readonly",
+            '  call void @ext_mut(ptr %f0) [ "deopt"(ptr readonly %f0) ]\n',
+        ),
+        ("unknown_attr_group", "  call void @ext_mut(ptr %f0) #9\n"),
+    ):
+      res = _run(_loop_body(extra_loop=call_line))
+      self.assertEqual(res["total"], 0, case_name)
+      self.assertEqual(res["clobbered_by_call"], 1, case_name)
+
+    invoke_label_spoof = (
+        "entry:\n"
+        "  %f0 = getelementptr i8, ptr %desc, i64 8\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %bb.readonly ]\n"
+        "  %dom = load i64, ptr %f0\n"
+        "  invoke void @ext_mut(ptr %f0) to label %bb.readonly unwind label %lpad\n"
+        "bb.readonly:\n"
+        "  %ni = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %ni, %n\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "lpad:\n"
+        "  ret i64 0\n"
+        "exit:\n"
+        "  ret i64 %dom\n"
+    )
+    inv_spoof_res = _run(invoke_label_spoof)
+    self.assertEqual(inv_spoof_res["total"], 0)
+    self.assertEqual(inv_spoof_res["clobbered_by_call"], 1)
+
+    # 12. Module-level declare/#N memory(none) (real LLVM 23 intrinsics like
+    #     @llvm.fabs.f64) are recognized as non-clobbering; mutating #N stays
+    #     clobbering.
+    mod_ir = (
+        "declare double @llvm.fabs.f64(double) #1\n"
+        "declare void @mut_helper(ptr) #2\n"
+        "attributes #1 = { nocallback nofree nosync nounwind willreturn memory(none) }\n"
+        'attributes #2 = { nounwind "k"="readonly" }\n'
+    )
+    non_clob_callees, non_clob_groups = jg._parse_module_fn_attrs(mod_ir)
+    self.assertIn("@llvm.fabs.f64", non_clob_callees)
+    self.assertNotIn("@mut_helper", non_clob_callees)
+    self.assertIn("#1", non_clob_groups)
+    self.assertNotIn("#2", non_clob_groups)
+    fabs_res = jg._find_unhoisted_descriptor_loads(
+        hdr,
+        _loop_body(extra_loop="  %a = call double @llvm.fabs.f64(double 1.0)\n"),
+        non_clobbering_callees=non_clob_callees,
+        non_clobbering_attr_groups=non_clob_groups,
+    )
+    self.assertEqual(fabs_res["total"], 1)
+    self.assertEqual(fabs_res["clobbered_by_call"], 0)
+    mut_attr_res = jg._find_unhoisted_descriptor_loads(
+        hdr,
+        _loop_body(extra_loop="  call void @mut_helper(ptr %f0) #2\n"),
+        non_clobbering_callees=non_clob_callees,
+        non_clobbering_attr_groups=non_clob_groups,
+    )
+    self.assertEqual(mut_attr_res["total"], 0)
+    self.assertEqual(mut_attr_res["clobbered_by_call"], 1)
+
+    # 13. noalias readonly param: direct 0-hop load is immune to cold mutating
+    #     call, while indirect 1-hop load through loaded pointer IS clobbered.
+    noalias_hdr = (
+        "define i64 @f(ptr noalias readonly %desc, ptr %other, i64 %n) {"
+    )
+    noalias_body = (
+        "entry:\n"
+        "  %f0 = getelementptr i8, ptr %desc, i64 8\n"
+        "  %f1 = getelementptr i8, ptr %desc, i64 16\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %latch ]\n"
+        "  %dom = load i64, ptr %f0\n"
+        "  %ptr1 = load ptr, ptr %f1\n"
+        "  %ind = load i64, ptr %ptr1\n"
+        "  %cond = icmp eq i64 %i, 0\n"
+        "  br i1 %cond, label %slow, label %latch\n"
+        "slow:\n"
+        "  call void @cold_helper()\n"
+        "  br label %latch\n"
+        "latch:\n"
+        "  %ni = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %ni, %n\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "exit:\n"
+        "  ret i64 %dom\n"
+    )
+    noalias_res = jg._find_unhoisted_descriptor_loads(noalias_hdr, noalias_body)
+    self.assertEqual(noalias_res["total"], 2)
+    self.assertEqual(noalias_res["dominates_latch"], 2)
+    self.assertEqual(noalias_res["clobbered_by_call"], 1)
+
+  def test_p23_duplicate_aggregate_negative_intra_corpus_and_edge_cases(
+      self,
+  ) -> None:
+    clean_ir = (
+        "define i64 @tinylamb_ht_probe_stage(ptr readonly %0) {\n"
+        "entry:\n"
+        "  br label %p.am.go\n"
+        "p.am.go:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      d = root / "d"
+      d.mkdir()
+      (d / "tinylamb_ht_probe_stage-1.ll").write_text(
+          clean_ir, encoding="utf-8"
+      )
+      s_neg = root / "s_neg.json"
+      s_pos = root / "s_pos.json"
+      s_neg.write_text(json.dumps({"scale_up": {"L25": -1}}), encoding="utf-8")
+      s_pos.write_text(
+          json.dumps({
+              "scale_up": {
+                  "L25": 5,
+                  "E21": 1,
+                  "E22": 1,
+                  "K16": 1,
+                  "K17": 1,
+                  "L12": 1,
+              }
+          }),
+          encoding="utf-8",
+      )
+      rep = root / "rep.json"
+      # Intra-corpus -1 + +5 must still fail strict mode via negative_source_rules.
+      rc_neg = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--strict-scale-up",
+          "--stats-json",
+          str(s_neg),
+          "--stats-json",
+          str(s_pos),
+          "--json",
+          str(rep),
+      ])
+      self.assertEqual(rc_neg, 1)
+      neg_data = json.loads(rep.read_text(encoding="utf-8"))
+      self.assertEqual(
+          neg_data["scale_up_report"]["aggregate"]["counters"]["L25"], 4
+      )
+      self.assertTrue(
+          any(
+              "negative_source_rules=['L25']" in e
+              for e in neg_data["failures"]
+          )
+      )
+
+      # Duplicate --aggregate-scale-up path fails closed with exit 2.
+      self.assertEqual(
+          jg.main(["--aggregate-scale-up", str(rep), str(rep)]), 2
+      )
+
+      # Missing --explain-log with --aggregate-scale-up fails closed with exit 2.
+      self.assertEqual(
+          jg.main([
+              "--aggregate-scale-up",
+              str(rep),
+              "--explain-log",
+              str(root / "missing.log"),
+          ]),
+          2,
+      )
+
+      # Whitespace-only ir_l25_marker_modules entry fails closed with exit 2.
+      ws_rep = json.loads(rep.read_text(encoding="utf-8"))
+      ws_rep["scale_up_report"]["corpora"]["default"]["l25_auto_amac_mbuf"][
+          "ir_l25_marker_modules"
+      ] = ["   "]
+      ws_path = root / "ws.json"
+      ws_path.write_text(json.dumps(ws_rep), encoding="utf-8")
+      self.assertEqual(jg.main(["--aggregate-scale-up", str(ws_path)]), 2)
+
+  def test_wave_s1_structural_telemetry_report_only_and_aggregate(self) -> None:
+    gp_label_ir = (
+        "define i64 @tinylamb_ht_probe_u128(ptr readonly %0) {\n"
+        "entry:\n"
+        "  br label %p.gp.s1\n"
+        "p.gp.s1:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1) #3\n"
+        "  br label %p.gp.s2\n"
+        "p.gp.s2:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "attributes #3 = { nocallback nofree nosync nounwind willreturn }\n"
+    )
+    gp_md_ir = (
+        "define i64 @tinylamb_ht_probe_pairs(ptr readonly %0) {\n"
+        "entry:\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1) #1\n"
+        "  br i1 false, label %loop, label %exit, !llvm.loop !7\n"
+        "exit:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "!7 = distinct !{!7, !8}\n"
+        '!8 = !{!"tinylamb.l29.gp"}\n'
+    )
+    fake_gp_ir = (
+        "define i64 @tinylamb_ht_probe_direct(ptr readonly %0) {\n"
+        "entry:\n"
+        "  ; p.gp.s1:\n"
+        "  ; call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        '  ; !"tinylamb.l29.gp"\n'
+        "  ret i64 0\n"
+        "}\n"
+        "declare void @llvm.prefetch.p0(ptr, i32, i32, i32)\n"
+    )
+    # Non-ht_probe module using GP must not push pct_of_ht_kernels over 100%.
+    gp_agg_ir = (
+        "define i64 @tinylamb_group_agg(ptr readonly %0) {\n"
+        "entry:\n"
+        "  br label %g.gp.pf\n"
+        "g.gp.pf:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1) #2\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    # LLVM 23 `#N` attribute group on readonly non-clobbering call must not
+    # suppress unhoisted descriptor load detection.
+    llvm23_attr_ir = (
+        "define i64 @tinylamb_ht_probe_flat(ptr readonly %d) {\n"
+        "entry:\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+        "  %p = getelementptr inbounds i8, ptr %d, i64 16\n"
+        "  %v = load i64, ptr %p\n"
+        "  %r = call i64 @helper(i64 %v) #5\n"
+        "  %next = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %next, %r\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "exit:\n"
+        "  ret i64 %i\n"
+        "}\n"
+        "declare i64 @helper(i64)\n"
+        "attributes #5 = { memory(read) }\n"
+    )
+    explain_log = "\n".join([
+        # Exact new format with jit_kernel_stages -> 5 heavy interpreted stages.
+        "Pipeline: stages=7 dop=4 llvm_stages=0 interpreted_stages=7 "
+        "jit_kernel_stages=2 lamb_group_jit_batches=10 obs_rows=50000",
+        # Fully JIT-covered heavy pipeline -> 0.
+        "Pipeline: stages=4 dop=4 llvm_stages=0 interpreted_stages=4 "
+        "jit_kernel_stages=4 lamb_select_jit_batches=8 stage_io[0]{ rows=12000 }",
+        # Light query (< 10K rows) -> ignored.
+        "Pipeline: stages=7 dop=1 llvm_stages=0 interpreted_stages=7 "
+        "jit_kernel_stages=0 obs_rows=500",
+        # Legacy q7/q13 style (no jit_kernel_stages, all JIT batches 0) -> 7.
+        "Pipeline: stages=7 dop=1 llvm_stages=0 interpreted_stages=7 "
+        "lamb_select_jit_batches=0 lamb_group_jit_batches=0 "
+        "ht_probe_cpp_fallback_rows=15000",
+        # Legacy q59 style (no jit_kernel_stages, JIT batches > 0) -> ambiguous.
+        "Pipeline: stages=10 dop=4 llvm_stages=0 interpreted_stages=10 "
+        "lamb_agg_batches=1064 lamb_group_jit_batches=152 obs_rows=40000",
+    ]) + "\n"
+
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      d1 = root / "c1"
+      d2 = root / "c2"
+      d1.mkdir()
+      d2.mkdir()
+      (d1 / "tinylamb_ht_probe_u128-0.ll").write_text(
+          gp_label_ir, encoding="utf-8"
+      )
+      (d1 / "tinylamb_ht_probe_pairs-1.ll").write_text(
+          gp_md_ir, encoding="utf-8"
+      )
+      (d1 / "tinylamb_ht_probe_direct-2.ll").write_text(
+          fake_gp_ir, encoding="utf-8"
+      )
+      (d1 / "tinylamb_group_agg-3.ll").write_text(gp_agg_ir, encoding="utf-8")
+      (d1 / "tinylamb_ht_probe_flat-4.ll").write_text(
+          llvm23_attr_ir, encoding="utf-8"
+      )
+      stats1 = d1 / "jit_stats-1.json"
+      stats1.write_text(
+          json.dumps({
+              "kernels": [
+                  {
+                      "name": "tinylamb_group_agg-3",
+                      "tag": "tinylamb_group_agg",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 100,
+                      "rows": 5100,
+                  },
+                  {
+                      "name": "tinylamb_ht_probe_u128-0",
+                      "tag": "tinylamb_ht_probe_u128",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 20,
+                      "rows": 1780,
+                  },
+                  # Legacy kernel without "rows" must not dilute denominator.
+                  {
+                      "name": "tinylamb_ht_probe_pairs-1",
+                      "tag": "tinylamb_ht_probe_pairs",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 50,
+                  },
+                  # Tier D must be excluded from avg_rows_per_jit_call.
+                  {
+                      "name": "tinylamb_group_agg-9",
+                      "tag": "tinylamb_group_agg",
+                      "tier": "D",
+                      "compiled": 1,
+                      "executed": 999,
+                      "rows": 999,
+                  },
+              ],
+              "scale_up": {
+                  "L25": 1,
+                  "E21": 1,
+                  "E22": 1,
+                  "K16": 1,
+                  "K17": 1,
+                  "L12": 1,
+              },
+          }),
+          encoding="utf-8",
+      )
+      ex_log = root / "explain.log"
+      ex_log.write_text(explain_log, encoding="utf-8")
+
+      c1 = jg.analyze_dump_dir("sql", d1, objdump_bin=None, explain_paths=[ex_log])
+      su1, strict_fails = jg.build_scale_up_report(
+          {"sql": c1},
+          stats_paths_by_label={"sql": []},
+          log_paths_by_label={"sql": []},
+          strict=True,
+      )
+      s1 = su1["corpora"]["sql"]
+      self.assertEqual(s1["gp_active_modules"]["active_ht_count"], 2)
+      self.assertEqual(s1["gp_active_modules"]["ht_kernel_count"], 4)
+      self.assertEqual(s1["gp_active_modules"]["active_count"], 3)
+      self.assertEqual(s1["gp_active_modules"]["pct_of_ht_kernels"], 50.0)
+      self.assertEqual(
+          s1["avg_rows_per_jit_call"]["group_agg"],
+          {"rows": 5100, "calls": 100, "avg": 51.0},
+      )
+      self.assertEqual(
+          s1["avg_rows_per_jit_call"]["ht_probe"],
+          {"rows": 1780, "calls": 20, "avg": 89.0},
+      )
+      self.assertEqual(
+          s1["avg_rows_per_jit_call"]["overall"],
+          {"rows": 6880, "calls": 120, "avg": 57.33},
+      )
+      self.assertEqual(s1["interpreted_heavy_stages"]["status"], "available")
+      self.assertEqual(s1["interpreted_heavy_stages"]["count"], 12)
+      self.assertEqual(s1["interpreted_heavy_stages"]["heavy_pipelines"], 4)
+      self.assertEqual(s1["interpreted_heavy_stages"]["ambiguous_pipelines"], 1)
+      # LLVM 23 `#5 = { memory(read) }` must NOT clobber the loop load.
+      self.assertEqual(
+          s1["unhoisted_descriptor_loads"]["non_tier_d_total"], 1
+      )
+      self.assertEqual(
+          s1["unhoisted_descriptor_loads"]["non_tier_d_clobbered_by_call"], 0
+      )
+      # Wave S2-S4 metrics must NOT trigger --strict-scale-up failures yet.
+      self.assertFalse(
+          any(
+              tok in e
+              for e in strict_fails
+              for tok in (
+                  "simd_rows_pct",
+                  "avg_rows_per_jit_call",
+                  "gp_active_modules",
+                  "interpreted_heavy_stages",
+              )
+          )
+      )
+
+      # Cross-corpus aggregation round-trips through saved JSON.
+      (d2 / "tinylamb_ht_probe_u128-0.ll").write_text(
+          gp_label_ir, encoding="utf-8"
+      )
+      stats2 = d2 / "jit_stats-2.json"
+      stats2.write_text(
+          json.dumps({
+              "kernels": [
+                  {
+                      "name": "tinylamb_group_agg-0",
+                      "tag": "tinylamb_group_agg",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 10,
+                      "rows": 10000,
+                  }
+              ]
+          }),
+          encoding="utf-8",
+      )
+      c2 = jg.analyze_dump_dir("tpcds", d2, objdump_bin=None)
+      su2, _ = jg.build_scale_up_report(
+          {"tpcds": c2},
+          stats_paths_by_label={"tpcds": []},
+          log_paths_by_label={"tpcds": []},
+      )
+      self.assertEqual(
+          su2["corpora"]["tpcds"]["interpreted_heavy_stages"]["status"],
+          "unavailable",
+      )
+      self.assertIsNone(
+          su2["corpora"]["tpcds"]["interpreted_heavy_stages"]["count"]
+      )
+      r1 = root / "r1.json"
+      r2 = root / "r2.json"
+      r1.write_text(json.dumps({"scale_up_report": su1}), encoding="utf-8")
+      r2.write_text(json.dumps(su2), encoding="utf-8")
+      loaded = {}
+      loaded.update(jg._load_scale_up_report_file(r1))
+      loaded.update(jg._load_scale_up_report_file(r2))
+      agg = jg._aggregate_scale_up_corpora(loaded)
+      self.assertEqual(agg["gp_active_modules"]["active_ht_count"], 3)
+      self.assertEqual(agg["gp_active_modules"]["ht_kernel_count"], 5)
+      self.assertEqual(agg["gp_active_modules"]["pct_of_ht_kernels"], 60.0)
+      self.assertEqual(
+          agg["avg_rows_per_jit_call"]["group_agg"],
+          {"rows": 15100, "calls": 110, "avg": 137.27},
+      )
+      self.assertEqual(agg["interpreted_heavy_stages"]["status"], "available")
+      self.assertEqual(agg["interpreted_heavy_stages"]["count"], 12)
+      text = jg.format_scale_up_report(
+          {"mode": "report-only", "corpora": loaded, "aggregate": agg}
+      )
+      self.assertIn("s1_telemetry: simd_rows_pct=", text)
+      self.assertIn("gp_active_modules=3/5(60.0%)", text)
+      self.assertIn("interpreted_heavy_stages=12(ambig=1)", text)
+
+      # Invalid avg_rows_per_jit_call.avg fails closed with ValueError.
+      bad_rep = json.loads(r2.read_text(encoding="utf-8"))
+      bad_rep["corpora"]["tpcds"]["avg_rows_per_jit_call"]["group_agg"][
+          "avg"
+      ] = -1.0
+      bad_path = root / "bad.json"
+      bad_path.write_text(json.dumps(bad_rep), encoding="utf-8")
+      with self.assertRaises(ValueError):
+        jg._load_scale_up_report_file(bad_path)
+
+  def test_group_agg_allows_single_cold_preserve_most_helper_only(self) -> None:
+    def _write_and_eval(ir_text: str, stem: str = "tinylamb_group_agg-0"):
+      with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / f"{stem}.ll").write_text(ir_text, encoding="utf-8")
+        c = jg.analyze_dump_dir("sql", d, objdump_bin=None)
+        fails, _ = jg.evaluate_gate(
+            "G5",
+            {"sql": c},
+            {"total": 0, "unjustified": 0},
+            allow_missing_stats=True,
+        )
+        return c, fails
+
+    # 1. Valid: 1 main kernel + 1 `internal preserve_mostcc` cold noinline helper via `#N`.
+    ok_ir = (
+        "define i64 @tinylamb_group_agg(ptr %d) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define internal preserve_mostcc i1 @fg.miss.slow(ptr %d) #3 {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+        "attributes #3 = { cold noinline nounwind }\n"
+    )
+    c_ok, f_ok = _write_and_eval(ok_ir)
+    self.assertEqual(c_ok["max_fns_per_module_by_kind"]["group_agg"], 1)
+    self.assertFalse(any("group_agg max_fns/mod" in e for e in f_ok))
+
+    # 2. Rejected: 2nd cold preserve_mostcc helper (3 total fns -> counted=2 > 1).
+    two_helpers_ir = ok_ir + (
+        "define internal preserve_mostcc i1 @fg.oow.slow(ptr %d) cold noinline {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+    )
+    c_two, f_two = _write_and_eval(two_helpers_ir)
+    self.assertEqual(c_two["max_fns_per_module_by_kind"]["group_agg"], 2)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_two))
+
+    # 3. Rejected: missing `noinline`, non-`internal`, or quoted attr spoof.
+    no_noinline_ir = ok_ir.replace("cold noinline nounwind", "cold nounwind")
+    _, f_nni = _write_and_eval(no_noinline_ir)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_nni))
+
+    quoted_spoof_ir = ok_ir.replace(
+        "cold noinline nounwind", '"target-features"="cold noinline"'
+    )
+    _, f_qs = _write_and_eval(quoted_spoof_ir)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_qs))
+
+    exported_ir = ok_ir.replace("define internal preserve_mostcc", "define preserve_mostcc")
+    _, f_exp = _write_and_eval(exported_ir)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_exp))
+
+    # 4. Unlisted kind (`reduce`) still fails closed.
+    red_ir = ok_ir.replace("@tinylamb_group_agg", "@tinylamb_reduce_stage")
+    _, f_red = _write_and_eval(red_ir, stem="tinylamb_reduce_stage-0")
+    self.assertTrue(any("reduce max_fns/mod=2 > 1" in e for e in f_red))
+
+    # 5. Param/fn name containing `preserve_mostcc` must not spoof prefix check.
+    name_spoof_ir = (
+        "define i64 @tinylamb_group_agg(ptr %d) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define internal i1 @preserve_mostcc(ptr %preserve_mostcc) cold noinline {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+    )
+    _, f_ns = _write_and_eval(name_spoof_ir)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_ns))
+
+  def test_ht_probe_allows_single_cold_preserve_most_helper_and_call(self) -> None:
+    def _eval(ir_text: str, stem: str = "tinylamb_ht_probe_u128-0"):
+      with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / f"{stem}.ll").write_text(ir_text, encoding="utf-8")
+        c = jg.analyze_dump_dir("sql", d, objdump_bin=None)
+        fails, _ = jg.evaluate_gate(
+            "G5",
+            {"sql": c},
+            {"total": 0, "unjustified": 0},
+            allow_missing_stats=True,
+        )
+        return c, fails
+
+    ok_ir = (
+        "define i64 @tinylamb_ht_probe_u128(ptr %d) {\n"
+        "entry:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1) #1\n"
+        "  %r = call preserve_mostcc i1 @htc.cont_slow(ptr %d) #3\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define internal preserve_mostcc i1 @htc.cont_slow(ptr %d) #3 {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+        "attributes #1 = { nocallback nofree nosync nounwind willreturn }\n"
+        "attributes #3 = { cold noinline nounwind }\n"
+    )
+    c_ok, f_ok = _eval(ok_ir)
+    self.assertEqual(c_ok["max_fns_per_module_by_kind"]["ht_probe"], 1)
+    self.assertEqual(c_ok["totals"]["ht_probe_helper_calls"], 0)
+    self.assertFalse(any("ht_probe max_fns/mod" in e for e in f_ok))
+    self.assertFalse(any("ht_probe helper calls" in e for e in f_ok))
+
+    # `ht_build_flat16` classifies under `ht_probe` and shares the same rule.
+    build_ir = ok_ir.replace("@tinylamb_ht_probe_u128", "@tinylamb_ht_build_flat16")
+    c_b, f_b = _eval(build_ir, stem="tinylamb_ht_build_flat16-0")
+    self.assertEqual(c_b["max_fns_per_module_by_kind"]["ht_probe"], 1)
+    self.assertEqual(c_b["totals"]["ht_probe_helper_calls"], 0)
+    self.assertFalse(any("ht_probe helper calls" in e for e in f_b))
+
+    # Call-site missing `preserve_mostcc` fails closed.
+    cc_mismatch = ok_ir.replace(
+        "call preserve_mostcc i1 @htc.cont_slow", "call i1 @htc.cont_slow"
+    )
+    c_cc, f_cc = _eval(cc_mismatch)
+    self.assertEqual(c_cc["totals"]["ht_probe_helper_calls"], 1)
+    self.assertTrue(any("ht_probe helper calls=1" in e for e in f_cc))
+
+    # Warm helper (missing `cold noinline`) fails both max_fns and helper calls.
+    warm_ir = ok_ir.replace("cold noinline nounwind", "nounwind")
+    c_w, f_w = _eval(warm_ir)
+    self.assertEqual(c_w["max_fns_per_module_by_kind"]["ht_probe"], 2)
+    self.assertEqual(c_w["totals"]["ht_probe_helper_calls"], 1)
+    self.assertTrue(any("ht_probe max_fns/mod=2 > 1" in e for e in f_w))
+    self.assertTrue(any("ht_probe helper calls=1" in e for e in f_w))
+
+    # External declaration (even with preserve_mostcc + cold + noinline) fails closed.
+    ext_ir = (
+        "define i64 @tinylamb_ht_probe_u128(ptr %d) {\n"
+        "entry:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1)\n"
+        "  %r = call preserve_mostcc i1 @ext.slow(ptr %d) #3\n"
+        "  ret i64 0\n"
+        "}\n"
+        "declare preserve_mostcc i1 @ext.slow(ptr %d) #3\n"
+        "attributes #3 = { cold noinline nounwind }\n"
+    )
+    c_ext, f_ext = _eval(ext_ir)
+    self.assertEqual(c_ext["totals"]["ht_probe_helper_calls"], 1)
+    self.assertTrue(any("ht_probe helper calls=1" in e for e in f_ext))
+
+    # 2nd cold helper fails `ht_probe max_fns/mod=2 > 1`.
+    two_ir = ok_ir + (
+        "define internal preserve_mostcc i1 @htc.ovf_slow(ptr %d) cold noinline {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+    )
+    c_two, f_two = _eval(two_ir)
+    self.assertEqual(c_two["max_fns_per_module_by_kind"]["ht_probe"], 2)
+    self.assertTrue(any("ht_probe max_fns/mod=2 > 1" in e for e in f_two))
+
+    # Spoof: external symbol in tail call + `preserve_mostcc` name.
+    spoof_ir = (
+        "define i64 @tinylamb_ht_probe_u128(ptr %d) {\n"
+        "entry:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1)\n"
+        "  %r = call preserve_mostcc i1 @htc.cont_slow(ptr %d)\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define internal i1 @htc.cont_slow(ptr %preserve_mostcc) cold noinline {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+    )
+    c_sp, f_sp = _eval(spoof_ir)
+    self.assertEqual(c_sp["totals"]["ht_probe_helper_calls"], 1)
+    self.assertTrue(any("ht_probe helper calls=1" in e for e in f_sp))
+
+  def test_ht_probe_u128_specialized_variants_and_l29_gp_labels(self) -> None:
+    u128_spec_ir = (
+        "define i64 @tinylamb_ht_probe_u128_s4(ptr %d) {\n"
+        "entry:\n"
+        "  br label %p.gp.grp\n"
+        "p.gp.grp:\n"
+        "  br label %p.gp.walk\n"
+        "p.gp.walk:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1) #1\n"
+        "  br label %p.gp.hop\n"
+        "p.gp.hop:\n"
+        "  br label %p.gp.ret\n"
+        "p.gp.ret:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "attributes #1 = { nocallback nofree nosync nounwind willreturn }\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_ht_probe_u128_s4-0.ll").write_text(
+          u128_spec_ir, encoding="utf-8"
+      )
+      (d / "tinylamb_ht_probe_u128_s0-1.ll").write_text(
+          "define i64 @tinylamb_ht_probe_u128_s0(ptr %d) {\n"
+          "entry:\n"
+          "  ret i64 0\n"
+          "}\n",
+          encoding="utf-8",
+      )
+      (d / "jit_stats-0.json").write_text(
+          json.dumps({
+              "kernels": [
+                  {
+                      "name": "tinylamb_ht_probe_u128_s4-0",
+                      "tag": "tinylamb_ht_probe_u128_s4",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 4,
+                      "rows": 2048,
+                      "compile_us": {"total": 12500.0},
+                  },
+                  {
+                      "name": "tinylamb_ht_probe_u128_s0-1",
+                      "tag": "tinylamb_ht_probe_u128_s0",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 2,
+                      "rows": 512,
+                      "compile_us": {"total": 9500.0},
+                  },
+              ]
+          }),
+          encoding="utf-8",
+      )
+      c = jg.analyze_dump_dir("sql", d, objdump_bin=None)
+      self.assertEqual(c["totals"]["ht_probe_fns"], 2)
+      self.assertEqual(c["totals"]["ht_probe_prefetch_req_fns"], 1)
+      self.assertEqual(c["totals"]["ht_probe_prefetch_fns"], 1)
+      self.assertEqual(c["jit_stats"]["ht_probe_compile_ms"]["count"], 2)
+      su, _ = jg.build_scale_up_report(
+          {"sql": c},
+          stats_paths_by_label={"sql": []},
+          log_paths_by_label={"sql": []},
+      )
+      gp = su["corpora"]["sql"]["gp_active_modules"]
+      self.assertEqual(gp["active_ht_count"], 1)
+      self.assertEqual(gp["ht_kernel_count"], 2)
+      self.assertEqual(gp["pct_of_ht_kernels"], 50.0)
+
+  def test_detect_l29_gp_markers_scopes_prefetch_to_gp_function(self) -> None:
+    sibling_prefetch_ir = (
+        "define i64 @fn_gp_without_pf(ptr %d) {\n"
+        "entry:\n"
+        "  br label %p.gp.walk\n"
+        "p.gp.walk:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define i64 @fn_sibling_with_pf(ptr %d) {\n"
+        "entry:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1) #1\n"
+        "  ret i64 0\n"
+        "}\n"
+        "attributes #1 = { nocallback nofree nosync nounwind willreturn }\n"
+    )
+    neg = jg._detect_l29_gp_markers(sibling_prefetch_ir)
+    self.assertEqual(neg["gp_fns"], ["fn_gp_without_pf"])
+    self.assertEqual(neg["prefetch_calls"], 0)
+    self.assertFalse(neg["has_l29_gp_marker"])
+
+    same_fn_ir = (
+        "define i64 @fn_gp_with_pf(ptr %d) {\n"
+        "entry:\n"
+        "  br label %p.gp.walk\n"
+        "p.gp.walk:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1) #1\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define i64 @fn_unrelated(ptr %d) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "attributes #1 = { nocallback nofree nosync nounwind willreturn }\n"
+    )
+    pos = jg._detect_l29_gp_markers(same_fn_ir)
+    self.assertEqual(pos["gp_fns"], ["fn_gp_with_pf"])
+    self.assertEqual(pos["prefetch_calls"], 1)
+    self.assertTrue(pos["has_l29_gp_marker"])
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/op_traits.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
@@ -4366,8 +4367,7 @@ void SimplifyLogicalTreeExpressions(
     normalize::LogicalNode* node,  // NOLINT(misc-no-recursion)
     const Schema& search_sc, const ExpressionRuleSet& base_rules,
     bool inside_nullable, const ExpressionRuleSet& val_rules,
-    const ExpressionRuleSet& pred_rules,
-    Opt<ExpressionRuleSet>* pred_no_not_cmp) {
+    const ExpressionRuleSet& pred_rules) {
   if (!node || node->sample_barrier || node->expr.operation == Op::kEmpty) {
     return;
   }
@@ -4396,15 +4396,7 @@ void SimplifyLogicalTreeExpressions(
         }
         const bool val_trust_nn = trust_override.value_or(trust_nn);
         const ScopedActiveRewriteSchema guard(&search_sc, val_trust_nn);
-        Opt<ExpressionRuleSet> val_no_not_cmp;
-        const ExpressionRuleSet* active_val_rules = &val_rules;
-        if (ContainsNotOfOrderedDoubleComparison(e, search_sc) &&
-            val_rules.Contains("not_comparison")) {
-          val_no_not_cmp = val_rules;
-          val_no_not_cmp->Remove("not_comparison");
-          active_val_rules = &*val_no_not_cmp;
-        }
-        ExpressionRewriter val_rw(*active_val_rules);
+        ExpressionRewriter val_rw(val_rules);
         val_rw.set_schema(&search_sc, val_trust_nn);
         auto rw1 = val_rw.TryRewrite(e, RewriteContext::kValue);
         if (!rw1.HasValue() || !rw1.Value()) {
@@ -4435,16 +4427,7 @@ void SimplifyLogicalTreeExpressions(
       return;
     }
     const ScopedActiveRewriteSchema guard(&search_sc, pred_trust_nn);
-    const ExpressionRuleSet* active_rules = &pred_rules;
-    if (ContainsNotOfOrderedDoubleComparison(e, search_sc) &&
-        pred_rules.Contains("not_comparison")) {
-      if (!pred_no_not_cmp->has_value()) {
-        *pred_no_not_cmp = pred_rules;
-        (*pred_no_not_cmp)->Remove("not_comparison");
-      }
-      active_rules = &**pred_no_not_cmp;
-    }
-    ExpressionRewriter pred_rw(*active_rules);
+    ExpressionRewriter pred_rw(pred_rules);
     pred_rw.set_schema(&search_sc, pred_trust_nn);
     auto rw_or = pred_rw.TryRewrite(e, RewriteContext::kPredicate);
     if (!rw_or.HasValue() || !rw_or.Value()) {
@@ -4539,8 +4522,7 @@ void SimplifyLogicalTreeExpressions(
           node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark)) &&
          i == 1);
     SimplifyLogicalTreeExpressions(node->kids[i].get(), search_sc, base_rules,
-                                   kid_nullable, val_rules, pred_rules,
-                                   pred_no_not_cmp);
+                                   kid_nullable, val_rules, pred_rules);
   }
 }
 
@@ -4621,15 +4603,30 @@ bool IsSimpleConstCmpOnCol(const Expr& e, const Col& col,
   if (!dom) {
     return false;
   }
+  const auto extract_lit = [](const Expr& rhs) -> std::optional<Value> {
+    if (!rhs) {
+      return std::nullopt;
+    }
+    if (rhs->Type() == TT::kConstantValue) {
+      return ValOf(rhs);
+    }
+    if (rhs->Type() == TT::kIntervalExp && rhs->TouchedColumns().empty()) {
+      return Value::Interval(rhs->AsIntervalExpression().GetIntervalValue());
+    }
+    return std::nullopt;
+  };
   const auto matches = [&](const Expr& lhs, const Expr& rhs) {
-    if (!IsCol(lhs) || !rhs || rhs->Type() != TT::kConstantValue) {
+    if (!IsCol(lhs)) {
+      return false;
+    }
+    const std::optional<Value> v = extract_lit(rhs);
+    if (!v) {
       return false;
     }
     const Col& cn = ColOf(lhs);
-    const Value& v = ValOf(rhs);
     return IdentifierEquals(cn.name, col.name) &&
            (cn.schema.empty() || IdentifierEquals(cn.schema, col.schema)) &&
-           SargLiteralInDomain(v, *dom);
+           SargLiteralInDomain(*v, *dom);
   };
   return matches(b.Left(), b.Right()) || matches(b.Right(), b.Left());
 }
@@ -5677,9 +5674,8 @@ void HydrateLogicalTreeLeaves(  // NOLINT(misc-no-recursion)
       op == Op::kSemiJoin || op == Op::kAntiJoin || op == Op::kApply ||
       op == Op::kAggregation || op == Op::kWindow || op == Op::kSort ||
       op == Op::kTopN || op == Op::kDistinct || op == Op::kUnion ||
-      op == Op::kUnionAll || op == Op::kIntersect || op == Op::kIntersectAll ||
-      op == Op::kExcept || op == Op::kExceptAll || op == Op::kCteProducer ||
-      op == Op::kVectorSearch) {
+      op == Op::kIntersect || op == Op::kIntersectAll || op == Op::kExcept ||
+      op == Op::kExceptAll || op == Op::kCteProducer) {
     ++(*blocking_ops);
   }
   if (node.sample_barrier || op == Op::kSample) {
@@ -8422,10 +8418,9 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
       custom_pred_rules->Remove("inner_join_not_null_inference");
       pr = &*custom_pred_rules;
     }
-    Opt<ExpressionRuleSet> pred_no_not_cmp;
-    SimplifyLogicalTreeExpressions(
-        query.tree.root.get(), search_sc, opts.expression_rules,
-        /*inside_nullable=*/false, *vr, *pr, &pred_no_not_cmp);
+    SimplifyLogicalTreeExpressions(query.tree.root.get(), search_sc,
+                                   opts.expression_rules,
+                                   /*inside_nullable=*/false, *vr, *pr);
   }
   // Hoist identical disjoint single-relation or multi-table join subtrees into
   // candidate Orca CTEs BEFORE Stage 1b so hoisted CTEs benefit from column
@@ -9013,9 +9008,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       return raw;
     }
     const ScopedActiveRewriteSchema guard(&in_sc, trust_nn);
-    ExpressionRewriter rewriter(ContainsNotOfOrderedDoubleComparison(raw, in_sc)
-                                    ? NotComparisonFreeRules()
-                                    : opts.expression_rules);
+    ExpressionRewriter rewriter(opts.expression_rules);
     rewriter.set_schema(&in_sc, trust_nn);
     ASSIGN_OR_RETURN(Expr, rw,
                      (rewriter.TryRewrite(raw, RewriteContext::kPredicate)));
@@ -9896,10 +9889,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
             break;
           }
           const ScopedActiveRewriteSchema sub_guard(&sub_sc, /*trust_nn=*/true);
-          ExpressionRewriter sub_rw(
-              ContainsNotOfOrderedDoubleComparison(rw_where, sub_sc)
-                  ? NotComparisonFreeRules()
-                  : opts.expression_rules);
+          ExpressionRewriter sub_rw(opts.expression_rules);
           sub_rw.set_schema(&sub_sc, /*trust_nn=*/true);
           auto rwed = sub_rw.TryRewrite(rw_where, RewriteContext::kPredicate);
           if (!rwed.HasValue() || !rwed.Value() ||

@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXPRESSION_LAMB_SSA_HPP
 #define TINYLAMB_EXPRESSION_LAMB_SSA_HPP
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -323,6 +324,18 @@ enum class SsaOp : uint8_t {
   // --- Unified Database Primitives (lane-polymorphic where applicable) ---
   kHashInt64,      // Canonical K14 SplitMix64 finalizer (scalar or <W x i64>).
   kHashCombine64,  // Canonical K14 HashCombine64 (scalar or <W x i64>).
+  // Compares two 16-byte inline `StringSlice` values (`sizeof == 16`,
+  // `length@0`, `prefix@4`, `tail@8`) passed as `I128(W)` -> `Bool(W)`.
+  // PRECONDITION: ONLY sound for inline slices (`length <= 12`,
+  // `StringSlice::kInlineLimit`) with zero-padded trailing bytes
+  // `[4 + length, 16)` (`StringSlice::IsZeroPadded() == true`). Passing
+  // pointer-backed slices (`length > 12`) or non-zero-padded inline tails is
+  // unsound.
+  kSliceEq16,
+  // Canonical BlockedBloomRuntimeFilter::WordMask(uint64_t z):
+  // `(1ULL << (z & 63)) | (1ULL << ((z >> 6) & 63)) |
+  //  (1ULL << ((z >> 12) & 63))` (scalar or `<W x i64>` / `<W x u64>`).
+  kBloomWordMask,
   kSwissTagMatch16,  // Portable <16 x i8> SIMD H2 tag/empty match -> U16
                      // bitmask.
   kFastLanesUnpack,  // FastLanes 1024-value LE bitpack decode (`op[0]=packed`,
@@ -466,7 +479,7 @@ struct SsaRegion {
   SsaLoopRole loop_role{SsaLoopRole::kDefault};
   bool disable_vec_unroll{false};
   bool nuw_step{true};
-  bool pre_lowered_ring{false};  // L25 dynamic ring lowered into `insts`.
+  bool pre_lowered_ring{false};  // L29 group pipeline lowered into `insts`.
   bool l25_amac_loop{false};     // L25 auto-AMAC loop (!"tinylamb.l25.amac").
   bool l25_mbuf_loop{false};  // L25 micro-buffer loop (!"tinylamb.l25.mbuf").
   SsaBranchHint branch_hint{SsaBranchHint::kNone};
@@ -543,6 +556,75 @@ struct SsaConstTable {
   bool operator==(const SsaConstTable&) const = default;
 };
 
+// S11: StringSlice length/representation classification for sound fast paths
+// (e.g. L28 `kSliceEq16` requires `kInline12ZeroPadded` or `kFixedLen <= 12`
+// with zero-padded tail).
+enum class SsaSliceLenClass : uint8_t {
+  kUnknown = 0,
+  kInline12ZeroPadded = 1,
+  kFixedLen = 2,
+  kGeneral = 3,
+};
+
+// S11: per-value or per-input-slot semantic fact summary carried on
+// `LambSsaProgram::facts`. Reuses `NullState` (`kNotNull`, `kMayNull`,
+// `kAlwaysNull`), `IntRange`, `DoubleRange`, and `FactStrength` from
+// `lamb_facts.hpp`. Each field tracks its own `FactStrength` so `kGuarded`
+// facts can never be silently laundered into `kProven`.
+struct SsaFact {
+  NullState null_state{NullState::kMayNull};
+  FactStrength null_strength{FactStrength::kNone};
+  IntRange int_range{IntRange::Full()};
+  FactStrength int_range_strength{FactStrength::kNone};
+  DoubleRange double_range{DoubleRange::Full()};
+  FactStrength double_range_strength{FactStrength::kNone};
+  SsaSliceLenClass slice_len_class{SsaSliceLenClass::kUnknown};
+  uint32_t fixed_slice_len{0};
+  FactStrength slice_strength{FactStrength::kNone};
+  bool unique_keys{false};
+  FactStrength unique_strength{FactStrength::kNone};
+
+  [[nodiscard]] bool HasAny() const noexcept;
+  [[nodiscard]] static SsaFact Meet(const SsaFact& a,
+                                    const SsaFact& b) noexcept;
+  bool operator==(const SsaFact&) const noexcept = default;
+};
+
+struct SsaValueFact {
+  SsaValueId value_id{kInvalidSsaValue};
+  SsaFact fact{};
+  bool operator==(const SsaValueFact&) const noexcept = default;
+};
+
+struct SsaSlotFact {
+  uint32_t param_idx{0};
+  SsaFact fact{};
+  bool operator==(const SsaSlotFact&) const noexcept = default;
+};
+
+// S11: declarative semantic fact table attached to `LambSsaProgram`.
+struct SsaFactTable {
+  std::vector<SsaValueFact> value_facts;
+  std::vector<SsaSlotFact> slot_facts;
+
+  [[nodiscard]] bool Empty() const noexcept {
+    return value_facts.empty() && slot_facts.empty();
+  }
+  void Clear() noexcept {
+    value_facts.clear();
+    slot_facts.clear();
+  }
+  void SetValueFact(SsaValueId id, const SsaFact& fact);
+  void MeetValueFact(SsaValueId id, const SsaFact& fact);
+  [[nodiscard]] const SsaFact* FindValueFact(SsaValueId id) const noexcept;
+  void SetSlotFact(uint32_t param_idx, const SsaFact& fact);
+  void MeetSlotFact(uint32_t param_idx, const SsaFact& fact);
+  [[nodiscard]] const SsaFact* FindSlotFact(uint32_t param_idx) const noexcept;
+  [[nodiscard]] static SsaFactTable Meet(const SsaFactTable& a,
+                                         const SsaFactTable& b);
+  bool operator==(const SsaFactTable&) const noexcept = default;
+};
+
 struct LambSsaProgram {
   std::string fn_name;
   std::string alias_domain_name;
@@ -572,6 +654,7 @@ struct LambSsaProgram {
   std::vector<SsaValueId> operand_pool;
   std::vector<SsaRegion> regions;
   SsaRegionId entry_region{0};
+  SsaFactTable facts{};
 
   [[nodiscard]] std::span<const SsaValueId> Operands(
       SsaInstId id) const noexcept {
@@ -771,6 +854,12 @@ class LambSsaBuilder {
   SsaValueId ReduceFMax(SsaValueId vec);
   SsaValueId HashInt64(SsaValueId key);
   SsaValueId HashCombine64(SsaValueId h1, SsaValueId h2);
+  // Precondition: both operands are `I128(W)` holding inline zero-padded
+  // `StringSlice` values (`length <= 12`, `IsZeroPadded() == true`).
+  SsaValueId SliceEq16(SsaValueId lhs, SsaValueId rhs);
+  // Matches `BlockedBloomRuntimeFilter::WordMask(uint64_t)` bit-for-bit on
+  // scalar or `<W x i64>` / `<W x u64>`.
+  SsaValueId BloomWordMask(SsaValueId hash);
   std::array<SsaValueId, 6> ExactF64WinStep(SsaValueId bits, SsaValueId keep,
                                             SsaValueId w0,
                                             const std::array<SsaValueId, 6>& st,
@@ -863,6 +952,45 @@ class LambSsaBuilder {
 // Structural, dominance, type, lane-width, and alias-domain verifier.
 [[nodiscard]] Status VerifyLambSsa(const LambSsaProgram& prog);
 
+// L28: declarative control-flag specialization bitmask. Maps a bounded subset
+// of bits (`mask`) of a designated scalar integer flags parameter/value to
+// constant values (`values`). Any `(flags & c)` / `(flags & c) != 0` / bit
+// shift-trunc whose outcome is determined by `mask` is replaced with
+// `kConstInt` before LatticeFold and Unswitch/DeadRegion (E22).
+inline constexpr size_t kMaxSpecBitCount = 3;
+inline constexpr size_t kMaxSpecVariants = size_t{1} << kMaxSpecBitCount;
+
+struct SsaSpecBits {
+  // Targets `flags_value` when != `kInvalidSsaValue`, otherwise targets any
+  // `kArg` instruction with `aux == flags_param`.
+  uint32_t flags_param{0};
+  SsaValueId flags_value{kInvalidSsaValue};
+  uint64_t mask{0};
+  uint64_t values{0};
+
+  [[nodiscard]] constexpr bool Active() const noexcept { return mask != 0; }
+  [[nodiscard]] constexpr uint64_t MaskedValues() const noexcept {
+    return values & mask;
+  }
+  [[nodiscard]] constexpr bool Matches(uint64_t flags) const noexcept {
+    return (flags & mask) == (values & mask);
+  }
+  [[nodiscard]] constexpr bool WithinVariantCap() const noexcept {
+    return static_cast<size_t>(std::popcount(mask)) <= kMaxSpecBitCount;
+  }
+  [[nodiscard]] constexpr size_t VariantCount() const noexcept {
+    const int bits = std::popcount(mask);
+    return bits >= 63 ? std::numeric_limits<size_t>::max()
+                      : (size_t{1} << bits);
+  }
+  bool operator==(const SsaSpecBits&) const noexcept = default;
+};
+
+// Substitutes control-flag tests determined by `spec` with `kConstInt` and
+// returns the number of instructions rewritten. Returns 0 when `!spec.Active()`
+// or `!spec.WithinVariantCap()` (M8 cap: fall back to the general kernel).
+size_t ApplySpecBits(LambSsaProgram& prog, const SsaSpecBits& spec);
+
 // Optimization options and telemetry for `OptimizeLambSsa`.
 struct LambSsaOptOptions {
   uint8_t target_vec_lanes_64{1};  // Host <W x i64> SIMD width (1/2/4/8).
@@ -875,11 +1003,13 @@ struct LambSsaOptOptions {
   bool enable_error_sink{true};
   bool allow_stack_scratch{true};  // False on scalar_stage for G5 alloca=0.
   SsaWorkingSetDispatch working_set{};
+  SsaSpecBits spec_bits{};
 };
 
 struct LambSsaOptStats {
   size_t constants_folded{0};
   size_t const_cmp_folded{0};
+  size_t spec_bits_folded{0};
   size_t strength_reduced{0};
   size_t ovf_checks_elided{0};
   size_t gvn_eliminated{0};

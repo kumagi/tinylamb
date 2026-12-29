@@ -73,15 +73,6 @@ const ExpressionRuleSet& LogicalPredicateRules() {
   return rules;
 }
 
-const ExpressionRuleSet& LogicalPredicateNotComparisonFreeRules() {
-  static const ExpressionRuleSet rules = [] {
-    ExpressionRuleSet copy = LogicalPredicateRules();
-    copy.Remove("not_comparison");
-    return copy;
-  }();
-  return rules;
-}
-
 bool MatchesDefaultExpressionRules(const ExpressionRuleSet& rules) {
   return std::ranges::equal(
       rules.Rules(), ExpressionRuleSet::Default().Rules(),
@@ -3553,7 +3544,6 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   const bool uses_default_expr_rules =
       MatchesDefaultExpressionRules(opts.expression_rules);
   std::optional<ExpressionRuleSet> custom_pred_rules;
-  std::optional<ExpressionRuleSet> custom_no_not_cmp_rules;
   const ExpressionRuleSet* base_pred_rules = nullptr;
   if (uses_default_expr_rules) {
     base_pred_rules = &LogicalPredicateRules();
@@ -3571,19 +3561,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       return Expression{};
     }
     auto run_once = [&](const Expression& e) -> StatusOr<Expression> {
-      const ExpressionRuleSet* active_rules = base_pred_rules;
-      if (ContainsNotOfOrderedDoubleComparison(e, sc)) {
-        if (uses_default_expr_rules) {
-          active_rules = &LogicalPredicateNotComparisonFreeRules();
-        } else if (base_pred_rules->Contains("not_comparison")) {
-          if (!custom_no_not_cmp_rules.has_value()) {
-            custom_no_not_cmp_rules = *base_pred_rules;
-            custom_no_not_cmp_rules->Remove("not_comparison");
-          }
-          active_rules = &*custom_no_not_cmp_rules;
-        }
-      }
-      ExpressionRewriter rw(*active_rules);
+      ExpressionRewriter rw(*base_pred_rules);
       rw.set_schema(&sc, trust_nn);
       return rw.TryRewrite(e, RewriteContext::kPredicate);
     };

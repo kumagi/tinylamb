@@ -4175,6 +4175,104 @@ void Database::InvalidateSharedStatsCache(uint64_t commit_ts,
   }
 }
 
+namespace {
+
+// Must match kMaxIndexPrefixHlls in table/table_statistics.cpp.
+constexpr size_t kMaxIndexPrefixHlls = 64;
+
+void HydrateIndexStatsKeyCols(const Table& tbl, uint64_t row_count,
+                              bool is_measured,
+                              const std::vector<ColumnStats>& columns,
+                              std::vector<IndexStats>* index_stats) {
+  if (index_stats == nullptr || index_stats->empty()) {
+    return;
+  }
+  for (IndexStats& is : *index_stats) {
+    is.key_cols.clear();
+  }
+  if (!is_measured || row_count == 0) {
+    return;
+  }
+  // Without persisting per-prefix provenance in TLSTMT10, we can only prove
+  // every non-unique prefix length >= 2 had a measured joint HLL/sample NDV
+  // when total composite prefix lengths fit inside kMaxIndexPrefixHlls. If
+  // exceeded, only full non-NULL unique keys remain provable on reload.
+  size_t total_prefix_hlls = 0;
+  bool hll_budget_exceeded = false;
+  for (const IndexStats& is : *index_stats) {
+    if (is.kind == IndexStatKind::kLsm && is.prefix_ndv.size() >= 2) {
+      const size_t extra = is.prefix_ndv.size() - 1;
+      if (extra > kMaxIndexPrefixHlls - total_prefix_hlls) {
+        hll_budget_exceeded = true;
+        break;
+      }
+      total_prefix_hlls += extra;
+    }
+  }
+  const size_t col_count = columns.size();
+  for (IndexStats& is : *index_stats) {
+    if (is.kind != IndexStatKind::kLsm || is.root_pid == 0 ||
+        is.prefix_ndv.empty()) {
+      continue;
+    }
+    const Index* matched = nullptr;
+    for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+      const Index& candidate = tbl.GetIndex(i);
+      if (candidate.Root() == is.root_pid &&
+          candidate.sc_.name_ == is.index_name &&
+          candidate.IsUnique() == is.is_unique) {
+        matched = &candidate;
+        break;
+      }
+    }
+    if (matched == nullptr) {
+      continue;
+    }
+    const size_t klen = std::min(matched->sc_.key_.size(), kMaxIndexPrefixLen);
+    if (klen == 0 || is.prefix_ndv.size() != klen) {
+      continue;
+    }
+    // Mirror PopulatePhysicalIndexAndSynopsisStats: an out-of-range key slot
+    // invalidates the entire prefix list.
+    bool keys_in_range = true;
+    for (size_t k = 0; k < klen; ++k) {
+      if (matched->sc_.key_[k] >= col_count) {
+        keys_in_range = false;
+        break;
+      }
+    }
+    if (!keys_in_range) {
+      continue;
+    }
+    is.key_cols.reserve(klen);
+    bool all_non_null = true;
+    for (size_t k = 0; k < klen; ++k) {
+      const slot_t kc = matched->sc_.key_[k];
+      const ColumnStats& cs = columns[kc];
+      if (cs.NullCount() > 0) {
+        all_non_null = false;
+      }
+      if (cs.Unmeasured() || static_cast<uint8_t>(matched->sc_.KeyCollation(
+                                 k)) != cs.CollationId()) {
+        break;
+      }
+      const bool full_unique_non_null =
+          is.is_unique && k + 1 == matched->sc_.key_.size() && all_non_null &&
+          is.prefix_ndv[k] == row_count;
+      const bool has_measured_joint =
+          (k == 0) || !hll_budget_exceeded || full_unique_non_null;
+      const bool invalid_zero_ndv =
+          is.prefix_ndv[k] == 0 && (k > 0 || cs.NullCount() == 0);
+      if (!has_measured_joint || invalid_zero_ndv) {
+        break;
+      }
+      is.key_cols.push_back(kc);
+    }
+  }
+}
+
+}  // namespace
+
 StatusOr<TableStatistics> Database::GetStatistics(
     TransactionContext& ctx, std::string_view schema_name) {
   const bool catalog_dirty = ctx.txn_.IsCatalogDirty();
@@ -4381,6 +4479,8 @@ StatusOr<TableStatistics> Database::GetStatistics(
     row_sample->NormalizeMask();
   }
 
+  HydrateIndexStatsKeyCols(tbl, meta.row_count, meta.is_measured, columns,
+                           &meta.index_stats);
   TableStatistics ts(schema);
   ts.Assign(static_cast<size_t>(meta.row_count), std::move(columns),
             meta.layout_generation, meta.is_measured, std::move(row_sample),

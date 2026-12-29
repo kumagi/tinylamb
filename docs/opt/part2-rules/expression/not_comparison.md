@@ -2,13 +2,13 @@
 
 - 状態: draft   /   執筆基準リビジョン: `3880673` (2026-09-12)
 - 定義位置: `expression/rewrite.cpp` の `ExpressionRuleSet::Default()`（登録名 `"not_comparison"`）
-- 関連コンポーネント: `NotComparisonFreeRules()` / `ContainsNotOfOrderedDoubleComparison`（`expression/rewrite.hpp`）
+- 関連コンポーネント: `R_NotCmp` / `SideCanBeDouble` / `ScopedActiveRewriteSchema`（`expression/rewrite.cpp`）
 
 ## 概要
 
 比較演算に対する否定 $\neg(x < y)$ を逆向きの比較演算 $x \ge y$ へ、$\neg(x = y)$ を $x \ne y$ へと直接縮退させる式書き換え Rule です。
 
-否定ノード（`NOT`）を 1 つ削除して比較演算子自体へ吸収し、述語の SARGable 化（インデックス Range スキャン適用可能性の向上）や Zone Map フィルタへの統合を促進します。ただし、浮動小数点数（DOUBLE 型）に対する順序比較では IEEE 754 の NaN（非数）意味論によって否定の同値性が破綻するため、型判定に基づく静的ガードおよびスキーマ付きコンテキストでの動的ルールセット切り替えが組み込まれています。
+否定ノード（`NOT`）を 1 つ削除して比較演算子自体へ吸収し、述語の SARGable 化（インデックス Range スキャン適用可能性の向上）や Zone Map フィルタへの統合を促進します。ただし、浮動小数点数（DOUBLE 型）に対する順序比較では IEEE 754 の NaN（非数）意味論によって否定の同値性が破綻するため、`R_NotCmp` 自身がアクティブスキーマとノード単位の `SideCanBeDouble` / `ARRAY` ガードで安全性を判定します。
 
 ## 変換前後の関係
 
@@ -27,40 +27,29 @@ graph TD
 
 ## 適用条件
 
-パターンは「単項否定演算子（`kNot`）の子ノードが任意の二項演算子」である構造を照合します。適用判定（guard）は比較演算子の判定に加え、順序比較ではスキーマ有無の確認と 3 種類の DOUBLE 可能性検査を組み合わせて構成されます（`expression/rewrite.cpp`）。
+パターンは「単項否定演算子（`kNot`）の子ノードが任意の二項演算子」である構造を照合します。適用判定（guard）は比較演算子の判定に加え、順序比較ではアクティブスキーマ有無の確認、`SideCanBeDouble`、および `ARRAY` 型検査をノード単位で行います（`expression/rewrite.cpp` の `R_NotCmp`）。
 
 ```cpp
-          if (!IsComparison(operation)) {
-            return Expression{};
-          }
-
-          switch (operation) {
-            case BinaryOperation::kEquals:
-            case BinaryOperation::kNotEquals:
-              break;
-            default: {
-              if (ActiveRewriteSchema() == nullptr) {
-                return Expression{};
-              }
-              const Expression& bin = bindings.at("binary");
-              const Expression& left = bin->AsBinaryExpression().Left();
-              const Expression& right = bin->AsBinaryExpression().Right();
-              if (StaticallyDouble(bindings.at("left")) ||
-                  StaticallyDouble(bindings.at("right")) ||
-                  SubtreeHasDoubleLiteral(left) ||
-                  SubtreeHasDoubleLiteral(right) ||
-                  (ActiveRewriteSchema() != nullptr &&
-                   (SideCanBeDouble(left, *ActiveRewriteSchema()) ||
-                    SideCanBeDouble(right, *ActiveRewriteSchema())))) {
-                return Expression{};
-              }
-              break;
-            }
-          }
+E R_NotCmp(const EB& b) {
+  const auto& bin = AsBin(b.at("binary"));
+  const BO op = bin.Op();
+  if (!IsComparison(op)) {
+    return {};
+  }
+  const Schema* s = ActS();
+  if (op != BO::kEquals && op != BO::kNotEquals &&
+      (s == nullptr || SideCanBeDouble(bin.Left(), *s) ||
+       SideCanBeDouble(bin.Right(), *s) ||
+       ResType(bin.Left(), *s) == TT::kArray ||
+       ResType(bin.Right(), *s) == TT::kArray)) {
+    return {};
+  }
+  return Bin(BL(b), NegateComparison(op), BR(b));
+}
 ```
 
 1. **比較演算子判定**: 子ノードの演算子が `=`、`!=`、`<`、`<=`、`>`、`>=` の 6 種類の比較演算子（`IsComparison`）のいずれかであること。
-2. **IEEE 754 NaN 保護**: 順序比較（`IsComparison` のうち `=` / `!=` 以外）では、まず `ActiveRewriteSchema() != nullptr` を要求します。さらに左右の被演算子について (a) `StaticallyDouble`（静的に DOUBLE 型と分かる場合）、(b) `SubtreeHasDoubleLiteral`（部分木に DOUBLE リテラルがある場合）、(c) `SideCanBeDouble`（スキーマに照らして DOUBLE になり得る列参照を含む場合）のいずれかが真なら変換しません。等号・不等号（`=` / `!=`）にはこのガードを適用しません。
+2. **IEEE 754 NaN / ARRAY 保護**: 順序比較（`IsComparison` のうち `=` / `!=` 以外）では、`ExpressionRewriter::TryRewrite` が設定する `ActS()` が非 null であることを要求します。さらに左右の被演算子について `SideCanBeDouble`（未知の列、パラメータ、サブクエリ、非 `NUMERIC` 除算、DOUBLE リテラル／列などを含めて安全側に倒す）または `ResType(..., *s) == TT::kArray` のいずれかが真なら変換しません。等号・不等号（`=` / `!=`）にはこのガードを適用しません。
 
 これらをすべて満たす場合のみ、演算子を反転させた比較式が返されます。
 
@@ -80,16 +69,8 @@ IEEE 754 規格および AST 参照実装において、NaN を含む順序比�
 
 一方、等号および不等号（`=` / `!=`）においては、$\text{NaN} = y$ は `FALSE`、$\text{NaN} \ne y$ は `TRUE` となるため、$\neg(\text{NaN} = y) \equiv (\text{NaN} \ne y)$ の同値関係が維持されます。したがって、ガード条件は順序比較にのみ課されます。
 
-### 3. スキーマ非依存リライタと列参照の検査
-裸の列参照は構文だけでは DOUBLE 型か判定できず、`StaticallyDouble` だけでは見逃されます。現行の本 Rule 自身がその隙間を塞いでいます。すなわち順序比較では `ActiveRewriteSchema() == nullptr` なら不発火とし、スキーマが得られる場合は `SideCanBeDouble` で左右の部分木（裸の列参照を含む）が DOUBLE になり得るかを検査するため、`col_double` のような列参照は反転の対象から弾かれます。さらに上位層向けの安全弁として `ContainsNotOfOrderedDoubleComparison` と、本 Rule を除いた Rule セット `NotComparisonFreeRules()` も提供しています。
-
-```cpp
-bool ContainsNotOfOrderedDoubleComparison(const Expression& expression,
-                                          const Schema& schema);
-const ExpressionRuleSet& NotComparisonFreeRules();
-```
-
-呼び出し側は対象式に NaN リスクが存在することを検知した場合、動的に `not_comparison` を取り外したルールセットを選択して式書き換えを実行します。
+### 3. ノード単位のスキーマ検査
+裸の列参照は構文だけでは DOUBLE 型か判定できません。`ExpressionRewriter::TryRewrite` は常に `ScopedActiveRewriteSchema` を設定するため、`R_NotCmp` 自身がその隙間をノード単位で塞ぎます。すなわち順序比較では `ActS() == nullptr` なら不発火とし、スキーマが得られる場合は `SideCanBeDouble` と `ARRAY` 型検査で左右の部分木（裸の列参照を含む）を調べるため、`col_double` のような列参照は反転の対象から弾かれます。同じ式木に `NOT (int_col < 5) AND NOT (dbl_col < 5)` が混在していても、整数側だけが `int_col >= 5` へ書き換えられ、`DOUBLE` 側だけが保持されます（かつて式木単位でルールを外していた `ContainsNotOfOrderedDoubleComparison` および `NotComparisonFreeRules()` は撤去済みです）。
 
 ## 実装の詳細
 
@@ -127,7 +108,6 @@ BinaryOperation NegateComparison(BinaryOperation operation) {
 
 - `de_morgan`: 論理積・論理和に対する否定を処理し、比較ノードに対する否定を本 Rule に委ねます。
 - `canonicalize_comparison`: オペランドの位置（定数を右辺へ寄せる）を正規化し、本 Rule と協調して $\neg(5 > x) \to x \ge 5$ への収束を達成します。
-- `NotComparisonFreeRules()`: DOUBLE 型カラムを含むスキーマ文脈において、本 Rule の発火を安全に停止させる切り替え機構です。
 
 ## 検証テスト
 

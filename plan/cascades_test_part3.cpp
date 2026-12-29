@@ -7088,4 +7088,496 @@ TEST(CascadesTest, UniqueSemiToInnerRespectsCandidateKeysAndGuards) {
   }
 }
 
+TEST(CascadesTest, SymmetricThreeTableHyperedgeEnumeratesAllCutsOnce) {
+  const auto col = [](const char* rel, const char* name) {
+    return ColumnValueExp(ColumnName(rel, name));
+  };
+  const auto eq_cols = [&](const char* r1, const char* c1, const char* r2,
+                           const char* c2) {
+    return BinaryExpressionExp(col(r1, c1), BinaryOperation::kEquals,
+                               col(r2, c2));
+  };
+  const Expression three_rel_pred = BinaryExpressionExp(
+      BinaryExpressionExp(col("a", "v"), BinaryOperation::kAdd, col("b", "v")),
+      BinaryOperation::kEquals, col("c", "v"));
+
+  // Each single binary edge enables exactly one split of {a, b, c}; with a
+  // symmetric hyperedge, every one of {0}|{1,2}, {1}|{0,2}, {2}|{0,1} connects
+  // and applies the 3-table predicate selectivity exactly once.
+  const struct SplitCase {
+    const char* name;
+    const char* r1;
+    const char* r2;
+    uint64_t expected_singleton_mask;
+  } cases[] = {
+      {"b_c_edge_enables_a_vs_bc", "b", "c", uint64_t{1} << 0},
+      {"a_c_edge_enables_b_vs_ac", "a", "c", uint64_t{1} << 1},
+      {"a_b_edge_enables_c_vs_ab", "a", "b", uint64_t{1} << 2},
+  };
+  for (const SplitCase& sc : cases) {
+    SCOPED_TRACE(sc.name);
+    Memo m;
+    m.SetTableSchemas({
+        {"a", Schema("a", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+        {"b", Schema("b", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+        {"c", Schema("c", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+    });
+    m.SetRelationRows({{"a", 100.0}, {"b", 100.0}, {"c", 100.0}});
+    ASSERT_TRUE(m.TryBuild({"a", "b", "c"},
+                           {{eq_cols(sc.r1, "k", sc.r2, "k"), {sc.r1, sc.r2}},
+                            {three_rel_pred, {"a", "b", "c"}}})
+                    .HasValue());
+
+    const auto hg = m.BuildRelHyperGraph({"a", "b", "c"});
+    ASSERT_EQ(hg.edges.size(), 2U);
+    EXPECT_FALSE(hg.edges[0].symmetric);
+    EXPECT_TRUE(hg.edges[1].symmetric);
+
+    size_t root_hyper_matches = 0;
+    double root_sel = -1.0;
+    join_order::DpHypOptions opts;
+    opts.cardinality_fn = [&](const join_order::JoinCardinalityInput& in) {
+      const uint64_t lm = join_order::detail::RelBitSetToMask64(in.lhs_rels);
+      const uint64_t rm = join_order::detail::RelBitSetToMask64(in.rhs_rels);
+      const size_t hyper_hits = static_cast<size_t>(
+          std::count(in.edge_indices.begin(), in.edge_indices.end(), 1U));
+      if ((lm | rm) == 0b111U) {
+        EXPECT_EQ(hyper_hits, 1U);
+        root_hyper_matches += hyper_hits;
+        root_sel = in.combined_selectivity;
+      } else {
+        EXPECT_EQ(hyper_hits, 0U);
+      }
+      return std::max(1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+    };
+    join_order::RelDpHypSolver solver(hg, std::move(opts));
+    const auto res = solver.Solve();
+    ASSERT_NE(res.root, nullptr);
+    ASSERT_NE(res.root->left, nullptr);
+    ASSERT_NE(res.root->right, nullptr);
+    const uint64_t lm =
+        join_order::detail::RelBitSetToMask64(res.root->left->rels);
+    const uint64_t rm =
+        join_order::detail::RelBitSetToMask64(res.root->right->rels);
+    EXPECT_TRUE(lm == sc.expected_singleton_mask ||
+                rm == sc.expected_singleton_mask);
+    EXPECT_EQ(root_hyper_matches, 2U);  // both orientations of the root cut
+    EXPECT_NEAR(root_sel, hg.edges[1].selectivity, 1e-12);
+  }
+
+  // Triangle graph + 3-table predicate: all 3 root cuts ({0}|{1,2}, {1}|{0,2},
+  // {2}|{0,1}) are enumerated and each matches the hyperedge exactly once.
+  {
+    Memo m;
+    m.SetTableSchemas({
+        {"a", Schema("a", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+        {"b", Schema("b", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+        {"c", Schema("c", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+    });
+    m.SetRelationRows({{"a", 100.0}, {"b", 100.0}, {"c", 100.0}});
+    ASSERT_TRUE(
+        m.TryBuild({"a", "b", "c"}, {{eq_cols("a", "k", "b", "k"), {"a", "b"}},
+                                     {eq_cols("b", "k", "c", "k"), {"b", "c"}},
+                                     {eq_cols("a", "k", "c", "k"), {"a", "c"}},
+                                     {three_rel_pred, {"a", "b", "c"}}})
+            .HasValue());
+
+    const auto hg = m.BuildRelHyperGraph({"a", "b", "c"});
+    ASSERT_EQ(hg.edges.size(), 4U);
+    EXPECT_TRUE(hg.edges[3].symmetric);
+
+    std::set<uint64_t> seen_singletons;
+    join_order::DpHypOptions opts;
+    opts.cardinality_fn = [&](const join_order::JoinCardinalityInput& in) {
+      const uint64_t lm = join_order::detail::RelBitSetToMask64(in.lhs_rels);
+      const uint64_t rm = join_order::detail::RelBitSetToMask64(in.rhs_rels);
+      const size_t hyper_hits = static_cast<size_t>(
+          std::count(in.edge_indices.begin(), in.edge_indices.end(), 3U));
+      if ((lm | rm) == 0b111U) {
+        EXPECT_EQ(hyper_hits, 1U);
+        if (std::popcount(lm) == 1) {
+          seen_singletons.insert(lm);
+        } else if (std::popcount(rm) == 1) {
+          seen_singletons.insert(rm);
+        }
+      } else {
+        EXPECT_EQ(hyper_hits, 0U);
+      }
+      return std::max(1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+    };
+    join_order::RelDpHypSolver solver(hg, std::move(opts));
+    const auto res = solver.Solve();
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_EQ(seen_singletons, (std::set<uint64_t>{1U, 2U, 4U}));
+  }
+
+  // 10-table inner predicate stays a single symmetric hyperedge (no 2^(k-1)
+  // edge explosion).
+  {
+    std::vector<std::string> rels;
+    std::unordered_map<std::string, Schema> schemas;
+    std::unordered_map<std::string, double> rows;
+    Expression sum;
+    for (int i = 0; i < 10; ++i) {
+      const std::string r = "t" + std::to_string(i);
+      rels.push_back(r);
+      schemas.emplace(r, Schema(r, {Column("v", ValueType::kInt64)}));
+      rows.emplace(r, 10.0);
+      const Expression c = ColumnValueExp(ColumnName(r, "v"));
+      sum = sum ? BinaryExpressionExp(sum, BinaryOperation::kAdd, c) : c;
+    }
+    const Expression pred = BinaryExpressionExp(sum, BinaryOperation::kEquals,
+                                                ConstantValueExp(Value(0)));
+    Memo m;
+    m.SetTableSchemas(std::move(schemas));
+    m.SetRelationRows(std::move(rows));
+    ASSERT_TRUE(m.TryBuild(rels, {{pred, rels}}).HasValue());
+
+    const auto hg = m.BuildRelHyperGraph(rels);
+    ASSERT_EQ(hg.edges.size(), 1U);
+    EXPECT_TRUE(hg.edges[0].symmetric);
+  }
+
+  // Fail closed when symmetric is set on a non-inner edge: fixed left/right
+  // endpoints must still be honored.
+  {
+    join_order::RelHyperGraph g;
+    g.num_relations = 3;
+    g.base_rows = {10.0, 10.0, 10.0};
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.5,
+    });
+    join_order::RelHyperEdge non_inner;
+    non_inner.left = plan_ir::RelBitSet::Single(0);
+    non_inner.right.Set(1);
+    non_inner.right.Set(2);
+    non_inner.kind = JoinKind::kLeftOuter;
+    non_inner.symmetric = true;
+    non_inner.selectivity = 0.2;
+    g.edges.push_back(std::move(non_inner));
+
+    join_order::RelDpHypSolver solver(g);
+    EXPECT_EQ(solver.Solve().root, nullptr);
+  }
+
+  // Disconnected component copy must preserve `residual` so a manual
+  // {symmetric=true, residual=true} edge stays non-symmetric.
+  {
+    join_order::RelHyperGraph g;
+    g.num_relations = 4;  // relation 3 is isolated to trigger component copy
+    g.base_rows = {10.0, 10.0, 10.0, 10.0};
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.5,
+    });
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(1),
+        .right = plan_ir::RelBitSet::Single(2),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.5,
+    });
+    join_order::RelHyperEdge manual;
+    manual.left = plan_ir::RelBitSet::Single(0);
+    manual.right.Set(1);
+    manual.right.Set(2);
+    manual.kind = JoinKind::kInner;
+    manual.residual = true;
+    manual.symmetric = true;
+    manual.selectivity = 0.2;
+    g.edges.push_back(std::move(manual));
+
+    size_t root_hits = 0;
+    join_order::DpHypOptions opts;
+    opts.cardinality_fn = [&](const join_order::JoinCardinalityInput& in) {
+      const uint64_t lm = join_order::detail::RelBitSetToMask64(in.lhs_rels);
+      const uint64_t rm = join_order::detail::RelBitSetToMask64(in.rhs_rels);
+      const size_t hits = static_cast<size_t>(
+          std::count(in.edge_indices.begin(), in.edge_indices.end(), 2U));
+      if ((lm | rm) == 0b111U) {
+        if (lm == 0b001U || rm == 0b001U) {
+          EXPECT_EQ(hits, 1U);
+          root_hits += hits;
+        } else {
+          EXPECT_EQ(hits, 0U);
+        }
+      }
+      return std::max(1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+    };
+    join_order::RelDpHypSolver solver(g, std::move(opts));
+    const auto res = solver.Solve();
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_EQ(root_hits, 2U);
+  }
+}
+
+TEST(CascadesTest, DpHypDisconnectedComponentPreservesSesGuard) {
+  auto make_graph = [](plan_ir::RelBitSet ses) {
+    join_order::RelHyperGraph g;
+    g.num_relations = 4;  // relation 3 is isolated to force component copy
+    g.base_rows = {100.0, 100.0, 100.0, 10.0};
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.001,
+    });
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(1),
+        .right = plan_ir::RelBitSet::Single(2),
+        .kind = JoinKind::kInner,
+        .selectivity = 1.0,
+    });
+    join_order::RelHyperEdge guarded;
+    guarded.left = plan_ir::RelBitSet::Single(0);
+    guarded.right.Set(1);
+    guarded.right.Set(2);
+    guarded.kind = JoinKind::kInner;
+    guarded.selectivity = 0.5;
+    guarded.ses = std::move(ses);
+    guarded.residual = false;
+    g.edges.push_back(std::move(guarded));
+    return g;
+  };
+
+  // In-range `ses = {0, 1}` strictly inside TES = {0} U {1, 2}: joining {0}
+  // and {1} first unites `ses` without covering `right = {1, 2}` and must be
+  // rejected even with an isolated fourth relation.
+  {
+    plan_ir::RelBitSet ses;
+    ses.Set(0);
+    ses.Set(1);
+    const auto g = make_graph(std::move(ses));
+
+    bool saw_01_pair = false;
+    join_order::DpHypOptions opts;
+    opts.emit_pair_fn =
+        [&](const std::shared_ptr<join_order::RelDpJoinNode>& n) {
+          if (n != nullptr && n->rels.PopCount() == 2 && n->rels.Test(0) &&
+              n->rels.Test(1)) {
+            saw_01_pair = true;
+          }
+        };
+    join_order::RelDpHypSolver solver(g, std::move(opts));
+    const auto res = solver.Solve();
+
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_FALSE(saw_01_pair);
+
+    // The same guard must also hold on the disconnected fallback path.
+    join_order::DpHypOptions fb_opts;
+    fb_opts.max_pairs = 0;
+    join_order::RelDpHypSolver fb_solver(g, std::move(fb_opts));
+    const auto fb_res = fb_solver.Solve();
+
+    ASSERT_NE(fb_res.root, nullptr);
+    EXPECT_TRUE(fb_res.truncated);
+    auto has_01_subtree = [](auto& self,
+                             const join_order::RelDpJoinNode* n) -> bool {
+      if (n == nullptr) return false;
+      if (n->rels.PopCount() == 2 && n->rels.Test(0) && n->rels.Test(1)) {
+        return true;
+      }
+      return self(self, n->left.get()) || self(self, n->right.get());
+    };
+    EXPECT_FALSE(has_01_subtree(has_01_subtree, fb_res.root.get()));
+  }
+
+  // Out-of-range `ses` bit (>= num_relations) stays ignored (matching
+  // single-component PrepareFastEdges) rather than truncating to {0, 1}.
+  {
+    plan_ir::RelBitSet ses;
+    ses.Set(0);
+    ses.Set(1);
+    ses.Set(4);
+    const auto g = make_graph(std::move(ses));
+
+    bool saw_01_pair = false;
+    join_order::DpHypOptions opts;
+    opts.emit_pair_fn =
+        [&](const std::shared_ptr<join_order::RelDpJoinNode>& n) {
+          if (n != nullptr && n->rels.PopCount() == 2 && n->rels.Test(0) &&
+              n->rels.Test(1)) {
+            saw_01_pair = true;
+          }
+        };
+    join_order::RelDpHypSolver solver(g, std::move(opts));
+    const auto res = solver.Solve();
+
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_TRUE(saw_01_pair);
+  }
+
+  // Cross-component `ses` bit (relation 3) unites component 0 with 3 instead
+  // of remapping relation 3 to an unrelated local index.
+  {
+    plan_ir::RelBitSet ses;
+    ses.Set(0);
+    ses.Set(3);
+    const auto g = make_graph(std::move(ses));
+
+    bool saw_03_pair = false;
+    join_order::DpHypOptions opts;
+    opts.emit_pair_fn =
+        [&](const std::shared_ptr<join_order::RelDpJoinNode>& n) {
+          if (n != nullptr && n->rels.PopCount() == 2 && n->rels.Test(0) &&
+              n->rels.Test(3)) {
+            saw_03_pair = true;
+          }
+        };
+    join_order::RelDpHypSolver solver(g, std::move(opts));
+    const auto res = solver.Solve();
+
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_FALSE(saw_03_pair);
+  }
+}
+
+TEST(CascadesTest, CdcGooHonorsSymmetricHyperedges) {
+  // 1. {0,1,2} with binary {0,1} + symmetric {0,1,2}: must not return nullptr
+  //    and must apply the 3-table selectivity.
+  {
+    join_order::RelHyperGraph g;
+    g.num_relations = 3;
+    g.base_rows = {10.0, 10.0, 10.0};
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.5,
+    });
+    join_order::RelHyperEdge sym;
+    sym.left = plan_ir::RelBitSet::Single(0);
+    sym.right.Set(1);
+    sym.right.Set(2);
+    sym.kind = JoinKind::kInner;
+    sym.symmetric = true;
+    sym.selectivity = 0.1;
+    g.edges.push_back(std::move(sym));
+
+    join_order::RelDpHypSolver solver(g);
+    join_order::JoinOrderStage stage = join_order::JoinOrderStage::kExactDphyp;
+    const auto root = solver.SolveFallback(&stage);
+
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(stage, join_order::JoinOrderStage::kCdcGoo);
+    EXPECT_NEAR(root->rows, 50.0, 1e-6);
+  }
+
+  // 2. Symmetric hyperedge selectivity must influence GOO merge choice even
+  //    when its arbitrary {left, right} split straddles the first merged tree.
+  {
+    join_order::RelHyperGraph g;
+    g.num_relations = 4;
+    g.base_rows = {100.0, 100.0, 100.0, 100.0};
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.1,
+    });
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(2),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.5,
+    });
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(3),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.3,
+    });
+    // Arbitrary split left={1}, right={0,2}: after {0,1} merges, right={0,2}
+    // spans two trees, so only symmetric span matching fires on ({0,1}, {2}).
+    join_order::RelHyperEdge sym;
+    sym.left = plan_ir::RelBitSet::Single(1);
+    sym.right.Set(0);
+    sym.right.Set(2);
+    sym.kind = JoinKind::kInner;
+    sym.symmetric = true;
+    sym.selectivity = 0.01;
+    g.edges.push_back(std::move(sym));
+
+    join_order::RelDpHypSolver solver(g);
+    join_order::JoinOrderStage stage = join_order::JoinOrderStage::kExactDphyp;
+    const auto root = solver.SolveFallback(&stage);
+
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(stage, join_order::JoinOrderStage::kCdcGoo);
+    const bool merged_012_before_3 =
+        (root->left && root->left->rels.PopCount() == 3 &&
+         root->left->rels.Test(0) && root->left->rels.Test(1) &&
+         root->left->rels.Test(2)) ||
+        (root->right && root->right->rels.PopCount() == 3 &&
+         root->right->rels.Test(0) && root->right->rels.Test(1) &&
+         root->right->rels.Test(2));
+    EXPECT_TRUE(merged_012_before_3);
+  }
+
+  // 3. Fail closed when symmetric is set on a non-inner edge.
+  {
+    join_order::RelHyperGraph g;
+    g.num_relations = 3;
+    g.base_rows = {10.0, 10.0, 10.0};
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.5,
+    });
+    join_order::RelHyperEdge non_inner;
+    non_inner.left = plan_ir::RelBitSet::Single(0);
+    non_inner.right.Set(1);
+    non_inner.right.Set(2);
+    non_inner.kind = JoinKind::kLeftOuter;
+    non_inner.symmetric = true;
+    non_inner.selectivity = 0.2;
+    g.edges.push_back(std::move(non_inner));
+
+    join_order::RelDpHypSolver solver(g);
+    EXPECT_EQ(solver.SolveFallback(), nullptr);
+  }
+
+  // 4. N > 64 routes Solve() -> SolveFallback() -> SolveCdcGoo().
+  {
+    join_order::RelHyperGraph g;
+    g.num_relations = 65;
+    g.base_rows.assign(65, 10.0);
+    for (size_t i = 0; i + 1 < 65; ++i) {
+      g.edges.push_back(join_order::RelHyperEdge{
+          .left = plan_ir::RelBitSet::Single(i),
+          .right = plan_ir::RelBitSet::Single(i + 1),
+          .kind = JoinKind::kInner,
+          .selectivity = 0.5,
+      });
+    }
+    join_order::RelHyperEdge sym;
+    sym.left = plan_ir::RelBitSet::Single(0);
+    sym.right.Set(1);
+    sym.right.Set(2);
+    sym.kind = JoinKind::kInner;
+    sym.symmetric = true;
+    sym.selectivity = 0.1;
+    g.edges.push_back(std::move(sym));
+
+    join_order::RelDpHypSolver solver(g);
+    const auto res = solver.Solve();
+
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_TRUE(res.truncated);
+    EXPECT_EQ(res.stage, join_order::JoinOrderStage::kCdcGoo);
+  }
+}
+
 }  // namespace tinylamb::cascades

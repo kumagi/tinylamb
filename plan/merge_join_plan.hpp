@@ -72,6 +72,10 @@ class MergeJoinPlan final : public PlanBase {
     }
     return out;
   }
+  [[nodiscard]] bool OrderIsMeasured() const override {
+    return (left_ != nullptr && left_->OrderIsMeasured()) ||
+           (right_ != nullptr && right_->OrderIsMeasured());
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     return DependsOnSnapshotProof() ||
            (left_ != nullptr &&

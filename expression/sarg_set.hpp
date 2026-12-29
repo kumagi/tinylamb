@@ -94,14 +94,16 @@ class SargSet {
 
 // The exact SargDomain a column's declared metadata compares in, or nullopt
 // when interval algebra over it would not match SQL comparison semantics:
-// DOUBLE (NaN / -0.0), BOOL, VECTOR, INTERVAL, ARRAY / STRUCT, any explicit
-// collation (only the default binary VARCHAR order is admitted), and every
-// domain SargDomain::IsSupported() refuses.
+// DOUBLE (NaN / -0.0), BOOL, VECTOR, ARRAY / STRUCT, Collation::kBinary (or
+// unknown collation tags), and every domain SargDomain::IsSupported() refuses.
+// Native INTERVAL and VARCHAR with Collation::kCaseInsensitive (`und:ci`, when
+// compliance ENUM ranks are disabled) are admitted as dense domains.
 [[nodiscard]] std::optional<SargDomain> SargDomainOfColumn(const Column* meta);
 
 // True when the non-NULL constant `v` belongs to `dom` without any implicit
-// coercion: same physical type and signedness, no collation / JSON / VECTOR /
-// BOOL tag.
+// coercion: same physical type and signedness, no JSON / VECTOR / BOOL tag,
+// and matching collation tag (for `und:ci` VARCHAR, accepts untagged literals
+// and `und:ci`-tagged literals while rejecting `binary`).
 [[nodiscard]] bool SargLiteralInDomain(const Value& v, const SargDomain& dom);
 
 // One single-column search-argument conjunct as a SargSet over the column's

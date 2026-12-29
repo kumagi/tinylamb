@@ -39,6 +39,7 @@
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/swc_buffer.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
@@ -84,6 +85,7 @@
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "query/sql_engine.hpp"
+#include "table/pax_chunk/pax_chunk.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
 #include "type/interval.hpp"
@@ -29852,8 +29854,9 @@ TEST(PipelineP3bTest, E21FrameGuardNotNullForwardingAndOuterJoinSafety) {
       StageInputGuards{.zone_maps = null_zms}, nn_only));
   EXPECT_FALSE(GuardsSatisfyFrameGuardSpec(StageInputGuards{}, nn_only));
 
-  // BatchSatisfiesFrameGuards enforces spec.not_null (and fails closed when a
-  // ZoneMap is absent or reports NULLs).
+  // BatchSatisfiesFrameGuards enforces spec.not_null, accepting structurally
+  // guaranteed non-null columns when ZoneMaps are absent and failing closed
+  // on NULLs, const-NULLs, or outer-join kNullRowIndex rows.
   const Schema sc(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   DataChunk nn_chunk(sc);
@@ -29866,12 +29869,15 @@ TEST(PipelineP3bTest, E21FrameGuardNotNullForwardingAndOuterJoinSafety) {
   TileView nn_tile;
   TileView null_tile;
   TileView no_zm_tile;
+  TileView no_zm_null_tile;
   ASSERT_SUCCESS(TileViewFromDataChunk(nn_chunk, arena, &nn_tile));
   ASSERT_SUCCESS(TileViewFromDataChunk(null_chunk, arena, &null_tile));
   ASSERT_SUCCESS(TileViewFromDataChunk(nn_chunk, arena, &no_zm_tile));
+  ASSERT_SUCCESS(TileViewFromDataChunk(null_chunk, arena, &no_zm_null_tile));
   nn_tile.SetZoneMaps({&nn_zm, nullptr});
   null_tile.SetZoneMaps({&null_zm, nullptr});
   no_zm_tile.SetZoneMaps({});
+  no_zm_null_tile.SetZoneMaps({});
   const std::array<size_t, 2> slot_inputs{0, 1};
   const std::array<std::span<const size_t>, 1> frame_inputs{slot_inputs};
   const std::array<int64_t, 0> empty_lits{};
@@ -29882,14 +29888,20 @@ TEST(PipelineP3bTest, E21FrameGuardNotNullForwardingAndOuterJoinSafety) {
                                         nn_only_specs));
   EXPECT_FALSE(BatchSatisfiesFrameGuards(null_tile, frame_inputs, frame_lits,
                                          nn_only_specs));
-  EXPECT_FALSE(BatchSatisfiesFrameGuards(no_zm_tile, frame_inputs, frame_lits,
-                                         nn_only_specs));
+  EXPECT_TRUE(BatchSatisfiesFrameGuards(no_zm_tile, frame_inputs, frame_lits,
+                                        nn_only_specs));
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(no_zm_null_tile, frame_inputs,
+                                         frame_lits, nn_only_specs));
   // Outer-join NULL-extended selection entry fails closed even when the
-  // physical column's ZoneMap reports NullCount() == 0.
+  // physical column's ZoneMap reports NullCount() == 0 or is absent.
   TileView null_sel_tile = nn_tile;
   const std::array<uint32_t, 2> null_sel{0, kNullRowIndex};
   null_sel_tile.SetSelection(null_sel.data(), null_sel.size());
   EXPECT_FALSE(BatchSatisfiesFrameGuards(null_sel_tile, frame_inputs,
+                                         frame_lits, nn_only_specs));
+  TileView no_zm_null_sel_tile = no_zm_tile;
+  no_zm_null_sel_tile.SetSelection(null_sel.data(), null_sel.size());
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(no_zm_null_sel_tile, frame_inputs,
                                          frame_lits, nn_only_specs));
 
   // CollectFrameInputGuards keeps no_null=false when range alone already
@@ -30881,6 +30893,2650 @@ TEST(PipelineP3bTest, L8bGroupAggPartitionOwnedSwcJitParityAndFallbacks) {
         /*exact_f64_wide=*/false, /*disable_stage_jit=*/false,
         /*always_spill=*/false, /*tight_grant_fallback=*/false, nullptr);
     EXPECT_TRUE(got_empty_4.empty());
+  }
+}
+
+TEST(PipelineP3bTest, DhjLookupCachesFlatHeadsAndTracksPartialOpen) {
+  class MultiTileInt64Source final : public PipelineSource {
+   public:
+    explicit MultiTileInt64Source(std::vector<DataChunk> chunks,
+                                  bool can_reset = false)
+        : chunks_(std::move(chunks)), can_reset_(can_reset) {}
+
+    Status Open(PipelineContext* ctx) override {
+      if (ctx != nullptr) RETURN_IF_FAIL(ctx->CheckCancelled());
+      ++open_count;
+      return Status::kSuccess;
+    }
+
+    bool CanReset() const noexcept override { return can_reset_; }
+
+    Status Reset(PipelineContext*) override {
+      if (!can_reset_) return Status::kRuntimeError;
+      ++reset_count;
+      idx_ = 0;
+      return Status::kSuccess;
+    }
+
+    StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                            size_t) override {
+      if (idx_ >= chunks_.size()) return false;
+      RETURN_IF_FAIL(TileViewFromDataChunk(chunks_[idx_++], arena, out));
+      return true;
+    }
+
+    std::string Describe() const override { return "MultiTileInt64Source"; }
+
+    size_t open_count{0};
+    size_t reset_count{0};
+
+   private:
+    std::vector<DataChunk> chunks_;
+    bool can_reset_{false};
+    size_t idx_{0};
+  };
+
+  class FailOpenOp final : public PipelineOperator {
+   public:
+    Status Open(PipelineContext*) override {
+      return StatusError(StatusCode::kRuntimeError, "forced op open failure");
+    }
+    Status ProcessTile(PipelineContext*, const TileView&, TileArena&, TileView*,
+                       bool*) override {
+      return Status::kSuccess;
+    }
+    std::string Describe() const override { return "FailOpenOp"; }
+  };
+
+  auto make_int_chunk = [](const Schema& schema,
+                           const std::vector<int64_t>& keys, int64_t val_base) {
+    DataChunk chunk(schema);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      chunk.Append(
+          Row({Value(keys[i]), Value(val_base + static_cast<int64_t>(i))}));
+    }
+    return chunk;
+  };
+
+  // Part A: resident int64 FlatAoS16 lookup caches kFlatHeads once in Open
+  // and honors TINYLAMB_DISABLE_STAGE_JIT.
+  const Schema probe_schema(
+      "p", {Column("k", ValueType::kInt64), Column("pv", ValueType::kInt64)});
+  const Schema build_schema(
+      "b", {Column("k", ValueType::kInt64), Column("bv", ValueType::kInt64)});
+  const std::vector<int64_t> build_keys = {0, 1'000'000'000, -1'000'000'000, 42,
+                                           777'777};
+  std::vector<DataChunk> build_chunks;
+  build_chunks.push_back(make_int_chunk(build_schema, build_keys, 100));
+
+  auto run_flat_heads = [&](bool disable_jit, uint64_t* out_llvm_rows,
+                            std::vector<int64_t>* out_vals) {
+    std::optional<ScopedEnvVar> no_stage;
+    std::optional<ScopedEnvVar> sync;
+    if (disable_jit) {
+      no_stage.emplace("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    } else {
+      sync.emplace("TINYLAMB_JIT_SYNC", "1");
+    }
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocHashJoinSpec spec;
+    spec.left_schema = probe_schema;
+    spec.right_schema = build_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build(jc, "Build");
+    ASSERT_TRUE(build.Init(&ctx, 1).ok());
+    TileArena arena = MakePipelineWireArena();
+    TileView btile;
+    ASSERT_TRUE(TileViewFromDataChunk(build_chunks[0], arena, &btile).ok());
+    ASSERT_TRUE(build.ConsumeTile(&ctx, 0, btile).ok());
+    ASSERT_TRUE(build.Combine(&ctx).ok());
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+    const auto direct = jc->hash_index.ViewDirectInt64();
+    const auto singleton = jc->hash_index.ViewSingletonInt64();
+    const auto slots = jc->hash_index.ViewInt64Slots();
+    ASSERT_EQ(direct.mode, PipelineJoinHashIndex::DirectMode::kNone);
+    ASSERT_FALSE(singleton.has_value());
+    ASSERT_NE(slots.slots, nullptr);
+    ASSERT_EQ(slots.ctrl, nullptr);
+
+    std::vector<DataChunk> probe_chunks;
+    probe_chunks.push_back(
+        make_int_chunk(probe_schema, {0, 42, 999, 777'777}, 1));
+    probe_chunks.push_back(make_int_chunk(
+        probe_schema, {1'000'000'000, -1, -1'000'000'000, 42}, 10));
+    probe_chunks.push_back(make_int_chunk(probe_schema, {42, 0, 123, 456}, 20));
+    auto state = std::make_shared<OocDhjState>(jc, std::nullopt,
+                                               probe_schema.ColumnCount(),
+                                               build_schema.ColumnCount(), 0);
+    OocDhjLookupSource lookup(
+        state, std::make_shared<MultiTileInt64Source>(std::move(probe_chunks)),
+        {});
+    ASSERT_TRUE(lookup.Open(&ctx).ok());
+    ASSERT_TRUE(state->use_resident_int64);
+    EXPECT_TRUE(lookup.ProbeSourceOpenAttempted());
+
+    out_vals->clear();
+    TileView out_tile;
+    while (true) {
+      arena.Reset();
+      auto more = lookup.NextTile(&ctx, arena, &out_tile, kDefaultVectorSize);
+      ASSERT_TRUE(more.HasValue()) << more.GetStatus();
+      if (!more.Value()) break;
+      for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+        out_vals->push_back(
+            out_tile.Col(0).ValueAtPhysical(out_tile.MapRow(r)).AsInt64());
+      }
+    }
+    *out_llvm_rows = jc->probe_stats.ht_probe_llvm_rows;
+  };
+
+  uint64_t llvm_rows_disabled = 0;
+  uint64_t llvm_rows_enabled = 0;
+  std::vector<int64_t> vals_disabled;
+  std::vector<int64_t> vals_enabled;
+  run_flat_heads(/*disable_jit=*/true, &llvm_rows_disabled, &vals_disabled);
+  run_flat_heads(/*disable_jit=*/false, &llvm_rows_enabled, &vals_enabled);
+
+  EXPECT_EQ(llvm_rows_disabled, 0U);
+  EXPECT_EQ(vals_enabled, vals_disabled);
+  EXPECT_EQ(vals_disabled, (std::vector<int64_t>{0, 42, 777'777, 1'000'000'000,
+                                                 -1'000'000'000, 42, 42, 0}));
+  if (JitInt64Kernels::Available() && StageEvalEnabled()) {
+    EXPECT_EQ(llvm_rows_enabled, 12U);
+  }
+
+  // Part B: partial open failure in dhj_chain_->Open marks
+  // dhj_innermost->probe_stream_opened_ iff probe_source_->Open was attempted.
+  // Use composite 2-column keys so TryBuildStarProbeChain is bypassed and
+  // TryBuildDhjChain always owns the 2-step chain.
+  auto make_pair_chunk = [](const Schema& schema,
+                            const std::vector<int64_t>& keys,
+                            int64_t val_base) {
+    DataChunk chunk(schema);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      chunk.Append(Row({Value(keys[i]), Value(keys[i] * 10),
+                        Value(val_base + static_cast<int64_t>(i))}));
+    }
+    return chunk;
+  };
+  auto build_resident_pair = [&](PipelineContext* ctx, const Schema& left_sc,
+                                 const Schema& right_sc,
+                                 const std::vector<int64_t>& keys) {
+    OocHashJoinSpec spec;
+    spec.left_schema = left_sc;
+    spec.right_schema = right_sc;
+    spec.left_cols = {0, 1};
+    spec.right_cols = {0, 1};
+    spec.kind = JoinKind::kInner;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build(jc, "Build");
+    EXPECT_TRUE(build.Init(ctx, 1).ok());
+    TileArena arena = MakePipelineWireArena();
+    TileView btile;
+    EXPECT_TRUE(TileViewFromDataChunk(make_pair_chunk(right_sc, keys, 50),
+                                      arena, &btile)
+                    .ok());
+    EXPECT_TRUE(build.ConsumeTile(ctx, 0, btile).ok());
+    EXPECT_TRUE(build.Combine(ctx).ok());
+    EXPECT_TRUE(build.Finalize(ctx).HasValue());
+    return jc;
+  };
+
+  auto run_partial_open = [&](bool can_reset, bool fail_before_probe_open) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    const Schema pair_probe_schema(
+        "p", {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+              Column("pv", ValueType::kInt64)});
+    const Schema d1_schema("d1", {Column("d1_k0", ValueType::kInt64),
+                                  Column("d1_k1", ValueType::kInt64),
+                                  Column("v1", ValueType::kInt64)});
+    const Schema d2_schema("d2", {Column("d2_k0", ValueType::kInt64),
+                                  Column("d2_k1", ValueType::kInt64),
+                                  Column("v2", ValueType::kInt64)});
+    const Schema mid_schema = pair_probe_schema + d1_schema;
+    auto jc1 = build_resident_pair(&ctx, pair_probe_schema, d1_schema, {1, 2});
+    auto jc2 = build_resident_pair(&ctx, mid_schema, d2_schema, {1, 2});
+    std::vector<DataChunk> probe_chunks;
+    probe_chunks.push_back(make_pair_chunk(pair_probe_schema, {1, 2}, 1));
+    auto probe_src = std::make_shared<MultiTileInt64Source>(
+        std::move(probe_chunks), can_reset);
+    std::vector<std::shared_ptr<PipelineOperator>> inner_ops;
+    if (!fail_before_probe_open) {
+      inner_ops.push_back(std::make_shared<FailOpenOp>());
+    }
+    auto inner = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, probe_src, std::move(inner_ops), "InnerProbe");
+    OocAdaptiveHashProbeSource outer(jc2, inner, {}, "OuterProbe");
+
+    if (fail_before_probe_open) {
+      Status first;
+      {
+        Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+        first = outer.Open(&ctx);
+      }
+      EXPECT_EQ(first.GetCode(), StatusCode::kQueryCanceled);
+      EXPECT_EQ(jc1->probe_stats.star_chain_fused_steps, 0U);
+      EXPECT_EQ(jc2->probe_stats.star_chain_fused_steps, 0U);
+      EXPECT_FALSE(jc1->probe_opened);
+      EXPECT_FALSE(jc2->probe_opened);
+      EXPECT_EQ(probe_src->open_count, 0U);
+      EXPECT_EQ(probe_src->reset_count, 0U);
+      const Status retry = inner->Open(&ctx);
+      EXPECT_TRUE(retry.ok()) << retry;
+      EXPECT_EQ(probe_src->open_count, 1U);
+      EXPECT_EQ(probe_src->reset_count, 0U);
+      return;
+    }
+
+    const Status first = outer.Open(&ctx);
+    EXPECT_EQ(first.GetCode(), StatusCode::kRuntimeError);
+    EXPECT_EQ(jc1->probe_stats.star_chain_fused_steps, 0U);
+    EXPECT_EQ(jc2->probe_stats.star_chain_fused_steps, 0U);
+    EXPECT_TRUE(jc1->probe_opened);
+    EXPECT_TRUE(jc2->probe_opened);
+    EXPECT_EQ(probe_src->open_count, 1U);
+    EXPECT_EQ(probe_src->reset_count, 0U);
+    const Status retry = inner->Open(&ctx);
+    if (!can_reset) {
+      EXPECT_EQ(retry.GetCode(), StatusCode::kRuntimeError);
+      EXPECT_NE(retry.GetMessage().find("not resettable"), std::string::npos);
+      EXPECT_EQ(probe_src->open_count, 1U);
+      EXPECT_EQ(probe_src->reset_count, 0U);
+    } else {
+      EXPECT_EQ(retry.GetCode(), StatusCode::kRuntimeError);
+      EXPECT_EQ(probe_src->reset_count, 1U);
+      EXPECT_EQ(probe_src->open_count, 2U);
+    }
+  };
+
+  run_partial_open(/*can_reset=*/false, /*fail_before_probe_open=*/false);
+  run_partial_open(/*can_reset=*/true, /*fail_before_probe_open=*/false);
+  run_partial_open(/*can_reset=*/false, /*fail_before_probe_open=*/true);
+}
+
+TEST(PipelineP3bTest, UngroupedRleDoubleBulkAggExactAndFallback) {
+  struct RleDoubleRun {
+    double value;
+    uint32_t len;
+    bool is_null{false};
+  };
+
+  auto make_rle_tile = [](TileArena& arena,
+                          const std::vector<RleDoubleRun>& runs,
+                          uint64_t run_id) -> TileView {
+    const uint32_t rcnt = static_cast<uint32_t>(runs.size());
+    uint32_t total_rows = 0;
+    uint32_t null_rows = 0;
+    for (const auto& r : runs) {
+      total_rows += r.len;
+      if (r.is_null) null_rows += r.len;
+    }
+    EXPECT_GT(rcnt, 0U);
+    EXPECT_GT(total_rows, 0U);
+    auto* vals = arena.AllocTypedPadded<double>(rcnt, false).Value();
+    auto* ends = arena.AllocTypedPadded<uint32_t>(rcnt, false).Value();
+    uint64_t* run_null_bm = nullptr;
+    uint64_t* row_null_bm = nullptr;
+    if (null_rows > 0) {
+      run_null_bm =
+          arena.AllocTypedPadded<uint64_t>(TileNullWords(rcnt), true).Value();
+      row_null_bm =
+          arena.AllocTypedPadded<uint64_t>(TileNullWords(total_rows), true)
+              .Value();
+    }
+    uint32_t prev = 0;
+    for (uint32_t i = 0; i < rcnt; ++i) {
+      std::memcpy(vals + i, &runs[i].value, sizeof(double));
+      prev += runs[i].len;
+      ends[i] = prev;
+      if (runs[i].is_null) {
+        run_null_bm[i >> 6U] |= (uint64_t{1} << (i & 63U));
+        for (uint32_t row = prev - runs[i].len; row < prev; ++row) {
+          row_null_bm[row >> 6U] |= (uint64_t{1} << (row & 63U));
+        }
+      }
+    }
+    TileColumnView col;
+    col.data = vals;
+    col.null_bm = row_null_bm;
+    col.phys_rows = total_rows;
+    col.null_count = null_rows;
+    col.logical_type = ValueType::kDouble;
+    col.phys_type = PhysType::FromLogical(ValueType::kDouble);
+    col.encoding = TileEncoding::kRle;
+    col.repr = {.alignment = kTileAlignBytes,
+                .tail_padding_bytes = kTileTailPadBytes};
+    col.meta.rle = {.run_ends = ends,
+                    .run_null_bm = run_null_bm,
+                    .run_count = rcnt,
+                    .run_id = run_id};
+    TileView tile;
+    tile.SetColumns(total_rows, {col});
+    EXPECT_TRUE(tile.Valid());
+    return tile;
+  };
+
+  auto assert_value_bit_exact = [](const Value& actual, const Value& expected,
+                                   const char* label) {
+    ASSERT_EQ(actual.IsNull(), expected.IsNull()) << label;
+    if (expected.IsNull()) return;
+    ASSERT_EQ(actual.type, expected.type) << label;
+    if (expected.type == ValueType::kDouble) {
+      const double a = actual.AsDouble();
+      const double e = expected.AsDouble();
+      if (std::isnan(e)) {
+        EXPECT_TRUE(std::isnan(a)) << label;
+      } else {
+        EXPECT_EQ(std::bit_cast<uint64_t>(a), std::bit_cast<uint64_t>(e))
+            << label << " actual=" << a << " expected=" << e;
+      }
+    } else if (expected.type == ValueType::kInt64) {
+      EXPECT_EQ(actual.AsInt64(), expected.AsInt64()) << label;
+    } else {
+      EXPECT_EQ(actual, expected) << label;
+    }
+  };
+
+  const Schema in_schema("t", {Column("x", ValueType::kDouble)});
+  // Include COUNT(DISTINCT x) so compact_capable_ is false and OocGroupAggSink
+  // routes all ungrouped combinable aggregates through
+  // TryBulkAccumulateUngroupedColumn -> TryBulkAccumulateUngroupedRle.
+  const std::vector<Expression> agg_exprs = {
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x"),
+                             /*distinct=*/true),
+  };
+  const Schema out_schema(
+      "o",
+      {Column("cstar", ValueType::kInt64), Column("cx", ValueType::kInt64),
+       Column("sx", ValueType::kDouble), Column("ax", ValueType::kDouble),
+       Column("mnx", ValueType::kDouble), Column("mxx", ValueType::kDouble),
+       Column("cdx", ValueType::kInt64)});
+
+  auto verify_batches =
+      [&](const char* name,
+          const std::vector<std::vector<RleDoubleRun>>& batches,
+          bool expect_sum_overflow = false) -> std::vector<Value> {
+    SCOPED_TRACE(name);
+    std::vector<relational_detail::AggregateAccumulator> ref;
+    ref.reserve(agg_exprs.size());
+    for (const auto& e : agg_exprs) {
+      ref.emplace_back(&e->AsAggregateExpression(), &in_schema);
+    }
+    for (const auto& runs : batches) {
+      for (const auto& r : runs) {
+        const Value v = r.is_null ? Value() : Value(r.value);
+        for (uint32_t j = 0; j < r.len; ++j) {
+          EXPECT_TRUE(ref[0].Add(Value(int64_t{1})).ok());
+          for (size_t a = 1; a < ref.size(); ++a) {
+            EXPECT_TRUE(ref[a].Add(v).ok());
+          }
+        }
+      }
+    }
+    std::vector<Value> expected(agg_exprs.size());
+    Status ref_sum_st = Status::kSuccess;
+    for (size_t a = 0; a < ref.size(); ++a) {
+      auto fin = ref[a].TryFinish();
+      if (a == 2 && expect_sum_overflow) {
+        EXPECT_EQ(fin.GetStatus().GetCode(), StatusCode::kIsInfinity);
+        ref_sum_st = fin.GetStatus();
+      } else {
+        EXPECT_TRUE(fin.HasValue()) << fin.GetStatus();
+        if (fin.HasValue()) expected[a] = fin.MoveValue();
+      }
+    }
+
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+    OocGroupAggSink sink(in_schema, {}, agg_exprs, out_schema);
+    EXPECT_TRUE(sink.Init(&ctx, 1).ok());
+    TileArena arena = MakePipelineWireArena();
+    uint64_t rid = 1;
+    for (const auto& runs : batches) {
+      TileView tile = make_rle_tile(arena, runs, rid++);
+      EXPECT_TRUE(sink.ConsumeTile(&ctx, 0, tile).ok());
+    }
+    EXPECT_TRUE(sink.Combine(&ctx).ok());
+    auto src_or = sink.Finalize(&ctx);
+    if (expect_sum_overflow) {
+      EXPECT_EQ(src_or.GetStatus().GetCode(), StatusCode::kIsInfinity);
+      EXPECT_EQ(src_or.GetStatus().GetCode(), ref_sum_st.GetCode());
+      return {};
+    }
+    EXPECT_TRUE(src_or.HasValue()) << src_or.GetStatus();
+    if (!src_or.HasValue()) return {};
+    auto src = src_or.MoveValue();
+    EXPECT_TRUE(src->Open(&ctx).ok());
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out_tile;
+    auto has_or = src->NextTile(&ctx, out_arena, &out_tile, 8);
+    EXPECT_TRUE(has_or.HasValue() && has_or.Value());
+    EXPECT_EQ(out_tile.Size(), 1U);
+    const Row row = out_tile.RowAt(0);
+    const char* labels[] = {"COUNT(*)", "COUNT(x)", "SUM(x)",         "AVG(x)",
+                            "MIN(x)",   "MAX(x)",   "COUNT(DISTINCT)"};
+    std::vector<Value> actual;
+    actual.reserve(agg_exprs.size());
+    for (size_t a = 0; a < agg_exprs.size(); ++a) {
+      assert_value_bit_exact(row[a], expected[a], labels[a]);
+      actual.push_back(row[a]);
+    }
+    return actual;
+  };
+
+  constexpr double kPosInf = std::numeric_limits<double>::infinity();
+  constexpr double kNegInf = -std::numeric_limits<double>::infinity();
+  constexpr double kQNaN = std::numeric_limits<double>::quiet_NaN();
+  const double kSNaN = std::bit_cast<double>(uint64_t{0x7ff0000000000001ULL});
+  constexpr double kDenorm = std::numeric_limits<double>::denorm_min();
+
+  const auto normal = verify_batches(
+      "normal_multi_run",
+      {{{1.5, 10}, {2.25, 7}, {-3.75, 4}, {10.0, 1}, {0.5, 12}}});
+  ASSERT_EQ(normal.size(), 7U);
+  EXPECT_EQ(normal[0].AsInt64(), 34);
+  EXPECT_EQ(normal[1].AsInt64(), 34);
+  EXPECT_EQ(normal[6].AsInt64(), 5);
+
+  const auto null_poison = verify_batches(
+      "null_runs_with_poison_payloads",
+      {{{kQNaN, 5, true}, {2.5, 4}, {kPosInf, 3, true}, {-1.0, 2}}});
+  ASSERT_EQ(null_poison.size(), 7U);
+  EXPECT_EQ(null_poison[0].AsInt64(), 14);
+  EXPECT_EQ(null_poison[1].AsInt64(), 6);
+  EXPECT_DOUBLE_EQ(null_poison[2].AsDouble(), 8.0);
+  EXPECT_EQ(null_poison[6].AsInt64(), 2);
+
+  const auto all_null =
+      verify_batches("all_null_runs", {{{kSNaN, 4, true}, {1e308, 6, true}}});
+  ASSERT_EQ(all_null.size(), 7U);
+  EXPECT_EQ(all_null[0].AsInt64(), 10);
+  EXPECT_EQ(all_null[1].AsInt64(), 0);
+  EXPECT_TRUE(all_null[2].IsNull());
+  EXPECT_TRUE(all_null[3].IsNull());
+  EXPECT_TRUE(all_null[4].IsNull());
+  EXPECT_TRUE(all_null[5].IsNull());
+  EXPECT_EQ(all_null[6].AsInt64(), 0);
+
+  const auto all_neg_zero = verify_batches(
+      "all_neg_zero", {{{-0.0, 5}, {kQNaN, 2, true}, {-0.0, 3}}});
+  ASSERT_EQ(all_neg_zero.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(all_neg_zero[2].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+  EXPECT_EQ(std::bit_cast<uint64_t>(all_neg_zero[3].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+  EXPECT_EQ(std::bit_cast<uint64_t>(all_neg_zero[4].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+  EXPECT_EQ(std::bit_cast<uint64_t>(all_neg_zero[5].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+
+  const auto neg_then_pos_zero =
+      verify_batches("neg_zero_then_pos_zero", {{{-0.0, 3}, {+0.0, 4}}});
+  ASSERT_EQ(neg_then_pos_zero.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(neg_then_pos_zero[2].AsDouble()), 0ULL);
+  EXPECT_EQ(std::bit_cast<uint64_t>(neg_then_pos_zero[3].AsDouble()), 0ULL);
+  EXPECT_EQ(std::bit_cast<uint64_t>(neg_then_pos_zero[4].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+  EXPECT_EQ(std::bit_cast<uint64_t>(neg_then_pos_zero[5].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+
+  const auto pos_then_neg_zero =
+      verify_batches("pos_zero_then_neg_zero", {{{+0.0, 3}, {-0.0, 4}}});
+  ASSERT_EQ(pos_then_neg_zero.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(pos_then_neg_zero[2].AsDouble()), 0ULL);
+  EXPECT_EQ(std::bit_cast<uint64_t>(pos_then_neg_zero[4].AsDouble()), 0ULL);
+  EXPECT_EQ(std::bit_cast<uint64_t>(pos_then_neg_zero[5].AsDouble()), 0ULL);
+
+  verify_batches("qnan_run", {{{1.0, 3}, {kQNaN, 2}, {5.0, 4}}});
+  verify_batches("snan_run", {{{1.0, 3}, {kSNaN, 1}, {5.0, 4}}});
+  verify_batches("pos_inf_run", {{{1.0, 2}, {kPosInf, 3}}});
+  verify_batches("neg_inf_run", {{{1.0, 2}, {kNegInf, 3}}});
+  verify_batches("pos_and_neg_inf", {{{kPosInf, 2}, {kNegInf, 2}}});
+
+  const auto subnormal = verify_batches("subnormal", {{{kDenorm, 1000}}});
+  ASSERT_EQ(subnormal.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(subnormal[2].AsDouble()), uint64_t{1000});
+
+  verify_batches("finite_overflow_1e308", {{{1e308, 10}}},
+                 /*expect_sum_overflow=*/true);
+
+  const auto cancel_1e308 =
+      verify_batches("wide_cancel_1e308", {{{1e308, 10}}, {{-1e308, 10}}});
+  ASSERT_EQ(cancel_1e308.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(cancel_1e308[2].AsDouble()), 0ULL);
+
+  const auto cancel_1e16 = verify_batches(
+      "catastrophic_cancel_1e16", {{{1e16, 1}, {1.0, 1000}, {-1e16, 1}}});
+  ASSERT_EQ(cancel_1e16.size(), 7U);
+  EXPECT_DOUBLE_EQ(cancel_1e16[2].AsDouble(), 1000.0);
+
+  const auto one_third =
+      verify_batches("one_third_times_3_exact", {{{1.0 / 3.0, 3}}});
+  ASSERT_EQ(one_third.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(one_third[2].AsDouble()),
+            std::bit_cast<uint64_t>(1.0));
+
+  verify_batches("point_one_1001", {{{0.1, 1001}}});
+  verify_batches("cancel_with_point_one_1001",
+                 {{{1e16, 1}, {0.1, 1001}, {-1e16, 1}}});
+
+  // Batch 0 is INT64 0 (count=1, int_total=0, total_is_double=false) followed
+  // by kRle DOUBLE -0.0: IEEE-754 0 + (-0.0) must produce +0.0.
+  {
+    const std::vector<Expression> sum_aggs = {
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x")),
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x"),
+                               /*distinct=*/true),
+    };
+    const Schema sum_out("so", {Column("s", ValueType::kDouble),
+                                Column("cd", ValueType::kInt64)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+    OocGroupAggSink sink(in_schema, {}, sum_aggs, sum_out);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    TileView int_tile;
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnView, int_col,
+        TileColumnView::MakeConstValue(Value(int64_t{0}), 1, arena));
+    int_tile.SetColumns(1, {int_col});
+    TileView neg_zero_tile = make_rle_tile(arena, {{-0.0, 4}}, 99);
+
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, int_tile));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, neg_zero_tile));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out_tile;
+    ASSERT_SUCCESS_AND_EQ(src->NextTile(&ctx, out_arena, &out_tile, 4), true);
+
+    EXPECT_EQ(std::bit_cast<uint64_t>(out_tile.RowAt(0)[0].AsDouble()), 0ULL);
+  }
+
+  // Non-strict run_ends (zero-length run) must fail closed with kCorrupt.
+  {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+    OocGroupAggSink sink(in_schema, {}, agg_exprs, out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    ASSIGN_OR_ASSERT_FAIL(double*, vals,
+                          arena.AllocTypedPadded<double>(2, false));
+    ASSIGN_OR_ASSERT_FAIL(uint32_t*, ends,
+                          arena.AllocTypedPadded<uint32_t>(2, false));
+    vals[0] = 1.0;
+    vals[1] = 2.0;
+    ends[0] = 0;
+    ends[1] = 4;
+    TileColumnView bad_col;
+    bad_col.data = vals;
+    bad_col.phys_rows = 4;
+    bad_col.logical_type = ValueType::kDouble;
+    bad_col.phys_type = PhysType::FromLogical(ValueType::kDouble);
+    bad_col.encoding = TileEncoding::kRle;
+    bad_col.repr = {.alignment = kTileAlignBytes,
+                    .tail_padding_bytes = kTileTailPadBytes};
+    bad_col.meta.rle = {.run_ends = ends, .run_count = 2, .run_id = 123};
+    TileView bad_tile;
+    bad_tile.SetColumns(4, {bad_col});
+
+    const Status st = sink.ConsumeTile(&ctx, 0, bad_tile);
+
+    EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt);
+  }
+
+  // PartialAggMode kPartial -> kCombine -> kFinal roundtrip on kRle doubles.
+  {
+    auto make_partial = [](AggregationType at, const char* col,
+                           PartialAggMode mode) {
+      auto e = std::make_shared<AggregateExpression>(at, ColumnValueExp(col),
+                                                     /*distinct=*/false);
+      e->SetPartialMode(mode);
+      return Expression(std::move(e));
+    };
+    const std::vector<RleDoubleRun> p_runs = {
+        {1e16, 1}, {1.0, 500}, {-1e16, 1}, {kQNaN, 2, true}};
+    const Schema p_out(
+        "po", {Column("sd", ValueType::kBytes), Column("ad", ValueType::kBytes),
+               Column("cd", ValueType::kInt64)});
+    const Schema c_out("co", {Column("sd", ValueType::kBytes),
+                              Column("ad", ValueType::kBytes)});
+    const Schema f_out("fo", {Column("sd", ValueType::kDouble),
+                              Column("ad", ValueType::kDouble)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+    OocGroupAggSink p_sink(
+        in_schema, {},
+        {make_partial(AggregationType::kSum, "x", PartialAggMode::kPartial),
+         make_partial(AggregationType::kAvg, "x", PartialAggMode::kPartial),
+         AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x"),
+                                /*distinct=*/true)},
+        p_out);
+    ASSERT_SUCCESS(p_sink.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    TileView p_tile = make_rle_tile(arena, p_runs, 55);
+    ASSERT_SUCCESS(p_sink.ConsumeTile(&ctx, 0, p_tile));
+    ASSERT_SUCCESS(p_sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, p_src,
+                          p_sink.Finalize(&ctx));
+    ASSERT_SUCCESS(p_src->Open(&ctx));
+    TileArena p_arena = MakePipelineWireArena();
+    TileView p_res;
+    ASSERT_SUCCESS_AND_EQ(p_src->NextTile(&ctx, p_arena, &p_res, 4), true);
+
+    const Row p_row = p_res.RowAt(0);
+    DataChunk c_in(c_out, 2);
+    c_in.Append(Row({p_row[0], p_row[1]}));
+    c_in.Append(Row({p_row[0], p_row[1]}));
+    OocGroupAggSink f_sink(
+        c_out, {},
+        {make_partial(AggregationType::kSum, "sd", PartialAggMode::kFinal),
+         make_partial(AggregationType::kAvg, "ad", PartialAggMode::kFinal)},
+        f_out);
+    ASSERT_SUCCESS(f_sink.Init(&ctx, 1));
+    ASSERT_SUCCESS(TestConsumeChunk(f_sink, &ctx, 0, c_in));
+    ASSERT_SUCCESS(f_sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, f_src,
+                          f_sink.Finalize(&ctx));
+    ASSERT_SUCCESS(f_src->Open(&ctx));
+    TileArena f_arena = MakePipelineWireArena();
+    TileView f_res;
+    ASSERT_SUCCESS_AND_EQ(f_src->NextTile(&ctx, f_arena, &f_res, 4), true);
+
+    EXPECT_DOUBLE_EQ(f_res.RowAt(0)[0].AsDouble(), 1000.0);
+    EXPECT_DOUBLE_EQ(f_res.RowAt(0)[1].AsDouble(), 1000.0 / 1004.0);
+  }
+
+  // TryAddScaled Wide-alloc failure fallback: inline same-window tile falls
+  // back without double-counting, and multi-exponent tile fails cleanly
+  // leaving zero partial state mutation across runs.
+  {
+    const size_t wide_bytes = ExactF64Sum::WideBufferBytes();
+    ASSERT_GT(wide_bytes, 16U);
+    auto& mb = ProcessMemoryBudget::Global();
+    const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+    mb.ResetForTest(/*limit_bytes=*/size_t{64} << 20, 0, 0,
+                    /*check_rss_pressure=*/false);
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{4} << 20, size_t{4} << 20, 50));
+    grant.EnableAutoGrow(false);
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+    OocGroupAggSink sink_inline(in_schema, {}, agg_exprs, out_schema);
+    ASSERT_SUCCESS(sink_inline.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    TileView same_win = make_rle_tile(arena, {{1.5, 8}, {2.5, 8}}, 71);
+    const size_t avail1 = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    ASSERT_GT(avail1, wide_bytes);
+    const size_t pin1 = avail1 - (wide_bytes - 1);
+    ASSERT_TRUE(ctx.grant.TryConsume(pin1));
+    const Status st_inline = sink_inline.ConsumeTile(&ctx, 0, same_win);
+    ctx.grant.ReleaseConsumed(pin1);
+    ASSERT_SUCCESS(st_inline);
+    ASSERT_SUCCESS(sink_inline.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src_inline,
+                          sink_inline.Finalize(&ctx));
+    ASSERT_SUCCESS(src_inline->Open(&ctx));
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out_inline;
+    ASSERT_SUCCESS_AND_EQ(src_inline->NextTile(&ctx, out_arena, &out_inline, 4),
+                          true);
+    const Row r_in = out_inline.RowAt(0);
+    EXPECT_EQ(r_in[0].AsInt64(), 16);
+    EXPECT_EQ(r_in[1].AsInt64(), 16);
+    EXPECT_DOUBLE_EQ(r_in[2].AsDouble(), 32.0);
+    EXPECT_DOUBLE_EQ(r_in[3].AsDouble(), 2.0);
+    EXPECT_DOUBLE_EQ(r_in[4].AsDouble(), 1.5);
+    EXPECT_DOUBLE_EQ(r_in[5].AsDouble(), 2.5);
+    EXPECT_EQ(r_in[6].AsInt64(), 2);
+
+    const std::vector<Expression> sum_only_aggs = {
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x")),
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x"),
+                               /*distinct=*/true),
+    };
+    const Schema sum_only_out("soo", {Column("s", ValueType::kDouble),
+                                      Column("c", ValueType::kInt64)});
+    OocGroupAggSink sink_wide(in_schema, {}, sum_only_aggs, sum_only_out);
+    ASSERT_SUCCESS(sink_wide.Init(&ctx, 1));
+    TileView wide_tile =
+        make_rle_tile(arena, {{1.0, 1}, {1e-300, 8}, {1e300, 8}}, 72);
+    const size_t avail2 = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    const size_t pin2 = avail2 - (wide_bytes - 1);
+    ASSERT_TRUE(ctx.grant.TryConsume(pin2));
+    const Status st_oom = sink_wide.ConsumeTile(&ctx, 0, wide_tile);
+    ctx.grant.ReleaseConsumed(pin2);
+    EXPECT_EQ(st_oom.GetCode(), StatusCode::kMemoryLimitExceeded);
+
+    // Retry the same tile with memory available: must match single-pass exact
+    // sum with zero partial mutation from the failed attempt.
+    ASSERT_SUCCESS(sink_wide.ConsumeTile(&ctx, 0, wide_tile));
+    ASSERT_SUCCESS(sink_wide.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src_wide,
+                          sink_wide.Finalize(&ctx));
+    ASSERT_SUCCESS(src_wide->Open(&ctx));
+    out_arena.Reset();
+    TileView out_wide;
+    ASSERT_SUCCESS_AND_EQ(src_wide->NextTile(&ctx, out_arena, &out_wide, 4),
+                          true);
+    ExactF64Sum expected_wide;
+    expected_wide.Add(1.0);
+    for (int i = 0; i < 8; ++i) expected_wide.Add(1e-300);
+    for (int i = 0; i < 8; ++i) expected_wide.Add(1e300);
+    EXPECT_EQ(std::bit_cast<uint64_t>(out_wide.RowAt(0)[0].AsDouble()),
+              std::bit_cast<uint64_t>(expected_wide.Round()));
+    EXPECT_EQ(out_wide.RowAt(0)[1].AsInt64(), 3);
+  }
+}
+
+TEST(PipelineP3bTest, UniversalK14GraceBloomPrunesAndPreservesSemantics) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] {
+    mb.SetTestAlwaysSpill(false);
+    mb.ResetForTest(0);
+  });
+  mb.ResetForTest(/*limit_bytes=*/size_t{128} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  mb.SetTestAlwaysSpill(true);
+
+  struct JoinRunResult {
+    std::vector<Row> rows;
+    std::string df_desc;
+    size_t df_probe_rows{0};
+    size_t df_rejected{0};
+  };
+
+  auto run_case = [&](OocHashJoinSpec spec, std::vector<TileView> build_tiles,
+                      std::vector<TileView> probe_tiles,
+                      size_t workers) -> JoinRunResult {
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_CRASH(QueryMemoryGrant, grant,
+                    coord.AcquireGrant(size_t{16} << 20, size_t{16} << 20, 50));
+    grant.EnableAutoGrow(false);
+    PipelineContext ctx(nullptr, std::move(grant), workers);
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    jc->planned_budget_bytes = size_t{4} << 20;
+    OocHashBuildSink build_sink(jc, "GraceBloomBuild");
+    EXPECT_EQ(build_sink.Init(&ctx, workers), Status::kSuccess);
+    for (size_t i = 0; i < build_tiles.size(); ++i) {
+      EXPECT_EQ(build_sink.ConsumeTile(&ctx, i % workers, build_tiles[i]),
+                Status::kSuccess);
+    }
+    EXPECT_EQ(build_sink.Combine(&ctx), Status::kSuccess);
+    ASSIGN_OR_CRASH(std::shared_ptr<PipelineSource>, build_done,
+                    build_sink.Finalize(&ctx));
+    (void)build_done;
+
+    auto probe_src = std::make_shared<TileVectorSource>(std::move(probe_tiles),
+                                                        "GraceBloomProbe");
+    OocAdaptiveHashProbeSource join_src(jc, probe_src, {}, "GraceBloomJoin");
+    EXPECT_EQ(join_src.Open(&ctx), Status::kSuccess);
+
+    JoinRunResult res;
+    res.df_desc = jc->dynamic_filter_description;
+    TileArena out_arena = MakePipelineWireArena();
+    while (true) {
+      TileView out;
+      ASSIGN_OR_CRASH(
+          bool, has,
+          join_src.NextTile(&ctx, out_arena, &out, kDefaultVectorSize));
+      if (!has) break;
+      for (uint32_t r = 0; r < out.Size(); ++r) {
+        res.rows.push_back(out.RowAt(r));
+      }
+      out_arena.Reset();
+    }
+    res.df_probe_rows = jc->probe_stats.dynamic_filter_probe_rows;
+    res.df_rejected = jc->probe_stats.dynamic_filter_rejected;
+    return res;
+  };
+
+  auto make_tile = [](TileArena& arena, const Schema& schema,
+                      const std::vector<Row>& rows) {
+    DataChunk chunk(schema, rows.size());
+    for (const Row& r : rows) chunk.Append(r);
+    TileView tv;
+    EXPECT_EQ(TileViewFromDataChunk(chunk, arena, &tv), Status::kSuccess);
+    return tv;
+  };
+
+  TileArena input_arena = MakePipelineWireArena();
+
+  // 1. Composite (INT64, VARCHAR) kInner (serial and 2-worker parallel).
+  {
+    const Schema b_schema("bc", {Column("k1", ValueType::kInt64),
+                                 Column("k2", ValueType::kVarChar),
+                                 Column("bv", ValueType::kInt64)});
+    const Schema p_schema("pc", {Column("k1", ValueType::kInt64),
+                                 Column("k2", ValueType::kVarChar),
+                                 Column("pv", ValueType::kInt64)});
+    std::vector<Row> b1;
+    std::vector<Row> b2;
+    for (int64_t i = 0; i < 64; ++i) {
+      auto& dst = (i % 2 == 0) ? b1 : b2;
+      dst.emplace_back(std::vector<Value>{
+          Value(i), Value("key_" + std::to_string(i)), Value(i * 10)});
+    }
+    b1.emplace_back(std::vector<Value>{Value(), Value("key_null"), Value(-1)});
+
+    std::vector<Row> p_rows;
+    for (int64_t i = 0; i < 16; ++i) {
+      p_rows.emplace_back(std::vector<Value>{
+          Value(i), Value("key_" + std::to_string(i)), Value(i)});
+    }
+    // Same k1, mismatched k2 (tests composite order/combination).
+    p_rows.emplace_back(
+        std::vector<Value>{Value(int64_t{1}), Value("wrong"), Value(999)});
+    p_rows.emplace_back(
+        std::vector<Value>{Value(), Value("key_null"), Value(998)});
+    for (int64_t i = 1000; i < 2000; ++i) {
+      p_rows.emplace_back(std::vector<Value>{
+          Value(i), Value("miss_" + std::to_string(i)), Value(i)});
+    }
+
+    for (const size_t workers : {size_t{1}, size_t{2}}) {
+      OocHashJoinSpec spec;
+      spec.kind = JoinKind::kInner;
+      spec.build_left = false;
+      spec.left_schema = p_schema;
+      spec.right_schema = b_schema;
+      spec.left_cols = {0, 1};
+      spec.right_cols = {0, 1};
+      spec.dynamic_filter = true;
+
+      const JoinRunResult res =
+          run_case(std::move(spec),
+                   {make_tile(input_arena, b_schema, b1),
+                    make_tile(input_arena, b_schema, b2)},
+                   {make_tile(input_arena, p_schema, p_rows)}, workers);
+
+      EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes="))
+          << "workers=" << workers << " desc=" << res.df_desc;
+      EXPECT_GT(res.df_probe_rows, 0U);
+      EXPECT_GT(res.df_rejected, 900U) << "workers=" << workers;
+      EXPECT_EQ(res.rows.size(), 16U) << "workers=" << workers;
+      std::set<int64_t> matched;
+      for (const Row& r : res.rows) {
+        matched.insert(r[0].AsInt64());
+        EXPECT_EQ(r[5].AsInt64(), r[0].AsInt64() * 10);
+      }
+      EXPECT_EQ(matched.size(), 16U);
+    }
+  }
+
+  // 2. Single DATE kInner.
+  {
+    const Schema d_schema(
+        "d", {Column("dk", ValueType::kDate), Column("v", ValueType::kInt64)});
+    std::vector<Row> b_rows;
+    for (int32_t d = 19000; d < 19032; ++d) {
+      b_rows.emplace_back(std::vector<Value>{Value::DateFromDays(d), Value(d)});
+    }
+    std::vector<Row> p_rows;
+    for (int32_t d = 19000; d < 19010; ++d) {
+      p_rows.emplace_back(std::vector<Value>{Value::DateFromDays(d), Value(d)});
+    }
+    for (int32_t d = 25000; d < 26000; ++d) {
+      p_rows.emplace_back(std::vector<Value>{Value::DateFromDays(d), Value(d)});
+    }
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = d_schema;
+    spec.right_schema = d_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.dynamic_filter = true;
+
+    const JoinRunResult res =
+        run_case(std::move(spec), {make_tile(input_arena, d_schema, b_rows)},
+                 {make_tile(input_arena, d_schema, p_rows)}, 1);
+
+    EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes=")) << res.df_desc;
+    EXPECT_GT(res.df_rejected, 900U);
+    EXPECT_EQ(res.rows.size(), 10U);
+  }
+
+  // 3. und:ci VARCHAR kInner (build 'ABC', probe 'abc' und:ci + misses).
+  {
+    const Schema s_schema("s", {Column("sk", ValueType::kVarChar),
+                                Column("v", ValueType::kInt64)});
+    Value b_ci("ABC");
+    b_ci.SetCollation(2);
+    Value p_ci("abc");
+    p_ci.SetCollation(2);
+    std::vector<Row> b_rows;
+    b_rows.emplace_back(std::vector<Value>{b_ci, Value(int64_t{42})});
+    b_rows.emplace_back(
+        std::vector<Value>{Value("MATCH_BIN"), Value(int64_t{7})});
+
+    std::vector<Row> p_rows;
+    p_rows.emplace_back(std::vector<Value>{p_ci, Value(int64_t{1})});
+    Value p_bin_ci("match_bin");
+    p_bin_ci.SetCollation(2);
+    p_rows.emplace_back(std::vector<Value>{p_bin_ci, Value(int64_t{2})});
+    for (int64_t i = 0; i < 1000; ++i) {
+      Value miss("nomatch_" + std::to_string(i));
+      miss.SetCollation(2);
+      p_rows.emplace_back(std::vector<Value>{miss, Value(i)});
+    }
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = s_schema;
+    spec.right_schema = s_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.dynamic_filter = true;
+
+    const JoinRunResult res =
+        run_case(std::move(spec), {make_tile(input_arena, s_schema, b_rows)},
+                 {make_tile(input_arena, s_schema, p_rows)}, 1);
+
+    EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes=")) << res.df_desc;
+    EXPECT_GT(res.df_rejected, 900U);
+    EXPECT_EQ(res.rows.size(), 2U);
+  }
+
+  // 4. DOUBLE -0.0 == +0.0 and NaN != NaN under kInner.
+  {
+    const Schema f_schema("f", {Column("fk", ValueType::kDouble),
+                                Column("v", ValueType::kInt64)});
+    std::vector<Row> b_rows;
+    b_rows.emplace_back(std::vector<Value>{Value(0.0), Value(int64_t{1})});
+    b_rows.emplace_back(std::vector<Value>{
+        Value(std::numeric_limits<double>::quiet_NaN()), Value(int64_t{2})});
+    std::vector<Row> p_rows;
+    p_rows.emplace_back(std::vector<Value>{Value(-0.0), Value(int64_t{10})});
+    p_rows.emplace_back(std::vector<Value>{
+        Value(std::numeric_limits<double>::quiet_NaN()), Value(int64_t{20})});
+    for (int i = 1; i <= 1000; ++i) {
+      p_rows.emplace_back(
+          std::vector<Value>{Value(static_cast<double>(i)), Value(i)});
+    }
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = f_schema;
+    spec.right_schema = f_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.dynamic_filter = true;
+
+    const JoinRunResult res =
+        run_case(std::move(spec), {make_tile(input_arena, f_schema, b_rows)},
+                 {make_tile(input_arena, f_schema, p_rows)}, 1);
+
+    EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes=")) << res.df_desc;
+    EXPECT_GT(res.df_rejected, 900U);
+    ASSERT_EQ(res.rows.size(), 1U);
+    EXPECT_EQ(res.rows[0][1].AsInt64(), 10);
+    EXPECT_EQ(res.rows[0][3].AsInt64(), 1);
+  }
+
+  // 5. Composite kSemi (build_left=false) enables Grace Bloom.
+  {
+    const Schema sc("sc", {Column("k1", ValueType::kInt64),
+                           Column("k2", ValueType::kVarChar)});
+    std::vector<Row> b_rows;
+    for (int64_t i = 0; i < 16; ++i) {
+      b_rows.emplace_back(
+          std::vector<Value>{Value(i), Value("s_" + std::to_string(i))});
+    }
+    std::vector<Row> p_rows;
+    for (int64_t i = 0; i < 8; ++i) {
+      p_rows.emplace_back(
+          std::vector<Value>{Value(i), Value("s_" + std::to_string(i))});
+    }
+    for (int64_t i = 500; i < 1500; ++i) {
+      p_rows.emplace_back(
+          std::vector<Value>{Value(i), Value("m_" + std::to_string(i))});
+    }
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kSemi;
+    spec.build_left = false;
+    spec.left_schema = sc;
+    spec.right_schema = sc;
+    spec.left_cols = {0, 1};
+    spec.right_cols = {0, 1};
+    spec.dynamic_filter = true;
+
+    const JoinRunResult res =
+        run_case(std::move(spec), {make_tile(input_arena, sc, b_rows)},
+                 {make_tile(input_arena, sc, p_rows)}, 1);
+
+    EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes=")) << res.df_desc;
+    EXPECT_GT(res.df_rejected, 900U);
+    EXPECT_EQ(res.rows.size(), 8U);
+  }
+
+  // 6. kNullSafe, kLeftOuter, kAnti, kFullOuter MUST disable Grace Bloom.
+  {
+    const Schema sc("sg", {Column("k1", ValueType::kInt64),
+                           Column("k2", ValueType::kVarChar)});
+    std::vector<Row> b_rows = {
+        Row({Value(int64_t{1}), Value("a")}),
+        Row({Value(), Value("n")}),
+    };
+    std::vector<Row> p_rows = {
+        Row({Value(int64_t{1}), Value("a")}),
+        Row({Value(int64_t{2}), Value("b")}),
+        Row({Value(), Value("n")}),
+    };
+
+    const std::array<std::pair<JoinKind, bool>, 4> cases = {{
+        {JoinKind::kInner, true},
+        {JoinKind::kLeftOuter, false},
+        {JoinKind::kAnti, false},
+        {JoinKind::kFullOuter, false},
+    }};
+    for (const auto& [kind, null_safe] : cases) {
+      OocHashJoinSpec spec;
+      spec.kind = kind;
+      spec.build_left = false;
+      spec.left_schema = sc;
+      spec.right_schema = sc;
+      spec.left_cols = {0, 1};
+      spec.right_cols = {0, 1};
+      spec.key_null_safe = {null_safe, false};
+      spec.dynamic_filter = true;
+
+      const JoinRunResult res =
+          run_case(std::move(spec), {make_tile(input_arena, sc, b_rows)},
+                   {make_tile(input_arena, sc, p_rows)}, 1);
+
+      EXPECT_EQ(res.df_desc, "skipped=build_spilled")
+          << "kind=" << static_cast<int>(kind) << " null_safe=" << null_safe;
+      EXPECT_EQ(res.df_rejected, 0U);
+      if (kind == JoinKind::kInner && null_safe) {
+        EXPECT_EQ(res.rows.size(), 2U);
+      } else if (kind == JoinKind::kLeftOuter) {
+        EXPECT_EQ(res.rows.size(), 3U);
+      } else if (kind == JoinKind::kAnti) {
+        EXPECT_EQ(res.rows.size(), 2U);
+      } else if (kind == JoinKind::kFullOuter) {
+        EXPECT_EQ(res.rows.size(), 4U);
+      }
+    }
+  }
+}
+
+TEST(PipelineP3bTest, GraceTileStagingCoalescesFramesAndPreservesAllJoinKinds) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] {
+    mb.SetTestAlwaysSpill(false);
+    mb.ResetForTest(0);
+  });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  mb.SetTestAlwaysSpill(true);
+
+  auto make_tile = [](TileArena& arena, const Schema& schema,
+                      const std::vector<Row>& rows) {
+    DataChunk chunk(schema, rows.size());
+    for (const Row& r : rows) chunk.Append(r);
+    TileView tv;
+    EXPECT_EQ(TileViewFromDataChunk(chunk, arena, &tv), Status::kSuccess);
+    return tv;
+  };
+
+  // 1. Coalescing check for fanout=16 and fanout=64 under ALWAYS_SPILL=1.
+  const Schema stage_schema(
+      "gs", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar),
+             Column("v", ValueType::kInt64)});
+  TileArena in_arena = MakePipelineWireArena();
+  constexpr size_t kNumTiles = 64;
+  constexpr size_t kRowsPerTile = 1024;
+  std::vector<TileView> tiles;
+  tiles.reserve(kNumTiles);
+  for (size_t t = 0; t < kNumTiles; ++t) {
+    std::vector<Row> rows;
+    rows.reserve(kRowsPerTile);
+    for (size_t i = 0; i < kRowsPerTile; ++i) {
+      const int64_t id = static_cast<int64_t>(t * kRowsPerTile + i);
+      if (id % 17 == 0) {
+        rows.emplace_back(std::vector<Value>{Value(), Value(), Value(id)});
+      } else {
+        rows.emplace_back(std::vector<Value>{
+            Value(id), Value("val_" + std::to_string(id % 97)), Value(id * 3)});
+      }
+    }
+    tiles.push_back(make_tile(in_arena, stage_schema, rows));
+  }
+
+  for (const size_t fanout : {size_t{16}, size_t{64}}) {
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_CRASH(QueryMemoryGrant, grant,
+                    coord.AcquireGrant(size_t{64} << 20, size_t{64} << 20, 50));
+    grant.EnableAutoGrow(false);
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = stage_schema;
+    spec.right_schema = stage_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.estimated_build_bytes = size_t{64} << 20;
+    spec.partition_count_hint = fanout;
+    spec.dynamic_filter = true;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    jc->planned_budget_bytes = size_t{64} << 20;
+    OocHashBuildSink sink(jc, "GraceStageBuild");
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    for (const TileView& tv : tiles) {
+      ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tv));
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                          sink.Finalize(&ctx));
+    (void)done;
+
+    EXPECT_EQ(size_t{1} << jc->root_fanout_bits, fanout);
+    size_t total_frames = 0;
+    size_t total_rows = 0;
+    TileArena read_arena = MakePipelineWireArena();
+    std::string scratch;
+    for (const auto& bucket : jc->build_buckets) {
+      for (const SpillSegmentId seg : bucket.segment_ids) {
+        if (seg == kInvalidSpillSegmentId) continue;
+        SpillSegmentReader reader(&ctx.spill_store, seg, 16384);
+        while (true) {
+          TileView tv;
+          ASSIGN_OR_ASSERT_FAIL(bool, has,
+                                ReadTile(&reader, read_arena, &tv, &scratch));
+          if (!has) break;
+          ++total_frames;
+          total_rows += tv.Size();
+          read_arena.Reset();
+        }
+      }
+    }
+    EXPECT_EQ(total_rows, kNumTiles * kRowsPerTile) << "fanout=" << fanout;
+    // Without staging, 64 tiles x fanout produces ~64 * fanout frames.
+    // Staging coalesces small slices into dense tiles (>= 10x fewer frames).
+    EXPECT_LE(total_frames, fanout * 6U)
+        << "fanout=" << fanout << " frames=" << total_frames
+        << " write_ops=" << ctx.spill_store.PhysicalWriteOps();
+  }
+
+  // 2. Exact row parity across all 6 join kinds (serial and 4-worker build),
+  //    including NULLs, VARCHAR, duplicate keys, and empty buckets.
+  {
+    const Schema sc("jk", {Column("k", ValueType::kInt64),
+                           Column("s", ValueType::kVarChar)});
+    std::vector<TileView> left_tiles;
+    std::vector<TileView> right_tiles;
+    std::vector<Row> all_left;
+    std::vector<Row> all_right;
+    for (int t = 0; t < 8; ++t) {
+      std::vector<Row> lrows;
+      std::vector<Row> rrows;
+      for (int i = 0; i < 64; ++i) {
+        const int64_t id = t * 64 + i;
+        if (id % 13 == 0) {
+          lrows.emplace_back(std::vector<Value>{Value(), Value("ln")});
+        } else {
+          lrows.emplace_back(std::vector<Value>{
+              Value(id % 80), Value("s" + std::to_string(id % 80))});
+        }
+        if (id % 11 == 0) {
+          rrows.emplace_back(std::vector<Value>{Value(), Value("rn")});
+        } else {
+          const int64_t rk = (id % 80) + 20;
+          rrows.emplace_back(
+              std::vector<Value>{Value(rk), Value("s" + std::to_string(rk))});
+        }
+      }
+      all_left.insert(all_left.end(), lrows.begin(), lrows.end());
+      all_right.insert(all_right.end(), rrows.begin(), rrows.end());
+      left_tiles.push_back(make_tile(in_arena, sc, lrows));
+      right_tiles.push_back(make_tile(in_arena, sc, rrows));
+    }
+
+    auto count_expected = [&](JoinKind kind) -> size_t {
+      std::unordered_map<int64_t, size_t> rcounts;
+      for (const Row& r : all_right) {
+        if (!r[0].IsNull()) ++rcounts[r[0].AsInt64()];
+      }
+      size_t total = 0;
+      std::unordered_map<int64_t, size_t> lcounts;
+      for (const Row& l : all_left) {
+        const bool lnull = l[0].IsNull();
+        const size_t rc = lnull ? 0U : rcounts[l[0].AsInt64()];
+        if (!lnull) ++lcounts[l[0].AsInt64()];
+        switch (kind) {
+          case JoinKind::kInner:
+            total += rc;
+            break;
+          case JoinKind::kLeftOuter:
+          case JoinKind::kFullOuter:
+            total += std::max<size_t>(1, rc);
+            break;
+          case JoinKind::kRightOuter:
+            total += rc;
+            break;
+          case JoinKind::kSemi:
+            if (rc > 0) ++total;
+            break;
+          case JoinKind::kAnti:
+            if (rc == 0) ++total;
+            break;
+          default:
+            break;
+        }
+      }
+      if (kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter) {
+        for (const Row& r : all_right) {
+          if (r[0].IsNull() || lcounts[r[0].AsInt64()] == 0) ++total;
+        }
+      }
+      return total;
+    };
+
+    const std::array<JoinKind, 6> kinds = {
+        JoinKind::kInner,     JoinKind::kLeftOuter, JoinKind::kRightOuter,
+        JoinKind::kFullOuter, JoinKind::kSemi,      JoinKind::kAnti,
+    };
+    for (const JoinKind kind : kinds) {
+      for (const size_t workers : {size_t{1}, size_t{4}}) {
+        QueryMemoryCoordinator coord(&mb);
+        ASSIGN_OR_CRASH(
+            QueryMemoryGrant, grant,
+            coord.AcquireGrant(size_t{16} << 20, size_t{16} << 20, 50));
+        grant.EnableAutoGrow(false);
+        PipelineContext ctx(nullptr, std::move(grant), workers);
+        OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+        OocHashJoinSpec spec;
+        spec.kind = kind;
+        spec.build_left = false;
+        spec.left_schema = sc;
+        spec.right_schema = sc;
+        spec.left_cols = {0, 1};
+        spec.right_cols = {0, 1};
+        spec.partition_count_hint = 16;
+        spec.dynamic_filter = true;
+        auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+        jc->planned_budget_bytes = size_t{4} << 20;
+        OocHashBuildSink build_sink(jc, "GraceParityBuild");
+        ASSERT_SUCCESS(build_sink.Init(&ctx, workers));
+        for (size_t i = 0; i < right_tiles.size(); ++i) {
+          ASSERT_SUCCESS(
+              build_sink.ConsumeTile(&ctx, i % workers, right_tiles[i]));
+        }
+        ASSERT_SUCCESS(build_sink.Combine(&ctx));
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                              build_sink.Finalize(&ctx));
+        (void)done;
+
+        auto probe_src =
+            std::make_shared<TileVectorSource>(left_tiles, "GraceParityProbe");
+        OocAdaptiveHashProbeSource join_src(jc, probe_src, {},
+                                            "GraceParityJoin");
+        ASSERT_SUCCESS(join_src.Open(&ctx));
+        TileArena out_arena = MakePipelineWireArena();
+        size_t got = 0;
+        while (true) {
+          TileView out;
+          ASSIGN_OR_ASSERT_FAIL(
+              bool, has,
+              join_src.NextTile(&ctx, out_arena, &out, kDefaultVectorSize));
+          if (!has) break;
+          got += out.Size();
+          out_arena.Reset();
+        }
+        EXPECT_EQ(got, count_expected(kind))
+            << "kind=" << static_cast<int>(kind) << " workers=" << workers;
+      }
+    }
+  }
+
+  // 3. OnSpillRequested and tight-grant fallback preserve every row with zero
+  //    leaked grant bytes.
+  {
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_CRASH(QueryMemoryGrant, grant,
+                    coord.AcquireGrant(size_t{4} << 20, size_t{4} << 20, 50));
+    grant.EnableAutoGrow(false);
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = stage_schema;
+    spec.right_schema = stage_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.partition_count_hint = 16;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    jc->planned_budget_bytes = size_t{4} << 20;
+    OocHashBuildSink sink(jc, "GracePressureBuild");
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tiles[0]));
+    const size_t used_before_flush = ctx.grant.UsedBytes();
+    ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+    EXPECT_LE(ctx.grant.UsedBytes(), used_before_flush);
+
+    // Pin almost all remaining grant bytes so staging falls back directly to
+    // WriteTile without dropping or duplicating rows.
+    const size_t avail = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    const size_t pin = avail > 512 ? (avail - 512) : 0;
+    ASSERT_TRUE(pin == 0 || ctx.grant.TryConsume(pin));
+    const Status st = sink.ConsumeTile(&ctx, 0, tiles[1]);
+    if (pin > 0) ctx.grant.ReleaseConsumed(pin);
+    ASSERT_SUCCESS(st);
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tiles[2]));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                          sink.Finalize(&ctx));
+    (void)done;
+
+    size_t total_rows = 0;
+    TileArena read_arena = MakePipelineWireArena();
+    std::string scratch;
+    for (const auto& bucket : jc->build_buckets) {
+      for (const SpillSegmentId seg : bucket.segment_ids) {
+        if (seg == kInvalidSpillSegmentId) continue;
+        SpillSegmentReader reader(&ctx.spill_store, seg, 16384);
+        while (true) {
+          TileView tv;
+          ASSIGN_OR_ASSERT_FAIL(bool, has,
+                                ReadTile(&reader, read_arena, &tv, &scratch));
+          if (!has) break;
+          total_rows += tv.Size();
+          read_arena.Reset();
+        }
+      }
+    }
+    EXPECT_EQ(total_rows, 3U * kRowsPerTile);
+  }
+}
+
+TEST(PipelineP3bTest, GraceTileStagingSelectedTileIndicesAndPositions) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] {
+    mb.SetTestAlwaysSpill(false);
+    mb.ResetForTest(0);
+  });
+  mb.ResetForTest(/*limit_bytes=*/size_t{128} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  mb.SetTestAlwaysSpill(true);
+
+  const Schema schema("sel_gs", {Column("k", ValueType::kInt64),
+                                 Column("s", ValueType::kVarChar)});
+  TileArena in_arena = MakePipelineWireArena();
+
+  auto make_selected_tile = [&](const std::vector<Row>& phys_rows,
+                                const std::vector<RowPosition>& phys_pos,
+                                const std::vector<uint32_t>& sel_vec) {
+    DataChunk chunk(schema, phys_rows.size());
+    for (size_t i = 0; i < phys_rows.size(); ++i) {
+      chunk.Append(phys_rows[i], phys_pos[i]);
+    }
+    TileView tv;
+    EXPECT_EQ(TileViewFromDataChunk(chunk, in_arena, &tv), Status::kSuccess);
+    ASSIGN_OR_CRASH(uint32_t*, sel_buf,
+                    in_arena.AllocTypedPadded<uint32_t>(sel_vec.size()));
+    std::copy(sel_vec.begin(), sel_vec.end(), sel_buf);
+    tv.SetSelection(sel_buf, static_cast<uint32_t>(sel_vec.size()));
+    return tv;
+  };
+
+  std::vector<
+      std::tuple<std::optional<int64_t>, std::optional<std::string>, uint64_t>>
+      expected;
+  auto record_expected = [&](const std::vector<Row>& phys_rows,
+                             const std::vector<RowPosition>& phys_pos,
+                             const std::vector<uint32_t>& sel_vec) {
+    for (const uint32_t pr : sel_vec) {
+      if (pr == kNullRowIndex) {
+        expected.emplace_back(std::nullopt, std::nullopt,
+                              RowPosition{}.page_id);
+      } else {
+        const Row& r = phys_rows[pr];
+        expected.emplace_back(
+            r[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[0].AsInt64()),
+            r[1].IsNull() ? std::nullopt
+                          : std::optional<std::string>(r[1].AsString()),
+            phys_pos[pr].page_id);
+      }
+    }
+  };
+
+  QueryMemoryCoordinator coord(&mb);
+  ASSIGN_OR_CRASH(QueryMemoryGrant, grant,
+                  coord.AcquireGrant(size_t{32} << 20, size_t{32} << 20, 50));
+  grant.EnableAutoGrow(false);
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+  OocHashJoinSpec spec;
+  spec.kind = JoinKind::kInner;
+  spec.build_left = false;
+  spec.left_schema = schema;
+  spec.right_schema = schema;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.estimated_build_bytes = size_t{64} << 20;
+  spec.partition_count_hint = 8;
+  auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+  jc->planned_budget_bytes = size_t{32} << 20;
+  OocHashBuildSink sink(jc, "GraceSelStageBuild");
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+  // Permuted selection [2, 0, 1] where phys < sel_count would silently corrupt
+  // if AppendGather double-indirects through `tile.SelectionData()`.
+  {
+    const std::vector<Row> rows = {
+        Row({Value(int64_t{100}), Value("p0")}),
+        Row({Value(int64_t{200}), Value("p1")}),
+        Row({Value(int64_t{300}), Value("p2")}),
+    };
+    const std::vector<RowPosition> pos = {
+        RowPosition{10, 0},
+        RowPosition{20, 1},
+        RowPosition{30, 2},
+    };
+    const std::vector<uint32_t> sel = {2, 0, 1};
+    record_expected(rows, pos, sel);
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 0, make_selected_tile(rows, pos, sel)));
+  }
+
+  // Sparse selection where phys >= sel_count would fail ValidateGatherSource
+  // and trigger spurious FlushAll/fallback storms.
+  {
+    std::vector<Row> rows;
+    std::vector<RowPosition> pos;
+    rows.reserve(16);
+    pos.reserve(16);
+    for (int64_t i = 0; i < 16; ++i) {
+      rows.emplace_back(std::vector<Value>{Value(1000 + i),
+                                           Value("sp_" + std::to_string(i))});
+      pos.push_back(
+          RowPosition{static_cast<uint64_t>(100 + i), static_cast<slot_t>(i)});
+    }
+    const std::vector<uint32_t> sel = {5, 7, 9};
+    record_expected(rows, pos, sel);
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 0, make_selected_tile(rows, pos, sel)));
+  }
+
+  // Selection containing kNullRowIndex alongside valid physical indices.
+  {
+    const std::vector<Row> rows = {
+        Row({Value(int64_t{500}), Value("n0")}),
+        Row({Value(int64_t{501}), Value("n1")}),
+        Row({Value(int64_t{502}), Value("n2")}),
+        Row({Value(int64_t{503}), Value("n3")}),
+    };
+    const std::vector<RowPosition> pos = {
+        RowPosition{50, 0},
+        RowPosition{51, 1},
+        RowPosition{52, 2},
+        RowPosition{53, 3},
+    };
+    const std::vector<uint32_t> sel = {3, kNullRowIndex, 1};
+    record_expected(rows, pos, sel);
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 0, make_selected_tile(rows, pos, sel)));
+  }
+
+  // Repeated sparse selected tiles with identical keys to confirm coalescing
+  // into <= 1 frame per bucket instead of one frame per input tile.
+  for (int t = 0; t < 16; ++t) {
+    std::vector<Row> rows;
+    std::vector<RowPosition> pos;
+    rows.reserve(12);
+    pos.reserve(12);
+    for (int64_t i = 0; i < 12; ++i) {
+      rows.emplace_back(std::vector<Value>{
+          Value(int64_t{42}), Value("rep_" + std::to_string(t * 12 + i))});
+      pos.push_back(RowPosition{static_cast<uint64_t>(200 + t * 12 + i),
+                                static_cast<slot_t>(i)});
+    }
+    const std::vector<uint32_t> sel = {10, 4, 8};
+    record_expected(rows, pos, sel);
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 0, make_selected_tile(rows, pos, sel)));
+  }
+
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                        sink.Finalize(&ctx));
+  (void)done;
+
+  std::vector<
+      std::tuple<std::optional<int64_t>, std::optional<std::string>, uint64_t>>
+      actual;
+  size_t total_frames = 0;
+  TileArena read_arena = MakePipelineWireArena();
+  std::string scratch;
+  for (const auto& bucket : jc->build_buckets) {
+    for (const SpillSegmentId seg : bucket.segment_ids) {
+      if (seg == kInvalidSpillSegmentId) continue;
+      SpillSegmentReader reader(&ctx.spill_store, seg, 16384);
+      while (true) {
+        TileView tv;
+        ASSIGN_OR_ASSERT_FAIL(bool, has,
+                              ReadTile(&reader, read_arena, &tv, &scratch));
+        if (!has) break;
+        ++total_frames;
+        for (uint32_t r = 0; r < tv.Size(); ++r) {
+          const Row row = tv.RowAt(r);
+          const RowPosition rp = tv.PositionAt(r);
+          actual.emplace_back(
+              row[0].IsNull() ? std::nullopt
+                              : std::optional<int64_t>(row[0].AsInt64()),
+              row[1].IsNull() ? std::nullopt
+                              : std::optional<std::string>(row[1].AsString()),
+              rp.page_id);
+        }
+        read_arena.Reset();
+      }
+    }
+  }
+
+  std::sort(expected.begin(), expected.end());
+  std::sort(actual.begin(), actual.end());
+  EXPECT_EQ(actual, expected);
+  EXPECT_LE(total_frames, size_t{8});
+}
+
+TEST(PipelineP3bTest, S11NonNullWithoutZoneMapAndAlternatingNullSafety) {
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  constexpr int64_t kRows = 64;
+  DataChunk nn_chunk(sc);
+  DataChunk null_a_chunk(sc);
+  DataChunk null_a_zero_b_chunk(sc);
+  for (int64_t i = 0; i < kRows; ++i) {
+    nn_chunk.Append(Row({Value(i + 1), i % 2 == 0 ? Value() : Value(0LL)}));
+    null_a_chunk.Append(Row(
+        {i == 5 ? Value() : Value(i + 1), i == 5 ? Value(7LL) : Value(0LL)}));
+    null_a_zero_b_chunk.Append(
+        Row({i == 5 ? Value() : Value(i + 1), Value(0LL)}));
+  }
+
+  TileArena arena;
+  TileView nn_tile;
+  TileView null_a_tile;
+  TileView null_a_zero_b_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(nn_chunk, arena, &nn_tile));
+  ASSERT_SUCCESS(TileViewFromDataChunk(null_a_chunk, arena, &null_a_tile));
+  ASSERT_SUCCESS(
+      TileViewFromDataChunk(null_a_zero_b_chunk, arena, &null_a_zero_b_tile));
+  nn_tile.SetZoneMaps({});
+  null_a_tile.SetZoneMaps({});
+  null_a_zero_b_tile.SetZoneMaps({});
+
+  LambProjectionStage::Item coal_item;
+  coal_item.inputs = {0, 1};
+  coal_item.program.code = {
+      {LambScalar::Kind::kInput, 0},
+      {LambScalar::Kind::kImm, 0},
+      {LambScalar::Kind::kInput, 1},
+      {LambScalar::Kind::kBinary, 1, 2, BinaryOperation::kModulo},
+      {LambScalar::Kind::kCoalesce, 0, 3}};
+  coal_item.program.num_inputs = 2;
+  coal_item.program.imm_words = {100};
+  ASSERT_TRUE(coal_item.program.Valid());
+  const LambProjectionStage::Bound coal_bound{coal_item, LambLiteralFrame{},
+                                              std::nullopt};
+
+  std::vector<ZoneMap> zm_buf;
+  std::vector<Guard<const ZoneMap*>> g_zm_buf;
+  GuardedStageKernel::FrameGuardSpec coal_spec;
+  StageInputGuards coal_guards;
+  bool coal_unlocks = false;
+  EXPECT_TRUE(CollectFrameInputGuards(nn_tile, coal_bound,
+                                      /*is_selection=*/false, &zm_buf,
+                                      &g_zm_buf, &coal_spec, &coal_guards,
+                                      &coal_unlocks));
+  EXPECT_TRUE(coal_unlocks);
+  ASSERT_EQ(coal_spec.bounds.size(), 2U);
+  EXPECT_FALSE(coal_spec.bounds[0].active);
+  EXPECT_FALSE(coal_spec.bounds[1].active);
+  ASSERT_EQ(coal_spec.not_null.size(), 2U);
+  EXPECT_EQ(coal_spec.not_null[0], 1U);
+  EXPECT_EQ(coal_spec.not_null[1], 0U);
+  EXPECT_TRUE(coal_guards.not_null.empty());
+
+  const StageOptResult analysis =
+      AnalyzeLambScalar(coal_item.program, {}, coal_guards);
+  EXPECT_TRUE(analysis.used_zone_map_guard);
+  ASSERT_EQ(analysis.facts.size(), coal_item.program.code.size());
+  EXPECT_EQ(analysis.facts[0].null_state, NullState::kNotNull);
+  EXPECT_EQ(analysis.facts[0].null_strength, FactStrength::kGuarded);
+  EXPECT_EQ(analysis.facts[4].error_state, ErrorState::kNever);
+  EXPECT_EQ(analysis.facts[4].error_strength, FactStrength::kGuarded);
+
+  const std::array<size_t, 2> slot_inputs{0, 1};
+  const std::array<std::span<const size_t>, 1> frame_inputs{slot_inputs};
+  const std::array<int64_t, 0> empty_lits{};
+  const std::array<std::span<const int64_t>, 1> frame_lits{empty_lits};
+  const std::array<GuardedStageKernel::FrameGuardSpec, 1> coal_specs{coal_spec};
+  EXPECT_TRUE(
+      BatchSatisfiesFrameGuards(nn_tile, frame_inputs, frame_lits, coal_specs));
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(null_a_tile, frame_inputs, frame_lits,
+                                         coal_specs));
+
+  TileView null_sel_tile = nn_tile;
+  std::vector<uint32_t> sel_with_null;
+  sel_with_null.reserve(kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    sel_with_null.push_back(i == 10 ? kNullRowIndex : i);
+  }
+  null_sel_tile.SetSelection(sel_with_null.data(),
+                             static_cast<uint32_t>(sel_with_null.size()));
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(null_sel_tile, frame_inputs,
+                                         frame_lits, coal_specs));
+  std::vector<ZoneMap> sel_zm_buf;
+  std::vector<Guard<const ZoneMap*>> sel_g_zm_buf;
+  GuardedStageKernel::FrameGuardSpec sel_spec;
+  StageInputGuards sel_guards;
+  bool sel_unlocks = false;
+  EXPECT_FALSE(CollectFrameInputGuards(null_sel_tile, coal_bound,
+                                       /*is_selection=*/false, &sel_zm_buf,
+                                       &sel_g_zm_buf, &sel_spec, &sel_guards,
+                                       &sel_unlocks));
+  EXPECT_FALSE(sel_unlocks);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnView, const_null_col,
+      TileColumnView::MakeConstNull(ValueType::kInt64,
+                                    PhysType::FromLogical(ValueType::kInt64),
+                                    kRows, arena));
+  TileView const_null_tile;
+  const_null_tile.SetColumns(kRows, {const_null_col, nn_tile.Col(1)});
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(const_null_tile, frame_inputs,
+                                         frame_lits, coal_specs));
+
+  const std::array<int64_t, 1> rle_vals{42};
+  const std::array<uint32_t, 1> rle_ends{static_cast<uint32_t>(kRows)};
+  const std::array<uint64_t, 1> rle_null_bm{1ULL};
+  TileColumnView rle_null_col;
+  rle_null_col.data = rle_vals.data();
+  rle_null_col.null_bm = nullptr;
+  rle_null_col.phys_rows = kRows;
+  rle_null_col.null_count = 0;
+  rle_null_col.logical_type = ValueType::kInt64;
+  rle_null_col.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  rle_null_col.encoding = TileEncoding::kRle;
+  rle_null_col.meta.rle = {rle_ends.data(), rle_null_bm.data(), 1, 1};
+  TileView rle_null_tile;
+  rle_null_tile.SetColumns(kRows, {rle_null_col, nn_tile.Col(1)});
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(rle_null_tile, frame_inputs,
+                                         frame_lits, coal_specs));
+
+  // Pure frame_literals guard (no ZoneMaps, nullable column a) still unlocks.
+  LambProjectionStage::Item lit_mod_item;
+  lit_mod_item.inputs = {0};
+  lit_mod_item.program.code = {
+      {LambScalar::Kind::kInput, 0},
+      {LambScalar::Kind::kFrameSlot, 0, 0},
+      {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kModulo}};
+  lit_mod_item.program.num_inputs = 1;
+  lit_mod_item.program.num_frame_slots = 1;
+  ASSERT_TRUE(lit_mod_item.program.Valid());
+  LambLiteralFrame lit_frame;
+  lit_frame.words = {2};
+  const LambProjectionStage::Bound lit_mod_bound{lit_mod_item, lit_frame,
+                                                 std::nullopt};
+  GuardedStageKernel::FrameGuardSpec lit_spec;
+  StageInputGuards lit_guards;
+  bool lit_unlocks = false;
+  EXPECT_TRUE(CollectFrameInputGuards(null_a_tile, lit_mod_bound,
+                                      /*is_selection=*/false, &zm_buf,
+                                      &g_zm_buf, &lit_spec, &lit_guards,
+                                      &lit_unlocks));
+  EXPECT_TRUE(lit_unlocks);
+  EXPECT_TRUE(lit_spec.not_null.empty());
+  ASSERT_EQ(lit_spec.frame_literals.size(), 1U);
+  EXPECT_EQ(lit_spec.frame_literals[0], 2);
+  const std::array<size_t, 1> div_slots{0};
+  const std::array<std::span<const size_t>, 1> div_inputs{div_slots};
+  const std::array<int64_t, 1> two_lits{2};
+  const std::array<int64_t, 1> zero_lits{0};
+  const std::array<std::span<const int64_t>, 1> two_frame_lits{two_lits};
+  const std::array<std::span<const int64_t>, 1> zero_frame_lits{zero_lits};
+  const std::array<GuardedStageKernel::FrameGuardSpec, 1> lit_specs{lit_spec};
+  EXPECT_TRUE(BatchSatisfiesFrameGuards(null_a_tile, div_inputs, two_frame_lits,
+                                        lit_specs));
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(null_a_tile, div_inputs,
+                                         zero_frame_lits, lit_specs));
+
+  // Alternating non-null -> NULL -> non-null -> kNullRowIndex through a real
+  // ProjectOp verifies zero cache-key poisoning and exact error behavior.
+  const Expression coal_expr = FunctionCallExp(
+      "COALESCE",
+      {ColumnValueExp("a"),
+       BinaryExpressionExp(ConstantValueExp(Value(100LL)),
+                           BinaryOperation::kModulo, ColumnValueExp("b"))});
+  const ScopedEnvVar eager("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ProjectOp proj(std::vector<NamedExpression>{{"r", coal_expr}}, sc);
+  ASSERT_SUCCESS(proj.Open(&ctx));
+  auto run_proj = [&](const TileView& in) -> StatusOr<std::vector<Value>> {
+    TileArena out_arena;
+    TileView out;
+    bool exhausted = false;
+    RETURN_IF_FAIL(proj.ProcessTile(&ctx, in, out_arena, &out, &exhausted));
+    std::vector<Value> vals;
+    vals.reserve(out.Size());
+    for (uint32_t r = 0; r < out.Size(); ++r) {
+      vals.push_back(out.ValueAt(0, r));
+    }
+    return vals;
+  };
+
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Value>, r1, run_proj(nn_tile));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Value>, r2, run_proj(null_a_tile));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Value>, r3, run_proj(nn_tile));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Value>, r4, run_proj(null_sel_tile));
+  const StatusOr<std::vector<Value>> err_res = run_proj(null_a_zero_b_tile);
+
+  ASSERT_EQ(r1.size(), static_cast<size_t>(kRows));
+  ASSERT_EQ(r2.size(), static_cast<size_t>(kRows));
+  EXPECT_EQ(r1, r3);
+  EXPECT_FALSE(err_res.HasValue());
+  for (int64_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(r1[i], Value(i + 1));
+    EXPECT_EQ(r2[i], i == 5 ? Value(2LL) : Value(i + 1));
+    EXPECT_EQ(r4[i], i == 10 ? Value() : Value(i + 1));
+  }
+
+  // End-to-end SQL check: packed scan + alternating NULL/non-NULL blocks +
+  // LEFT JOIN kNullRowIndex output must match AST exactly.
+  const std::string prefix = "p3b_s11_nn_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) {
+      out.push_back(std::move(row));
+    }
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_TRUE(run_sql(tx,
+                        "CREATE TABLE s11_l (id INT64 NOT NULL, a INT64, "
+                        "b INT64, s VARCHAR);")
+                    .HasValue());
+    ASSERT_TRUE(
+        run_sql(tx, "CREATE TABLE s11_r (id INT64 NOT NULL, k INT64 NOT NULL);")
+            .HasValue());
+    std::string l_ins = "INSERT INTO s11_l VALUES ";
+    std::string r_ins = "INSERT INTO s11_r VALUES ";
+    bool first_r = true;
+    for (int64_t i = 0; i < 2048; ++i) {
+      if (i > 0) l_ins += ", ";
+      const bool null_block = (i >= 512 && i < 1024);
+      const std::string a =
+          (null_block && i % 8 == 0) ? "NULL" : std::to_string(i + 1);
+      const std::string b = (null_block && i % 8 == 0) ? "7" : "0";
+      const std::string s = (null_block && i % 16 == 0)
+                                ? "NULL"
+                                : ("'v" + std::to_string(i % 5) + "'");
+      l_ins += "(" + std::to_string(i) + ", " + a + ", " + b + ", " + s + ")";
+      if (i % 3 == 0) {
+        if (!first_r) r_ins += ", ";
+        first_r = false;
+        r_ins += "(" + std::to_string(i) + ", " + std::to_string(i + 10) + ")";
+      }
+    }
+    ASSERT_TRUE(run_sql(tx, l_ins + ";").HasValue());
+    ASSERT_TRUE(run_sql(tx, r_ins + ";").HasValue());
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+  const std::string sql =
+      "SELECT COUNT(*), SUM(COALESCE(l.a, MOD(100, l.b))), "
+      "COUNT(COALESCE(l.s, 'fallback')), SUM(COALESCE(r.k, -1)) "
+      "FROM s11_l l LEFT JOIN s11_r r ON l.id = r.id "
+      "WHERE COALESCE(l.s, '') <> 'never';";
+  std::vector<Row> jit_rows;
+  std::vector<Row> ast_rows;
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got, run_sql(ro, sql));
+    jit_rows = std::move(got);
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  }
+  {
+    const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref, run_sql(ro, sql));
+    ast_rows = std::move(ref);
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  }
+  EXPECT_EQ(jit_rows, ast_rows);
+}
+
+TEST(PipelineP3bTest,
+     Pow2ShiftGuardCacheKeySeparatesMultipliersAndOperandSide) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar eager("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+
+  constexpr size_t kRows = 128;
+  std::vector<int64_t> x_vals(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    x_vals[i] = static_cast<int64_t>(i % 101);
+  }
+  ZoneMap x_zm;
+  x_zm.AddIntRange(0, 100, kRows);
+  const std::array<Guard<const ZoneMap*>, 1> zm_guard{
+      Guard<const ZoneMap*>(&x_zm)};
+
+  // Distinct pow2 multipliers (2 vs 4) produce the same narrow_bucket (i16)
+  // and unchecked bit, so Int64KernelsCache must key on pow2_shift and
+  // pow2_from_lhs to avoid serving a cached shift kernel for another factor.
+  LambScalar rhs_mul;
+  rhs_mul.code = {
+      {LambScalar::Kind::kInput, 0},
+      {LambScalar::Kind::kFrameSlot, 0, 0},
+      {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kMultiply}};
+  rhs_mul.num_inputs = 1;
+  rhs_mul.num_frame_slots = 1;
+  ASSERT_TRUE(rhs_mul.Valid());
+
+  LambScalar lhs_mul;
+  lhs_mul.code = {
+      {LambScalar::Kind::kFrameSlot, 0, 0},
+      {LambScalar::Kind::kInput, 0},
+      {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kMultiply}};
+  lhs_mul.num_inputs = 1;
+  lhs_mul.num_frame_slots = 1;
+  ASSERT_TRUE(lhs_mul.Valid());
+
+  auto run_mul = [&](const LambScalar& prog, int64_t factor,
+                     bool with_zm) -> std::vector<int64_t> {
+    const std::array<int64_t, 1> lit_words{factor};
+    const StageInputGuards guards{
+        .zone_maps = with_zm ? std::span<const Guard<const ZoneMap*>>(zm_guard)
+                             : std::span<const Guard<const ZoneMap*>>{},
+        .frame_literals = lit_words,
+    };
+    const std::optional<JitInt64Kernels> k =
+        JitInt64Kernels::CompileStage(prog, nullptr, {}, nullptr, &guards);
+    if (!k.has_value()) {
+      ADD_FAILURE() << "CompileStage returned nullopt for factor=" << factor;
+      return {};
+    }
+    std::vector<int64_t> out_vals(kRows, -1);
+    std::vector<uint64_t> out_nulls((kRows + 63U) / 64U, 0ULL);
+    const std::array<LambScalar::Input, 1> inputs{
+        LambScalar::Input{.values = x_vals.data(), .nulls = nullptr}};
+    const uint64_t got = k->RunStage(inputs.data(), lit_words.data(), nullptr,
+                                     kRows, out_vals.data(), out_nulls.data());
+    EXPECT_EQ(got, kRows);
+    return out_vals;
+  };
+
+  for (const bool with_zm : {true, false}) {
+    for (const LambScalar* prog : {&rhs_mul, &lhs_mul}) {
+      const std::vector<int64_t> m2 = run_mul(*prog, 2, with_zm);
+      const std::vector<int64_t> m4 = run_mul(*prog, 4, with_zm);
+      const std::vector<int64_t> m3 = run_mul(*prog, 3, with_zm);
+      const std::vector<int64_t> m2_again = run_mul(*prog, 2, with_zm);
+      ASSERT_EQ(m2.size(), kRows);
+      ASSERT_EQ(m4.size(), kRows);
+      ASSERT_EQ(m3.size(), kRows);
+      ASSERT_EQ(m2_again.size(), kRows);
+      for (size_t i = 0; i < kRows; ++i) {
+        EXPECT_EQ(m2[i], x_vals[i] * 2);
+        EXPECT_EQ(m4[i], x_vals[i] * 4);
+        EXPECT_EQ(m3[i], x_vals[i] * 3);
+        EXPECT_EQ(m2_again[i], x_vals[i] * 2);
+      }
+    }
+  }
+}
+
+TEST(PipelineP3bTest, C15aPaxNumericMultiBlockEncodingsAndFilterParity) {
+  constexpr int64_t kRows = 6144;
+  constexpr std::array<int64_t, 17> kDictVals = {
+      -900000000001LL, -500000000007LL, -123456789011LL, -42000000019LL,
+      -700000003LL,    100000007LL,     999999937LL,     4000000007LL,
+      123456789013LL,  250000000009LL,  500000000021LL,  750000000033LL,
+      900000000049LL,  1200000000071LL, 3141592653589LL, 6283185307179LL,
+      9876543210123LL};
+
+  auto splitmix = [](uint64_t x) noexcept -> int64_t {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+    return static_cast<int64_t>(x ^ (x >> 31U));
+  };
+
+  for (const bool paged_mode : {false, true}) {
+    SCOPED_TRACE(paged_mode ? "paged_tlcs" : "mmap_tlcs");
+    const ScopedEnvVar mmap_lim("TINYLAMB_TLCS_MMAP_LIMIT_BYTES",
+                                paged_mode ? "1" : nullptr);
+    const std::string prefix = "p3b_c15a_pax_" + RandomString();
+
+    {
+      std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+      {
+        TransactionContext ctx = db->BeginContext();
+        SqlEngine eng(*db);
+        ASSERT_TRUE(eng.Execute(ctx,
+                                "CREATE TABLE pax_fact ("
+                                "id INT64, const_c INT64, rle_c INT64, "
+                                "dict_c INT64, for_c INT64, flat_c INT64, "
+                                "dbl_c DOUBLE, dt_c DATE, tm_c TIME, "
+                                "tag VARCHAR)")
+                        .HasValue());
+        ASSERT_TRUE(eng.Execute(ctx,
+                                "CREATE TABLE pax_fact_ref ("
+                                "id INT64, const_c INT64, rle_c INT64, "
+                                "dict_c INT64, for_c INT64, flat_c INT64, "
+                                "dbl_c DOUBLE, dt_c DATE, tm_c TIME, "
+                                "tag VARCHAR)")
+                        .HasValue());
+        ASSERT_TRUE(
+            eng.Execute(ctx, "CREATE TABLE pax_dim (k INT64)").HasValue());
+        ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+      }
+
+      {
+        TransactionContext ctx = db->BeginContext();
+        ASSIGN_OR_ASSERT_FAIL(Table, fact, db->GetTable(ctx, "pax_fact"));
+        ASSIGN_OR_ASSERT_FAIL(Table, fact_ref,
+                              db->GetTable(ctx, "pax_fact_ref"));
+        for (int64_t i = 0; i < kRows; ++i) {
+          const Value dict_v =
+              (i % 19 == 0)
+                  ? Value()
+                  : Value(kDictVals[static_cast<size_t>(i) % kDictVals.size()]);
+          const Value flat_v =
+              (i % 13 == 0) ? Value()
+                            : Value(splitmix(static_cast<uint64_t>(i + 1)));
+          const Value dbl_v =
+              (i % 17 == 0)
+                  ? Value()
+                  : Value(i % 29 == 0
+                              ? -0.0
+                              : (static_cast<double>((i % 211) - 105) * 0.25 +
+                                 static_cast<double>(i) * 1e-3));
+          const Value dt_v = (i % 23 == 0)
+                                 ? Value()
+                                 : Value::DateFromDays(
+                                       static_cast<int64_t>(18000 + (i % 730)));
+          const Value tm_v = (i % 31 == 0)
+                                 ? Value()
+                                 : Value::TimeFromNanos(static_cast<int64_t>(
+                                       (i * 1234567890LL) % 86400000000000LL));
+          std::string tag = "t" + std::to_string(i % 8);
+          Row row({Value(i), Value(int64_t{42}), Value((i / 256) % 7), dict_v,
+                   Value(1000000LL + (i % 120)), flat_v, dbl_v, dt_v, tm_v,
+                   Value(std::move(tag))});
+          ASSERT_EQ(fact.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+          ASSERT_EQ(fact_ref.Insert(ctx.txn_, row).GetStatus(),
+                    Status::kSuccess);
+        }
+        ASSIGN_OR_ASSERT_FAIL(Table, dim, db->GetTable(ctx, "pax_dim"));
+        for (size_t k = 0; k < kDictVals.size(); k += 3) {
+          ASSERT_EQ(
+              dim.Insert(ctx.txn_, Row({Value(kDictVals[k])})).GetStatus(),
+              Status::kSuccess);
+        }
+        ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+      }
+
+      {
+        TransactionContext actx = db->BeginContext();
+        for (const char* tname : {"pax_fact", "pax_dim"}) {
+          ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(actx, tname));
+          TableStatistics ts(tbl.GetSchema());
+          ASSERT_EQ(ts.Update(actx.txn_, tbl), Status::kSuccess);
+          ASSERT_EQ(db->UpdateStatistics(actx, tname, ts), Status::kSuccess);
+        }
+        ASSERT_EQ(actx.PreCommit(), Status::kSuccess);
+      }
+
+      {
+        TransactionContext cctx = db->BeginContext();
+        ASSERT_EQ(db->CompactTableToTlcs(cctx, "pax_fact"), Status::kSuccess);
+        ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+      }
+      ASSERT_EQ(db->WriteCheckpoint().GetStatus(), Status::kSuccess);
+    }
+
+    std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+    SqlEngine eng(*reopened);
+    auto run_sql = [&](const char* sql,
+                       const char* jit_tier) -> std::vector<Row> {
+      const ScopedEnvVar tier("TINYLAMB_JIT_TIER", jit_tier);
+      TransactionContext rctx = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, eng.Execute(rctx, sql));
+      std::vector<Row> out = qr.Collect();
+      EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+      EXPECT_EQ(rctx.Abort(), Status::kSuccess);
+      return out;
+    };
+
+    const std::array<const char*, 5> kQueries = {
+        "SELECT id, const_c, rle_c, dict_c, for_c, flat_c, dbl_c, dt_c, tm_c, "
+        "tag FROM pax_fact ORDER BY id",
+        "SELECT id, const_c, rle_c, dict_c, for_c, flat_c, dbl_c "
+        "FROM pax_fact "
+        "WHERE const_c = 42 AND rle_c IN (1, 3, 5) AND for_c >= 1000020 "
+        "  AND dict_c IS NOT NULL AND flat_c > 0 AND dbl_c > -20.0 "
+        "ORDER BY id",
+        "SELECT id, dict_c, flat_c, dbl_c, dt_c, tm_c "
+        "FROM pax_fact "
+        "WHERE (for_c BETWEEN 1000010 AND 1000080) "
+        "  AND dict_c > 0 AND flat_c IS NOT NULL "
+        "ORDER BY id",
+        "SELECT f.id, f.dict_c, f.flat_c, f.for_c, f.dbl_c, f.dt_c, f.tm_c "
+        "FROM pax_fact f "
+        "INNER JOIN pax_dim d ON f.dict_c = d.k "
+        "WHERE f.flat_c > -1000000000000000000 AND f.for_c < 1000100 "
+        "ORDER BY f.id",
+        "SELECT rle_c, COUNT(*), SUM(for_c), MIN(flat_c), MAX(dbl_c) "
+        "FROM pax_fact "
+        "WHERE flat_c IS NOT NULL AND dict_c <> 100000007 "
+        "GROUP BY rle_c ORDER BY rle_c",
+    };
+
+    for (const char* sql : kQueries) {
+      SCOPED_TRACE(sql);
+      std::string ref_sql(sql);
+      const size_t pos = ref_sql.find("pax_fact");
+      ASSERT_NE(pos, std::string::npos);
+      ref_sql.replace(pos, std::strlen("pax_fact"), "pax_fact_ref");
+      const std::vector<Row> jit_rows = run_sql(sql, nullptr);
+      const std::vector<Row> ast_rows = run_sql(sql, "ast");
+      const std::vector<Row> ref_rows = run_sql(ref_sql.c_str(), "ast");
+      EXPECT_FALSE(jit_rows.empty());
+      EXPECT_EQ(jit_rows, ast_rows);
+      EXPECT_EQ(jit_rows, ref_rows);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, C15aPaxNumericBoundaryValuesAndRepeatedSlicesParity) {
+  constexpr int64_t kRows = 5120;
+  const std::string prefix = "p3b_c15a_edge_" + RandomString();
+
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    {
+      TransactionContext ctx = db->BeginContext();
+      SqlEngine eng(*db);
+      ASSERT_TRUE(
+          eng.Execute(ctx,
+                      "CREATE TABLE pax_edge ("
+                      "id INT64, x INT64, y INT64, d DOUBLE, tag VARCHAR)")
+              .HasValue());
+      ASSERT_TRUE(
+          eng.Execute(ctx,
+                      "CREATE TABLE pax_edge_ref ("
+                      "id INT64, x INT64, y INT64, d DOUBLE, tag VARCHAR)")
+              .HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "pax_edge"));
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl_ref, db->GetTable(ctx, "pax_edge_ref"));
+      for (int64_t i = 0; i < kRows; ++i) {
+        Value xv;
+        if (i % 11 == 0) {
+          xv = Value();
+        } else if (i % 97 == 0) {
+          xv = Value(std::numeric_limits<int64_t>::min());
+        } else if (i % 89 == 0) {
+          xv = Value(std::numeric_limits<int64_t>::max());
+        } else {
+          xv = Value(((i * 2654435761LL) ^ (i << 17U)) - (1LL << 40U));
+        }
+        const Value yv =
+            (i % 7 == 0) ? Value() : Value((i % 2 == 0 ? 1LL : -1LL) * (i * 3));
+        const Value dv =
+            (i % 5 == 0)
+                ? Value()
+                : Value(i % 15 == 0 ? -0.0
+                                    : (static_cast<double>(i - 2560) * 0.125));
+        Row row({Value(i), xv, yv, dv, Value(i % 3 == 0 ? "a" : "b")});
+        ASSERT_EQ(tbl.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+        ASSERT_EQ(tbl_ref.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+      }
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+
+    {
+      TransactionContext cctx = db->BeginContext();
+      ASSERT_EQ(db->CompactTableToTlcs(cctx, "pax_edge"), Status::kSuccess);
+      ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+    }
+    ASSERT_EQ(db->WriteCheckpoint().GetStatus(), Status::kSuccess);
+  }
+
+  std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+  SqlEngine eng(*reopened);
+  auto run_sql = [&](const char* sql,
+                     const char* jit_tier) -> std::vector<Row> {
+    const ScopedEnvVar tier("TINYLAMB_JIT_TIER", jit_tier);
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, eng.Execute(rctx, sql));
+    std::vector<Row> out = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    EXPECT_EQ(rctx.Abort(), Status::kSuccess);
+    return out;
+  };
+
+  for (const char* sql :
+       {"SELECT id, x, y, d FROM pax_edge WHERE x IS NOT NULL AND y > -5000 "
+        "AND d <= 100.0 ORDER BY id",
+        "SELECT id, x, d FROM pax_edge WHERE x < 0 OR x = 9223372036854775807 "
+        "ORDER BY id",
+        "SELECT COUNT(*), COUNT(x), COUNT(d), SUM(d) FROM pax_edge "
+        "WHERE y BETWEEN -10000 AND 10000"}) {
+    SCOPED_TRACE(sql);
+    std::string ref_sql(sql);
+    const size_t pos = ref_sql.find("pax_edge");
+    ASSERT_NE(pos, std::string::npos);
+    ref_sql.replace(pos, std::strlen("pax_edge"), "pax_edge_ref");
+    const std::vector<Row> jit_rows = run_sql(sql, nullptr);
+    const std::vector<Row> ast_rows = run_sql(sql, "ast");
+    const std::vector<Row> ref_rows = run_sql(ref_sql.c_str(), "ast");
+    EXPECT_FALSE(jit_rows.empty());
+    EXPECT_EQ(jit_rows, ast_rows);
+    EXPECT_EQ(jit_rows, ref_rows);
+  }
+}
+
+TEST(PipelineP3bTest, C15aPaxNumericTightGrantAccountingAndSpillRelease) {
+  constexpr uint32_t kRows = 5120;
+  constexpr size_t kColBytes = static_cast<size_t>(kRows) * sizeof(int64_t);
+  auto splitmix = [](uint64_t x) noexcept -> int64_t {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+    return static_cast<int64_t>(x ^ (x >> 31U));
+  };
+
+  std::array<std::vector<int64_t>, 3> col_vals;
+  LSTablePageBlock block;
+  block.row_count = kRows;
+  block.columns.resize(3);
+  for (size_t c = 0; c < 3; ++c) {
+    col_vals[c].resize(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      col_vals[c][i] = splitmix(static_cast<uint64_t>((c + 1) * 100000U + i));
+    }
+    PaxNativeBlock encoded = EncodePaxNativeNumericBlock(
+        ValueType::kInt64, /*is_unsigned=*/false, col_vals[c], {});
+    LSTableColumnBlock& cb = block.columns[c];
+    cb.type = ValueType::kInt64;
+    cb.is_unsigned = false;
+    cb.has_null = false;
+    cb.pax_native = std::make_shared<PaxNativeBlock>(std::move(encoded));
+  }
+
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct BudgetResetGuard {
+    explicit BudgetResetGuard(ProcessMemoryBudget* b) : budget(b) {}
+    BudgetResetGuard(const BudgetResetGuard&) = delete;
+    BudgetResetGuard& operator=(const BudgetResetGuard&) = delete;
+    ~BudgetResetGuard() {
+      budget->ResetTestKnobs();
+      budget->ResetForTest(0);
+    }
+    ProcessMemoryBudget* budget;
+  } mb_guard(&mb);
+  mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
+  QueryMemoryCoordinator qmc(&mb);
+
+  const size_t sub_col_budget = kColBytes / 2;
+  mb.SetTestOpMemoryBytes(sub_col_budget);
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(sub_col_budget, sub_col_budget));
+    ParallelTableScanSource::PaxNumericScratch scratch;
+    scratch.BindGrant(&grant);
+    scratch.ResetForBlock(nullptr, 0);
+
+    const StatusOr<const int64_t*> res =
+        scratch.GetOrDecode(block, 0, block.columns[0]);
+
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_EQ(res.GetStatus(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(scratch.TotalCapBytes(), 0U);
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  }
+
+  const size_t evict_budget = kColBytes + (kColBytes / 2);
+  ASSERT_LT(evict_budget,
+            ParallelTableScanSource::PaxNumericScratch::kMaxTotalCachedBytes);
+  mb.SetTestOpMemoryBytes(evict_budget);
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(evict_budget, evict_budget));
+    ParallelTableScanSource::PaxNumericScratch scratch;
+    scratch.BindGrant(&grant);
+    scratch.ResetForBlock(nullptr, 0);
+
+    for (size_t c = 0; c < 3; ++c) {
+      ASSIGN_OR_ASSERT_FAIL(
+          const int64_t*, ptr,
+          scratch.GetOrDecode(block, static_cast<slot_t>(c), block.columns[c]));
+      ASSERT_NE(ptr, nullptr);
+      EXPECT_EQ(std::memcmp(ptr, col_vals[c].data(), kColBytes), 0);
+      EXPECT_LE(grant.UsedBytes(), evict_budget);
+      EXPECT_EQ(grant.UsedBytes(), scratch.TotalCapBytes());
+    }
+
+    scratch.ReleaseAll();
+    EXPECT_EQ(scratch.TotalCapBytes(), 0U);
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  }
+
+  mb.SetTestOpMemoryBytes(4ULL << 20);
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(4ULL << 20, 4ULL << 20));
+    ParallelTableScanSource::PaxNumericScratch scratch;
+    scratch.BindGrant(&grant);
+    scratch.ResetForBlock(nullptr, 0);
+
+    ASSIGN_OR_ASSERT_FAIL(const int64_t*, p0,
+                          scratch.GetOrDecode(block, 0, block.columns[0]));
+    ASSIGN_OR_ASSERT_FAIL(const int64_t*, p0_again,
+                          scratch.GetOrDecode(block, 0, block.columns[0]));
+    EXPECT_EQ(p0, p0_again);
+    EXPECT_EQ(grant.UsedBytes(), scratch.TotalCapBytes());
+    EXPECT_GT(grant.UsedBytes(), 0U);
+
+    ParallelTableScanSource::PaxNumericScratch moved(std::move(scratch));
+    EXPECT_EQ(scratch.bound_grant, nullptr);
+    EXPECT_FALSE(scratch.grant_cache.has_value());
+    EXPECT_EQ(scratch.TotalCapBytes(), 0U);
+    for (const auto& entry : scratch.entries) {
+      EXPECT_EQ(entry.charged_bytes, 0U);
+      EXPECT_FALSE(entry.valid);
+    }
+
+    scratch.BindGrant(&grant);
+    EXPECT_EQ(scratch.bound_grant, &grant);
+    EXPECT_TRUE(scratch.grant_cache.has_value());
+    scratch = std::move(moved);
+    EXPECT_EQ(moved.bound_grant, nullptr);
+    EXPECT_FALSE(moved.grant_cache.has_value());
+    EXPECT_EQ(moved.TotalCapBytes(), 0U);
+    EXPECT_EQ(grant.UsedBytes(), scratch.TotalCapBytes());
+
+    Status oom = Status::kSuccess;
+    (void)mb.TryReserveWithReclaim(
+        MemoryPoolKind::kQuery,
+        mb.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), &oom);
+    ASSERT_TRUE(grant.SpillRequested());
+
+    scratch.ReleaseAll();
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest, C15bEncodedRfFusionAndActiveMaskParity) {
+  constexpr int64_t kRows = 4096;
+  const std::string prefix = "p3b_c15b_" + RandomString();
+
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    {
+      TransactionContext ctx = db->BeginContext();
+      SqlEngine eng(*db);
+      ASSERT_TRUE(eng.Execute(ctx,
+                              "CREATE TABLE c15b_fact ("
+                              "id INT64, for_c INT64, dict_c INT64, "
+                              "rle_c INT64, flat_c INT64, dt_c DATE)")
+                      .HasValue());
+      ASSERT_TRUE(eng.Execute(ctx,
+                              "CREATE TABLE c15b_fact_ref ("
+                              "id INT64, for_c INT64, dict_c INT64, "
+                              "rle_c INT64, flat_c INT64, dt_c DATE)")
+                      .HasValue());
+      ASSERT_TRUE(
+          eng.Execute(ctx, "CREATE TABLE c15b_dim (k INT64)").HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, fact, db->GetTable(ctx, "c15b_fact"));
+      ASSIGN_OR_ASSERT_FAIL(Table, ref, db->GetTable(ctx, "c15b_fact_ref"));
+      ASSIGN_OR_ASSERT_FAIL(Table, dim, db->GetTable(ctx, "c15b_dim"));
+      for (int64_t i = 0; i < kRows; ++i) {
+        const Value dict_v = (i % 19 == 0) ? Value() : Value((i % 25) * 100LL);
+        const Value dt_v =
+            (i % 23 == 0) ? Value() : Value::DateFromDays(19000 + (i % 180));
+        Row row({Value(i), Value(1000LL + (i % 120)), dict_v,
+                 Value((i / 256) % 6), Value((i * 37) % 10000), dt_v});
+        ASSERT_EQ(fact.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+        ASSERT_EQ(ref.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+      }
+      for (int64_t k = 0; k < 25; k += 4) {
+        ASSERT_EQ(dim.Insert(ctx.txn_, Row({Value(k * 100LL)})).GetStatus(),
+                  Status::kSuccess);
+      }
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext actx = db->BeginContext();
+      for (const char* tname : {"c15b_fact", "c15b_dim"}) {
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(actx, tname));
+        TableStatistics ts(tbl.GetSchema());
+        ASSERT_EQ(ts.Update(actx.txn_, tbl), Status::kSuccess);
+        ASSERT_EQ(db->UpdateStatistics(actx, tname, ts), Status::kSuccess);
+      }
+      ASSERT_EQ(actx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext cctx = db->BeginContext();
+      ASSERT_EQ(db->CompactTableToTlcs(cctx, "c15b_fact"), Status::kSuccess);
+      ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+    }
+    ASSERT_EQ(db->WriteCheckpoint().GetStatus(), Status::kSuccess);
+  }
+
+  std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+  // 1. Direct ParallelTableScanSource test verifying fused encoded RF
+  //    (BloomWord + MinMax + DenseBits), un-fused sparse ExactSet fallback,
+  //    and non-trivial active_mask all fire and match exact reference.
+  if (JitInt64Kernels::Available()) {
+    TransactionContext ro = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, fact, reopened->GetTable(ro, "c15b_fact"));
+    const Schema& sc = fact.GetSchema();
+
+    // BloomWord RF on dict_c (col 2).
+    auto bloom = BlockedBloomRuntimeFilter::CreateBudgeted(
+        64, 1024, nullptr, /*split_block=*/false);
+    ASSERT_NE(bloom, nullptr);
+    const std::vector<int64_t> bloom_keys{0, 400, 800, 1200, 1600, 2000};
+    for (const int64_t k : bloom_keys) bloom->Insert(k);
+    ASSERT_TRUE(bloom->FinalizeOrDisable());
+    std::vector<std::unique_ptr<RuntimeFilter>> bparts;
+    bparts.push_back(std::make_unique<MinMaxRuntimeFilter>(0, 2000, 6));
+    bparts.push_back(std::move(bloom));
+    auto rf_bloom = std::make_shared<RuntimeFilterGroup>(std::move(bparts));
+    ASSERT_TRUE(rf_bloom->IsInlineBlockedBloom());
+
+    // DenseBits RF on for_c (col 1).
+    auto rf_dense = RuntimeFilterBuilder::FromKeys({1020, 1040, 1060, 1080});
+    ASSERT_TRUE(rf_dense->has_dense_bits());
+
+    // Un-fusible sparse ExactSet (span > kMaxDenseSpan) on flat_c (col 4).
+    std::vector<std::unique_ptr<RuntimeFilter>> sparts;
+    sparts.push_back(std::make_unique<ExactSetRuntimeFilter>(
+        std::vector<int64_t>{0, 1000, 2000, 3000, 200'000'000}));
+    auto rf_sparse = std::make_shared<RuntimeFilterGroup>(std::move(sparts));
+    ASSERT_FALSE(rf_sparse->has_dense_bits());
+    ASSERT_FALSE(rf_sparse->IsInlineBlockedBloom());
+
+    ParallelTableScanSource scan(&fact, sc);
+    // Filter: for_c >= 1015 AND rle_c IN (1, 3, 5)
+    Expression flt = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp("for_c"),
+                            BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{1015}))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp("rle_c"),
+                            BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{1}))));
+    auto compiled = relational_detail::CompileScanFilter({flt}, sc);
+    auto progs = relational_detail::CompileWorkerFilter(compiled, sc);
+    scan.SetRowFilter({flt}, std::move(compiled), std::move(progs));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_bloom, 2, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_dense, 1, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_sparse, 4, ValueType::kInt64));
+
+    PipelineContext pctx(&ro, QueryMemoryGrant{}, 1);
+    ASSERT_EQ(scan.Open(&pctx), Status::kSuccess);
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    std::vector<int64_t> got_ids;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, ok, scan.NextTile(&pctx, arena, &tile, 1024));
+      if (!ok) break;
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got_ids.push_back(tile.RowAt(r)[0].AsInt64());
+      }
+    }
+    EXPECT_GT(scan.EncodedRfFusedBatchesForTest(), 0U);
+    EXPECT_GT(rf_bloom->RejectedRows() + rf_dense->RejectedRows(), 0U);
+    std::ranges::sort(got_ids);
+
+    std::vector<int64_t> want_ids;
+    for (int64_t i = 0; i < kRows; ++i) {
+      if (i % 19 == 0) continue;
+      const int64_t fc = 1000LL + (i % 120);
+      const int64_t dc = (i % 25) * 100LL;
+      const int64_t rc = (i / 256) % 6;
+      const int64_t fl = (i * 37) % 10000;
+      if (fc < 1015 || rc < 1) continue;
+      if (rf_bloom->Reject(dc) || rf_dense->Reject(fc) ||
+          rf_sparse->Reject(fl)) {
+        continue;
+      }
+      want_ids.push_back(i);
+    }
+    EXPECT_EQ(got_ids, want_ids);
+    ASSERT_EQ(scan.Reset(&pctx), Status::kSuccess);
+    EXPECT_EQ(scan.EncodedRfFusedBatchesForTest(), 0U);
+    EXPECT_EQ(scan.EncodedActiveMaskBatchesForTest(), 0U);
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+
+    // Non-trivial active_mask directly through TryFilterPackedColumnsForTest
+    // over a synthetic resident LSTablePageBlock with Dict + ForBp + BloomWord.
+    {
+      constexpr uint32_t kN = 256;
+      std::vector<int64_t> fvals(kN), dvals(kN);
+      std::vector<uint8_t> dnulls(kN, 0);
+      for (uint32_t i = 0; i < kN; ++i) {
+        fvals[i] = 1000LL + (i % 120);
+        dvals[i] = (i % 25) * 100LL;
+        if (i % 19 == 0) dnulls[i] = 1;
+      }
+      LSTablePageBlock blk;
+      blk.row_count = kN;
+      blk.columns.resize(sc.ColumnCount());
+      for (size_t c = 0; c < sc.ColumnCount(); ++c) {
+        blk.columns[c].type = sc.GetColumn(c).Type();
+      }
+      std::vector<uint8_t> for_bytes(kN);
+      for (uint32_t i = 0; i < kN; ++i) {
+        for_bytes[i] = static_cast<uint8_t>(i % 120);
+      }
+      blk.columns[1].for_width = 1;
+      blk.columns[1].for_base = 1000;
+      blk.columns[1].for_bytes = for_bytes;
+      blk.columns[2].int_cells = dvals;
+      blk.columns[2].has_null = true;
+      blk.columns[2].nulls = dnulls;
+
+      alignas(64) std::array<uint64_t, kN / 64U> active_mask{};
+      for (uint32_t i = 0; i < kN; ++i) {
+        if (i == 0 || i == 63 || i == 64 || i == 127 || i == 128 || i == 255 ||
+            (i % 3 != 0)) {
+          active_mask[i >> 6U] |= uint64_t{1} << (i & 63U);
+        }
+      }
+      ParallelTableScanSource mscan(&fact, sc);
+      Expression mflt = BinaryExpressionExp(
+          ColumnValueExp("for_c"), BinaryOperation::kGreaterThanEquals,
+          ConstantValueExp(Value(int64_t{1015})));
+      auto mcomp = relational_detail::CompileScanFilter({mflt}, sc);
+      auto mprogs = relational_detail::CompileWorkerFilter(mcomp, sc);
+      mscan.SetRowFilter({mflt}, std::move(mcomp), std::move(mprogs));
+      ASSERT_TRUE(mscan.AttachRuntimeFilter(rf_bloom, 2, ValueType::kInt64));
+      PipelineContext mctx(nullptr, QueryMemoryGrant{}, 1);
+      std::array<const LSTableColumnBlock*, 1> key_cols{&blk.columns[1]};
+      std::vector<uint32_t> sel_out;
+      uint64_t fused_mask = 0;
+      size_t take = kN;
+      // Warmup past JIT threshold if needed.
+      bool fired = false;
+      for (int iter = 0; iter < 16 && !fired; ++iter) {
+        take = kN;
+        sel_out.clear();
+        fused_mask = 0;
+        ASSIGN_OR_ASSERT_FAIL(bool, ok,
+                              mscan.TryFilterPackedColumnsForTest(
+                                  &mctx, key_cols, 0, take, &sel_out, &blk,
+                                  active_mask.data(), &fused_mask));
+        fired = ok;
+      }
+      ASSERT_TRUE(fired);
+      EXPECT_EQ(take, kN);
+      EXPECT_EQ(fused_mask, uint64_t{1});
+      EXPECT_GT(mscan.EncodedActiveMaskBatchesForTest(), 0U);
+      EXPECT_GT(mscan.EncodedRfFusedBatchesForTest(), 0U);
+      std::vector<uint32_t> want_sel;
+      for (uint32_t i = 0; i < kN; ++i) {
+        if (((active_mask[i >> 6U] >> (i & 63U)) & 1ULL) == 0ULL) continue;
+        if (fvals[i] < 1015 || dnulls[i] != 0 || rf_bloom->Reject(dvals[i])) {
+          continue;
+        }
+        want_sel.push_back(i);
+      }
+      EXPECT_EQ(sel_out, want_sel);
+      ASSERT_EQ(mscan.Reset(&mctx), Status::kSuccess);
+      EXPECT_EQ(mscan.EncodedActiveMaskBatchesForTest(), 0U);
+      EXPECT_EQ(mscan.EncodedRfFusedBatchesForTest(), 0U);
+
+      LSTableColumnDictionary dict;
+      dict.active = true;
+      dict.int_entries = {0, 400, 800};
+      std::vector<uint8_t> bad_dict_codes(kN, 0);
+      for (uint32_t i = 0; i < kN; ++i) {
+        bad_dict_codes[i] = static_cast<uint8_t>(i % dict.int_entries.size());
+      }
+      LSTablePageBlock dblk = blk;
+      dblk.columns[2].int_cells = {};
+      dblk.columns[2].has_null = false;
+      dblk.columns[2].nulls.clear();
+      dblk.columns[2].dict = &dict;
+      dblk.columns[2].dict_codes = bad_dict_codes;
+      bool dict_fired = false;
+      for (int iter = 0; iter < 16 && !dict_fired; ++iter) {
+        take = kN;
+        sel_out.clear();
+        fused_mask = 0;
+        ASSIGN_OR_ASSERT_FAIL(bool, ok,
+                              mscan.TryFilterPackedColumnsForTest(
+                                  &mctx, key_cols, 0, take, &sel_out, &dblk,
+                                  active_mask.data(), &fused_mask));
+        dict_fired = ok;
+      }
+      ASSERT_TRUE(dict_fired);
+
+      bad_dict_codes[16] = static_cast<uint8_t>(dict.int_entries.size() + 2);
+      const std::vector<uint32_t> sentinel_sel{16, 17, 19, 20};
+      sel_out = sentinel_sel;
+      take = kN;
+      fused_mask = 0;
+      ASSIGN_OR_ASSERT_FAIL(bool, bail_ok,
+                            mscan.TryFilterPackedColumnsForTest(
+                                &mctx, key_cols, 0, take, &sel_out, &dblk,
+                                active_mask.data(), &fused_mask));
+
+      EXPECT_FALSE(bail_ok);
+      EXPECT_EQ(take, kN);
+      EXPECT_EQ(sel_out, sentinel_sel);
+    }
+  }
+
+  // 2. E2E SQL join + filter + RF before and after MVCC DELETE/UPDATE vs
+  //    uncompacted row-heap reference and TINYLAMB_JIT_TIER=ast.
+  SqlEngine eng(*reopened);
+  auto run_sql = [&](const char* sql, const char* jit_tier) {
+    const ScopedEnvVar tier("TINYLAMB_JIT_TIER", jit_tier);
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, eng.Execute(rctx, sql));
+    std::vector<Row> out = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    EXPECT_EQ(rctx.Abort(), Status::kSuccess);
+    return out;
+  };
+  const char* kJoinSql =
+      "SELECT f.id, f.for_c, f.dict_c, f.rle_c "
+      "FROM c15b_fact f INNER JOIN c15b_dim d ON f.dict_c = d.k "
+      "WHERE f.for_c >= 1020 AND f.rle_c >= 1 "
+      "ORDER BY f.id";
+  const char* kRefSql =
+      "SELECT f.id, f.for_c, f.dict_c, f.rle_c "
+      "FROM c15b_fact_ref f INNER JOIN c15b_dim d ON f.dict_c = d.k "
+      "WHERE f.for_c >= 1020 AND f.rle_c >= 1 "
+      "ORDER BY f.id";
+  {
+    const auto jit_rows = run_sql(kJoinSql, nullptr);
+    const auto ast_rows = run_sql(kJoinSql, "ast");
+    const auto ref_rows = run_sql(kRefSql, "ast");
+    EXPECT_FALSE(jit_rows.empty());
+    EXPECT_EQ(jit_rows, ast_rows);
+    EXPECT_EQ(jit_rows, ref_rows);
+  }
+  {
+    TransactionContext wctx = reopened->BeginContext();
+    ASSERT_TRUE(eng.Execute(wctx, "DELETE FROM c15b_fact WHERE MOD(id, 7) = 0")
+                    .HasValue());
+    ASSERT_TRUE(
+        eng.Execute(wctx, "DELETE FROM c15b_fact_ref WHERE MOD(id, 7) = 0")
+            .HasValue());
+    ASSERT_TRUE(eng.Execute(wctx,
+                            "UPDATE c15b_fact SET for_c = for_c + 100 "
+                            "WHERE MOD(id, 11) = 0")
+                    .HasValue());
+    ASSERT_TRUE(eng.Execute(wctx,
+                            "UPDATE c15b_fact_ref SET for_c = for_c + 100 "
+                            "WHERE MOD(id, 11) = 0")
+                    .HasValue());
+    ASSERT_EQ(wctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    const auto jit_rows = run_sql(kJoinSql, nullptr);
+    const auto ast_rows = run_sql(kJoinSql, "ast");
+    const auto ref_rows = run_sql(kRefSql, "ast");
+    EXPECT_FALSE(jit_rows.empty());
+    EXPECT_EQ(jit_rows, ast_rows);
+    EXPECT_EQ(jit_rows, ref_rows);
   }
 }
 

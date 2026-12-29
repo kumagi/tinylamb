@@ -323,11 +323,15 @@ enum class StageGuardCapability : uint8_t {
 
 struct EncodedStageCache {
   static constexpr size_t kMaxEncodedInputs = 32;
-  static constexpr size_t kMaxSlots = 4;
+  static constexpr size_t kMaxEncodedRfs = StageProgram::kMaxEncodedRfs;
+  static constexpr size_t kMaxSlots = 8;
   struct Slot {
     std::once_flag claim;
     std::array<StageProgram::EncodedReadSpec, kMaxEncodedInputs> specs{};
+    std::array<StageProgram::EncodedRfSpec, kMaxEncodedRfs> rf_specs{};
     size_t spec_count{0};
+    uint8_t rf_count{0};
+    bool has_active_mask{false};
     std::atomic<size_t> rows{0};
     std::atomic<bool> lookup_done{false};
     std::atomic<bool> promoted{false};
@@ -342,7 +346,9 @@ struct EncodedStageCache {
   StageGuardCapability guard_cap{StageGuardCapability::kGeneral};
   mutable std::array<Slot, kMaxSlots> slots;
   [[nodiscard]] Slot* FindOrClaim(
-      std::span<const StageProgram::EncodedReadSpec> specs) const;
+      std::span<const StageProgram::EncodedReadSpec> specs,
+      std::span<const StageProgram::EncodedRfSpec> rf_specs = {},
+      bool has_active_mask = false) const;
 };
 
 // One promotion per activation and input layout. Only immutable generated
@@ -373,6 +379,41 @@ struct MultiFrameGuardedKernel {
     if (tile.ZoneMapAt(c) != nullptr) return true;
   }
   return false;
+}
+
+[[nodiscard]] inline bool TileSelectionHasNullRowIndex(
+    const TileView& input) noexcept {
+  if (!input.HasSelection()) return false;
+  const uint32_t* sel = input.SelectionData();
+  const uint32_t n = input.Size();
+  for (uint32_t i = 0; i < n; ++i) {
+    if (sel[i] == kNullRowIndex) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool TileColumnIsGuaranteedNonNull(
+    const TileView& input, size_t col_slot, bool sel_has_null_row) noexcept {
+  if (sel_has_null_row || input.PhysicalSize() == 0 ||
+      col_slot >= input.ColumnCount()) {
+    return false;
+  }
+  const TileColumnView& col = input.Col(col_slot);
+  if (col.phys_rows != input.PhysicalSize() ||
+      col.logical_type == ValueType::kNull ||
+      col.encoding == TileEncoding::kRowRef ||
+      (col.encoding == TileEncoding::kConst &&
+       (col.const_is_null || col.data == nullptr))) {
+    return false;
+  }
+  if (col.null_count != 0 || col.null_bm != nullptr) {
+    return false;
+  }
+  if (col.encoding == TileEncoding::kRle &&
+      col.meta.rle.run_null_bm != nullptr) {
+    return false;
+  }
+  return true;
 }
 
 [[nodiscard]] bool BatchSatisfiesGuardedStage(
@@ -435,6 +476,142 @@ class ParallelTableScanSource final : public PipelineSource {
     size_t size{0};
     size_t cursor{0};
     PaxPackedIndex index;
+  };
+  struct PaxNumericScratch {
+    static constexpr size_t kMaxCachedCols = 4;
+    static constexpr size_t kMaxTotalCachedBytes = size_t{2} << 20;  // 2 MiB
+
+    struct Entry {
+      const LSTablePageBlock* block_ptr{nullptr};
+      const PaxNativeBlock* pax_native{nullptr};
+      const uint8_t* bytes_data{nullptr};
+      size_t bytes_size{0};
+      uint32_t row_count{0};
+      slot_t col_slot{0};
+      ValueType type{ValueType::kNull};
+      bool is_unsigned{false};
+      bool valid{false};
+      uint64_t last_use{0};
+      size_t charged_bytes{0};
+      std::vector<int64_t> data;
+    };
+
+    PaxNumericScratch() noexcept = default;
+    PaxNumericScratch(const PaxNumericScratch&) = delete;
+    PaxNumericScratch& operator=(const PaxNumericScratch&) = delete;
+    PaxNumericScratch(PaxNumericScratch&& other) noexcept
+        : entries(std::move(other.entries)),
+          grant_cache(std::move(other.grant_cache)),
+          bound_grant(std::exchange(other.bound_grant, nullptr)),
+          store_ptr(std::exchange(other.store_ptr, nullptr)),
+          active_block_idx(std::exchange(other.active_block_idx,
+                                         std::numeric_limits<size_t>::max())),
+          clock(std::exchange(other.clock, 0)) {
+      other.grant_cache.reset();
+      for (size_t i = 0; i < kMaxCachedCols; ++i) {
+        other.InvalidateEntry(i);
+        other.entries[i].charged_bytes = 0;
+      }
+    }
+    PaxNumericScratch& operator=(PaxNumericScratch&& other) noexcept {
+      if (this != &other) {
+        ReleaseAll();
+        entries = std::move(other.entries);
+        grant_cache = std::move(other.grant_cache);
+        bound_grant = std::exchange(other.bound_grant, nullptr);
+        store_ptr = std::exchange(other.store_ptr, nullptr);
+        active_block_idx = std::exchange(other.active_block_idx,
+                                         std::numeric_limits<size_t>::max());
+        clock = std::exchange(other.clock, 0);
+        other.grant_cache.reset();
+        for (size_t i = 0; i < kMaxCachedCols; ++i) {
+          other.InvalidateEntry(i);
+          other.entries[i].charged_bytes = 0;
+        }
+      }
+      return *this;
+    }
+    ~PaxNumericScratch() { ReleaseAll(); }
+
+    void BindGrant(QueryMemoryGrant* grant) noexcept {
+      if (grant == bound_grant) {
+        return;
+      }
+      ReleaseAll();
+      bound_grant = grant;
+      if (grant != nullptr) {
+        grant_cache.emplace(grant, /*refill_bytes=*/0);
+      }
+    }
+
+    void InvalidateEntry(size_t slot) noexcept {
+      Entry& e = entries[slot];
+      e.valid = false;
+      e.block_ptr = nullptr;
+      e.pax_native = nullptr;
+      e.bytes_data = nullptr;
+      e.bytes_size = 0;
+      e.row_count = 0;
+      e.col_slot = 0;
+      e.type = ValueType::kNull;
+      e.is_unsigned = false;
+    }
+
+    void ResetForBlock(const LSTableStore* store, size_t block_idx) noexcept {
+      if (store == store_ptr && block_idx == active_block_idx) {
+        return;
+      }
+      for (size_t i = 0; i < kMaxCachedCols; ++i) {
+        InvalidateEntry(i);
+      }
+      store_ptr = store;
+      active_block_idx = block_idx;
+    }
+
+    [[nodiscard]] size_t SlotCapBytes(size_t slot) const noexcept {
+      return entries[slot].data.capacity() * sizeof(int64_t);
+    }
+
+    [[nodiscard]] size_t TotalCapBytes() const noexcept {
+      size_t total = 0;
+      for (size_t i = 0; i < kMaxCachedCols; ++i) {
+        total += SlotCapBytes(i);
+      }
+      return total;
+    }
+
+    void ReleaseSlot(size_t slot) noexcept {
+      InvalidateEntry(slot);
+      Entry& e = entries[slot];
+      std::vector<int64_t>().swap(e.data);
+      if (e.charged_bytes > 0) {
+        if (grant_cache.has_value()) {
+          grant_cache->Release(e.charged_bytes);
+        }
+        e.charged_bytes = 0;
+      }
+    }
+
+    void ReleaseAll() noexcept {
+      for (size_t i = 0; i < kMaxCachedCols; ++i) {
+        ReleaseSlot(i);
+      }
+      grant_cache.reset();
+      bound_grant = nullptr;
+      store_ptr = nullptr;
+      active_block_idx = std::numeric_limits<size_t>::max();
+    }
+
+    [[nodiscard]] StatusOr<const int64_t*> GetOrDecode(
+        const LSTablePageBlock& block, slot_t col_slot,
+        const LSTableColumnBlock& cb);
+
+    std::array<Entry, kMaxCachedCols> entries{};
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
+    QueryMemoryGrant* bound_grant{nullptr};
+    const LSTableStore* store_ptr{nullptr};
+    size_t active_block_idx{std::numeric_limits<size_t>::max()};
+    uint64_t clock{0};
   };
 
   ParallelTableScanSource(
@@ -638,6 +815,20 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] std::vector<slot_t> VarcharRuntimeFilterColumnsForTest() const;
   [[nodiscard]] std::vector<std::vector<slot_t>>
   CompositeRuntimeFilterColumnsForTest() const;
+  [[nodiscard]] uint64_t EncodedRfFusedBatchesForTest() const noexcept {
+    return encoded_rf_fused_batches_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t EncodedActiveMaskBatchesForTest() const noexcept {
+    return encoded_active_mask_batches_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] StatusOr<bool> TryFilterPackedColumnsForTest(
+      PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
+      uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel,
+      const LSTablePageBlock* rf_block, const uint64_t* active_mask,
+      uint64_t* fused_rf_mask_out) const {
+    return TryFilterPackedColumns(ctx, columns, r0, take, out_sel, nullptr,
+                                  rf_block, active_mask, fused_rf_mask_out);
+  }
 
  private:
   struct IntRuntimeFilterEntry {
@@ -669,6 +860,7 @@ class ParallelTableScanSource final : public PipelineSource {
     std::vector<uint32_t> filter_sel;
     std::vector<DictCodeOkEntry> dict_code_ok_cache;
     std::vector<PaxPackedCacheEntry> pax_packed_cache;
+    PaxNumericScratch pax_num_scratch;
     size_t pax_packed_block_idx{std::numeric_limits<size_t>::max()};
     const LSTableStore* pax_packed_store{nullptr};
     void ResetPaxPackedCache() noexcept {
@@ -794,7 +986,10 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] StatusOr<bool> TryFilterPackedColumns(
       PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
       uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel,
-      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr,
+      const LSTablePageBlock* rf_block = nullptr,
+      const uint64_t* active_mask = nullptr,
+      uint64_t* fused_rf_mask_out = nullptr) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr,
@@ -966,6 +1161,8 @@ class ParallelTableScanSource final : public PipelineSource {
   bool parachute_active_{false};
   mutable std::atomic<uint64_t> parachute_blocks_skipped_{0};
   mutable std::atomic<uint64_t> parachute_rows_skipped_{0};
+  mutable std::atomic<uint64_t> encoded_rf_fused_batches_{0};
+  mutable std::atomic<uint64_t> encoded_active_mask_batches_{0};
   bool opened_{false};
   size_t active_workers_{1};
   std::vector<WorkerState> workers_;
