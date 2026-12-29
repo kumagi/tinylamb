@@ -234,6 +234,15 @@ namespace {
   return false;
 }
 
+[[nodiscard]] bool EvalIntBetween(int64_t value, bool is_unsigned, int64_t lo,
+                                  int64_t hi) noexcept {
+  if (is_unsigned) {
+    const auto x = static_cast<uint64_t>(value);
+    return x >= static_cast<uint64_t>(lo) && x <= static_cast<uint64_t>(hi);
+  }
+  return value >= lo && value <= hi;
+}
+
 [[nodiscard]] bool EvalDblCmp(double lhs, PaxPredOp op, double rhs) noexcept {
   // IEEE-754: NaN compares false for all predicates except kNe (true);
   // -0.0 == +0.0 holds natively.
@@ -457,6 +466,208 @@ bool EvalPaxSubRegionIntPred(const char* region, size_t region_len,
       int64_t v = 0;
       if (!d.ReadInt64(c, &v)) return false;
       dict_match[c] = EvalIntCmp(v, is_unsigned, op, target) ? 1U : 0U;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t code = d.ReadCode(i);
+      if (code >= d.ncodes) return false;
+      (*match_out)[i] = dict_match[static_cast<size_t>(code)];
+    }
+    if (eval_units_out != nullptr) *eval_units_out = d.ncodes;
+    return true;
+  }
+  return false;
+}
+
+bool EvalPaxSubRegionIntBetween(const char* region, size_t region_len,
+                                PaxChunk::Scheme scheme, uint32_t param,
+                                uint32_t n, bool is_unsigned, int64_t lo,
+                                int64_t hi, std::vector<uint8_t>* match_out,
+                                uint64_t* eval_units_out) {
+  if (match_out == nullptr) return false;
+  if (n == 0) {
+    match_out->clear();
+    if (eval_units_out != nullptr) *eval_units_out = 0;
+    return true;
+  }
+  if (region == nullptr) return false;
+  const char* const end = region + region_len;
+  const platform::Int128 q_lo =
+      is_unsigned ? static_cast<platform::Int128>(static_cast<uint64_t>(lo))
+                  : static_cast<platform::Int128>(lo);
+  const platform::Int128 q_hi =
+      is_unsigned ? static_cast<platform::Int128>(static_cast<uint64_t>(hi))
+                  : static_cast<platform::Int128>(hi);
+  const bool empty_range = q_lo > q_hi;
+  match_out->assign(n, 0);
+  uint64_t eval_units = 0;
+
+  if (scheme == PaxChunk::Scheme::kConst) {
+    if (region_len < 8) return false;
+    if (!empty_range) {
+      const auto v = static_cast<int64_t>(ReadBE64(region));
+      if (EvalIntBetween(v, is_unsigned, lo, hi)) {
+        std::fill(match_out->begin(), match_out->end(), uint8_t{1});
+      }
+    }
+    if (eval_units_out != nullptr) *eval_units_out = 1;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kRle) {
+    uint32_t pos = 0;
+    if (!WalkRleRuns(
+            region, end, param, n,
+            [&](int64_t v, uint32_t p0, uint32_t p1) {
+              if (empty_range) return;
+              if (EvalIntBetween(v, is_unsigned, lo, hi)) {
+                std::fill(match_out->begin() + p0, match_out->begin() + p1,
+                          uint8_t{1});
+              }
+              ++eval_units;
+            },
+            &pos) ||
+        pos != n) {
+      return false;
+    }
+    if (eval_units_out != nullptr) {
+      *eval_units_out = empty_range ? 1 : eval_units;
+    }
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kForBp) {
+    if (param < 1U || param > 64U || region_len < 8U ||
+        region_len - 8U < fastlanes::PackedByteSize(n, param)) {
+      return false;
+    }
+    if (empty_range) {
+      if (eval_units_out != nullptr) *eval_units_out = 1;
+      return true;
+    }
+    const platform::Int128 domain_min =
+        is_unsigned ? platform::Int128{0}
+                    : static_cast<platform::Int128>(
+                          std::numeric_limits<int64_t>::min());
+    const platform::Int128 domain_max =
+        is_unsigned ? static_cast<platform::Int128>(
+                          std::numeric_limits<uint64_t>::max())
+                    : static_cast<platform::Int128>(
+                          std::numeric_limits<int64_t>::max());
+    if (q_lo <= domain_min && q_hi >= domain_max) {
+      std::fill(match_out->begin(), match_out->end(), uint8_t{1});
+      if (eval_units_out != nullptr) *eval_units_out = 1;
+      return true;
+    }
+    const uint64_t base_u = ReadLE64(region);
+    const auto base = static_cast<int64_t>(base_u);
+    const uint64_t max_delta =
+        param == 64U ? ~uint64_t{0} : ((uint64_t{1} << param) - 1U);
+    const platform::Int128 lo_blk = is_unsigned
+                                        ? static_cast<platform::Int128>(base_u)
+                                        : static_cast<platform::Int128>(base);
+    const platform::Int128 hi_blk =
+        lo_blk + static_cast<platform::Int128>(max_delta);
+    const auto* p = reinterpret_cast<const uint8_t*>(region + 8);
+    const uint32_t ft = n / fastlanes::kTileSize;
+    const size_t tb = fastlanes::TileByteSize(param);
+    std::array<int64_t, fastlanes::kTileSize> decoded{};
+    auto scan_for_bp = [&](uint64_t add_base, uint64_t sub_lo, uint64_t span) {
+      for (uint32_t tile = 0; tile < ft; ++tile) {
+        fastlanes::UnpackTile1024ForI64(p + (static_cast<size_t>(tile) * tb),
+                                        param, add_base, 1ULL, decoded.data());
+        const uint32_t base_row = tile * fastlanes::kTileSize;
+        for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
+          const auto v_u = static_cast<uint64_t>(decoded[i]);
+          (*match_out)[base_row + i] =
+              static_cast<uint64_t>(v_u - sub_lo) <= span ? 1U : 0U;
+        }
+      }
+      const uint32_t tr = ft * fastlanes::kTileSize;
+      const uint32_t rem = n - tr;
+      if (rem > 0U) {
+        fastlanes::UnpackLeBitsForI64(p + (static_cast<size_t>(ft) * tb), rem,
+                                      param, add_base, 1ULL, decoded.data());
+        for (uint32_t i = 0; i < rem; ++i) {
+          const auto v_u = static_cast<uint64_t>(decoded[i]);
+          (*match_out)[tr + i] =
+              static_cast<uint64_t>(v_u - sub_lo) <= span ? 1U : 0U;
+        }
+      }
+    };
+    if (hi_blk <= domain_max) {
+      if (q_hi < lo_blk || q_lo > hi_blk) {
+        if (eval_units_out != nullptr) *eval_units_out = 1;
+        return true;
+      }
+      if (q_lo <= lo_blk && q_hi >= hi_blk) {
+        std::fill(match_out->begin(), match_out->end(), uint8_t{1});
+        if (eval_units_out != nullptr) *eval_units_out = 1;
+        return true;
+      }
+      const platform::Int128 clamped_lo = q_lo > lo_blk ? q_lo : lo_blk;
+      const platform::Int128 clamped_hi = q_hi < hi_blk ? q_hi : hi_blk;
+      const auto d_lo = static_cast<uint64_t>(clamped_lo - lo_blk);
+      const auto d_hi = static_cast<uint64_t>(clamped_hi - lo_blk);
+      scan_for_bp(0ULL, d_lo, d_hi - d_lo);
+      if (eval_units_out != nullptr) *eval_units_out = n;
+      return true;
+    }
+    // Wrapping block (hi_blk > domain_max): modular base addition plus
+    // order-preserving unsigned range check (exact for signed and unsigned
+    // whenever q_lo <= q_hi).
+    const auto lo_u = static_cast<uint64_t>(lo);
+    const auto hi_u = static_cast<uint64_t>(hi);
+    scan_for_bp(base_u, lo_u, hi_u - lo_u);
+    if (eval_units_out != nullptr) *eval_units_out = n;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kDict ||
+      scheme == PaxChunk::Scheme::kOpDict) {
+    ParsedDictHeader d;
+    if (!ParseDictHeader(region, end, n, 8, &d)) return false;
+    if (d.ncodes <= 16U && n <= PaxChunk::kRowGroupSize) {
+      std::array<uint8_t, 16> entry_values{};
+      std::array<uint8_t, 16> entry_errors{};
+      if (!empty_range) {
+        for (uint16_t c = 0; c < d.ncodes; ++c) {
+          int64_t v = 0;
+          if (!d.ReadInt64(c, &v)) return false;
+          entry_values[c] = EvalIntBetween(v, is_unsigned, lo, hi) ? 1U : 0U;
+        }
+      }
+      std::array<uint8_t, PaxChunk::kRowGroupSize> errs{};
+      if (!ApplyPaxDictFunctor16(
+              region, region_len, n,
+              std::span<const uint8_t>(entry_values.data(), d.ncodes),
+              std::span<const uint8_t>(entry_errors.data(), d.ncodes),
+              match_out->data(), errs.data())) {
+        return false;
+      }
+      if (eval_units_out != nullptr) {
+        *eval_units_out = empty_range ? 1 : d.ncodes;
+      }
+      return true;
+    }
+    std::vector<uint8_t> dict_match(d.ncodes, 0);
+    uint16_t matched_entries = 0;
+    if (!empty_range) {
+      for (uint16_t c = 0; c < d.ncodes; ++c) {
+        int64_t v = 0;
+        if (!d.ReadInt64(c, &v)) return false;
+        const bool hit = EvalIntBetween(v, is_unsigned, lo, hi);
+        dict_match[c] = hit ? 1U : 0U;
+        matched_entries += hit ? 1U : 0U;
+      }
+    }
+    if (matched_entries == 0U || matched_entries == d.ncodes) {
+      for (uint32_t i = 0; i < n; ++i) {
+        if (d.ReadCode(i) >= d.ncodes) return false;
+      }
+      if (matched_entries == d.ncodes) {
+        std::fill(match_out->begin(), match_out->end(), uint8_t{1});
+      }
+      if (eval_units_out != nullptr) {
+        *eval_units_out = empty_range ? 1 : d.ncodes;
+      }
+      return true;
     }
     for (uint32_t i = 0; i < n; ++i) {
       const uint64_t code = d.ReadCode(i);
