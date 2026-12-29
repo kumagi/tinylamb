@@ -12220,7 +12220,7 @@ TEST(JitTest, UnifiedGroupedAggStageDenseKeyAndL11MissRows) {
     EXPECT_EQ(dense_opt_fn.find("load volatile"), std::string::npos);
     EXPECT_NE(dense_opt_fn.find("dereferenceable(64)"), std::string::npos);
     EXPECT_NE(dense_opt_fn.find("dereferenceable(40)"), std::string::npos);
-    EXPECT_NE(dense_opt_fn.find("dereferenceable(4096)"), std::string::npos);
+    EXPECT_NE(dense_opt_fn.find("dereferenceable(8192)"), std::string::npos);
     EXPECT_NE(dense_opt_fn.find("call preserve_mostcc i1 @dk.miss.slow"),
               std::string::npos);
     EXPECT_NE(miss_opt_fn.find("define internal preserve_mostcc i1 "
@@ -13033,6 +13033,16 @@ TEST(JitTest, GroupAggDenseInlineExactF64WindowBitExact) {
         }
       }
       ASSERT_FALSE(dense_ir.empty());
+      size_t dk_p2_count = 0;
+      std::istringstream ir_lines(dense_ir);
+      std::string ir_line;
+      while (std::getline(ir_lines, ir_line)) {
+        if (ir_line.starts_with("dk.p2") &&
+            ir_line.find(':') != std::string::npos) {
+          ++dk_p2_count;
+        }
+      }
+      EXPECT_EQ(dk_p2_count, 1U);
       EXPECT_NE(dense_ir.find("ex.win"), std::string::npos);
       EXPECT_EQ(dense_ir.find("@TinylambBcExactAddBits("), std::string::npos);
     }

@@ -2613,7 +2613,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
       /*cold_ctx_bytes=*/
       is_dense_mode ? sizeof(Impl::GroupAggDenseColdCtx) : 0U,
       /*tile_gids_bytes=*/
-      is_dense_mode ? Impl::kDenseTileRows * sizeof(uint32_t) : 0U);
+      is_dense_mode ? Impl::kDenseTileRows * 2U * sizeof(uint32_t) : 0U);
   LambSsaBuilder& b = env.b;
   uint32_t dense_miss_helper_idx = UINT32_MAX;
   if (is_dense_mode) {
@@ -3637,14 +3637,18 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
   if (is_dense_mode) {
     // 2-phase L1 tile kernel (M14): caller loops in `kDenseTileRows` chunks so
     // there is no outer loop in LLVM IR for LICM to hoist Phase 2 pointers
-    // across Phase 1. Phase 1 resolves `dense_keys -> tile_gids` and releases
-    // all `dense_*` / `gids` registers before Phase 2 updates agg state and
+    // across Phase 1. Phase 1 resolves `dense_keys -> tile_gids` and
+    // `tile_phys` (`lp.iv` for identity rows so 64-bit offsets never truncate,
+    // `mapping[p1_off + lp.iv]` otherwise) and releases all `dense_*` / `gids`
+    // registers before the single shared Phase 2 loop updates agg state and
     // calls `dk.miss.slow(cold_ctx, ri)` only on misses.
     EmitBailRetSsa(b, b.ICmp(SsaCmpPred::kEq, count, b.ConstI64(0)), 0,
                    "dk.empty");
     const bool any_logical_spec =
         std::ranges::any_of(specs, [](const auto& s) { return s.logical; });
     const SsaValueId tile_gids = env.tile_gids;
+    const SsaValueId tile_phys = b.Gep(
+        tile_gids, b.ConstI64(static_cast<int64_t>(Impl::kDenseTileRows)), 4);
     const SsaValueId u32_max = b.ConstI(SsaType::U32(), UINT32_MAX);
     auto load_off = [&]() {
       return b.DescLoad(desc, offsetof(Impl::GroupAggDenseHotDesc, offset),
@@ -3693,10 +3697,13 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         gid32 = lookup_key();
       }
       b.StoreAt(tile_gids, lp.iv, gid32, alignof(uint32_t));
+      b.StoreAt(tile_phys, lp.iv,
+                b.Trunc(id_map ? lp.iv : phys, SsaType::U32()),
+                alignof(uint32_t));
       b.EndLoop(lp, {});
     };
 
-    auto emit_dense_tiled = [&](bool id_map) -> bool {
+    auto emit_dense_phase1_null_split = [&](bool id_map) {
       const SsaValueId kn_ptr = dense_key_word(1);
       auto kn_if =
           b.BeginIf("dk.nn", b.IsNullPtr(kn_ptr), {}, SsaBranchHint::kLikely);
@@ -3704,53 +3711,53 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
       b.BeginElse(kn_if);
       emit_dense_phase1(id_map, /*has_nulls=*/true);
       b.EndIf(kn_if);
-
-      const SsaValueId p2_off = load_off();
-      const SsaValueId map_base =
-          id_map ? kInvalidSsaValue : b.Gep(mapping, p2_off, 4);
-      const SsaValueId p2_col_scales =
-          any_dec64
-              ? b.DescLoad(env.cold_ctx,
-                           offsetof(Impl::GroupAggDenseColdCtx, col_scales),
-                           SsaType::Ptr(env.dom_in))
-              : kInvalidSsaValue;
-      if (hoist_all) cols.Hoist();
-      auto p2 = b.BeginLoop(SsaRegionKind::kLoopVec, "dk.p2", b.ConstI64(0),
-                            count, {}, 1);
-      const SsaValueId ri = p2.iv;
-      const SsaValueId logical =
-          (id_map || any_logical_spec) ? b.Add(p2_off, ri) : kInvalidSsaValue;
-      const SsaValueId phys = id_map ? logical : phys_row(map_base, ri);
-      const SsaValueId gid =
-          b.ZExt(b.LoadAt(tile_gids, ri, SsaType::U32(), alignof(uint32_t)),
-                 SsaType::I64());
-      auto m_if = b.BeginIf(
-          "dk.miss", b.ICmp(SsaCmpPred::kEq, gid, b.ConstI64(UINT32_MAX)), {},
-          SsaBranchHint::kUnlikely);
-      const SsaValueId miss_ok = b.CallInternal(
-          dense_miss_helper_idx, std::array{env.cold_ctx, ri}, SsaType::Bool());
-      auto mst =
-          b.BeginIf("dk.mst", b.Not(miss_ok), {}, SsaBranchHint::kUnlikely);
-      b.Return(ri);
-      b.EndIf(mst);
-      b.BeginElse(m_if);
-      if (!emit_row_body(gid, phys, logical, ri, b.ConstI64(1),
-                         b.ConstBool(false), kInvalidSsaValue, kInvalidSsaValue,
-                         kInvalidSsaValue, p2_col_scales)) {
-        return false;
-      }
-      b.EndIf(m_if);
-      b.EndLoop(p2, {});
-
-      b.Return(count);
-      return true;
     };
 
     auto id_if = b.BeginIf("ga.id", identity_rows);
-    if (!emit_dense_tiled(/*id_map=*/true)) return std::nullopt;
+    emit_dense_phase1_null_split(/*id_map=*/true);
     b.BeginElse(id_if);
-    if (!emit_dense_tiled(/*id_map=*/false)) return std::nullopt;
+    emit_dense_phase1_null_split(/*id_map=*/false);
     b.EndIf(id_if);
+
+    const SsaValueId p2_off = load_off();
+    const SsaValueId p2_base = b.Select(identity_rows, p2_off, b.ConstI64(0));
+    const SsaValueId p2_col_scales =
+        any_dec64 ? b.DescLoad(env.cold_ctx,
+                               offsetof(Impl::GroupAggDenseColdCtx, col_scales),
+                               SsaType::Ptr(env.dom_in))
+                  : kInvalidSsaValue;
+    if (hoist_all) cols.Hoist();
+    auto p2 = b.BeginLoop(SsaRegionKind::kLoopVec, "dk.p2", b.ConstI64(0),
+                          count, {}, 1);
+    const SsaValueId ri = p2.iv;
+    const SsaValueId logical =
+        any_logical_spec ? b.Add(p2_off, ri) : kInvalidSsaValue;
+    const SsaValueId phys =
+        b.Add(p2_base,
+              b.ZExt(b.LoadAt(tile_phys, ri, SsaType::U32(), alignof(uint32_t)),
+                     SsaType::I64()));
+    const SsaValueId gid =
+        b.ZExt(b.LoadAt(tile_gids, ri, SsaType::U32(), alignof(uint32_t)),
+               SsaType::I64());
+    auto m_if = b.BeginIf("dk.miss",
+                          b.ICmp(SsaCmpPred::kEq, gid, b.ConstI64(UINT32_MAX)),
+                          {}, SsaBranchHint::kUnlikely);
+    const SsaValueId miss_ok = b.CallInternal(
+        dense_miss_helper_idx, std::array{env.cold_ctx, ri}, SsaType::Bool());
+    auto mst =
+        b.BeginIf("dk.mst", b.Not(miss_ok), {}, SsaBranchHint::kUnlikely);
+    b.Return(ri);
+    b.EndIf(mst);
+    b.BeginElse(m_if);
+    if (!emit_row_body(gid, phys, logical, ri, b.ConstI64(1),
+                       b.ConstBool(false), kInvalidSsaValue, kInvalidSsaValue,
+                       kInvalidSsaValue, p2_col_scales)) {
+      return std::nullopt;
+    }
+    b.EndIf(m_if);
+    b.EndLoop(p2, {});
+
+    b.Return(count);
     return std::move(b).Finish();
   }
 
@@ -4930,7 +4937,8 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       return 0;
     }
     reset_miss();
-    alignas(64) array<uint32_t, Impl::kDenseTileRows> tile_gids;
+    // First half holds `tile_gids`, second half holds `tile_phys`.
+    alignas(64) array<uint32_t, Impl::kDenseTileRows * 2U> tile_buf;
     const bool promote_inline =
         num_lazy > 0U && args.alloc_exact_sums != nullptr;
     size_t pos = 0;
@@ -4965,7 +4973,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       record_exec(Impl::GroupAggVariant::kDense, chunk);
       const uint64_t d =
           CallJit(dense_fn, args.dense_gids, U64(chunk), &hot_desc, &cold_ctx,
-                  args.state_buf, tile_gids.data());
+                  args.state_buf, tile_buf.data());
       if (d == UINT64_MAX) return SIZE_MAX;
       for (uint32_t m = 0; m < iter_miss; ++m) {
         args.miss_rows[total_miss + m] =
