@@ -122,10 +122,12 @@ void BuildEncodedGuardKey(const LambScalar& program, bool is_filter,
                         ? 3U
                         : (f.narrow_signed_bits <= 16U ? 2U : 1U))
               : uint8_t{0};
-      const bool fin_no_nan =
-          !f.double_range.is_empty && f.double_range.IsFiniteNoNan();
-      const bool no_nan =
-          !f.double_range.is_empty && !f.double_range.may_be_nan;
+      const bool fin_no_nan = f.range_strength != FS::kNone &&
+                              !f.double_range.is_empty &&
+                              f.double_range.IsFiniteNoNan();
+      const bool no_nan = f.range_strength != FS::kNone &&
+                          !f.double_range.is_empty &&
+                          !f.double_range.may_be_nan;
       const uint8_t b = static_cast<uint8_t>(
           ((promote_wp || f.unchecked != FS::kNone) ? 1U : 0U) |
           ((promote_wp || f.date_range_check_free != FS::kNone) ? 2U : 0U) |
