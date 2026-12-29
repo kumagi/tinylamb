@@ -7098,8 +7098,10 @@ TEST_F(ImplementationRulesTest,
     EXPECT_DOUBLE_EQ(lim_alts[0].cost_breakdown.cpu, lim_alts[0].local_cost);
   }
 
-  // 3. StreamAggregatePlan parallel DOP parity beats HashAgg on pre-ordered
-  //    input even at DOP=8; HashDistinct scales with DOP.
+  // 3. StreamAggregatePlan runs serially (`OocStreamGroupAggSource`): it beats
+  //    HashAgg at DOP=1 on pre-ordered input, stays invariant across DOP, and
+  //    loses to parallel in-memory HashAgg at DOP=8; HashDistinct scales with
+  //    DOP.
   {
     const Schema sc("agg_t", {Column("k", ValueType::kInt64),
                               Column("v", ValueType::kInt64)});
@@ -7126,22 +7128,39 @@ TEST_F(ImplementationRulesTest,
     RuleContext rctx;
     rctx.effective_dop = 8;
     rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    RuleContext rctx1 = rctx;
+    rctx1.effective_dop = 1;
 
-    const auto agg_alts =
+    const auto find_agg = [](const std::vector<PlanAlternative>& alts,
+                             AggregationStrategy strat) {
+      for (const auto& alt : alts) {
+        const auto* ap = dynamic_cast<const AggregationPlan*>(alt.plan.get());
+        if (ap != nullptr && ap->Strategy() == strat) return &alt;
+      }
+      return static_cast<const PlanAlternative*>(nullptr);
+    };
+    const auto agg_alts1 =
+        FindRule("aggregation")
+            .Apply(memo, g, agg_le, ch, PhysicalProperties{}, rctx1);
+    const auto agg_alts8 =
         FindRule("aggregation")
             .Apply(memo, g, agg_le, ch, PhysicalProperties{}, rctx);
-    const PlanAlternative* hash_alt = nullptr;
-    const PlanAlternative* stream_alt = nullptr;
-    for (const auto& alt : agg_alts) {
-      const auto* ap = dynamic_cast<const AggregationPlan*>(alt.plan.get());
-      if (ap == nullptr) continue;
-      if (ap->Strategy() == AggregationStrategy::kHash) hash_alt = &alt;
-      if (ap->Strategy() == AggregationStrategy::kStream) stream_alt = &alt;
-    }
-    ASSERT_NE(hash_alt, nullptr);
-    ASSERT_NE(stream_alt, nullptr);
-    EXPECT_LT(stream_alt->local_cost, hash_alt->local_cost);
-    EXPECT_GT(stream_alt->cost_breakdown.cpu, 0.0);
+    const PlanAlternative* hash_alt1 =
+        find_agg(agg_alts1, AggregationStrategy::kHash);
+    const PlanAlternative* stream_alt1 =
+        find_agg(agg_alts1, AggregationStrategy::kStream);
+    const PlanAlternative* hash_alt8 =
+        find_agg(agg_alts8, AggregationStrategy::kHash);
+    const PlanAlternative* stream_alt8 =
+        find_agg(agg_alts8, AggregationStrategy::kStream);
+    ASSERT_NE(hash_alt1, nullptr);
+    ASSERT_NE(stream_alt1, nullptr);
+    ASSERT_NE(hash_alt8, nullptr);
+    ASSERT_NE(stream_alt8, nullptr);
+    EXPECT_LT(stream_alt1->local_cost, hash_alt1->local_cost);
+    EXPECT_DOUBLE_EQ(stream_alt8->local_cost, stream_alt1->local_cost);
+    EXPECT_LT(hash_alt8->local_cost, stream_alt8->local_cost);
+    EXPECT_GT(stream_alt8->cost_breakdown.cpu, 0.0);
 
     LogicalExpression dist_le{.operation = LogicalOperator::kDistinct,
                               .children = {g}};
