@@ -4684,4 +4684,48 @@ TEST(PlanExtraTest, IndexJoinTwoColIntervalUsesBoundsAndInclusionExclusion) {
   db->DeleteAll();
 }
 
+TEST(PlanExtraTest, MergeJoinOrderIsMeasuredPropagatesFromEitherChild) {
+  const std::string path = "mj_meas_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(
+            ctx, Schema("MeasMj", {Column("id", ValueType::kInt64,
+                                          Constraint(Constraint::kPrimaryKey)),
+                                   Column("v", ValueType::kInt64)})));
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "MeasMj"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("MeasMj"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("MeasMj"));
+  auto measured = std::make_shared<FullScanPlan>(*tbl, *stats);
+  auto unmeasured = std::make_shared<FullScanPlan>(*tbl, *stats);
+  unmeasured->DisableClusteredOrder();
+  ASSERT_TRUE(measured->OrderIsMeasured());
+  ASSERT_FALSE(unmeasured->OrderIsMeasured());
+  const ColumnName id_col("MeasMj", "id");
+
+  const MergeJoinPlan mj_left(measured, {id_col}, unmeasured, {id_col});
+  const MergeJoinPlan mj_right(unmeasured, {id_col}, measured, {id_col});
+  const MergeJoinPlan mj_none(unmeasured, {id_col}, unmeasured, {id_col});
+
+  EXPECT_TRUE(mj_left.OrderIsMeasured());
+  EXPECT_TRUE(mj_right.OrderIsMeasured());
+  EXPECT_FALSE(mj_none.OrderIsMeasured());
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
