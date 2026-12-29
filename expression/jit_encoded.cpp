@@ -122,6 +122,10 @@ void BuildEncodedGuardKey(const LambScalar& program, bool is_filter,
                         ? 3U
                         : (f.narrow_signed_bits <= 16U ? 2U : 1U))
               : uint8_t{0};
+      const bool fin_no_nan =
+          !f.double_range.is_empty && f.double_range.IsFiniteNoNan();
+      const bool no_nan =
+          !f.double_range.is_empty && !f.double_range.may_be_nan;
       const uint8_t b = static_cast<uint8_t>(
           ((promote_wp || f.unchecked != FS::kNone) ? 1U : 0U) |
           ((promote_wp || f.date_range_check_free != FS::kNone) ? 2U : 0U) |
@@ -130,7 +134,7 @@ void BuildEncodedGuardKey(const LambScalar& program, bool is_filter,
             f.error_strength != FS::kNone)
                ? 8U
                : 0U) |
-          (nb << 4U));
+          (nb << 4U) | (fin_no_nan ? 64U : 0U) | (no_nan ? 128U : 0U));
       out.push_back(static_cast<char>(b));
     }
     out.push_back(static_cast<char>((promote_wp || r.all_unchecked) ? 1U : 0U));
@@ -387,6 +391,9 @@ std::optional<LambSsaProgram> BuildEncodedCodecSsaProgram(
         .readonly = true,
         .nocapture = true,
     });
+    b.Program().facts.SetSlotFact(
+        0, SsaFact{.null_state = NullState::kNotNull,
+                   .null_strength = FactStrength::kProven});
     return b;
   };
 
@@ -896,6 +903,43 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
   }
   RecordStageOptStats(opt.stats);
 
+  // S11: precompute per-input double-representation flags so guarded/proven
+  // `DoubleRange` facts attach to `kF64` SSA values that `RunLatticeFoldPass`
+  // matches across `BitCast(f64 -> i64)` in `IsFinite`/`IsInf`/`IsNaN`.
+  vector<uint8_t> input_is_always_double(read_specs.size(), 0);
+  vector<uint8_t> double_input_finite(read_specs.size(), 0);
+  vector<uint8_t> double_input_no_nan(read_specs.size(), 0);
+  if (use_guards) {
+    vector<uint8_t> saw_double(read_specs.size(), 0);
+    vector<uint8_t> saw_other(read_specs.size(), 0);
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      const auto& inst = program.code[id];
+      if (inst.kind != LK::kInput || inst.lhs >= read_specs.size()) continue;
+      if (inst.type == VT::kDouble) {
+        saw_double[inst.lhs] = 1;
+        if (id < opt.facts.size() &&
+            opt.facts[id].range_strength != FS::kNone &&
+            !opt.facts[id].double_range.is_empty) {
+          if (opt.facts[id].double_range.IsFiniteNoNan()) {
+            double_input_finite[inst.lhs] = 1;
+          }
+          if (!opt.facts[id].double_range.may_be_nan) {
+            double_input_no_nan[inst.lhs] = 1;
+          }
+        }
+      } else {
+        saw_other[inst.lhs] = 1;
+      }
+    }
+    for (size_t c = 0; c < read_specs.size(); ++c) {
+      input_is_always_double[c] =
+          (read_specs[c].is_f64 && saw_double[c] && !saw_other[c] &&
+           !(read_specs[c].kind == EK::kConst && read_specs[c].const_is_null))
+              ? 1
+              : 0;
+    }
+  }
+
   const bool all_const =
       !read_specs.empty() &&
       std::ranges::all_of(read_specs,
@@ -1151,6 +1195,9 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
         .readonly = true,
         .nocapture = true,
     });
+    f.b.Program().facts.SetSlotFact(
+        0, SsaFact{.null_state = NullState::kNotNull,
+                   .null_strength = FactStrength::kProven});
     f.extra.reserve(extra_args);
     for (unsigned k = 0; k < extra_args; ++k) {
       f.extra.push_back(f.b.AddParam(
@@ -1319,6 +1366,9 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
         .readonly = true,
         .nocapture = true,
     });
+    f.b.Program().facts.SetSlotFact(
+        0, SsaFact{.null_state = NullState::kNotNull,
+                   .null_strength = FactStrength::kProven});
     const SsaValueId pr_arg =
         f.b.AddParam(SsaParam{.name = "pr", .type = SsaType::I64()});
     const SsaLaneVal x = read_scalar(f, hoist_col(f, cols_arg, c), c, pr_arg,
@@ -1337,17 +1387,90 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
       }
     }
   };
-  auto passes = [&](LambSsaBuilder& b, const SsaLaneVal& x) -> SsaValueId {
-    const SsaType xty = b.Program().insts[x.bits].type;
-    const SsaValueId nz = b.ICmp(SsaCmpPred::kNe, x.bits, b.ConstI(xty, 0));
-    return is_const_false(b, x.is_null) ? nz : b.And(b.Not(x.is_null), nz);
-  };
   auto lane_bits = [](LambSsaBuilder& b, SsaValueId v) -> SsaValueId {
     const SsaType ty = b.Program().insts[v].type;
     if (ty.kind == SsaScalarKind::kF64) {
       return b.BitCast(v, SsaType::I64(ty.lanes));
     }
     return v;
+  };
+  auto passes = [&](LambSsaBuilder& b, const SsaLaneVal& x) -> SsaValueId {
+    const SsaValueId bits = lane_bits(b, x.bits);
+    const SsaType xty = b.Program().insts[bits].type;
+    const SsaValueId nz = b.ICmp(SsaCmpPred::kNe, bits, b.ConstI(xty, 0));
+    return is_const_false(b, x.is_null) ? nz : b.And(b.Not(x.is_null), nz);
+  };
+  auto lift_double_input = [&](FnCtx& f, size_t c, const SsaLaneShape& sh,
+                               SsaLaneVal* lane) {
+    if (!use_guards || sh.width != 1U || c >= read_specs.size() ||
+        !input_is_always_double[c] ||
+        (!double_input_finite[c] && !double_input_no_nan[c]) ||
+        lane->bits == kInvalidSsaValue) {
+      return;
+    }
+    if (f.b.Program().insts[lane->bits].type == SsaType::I64()) {
+      lane->bits = f.b.BitCast(lane->bits, SsaType::F64());
+    }
+  };
+  // S11: bridge `StageOptResult` into `LambSsaProgram::facts` using only the
+  // widened finite shape classes encoded in `BuildEncodedGuardKey` so global
+  // cache hits remain sound (and `kGuarded` is never promoted to `kProven`).
+  // Every widened bound contains `0` / `+0.0`, matching NULL-lane payloads.
+  auto seed_stage_facts = [&](FnCtx& f, const vector<SsaLaneVal>& vals) {
+    if (!use_guards) return;
+    LambSsaProgram& ssa = f.b.Program();
+    for (const uint32_t id : f.order) {
+      if (id >= opt.facts.size() || id >= vals.size()) continue;
+      const SsaValueId vid = vals[id].bits;
+      if (vid == kInvalidSsaValue || vid >= ssa.insts.size()) continue;
+      const SsaInst& sinst = ssa.insts[vid];
+      if (sinst.op == SsaOp::kConstInt || sinst.op == SsaOp::kConstF64 ||
+          sinst.op == SsaOp::kConstNullPtr || sinst.op == SsaOp::kArg ||
+          sinst.op == SsaOp::kRegionArg) {
+        continue;
+      }
+      const ScalarInstFacts& of = opt.facts[id];
+      const ValueType vt = program.code[id].type;
+      SsaFact sf;
+      if (sinst.type.kind == SsaScalarKind::kF64) {
+        const DoubleRange& dr = of.double_range;
+        if (!dr.is_empty && of.range_strength != FS::kNone) {
+          if (dr.IsFiniteNoNan()) {
+            constexpr double kMaxF64 = std::numeric_limits<double>::max();
+            sf.double_range = DoubleRange::Finite(-kMaxF64, kMaxF64);
+            sf.double_range_strength = of.range_strength;
+          } else if (!dr.may_be_nan) {
+            constexpr double kInf = std::numeric_limits<double>::infinity();
+            sf.double_range = DoubleRange{-kInf, kInf, false, false};
+            sf.double_range_strength = of.range_strength;
+          }
+        }
+      } else if (sinst.type.kind == SsaScalarKind::kI64 &&
+                 (vt == VT::kInt64 || vt == VT::kDate || vt == VT::kTime)) {
+        if (of.bool_canonical != FS::kNone) {
+          sf.int_range = IntRange::Bounded(0, 1);
+          sf.int_range_strength = of.bool_canonical;
+        } else if (vt == VT::kDate && of.date_range_check_free != FS::kNone) {
+          sf.int_range = IntRange::Bounded(kDateMinDays, kDateMaxDays);
+          sf.int_range_strength = of.date_range_check_free;
+        } else if (of.range_strength != FS::kNone &&
+                   of.narrow_signed_bits > 0U && of.narrow_signed_bits <= 32U) {
+          const int64_t lo =
+              of.narrow_signed_bits <= 8U
+                  ? INT8_MIN
+                  : (of.narrow_signed_bits <= 16U ? INT16_MIN : INT32_MIN);
+          const int64_t hi =
+              of.narrow_signed_bits <= 8U
+                  ? INT8_MAX
+                  : (of.narrow_signed_bits <= 16U ? INT16_MAX : INT32_MAX);
+          sf.int_range = IntRange::Bounded(lo, hi);
+          sf.int_range_strength = of.range_strength;
+        }
+      }
+      if (sf.HasAny()) {
+        ssa.facts.MeetValueFact(vid, sf);
+      }
+    }
   };
 
   struct Group {
@@ -1452,12 +1575,14 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
             run = st[k] = rle_advance(b, f.col[c], st[k], key);
           }
           g.in[c] = read_col(f, sh, c, key, with_sel, run);
+          lift_double_input(f, c, sh, &g.in[c]);
           break;
         }
         case OK::kFilter:
         case OK::kProject:
           g.err = EmitLambScalarToSsa(b, program, opt, f.order, sh, g.in, f.lit,
                                       &g.val);
+          seed_stage_facts(f, g.val);
           break;
         case OK::kErrorBarrier:
           emit_bail(f, g.err);
@@ -1873,11 +1998,13 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
           if (cf.needed[c]) {
             cin[c] = read_col(cf, scalar_shape, c, cf.b.ConstI64(0), false,
                               kInvalidSsaValue);
+            lift_double_input(cf, c, scalar_shape, &cin[c]);
           }
         }
         vector<SsaLaneVal> cvals;
         const SsaValueId cerr = EmitLambScalarToSsa(
             cf.b, program, opt, cf.order, scalar_shape, cin, cf.lit, &cvals);
+        seed_stage_facts(cf, cvals);
         emit_bail(cf, cerr);
         SsaValueId ckeep = passes(cf.b, cvals[conjuncts[ci]]);
         for (const uint32_t er : extra) {
@@ -1980,9 +2107,11 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
     for (size_t c = 0; c < read_specs.size(); ++c) {
       g.in.push_back(read_col(f, scalar_shape, c, f.b.ConstI64(0), false,
                               kInvalidSsaValue));
+      lift_double_input(f, c, scalar_shape, &g.in.back());
     }
     g.err = EmitLambScalarToSsa(f.b, program, opt, f.order, scalar_shape, g.in,
                                 f.lit, &g.val);
+    seed_stage_facts(f, g.val);
     emit_bail(f, g.err);
     f.b.Return(emit_uniform_span(f, f.b.ConstI64(0), f.count, f.b.ConstI64(0),
                                  g.val.back(), "es.cfl", "es.cp"));
@@ -2048,8 +2177,10 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
                               std::array{SsaType::I64()});
     Group g;
     g.in = {read_col(f, scalar_shape, 0, begin, false, lp.iv)};
+    lift_double_input(f, 0, scalar_shape, &g.in[0]);
     g.err = EmitLambScalarToSsa(f.b, program, opt, f.order, scalar_shape, g.in,
                                 f.lit, &g.val);
+    seed_stage_facts(f, g.val);
     emit_bail(f, g.err);
     const SsaValueId added = f.b.Add(
         lp.carried[1], emit_uniform_span(f, begin, end, lp.carried[1],

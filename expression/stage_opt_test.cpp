@@ -6,12 +6,18 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
 
 #include "common/hash.hpp"
 #include "common/platform/process.hpp"
+#include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
+#include "common/test_util.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
@@ -4758,6 +4764,323 @@ TEST(StageOptTest, E21DoubleRangeIeee754AndKnownBitsAndNoLaundering) {
   EXPECT_TRUE(r_idiv.facts[2].double_range.IsFiniteNoNan());
   EXPECT_EQ(r_idiv.facts[2].double_range.lo, 5.0);
   EXPECT_EQ(r_idiv.facts[2].double_range.hi, 5.0);
+}
+
+TEST(StageOptTest, EncodedStageBridgesDoubleRangeFactAndPreservesEdges) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT disabled";
+  namespace fs = std::filesystem;
+  const fs::path dump_dir =
+      fs::temp_directory_path() / ("s11-enc-dbl-" + RandomString());
+  ASSERT_TRUE(fs::create_directory(dump_dir));
+  const ScopeExit cleanup([&] {
+    std::error_code ignored;
+    fs::remove_all(dump_dir, ignored);
+  });
+  const ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR",
+                              dump_dir.string().c_str());
+  const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", "a");
+
+  const LambScalar prog({{Kind::kInput, 0, 0, {}, VT::kDouble},
+                         {Kind::kInput, 1, 0, {}, VT::kDouble},
+                         {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble}});
+  const std::array<StageProgram::EncodedReadSpec, 2> specs{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+  };
+  ZoneMap zm_a;
+  zm_a.AddNulls(1);
+  zm_a.AddDouble(-1e308);
+  zm_a.AddDouble(1e308);
+  const std::array<Guard<const ZoneMap*>, 2> zms{
+      Guard<const ZoneMap*>{&zm_a},
+      Guard<const ZoneMap*>{nullptr},
+  };
+  const StageInputGuards guards{.zone_maps = zms};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const auto guarded =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards);
+  ASSERT_TRUE(guarded.has_value());
+  EXPECT_FALSE(
+      JitEncodedStage::Lookup(prog, specs, /*is_filter=*/false).has_value());
+  EXPECT_TRUE(JitEncodedStage::Lookup(prog, specs, /*is_filter=*/false, &guards)
+                  .has_value());
+
+  auto run_add = [](const JitEncodedStage& stg, const std::vector<double>& a,
+                    const std::vector<double>& b, uint64_t null_a,
+                    uint64_t null_b, std::vector<double>* out,
+                    uint64_t* out_nulls) {
+    out->assign(a.size(), 0.0);
+    *out_nulls = 0;
+    const std::array<EncodedColRuntime, 2> cols{
+        EncodedColRuntime{.data = a.data(),
+                          .null_bm = &null_a,
+                          .phys_rows = static_cast<uint32_t>(a.size())},
+        EncodedColRuntime{.data = b.data(),
+                          .null_bm = &null_b,
+                          .phys_rows = static_cast<uint32_t>(b.size())},
+    };
+    size_t out_n = 0;
+    const bool ok =
+        stg.Run(cols, nullptr, nullptr, a.size(), nullptr,
+                reinterpret_cast<uint64_t*>(out->data()), out_nulls, &out_n);
+    if (ok) EXPECT_EQ(out_n, a.size());
+    return ok;
+  };
+
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> a{1.5, -0.0, 0.0, 1.0, 1.0, 1.0};
+  const std::vector<double> b{2.5, -0.0, 5.0, 0.0, kInf, kNan};
+  std::vector<double> out;
+  uint64_t out_nulls = 0;
+
+  ASSERT_TRUE(run_add(*guarded, a, b, /*null_a=*/1ULL << 2,
+                      /*null_b=*/1ULL << 3, &out, &out_nulls));
+  EXPECT_EQ(out[0], 4.0);
+  EXPECT_EQ(out[1], 0.0);
+  EXPECT_TRUE(std::signbit(out[1]));
+  EXPECT_TRUE((out_nulls & (1ULL << 2)) != 0);
+  EXPECT_TRUE((out_nulls & (1ULL << 3)) != 0);
+  EXPECT_TRUE(std::isinf(out[4]) && out[4] > 0);
+  EXPECT_TRUE(std::isnan(out[5]));
+  // Finite + finite overflow to Inf must still fail closed.
+  EXPECT_FALSE(run_add(*guarded, {1e308}, {1e308}, 0, 0, &out, &out_nulls));
+
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump_dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  ASSERT_TRUE(fs::exists(stats_path));
+  std::ifstream ifs(stats_path);
+  const std::string stats_json((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+  EXPECT_NE(stats_json.find("\"double_range_proven\":"), std::string::npos)
+      << stats_json;
+  EXPECT_EQ(stats_json.find("\"double_range_proven\":0"), std::string::npos)
+      << stats_json;
+
+  // Unguarded compile preserves NaN/Inf/overflow identically.
+  const auto unguarded =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false);
+  ASSERT_TRUE(unguarded.has_value());
+  ASSERT_TRUE(
+      run_add(*unguarded, {kNan, kInf}, {1.0, 1.0}, 0, 0, &out, &out_nulls));
+  EXPECT_TRUE(std::isnan(out[0]));
+  EXPECT_TRUE(std::isinf(out[1]));
+  EXPECT_FALSE(run_add(*unguarded, {1e308}, {1e308}, 0, 0, &out, &out_nulls));
+
+  // ZoneMap containing NaN or Inf must not create a distinct finite-guarded
+  // cache entry or suppress Inf/NaN semantics.
+  ZoneMap zm_nan;
+  zm_nan.AddDouble(1.0);
+  zm_nan.AddDouble(kNan);
+  const std::array<Guard<const ZoneMap*>, 2> zms_nan{
+      Guard<const ZoneMap*>{&zm_nan}, Guard<const ZoneMap*>{nullptr}};
+  const StageInputGuards guards_nan{.zone_maps = zms_nan};
+  const auto nan_stg =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_nan);
+  ASSERT_TRUE(nan_stg.has_value());
+  ASSERT_TRUE(
+      run_add(*nan_stg, {kNan, kInf}, {1.0, 1.0}, 0, 0, &out, &out_nulls));
+  EXPECT_TRUE(std::isnan(out[0]));
+  EXPECT_TRUE(std::isinf(out[1]));
+
+  ZoneMap zm_inf;
+  zm_inf.AddDouble(-1.0);
+  zm_inf.AddDouble(kInf);
+  const std::array<Guard<const ZoneMap*>, 2> zms_inf{
+      Guard<const ZoneMap*>{&zm_inf}, Guard<const ZoneMap*>{nullptr}};
+  const StageInputGuards guards_inf{.zone_maps = zms_inf};
+  const auto inf_stg =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_inf);
+  ASSERT_TRUE(inf_stg.has_value());
+  ASSERT_TRUE(run_add(*inf_stg, {kInf}, {1.0}, 0, 0, &out, &out_nulls));
+  EXPECT_TRUE(std::isinf(out[0]));
+
+  // Tier D oracle ignores seeded facts and matches every edge value.
+  const ScopedEnvVar tier_d("TINYLAMB_JIT_TIER", "d");
+  const auto tier_d_stg =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards);
+  ASSERT_TRUE(tier_d_stg.has_value());
+  ASSERT_TRUE(run_add(*tier_d_stg, a, b, /*null_a=*/1ULL << 2,
+                      /*null_b=*/1ULL << 3, &out, &out_nulls));
+  EXPECT_EQ(out[0], 4.0);
+  EXPECT_TRUE(std::signbit(out[1]));
+  EXPECT_TRUE((out_nulls & (1ULL << 2)) != 0);
+  EXPECT_TRUE((out_nulls & (1ULL << 3)) != 0);
+  EXPECT_TRUE(std::isinf(out[4]) && out[4] > 0);
+  EXPECT_TRUE(std::isnan(out[5]));
+  EXPECT_FALSE(run_add(*tier_d_stg, {1e308}, {1e308}, 0, 0, &out, &out_nulls));
+}
+
+TEST(StageOptTest, EncodedStageWidenedIntRangeCacheKeysAndTierDParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT disabled";
+  const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", "a");
+
+  const LambScalar prog({{Kind::kInput, 0, 0, {}, VT::kInt64},
+                         {Kind::kImm, 0, 0, {}, VT::kInt64},
+                         {Kind::kBinary, 0, 1, Op::kLessThan, VT::kInt64}},
+                        {}, {}, {}, {1000});
+  const std::array<StageProgram::EncodedReadSpec, 1> specs{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .has_nulls = true},
+  };
+  ZoneMap zm_i8;
+  zm_i8.AddNulls(1);
+  zm_i8.AddIntRange(0, 100, 4);
+  ZoneMap zm_i16;
+  zm_i16.AddNulls(1);
+  zm_i16.AddIntRange(0, 5000, 4);
+  const std::array<Guard<const ZoneMap*>, 1> g_i8{
+      Guard<const ZoneMap*>{&zm_i8}};
+  const std::array<Guard<const ZoneMap*>, 1> g_i16{
+      Guard<const ZoneMap*>{&zm_i16}};
+  const StageInputGuards guards_i8{.zone_maps = g_i8};
+  const StageInputGuards guards_i16{.zone_maps = g_i16};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const auto stg_i8 =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_i8);
+  ASSERT_TRUE(stg_i8.has_value());
+  EXPECT_FALSE(
+      JitEncodedStage::Lookup(prog, specs, false, &guards_i16).has_value());
+  EXPECT_FALSE(JitEncodedStage::Lookup(prog, specs, false).has_value());
+
+  const auto stg_i16 =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_i16);
+  ASSERT_TRUE(stg_i16.has_value());
+  const auto stg_none = JitEncodedStage::Compile(prog, specs, false);
+  ASSERT_TRUE(stg_none.has_value());
+
+  auto run_lt = [](const JitEncodedStage& stg, const std::vector<int64_t>& in,
+                   uint64_t null_in, std::vector<uint64_t>* out,
+                   uint64_t* out_nulls) {
+    out->assign(in.size(), 99);
+    *out_nulls = 0;
+    const std::array<EncodedColRuntime, 1> cols{
+        EncodedColRuntime{.data = in.data(),
+                          .null_bm = &null_in,
+                          .phys_rows = static_cast<uint32_t>(in.size())}};
+    size_t out_n = 0;
+    ASSERT_TRUE(stg.Run(cols, nullptr, nullptr, in.size(), nullptr, out->data(),
+                        out_nulls, &out_n));
+    EXPECT_EQ(out_n, in.size());
+  };
+
+  std::vector<uint64_t> out;
+  uint64_t out_nulls = 0;
+  run_lt(*stg_i8, {0, 50, 0, 100}, 1ULL << 2, &out, &out_nulls);
+  EXPECT_EQ(out, (std::vector<uint64_t>{1, 1, 0, 1}));
+  EXPECT_EQ(out_nulls, 1ULL << 2);
+
+  run_lt(*stg_i16, {500, 1000, 0, 2000}, 1ULL << 2, &out, &out_nulls);
+  EXPECT_EQ(out, (std::vector<uint64_t>{1, 0, 0, 0}));
+  EXPECT_EQ(out_nulls, 1ULL << 2);
+
+  run_lt(*stg_none, {500, 1000, 0, 2000, INT64_MAX}, 1ULL << 2, &out,
+         &out_nulls);
+  EXPECT_EQ(out, (std::vector<uint64_t>{1, 0, 0, 0, 0}));
+  EXPECT_EQ(out_nulls, 1ULL << 2);
+
+  const ScopedEnvVar tier_d("TINYLAMB_JIT_TIER", "d");
+  const auto stg_d =
+      JitEncodedStage::Compile(prog, specs, /*is_filter=*/false, &guards_i8);
+  ASSERT_TRUE(stg_d.has_value());
+  run_lt(*stg_d, {500, 1000, 0, 2000}, 1ULL << 2, &out, &out_nulls);
+  EXPECT_EQ(out, (std::vector<uint64_t>{1, 0, 0, 0}));
+  EXPECT_EQ(out_nulls, 1ULL << 2);
+}
+
+TEST(StageOptTest, EncodedStageConstNullDoubleAndDateNullRowsRemainSound) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT disabled";
+  const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", "a");
+
+  const LambScalar dbl_prog({{Kind::kInput, 0, 0, {}, VT::kDouble},
+                             {Kind::kInput, 1, 0, {}, VT::kDouble},
+                             {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble}});
+  const std::array<StageProgram::EncodedReadSpec, 2> dbl_specs{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kConst,
+          .width_spec = 8,
+          .is_f64 = true,
+          .const_is_null = true},
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+  };
+  ZoneMap zm_b;
+  zm_b.AddDouble(-10.0);
+  zm_b.AddDouble(10.0);
+  const std::array<Guard<const ZoneMap*>, 2> zms{Guard<const ZoneMap*>{nullptr},
+                                                 Guard<const ZoneMap*>{&zm_b}};
+  const StageInputGuards dbl_guards{.zone_maps = zms};
+  const auto dbl_stg =
+      JitEncodedStage::Compile(dbl_prog, dbl_specs, false, &dbl_guards);
+  ASSERT_TRUE(dbl_stg.has_value());
+  const std::vector<double> b{1.0, 2.0, std::numeric_limits<double>::infinity(),
+                              std::numeric_limits<double>::quiet_NaN()};
+  uint64_t null_b = 1ULL << 1;
+  std::vector<uint64_t> out(b.size(), 123);
+  uint64_t out_nulls = 0;
+  size_t out_n = 0;
+  const std::array<EncodedColRuntime, 2> dbl_cols{
+      EncodedColRuntime{.phys_rows = static_cast<uint32_t>(b.size())},
+      EncodedColRuntime{.data = b.data(),
+                        .null_bm = &null_b,
+                        .phys_rows = static_cast<uint32_t>(b.size())},
+  };
+  ASSERT_TRUE(dbl_stg->Run(dbl_cols, nullptr, nullptr, b.size(), nullptr,
+                           out.data(), &out_nulls, &out_n));
+  EXPECT_EQ(out_n, b.size());
+  EXPECT_EQ(out_nulls, 0xFULL);
+
+  // DATE with guarded [kDateMinDays, kDateMaxDays] and NULL rows.
+  const LambScalar date_prog({{Kind::kInput, 0, 0, {}, VT::kDate},
+                              {Kind::kImm, 0, 0, {}, VT::kInt64},
+                              {Kind::kBinary, 0, 1, Op::kAdd, VT::kDate}},
+                             {}, {}, {}, {0});
+  ASSERT_TRUE(date_prog.Valid());
+  const std::array<StageProgram::EncodedReadSpec, 1> date_specs{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .has_nulls = true},
+  };
+  ZoneMap zm_d;
+  zm_d.AddNulls(1);
+  zm_d.AddDateRange(kDateMinDays, kDateMaxDays, 4);
+  const std::array<Guard<const ZoneMap*>, 1> g_d{Guard<const ZoneMap*>{&zm_d}};
+  const StageInputGuards date_guards{.zone_maps = g_d};
+  const auto date_stg =
+      JitEncodedStage::Compile(date_prog, date_specs, false, &date_guards);
+  ASSERT_TRUE(date_stg.has_value());
+  const std::vector<int64_t> days{kDateMinDays, 0, 12345, kDateMaxDays};
+  uint64_t null_d = 1ULL << 1;
+  out.assign(days.size(), 0);
+  out_nulls = 0;
+  const std::array<EncodedColRuntime, 1> date_cols{
+      EncodedColRuntime{.data = days.data(),
+                        .null_bm = &null_d,
+                        .phys_rows = static_cast<uint32_t>(days.size())}};
+  ASSERT_TRUE(date_stg->Run(date_cols, nullptr, nullptr, days.size(), nullptr,
+                            out.data(), &out_nulls, &out_n));
+  EXPECT_EQ(out_n, days.size());
+  EXPECT_EQ(static_cast<int64_t>(out[0]), kDateMinDays);
+  EXPECT_EQ(out_nulls, 1ULL << 1);
+  EXPECT_EQ(static_cast<int64_t>(out[2]), 12345);
+  EXPECT_EQ(static_cast<int64_t>(out[3]), kDateMaxDays);
 }
 
 }  // namespace
