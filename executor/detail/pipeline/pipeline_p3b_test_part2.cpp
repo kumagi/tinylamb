@@ -29853,8 +29853,9 @@ TEST(PipelineP3bTest, E21FrameGuardNotNullForwardingAndOuterJoinSafety) {
       StageInputGuards{.zone_maps = null_zms}, nn_only));
   EXPECT_FALSE(GuardsSatisfyFrameGuardSpec(StageInputGuards{}, nn_only));
 
-  // BatchSatisfiesFrameGuards enforces spec.not_null (and fails closed when a
-  // ZoneMap is absent or reports NULLs).
+  // BatchSatisfiesFrameGuards enforces spec.not_null, accepting structurally
+  // guaranteed non-null columns when ZoneMaps are absent and failing closed
+  // on NULLs, const-NULLs, or outer-join kNullRowIndex rows.
   const Schema sc(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   DataChunk nn_chunk(sc);
@@ -29867,12 +29868,15 @@ TEST(PipelineP3bTest, E21FrameGuardNotNullForwardingAndOuterJoinSafety) {
   TileView nn_tile;
   TileView null_tile;
   TileView no_zm_tile;
+  TileView no_zm_null_tile;
   ASSERT_SUCCESS(TileViewFromDataChunk(nn_chunk, arena, &nn_tile));
   ASSERT_SUCCESS(TileViewFromDataChunk(null_chunk, arena, &null_tile));
   ASSERT_SUCCESS(TileViewFromDataChunk(nn_chunk, arena, &no_zm_tile));
+  ASSERT_SUCCESS(TileViewFromDataChunk(null_chunk, arena, &no_zm_null_tile));
   nn_tile.SetZoneMaps({&nn_zm, nullptr});
   null_tile.SetZoneMaps({&null_zm, nullptr});
   no_zm_tile.SetZoneMaps({});
+  no_zm_null_tile.SetZoneMaps({});
   const std::array<size_t, 2> slot_inputs{0, 1};
   const std::array<std::span<const size_t>, 1> frame_inputs{slot_inputs};
   const std::array<int64_t, 0> empty_lits{};
@@ -29883,14 +29887,20 @@ TEST(PipelineP3bTest, E21FrameGuardNotNullForwardingAndOuterJoinSafety) {
                                         nn_only_specs));
   EXPECT_FALSE(BatchSatisfiesFrameGuards(null_tile, frame_inputs, frame_lits,
                                          nn_only_specs));
-  EXPECT_FALSE(BatchSatisfiesFrameGuards(no_zm_tile, frame_inputs, frame_lits,
-                                         nn_only_specs));
+  EXPECT_TRUE(BatchSatisfiesFrameGuards(no_zm_tile, frame_inputs, frame_lits,
+                                        nn_only_specs));
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(no_zm_null_tile, frame_inputs,
+                                         frame_lits, nn_only_specs));
   // Outer-join NULL-extended selection entry fails closed even when the
-  // physical column's ZoneMap reports NullCount() == 0.
+  // physical column's ZoneMap reports NullCount() == 0 or is absent.
   TileView null_sel_tile = nn_tile;
   const std::array<uint32_t, 2> null_sel{0, kNullRowIndex};
   null_sel_tile.SetSelection(null_sel.data(), null_sel.size());
   EXPECT_FALSE(BatchSatisfiesFrameGuards(null_sel_tile, frame_inputs,
+                                         frame_lits, nn_only_specs));
+  TileView no_zm_null_sel_tile = no_zm_tile;
+  no_zm_null_sel_tile.SetSelection(null_sel.data(), null_sel.size());
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(no_zm_null_sel_tile, frame_inputs,
                                          frame_lits, nn_only_specs));
 
   // CollectFrameInputGuards keeps no_null=false when range alone already
@@ -32456,6 +32466,284 @@ TEST(PipelineP3bTest, GraceTileStagingSelectedTileIndicesAndPositions) {
   std::sort(actual.begin(), actual.end());
   EXPECT_EQ(actual, expected);
   EXPECT_LE(total_frames, size_t{8});
+}
+
+TEST(PipelineP3bTest, S11NonNullWithoutZoneMapAndAlternatingNullSafety) {
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  constexpr int64_t kRows = 64;
+  DataChunk nn_chunk(sc);
+  DataChunk null_a_chunk(sc);
+  DataChunk null_a_zero_b_chunk(sc);
+  for (int64_t i = 0; i < kRows; ++i) {
+    nn_chunk.Append(Row({Value(i + 1), i % 2 == 0 ? Value() : Value(0LL)}));
+    null_a_chunk.Append(Row(
+        {i == 5 ? Value() : Value(i + 1), i == 5 ? Value(7LL) : Value(0LL)}));
+    null_a_zero_b_chunk.Append(
+        Row({i == 5 ? Value() : Value(i + 1), Value(0LL)}));
+  }
+
+  TileArena arena;
+  TileView nn_tile;
+  TileView null_a_tile;
+  TileView null_a_zero_b_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(nn_chunk, arena, &nn_tile));
+  ASSERT_SUCCESS(TileViewFromDataChunk(null_a_chunk, arena, &null_a_tile));
+  ASSERT_SUCCESS(
+      TileViewFromDataChunk(null_a_zero_b_chunk, arena, &null_a_zero_b_tile));
+  nn_tile.SetZoneMaps({});
+  null_a_tile.SetZoneMaps({});
+  null_a_zero_b_tile.SetZoneMaps({});
+
+  LambProjectionStage::Item coal_item;
+  coal_item.inputs = {0, 1};
+  coal_item.program.code = {
+      {LambScalar::Kind::kInput, 0},
+      {LambScalar::Kind::kImm, 0},
+      {LambScalar::Kind::kInput, 1},
+      {LambScalar::Kind::kBinary, 1, 2, BinaryOperation::kModulo},
+      {LambScalar::Kind::kCoalesce, 0, 3}};
+  coal_item.program.num_inputs = 2;
+  coal_item.program.imm_words = {100};
+  ASSERT_TRUE(coal_item.program.Valid());
+  const LambProjectionStage::Bound coal_bound{coal_item, LambLiteralFrame{},
+                                              std::nullopt};
+
+  std::vector<ZoneMap> zm_buf;
+  std::vector<Guard<const ZoneMap*>> g_zm_buf;
+  GuardedStageKernel::FrameGuardSpec coal_spec;
+  StageInputGuards coal_guards;
+  bool coal_unlocks = false;
+  EXPECT_TRUE(CollectFrameInputGuards(nn_tile, coal_bound,
+                                      /*is_selection=*/false, &zm_buf,
+                                      &g_zm_buf, &coal_spec, &coal_guards,
+                                      &coal_unlocks));
+  EXPECT_TRUE(coal_unlocks);
+  ASSERT_EQ(coal_spec.bounds.size(), 2U);
+  EXPECT_FALSE(coal_spec.bounds[0].active);
+  EXPECT_FALSE(coal_spec.bounds[1].active);
+  ASSERT_EQ(coal_spec.not_null.size(), 2U);
+  EXPECT_EQ(coal_spec.not_null[0], 1U);
+  EXPECT_EQ(coal_spec.not_null[1], 0U);
+  EXPECT_TRUE(coal_guards.not_null.empty());
+
+  const StageOptResult analysis =
+      AnalyzeLambScalar(coal_item.program, {}, coal_guards);
+  EXPECT_TRUE(analysis.used_zone_map_guard);
+  ASSERT_EQ(analysis.facts.size(), coal_item.program.code.size());
+  EXPECT_EQ(analysis.facts[0].null_state, NullState::kNotNull);
+  EXPECT_EQ(analysis.facts[0].null_strength, FactStrength::kGuarded);
+  EXPECT_EQ(analysis.facts[4].error_state, ErrorState::kNever);
+  EXPECT_EQ(analysis.facts[4].error_strength, FactStrength::kGuarded);
+
+  const std::array<size_t, 2> slot_inputs{0, 1};
+  const std::array<std::span<const size_t>, 1> frame_inputs{slot_inputs};
+  const std::array<int64_t, 0> empty_lits{};
+  const std::array<std::span<const int64_t>, 1> frame_lits{empty_lits};
+  const std::array<GuardedStageKernel::FrameGuardSpec, 1> coal_specs{coal_spec};
+  EXPECT_TRUE(
+      BatchSatisfiesFrameGuards(nn_tile, frame_inputs, frame_lits, coal_specs));
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(null_a_tile, frame_inputs, frame_lits,
+                                         coal_specs));
+
+  TileView null_sel_tile = nn_tile;
+  std::vector<uint32_t> sel_with_null;
+  sel_with_null.reserve(kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    sel_with_null.push_back(i == 10 ? kNullRowIndex : i);
+  }
+  null_sel_tile.SetSelection(sel_with_null.data(),
+                             static_cast<uint32_t>(sel_with_null.size()));
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(null_sel_tile, frame_inputs,
+                                         frame_lits, coal_specs));
+  std::vector<ZoneMap> sel_zm_buf;
+  std::vector<Guard<const ZoneMap*>> sel_g_zm_buf;
+  GuardedStageKernel::FrameGuardSpec sel_spec;
+  StageInputGuards sel_guards;
+  bool sel_unlocks = false;
+  EXPECT_FALSE(CollectFrameInputGuards(null_sel_tile, coal_bound,
+                                       /*is_selection=*/false, &sel_zm_buf,
+                                       &sel_g_zm_buf, &sel_spec, &sel_guards,
+                                       &sel_unlocks));
+  EXPECT_FALSE(sel_unlocks);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnView, const_null_col,
+      TileColumnView::MakeConstNull(ValueType::kInt64,
+                                    PhysType::FromLogical(ValueType::kInt64),
+                                    kRows, arena));
+  TileView const_null_tile;
+  const_null_tile.SetColumns(kRows, {const_null_col, nn_tile.Col(1)});
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(const_null_tile, frame_inputs,
+                                         frame_lits, coal_specs));
+
+  const std::array<int64_t, 1> rle_vals{42};
+  const std::array<uint32_t, 1> rle_ends{static_cast<uint32_t>(kRows)};
+  const std::array<uint64_t, 1> rle_null_bm{1ULL};
+  TileColumnView rle_null_col;
+  rle_null_col.data = rle_vals.data();
+  rle_null_col.null_bm = nullptr;
+  rle_null_col.phys_rows = kRows;
+  rle_null_col.null_count = 0;
+  rle_null_col.logical_type = ValueType::kInt64;
+  rle_null_col.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  rle_null_col.encoding = TileEncoding::kRle;
+  rle_null_col.meta.rle = {rle_ends.data(), rle_null_bm.data(), 1, 1};
+  TileView rle_null_tile;
+  rle_null_tile.SetColumns(kRows, {rle_null_col, nn_tile.Col(1)});
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(rle_null_tile, frame_inputs,
+                                         frame_lits, coal_specs));
+
+  // Pure frame_literals guard (no ZoneMaps, nullable column a) still unlocks.
+  LambProjectionStage::Item lit_mod_item;
+  lit_mod_item.inputs = {0};
+  lit_mod_item.program.code = {
+      {LambScalar::Kind::kInput, 0},
+      {LambScalar::Kind::kFrameSlot, 0, 0},
+      {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kModulo}};
+  lit_mod_item.program.num_inputs = 1;
+  lit_mod_item.program.num_frame_slots = 1;
+  ASSERT_TRUE(lit_mod_item.program.Valid());
+  LambLiteralFrame lit_frame;
+  lit_frame.words = {2};
+  const LambProjectionStage::Bound lit_mod_bound{lit_mod_item, lit_frame,
+                                                 std::nullopt};
+  GuardedStageKernel::FrameGuardSpec lit_spec;
+  StageInputGuards lit_guards;
+  bool lit_unlocks = false;
+  EXPECT_TRUE(CollectFrameInputGuards(null_a_tile, lit_mod_bound,
+                                      /*is_selection=*/false, &zm_buf,
+                                      &g_zm_buf, &lit_spec, &lit_guards,
+                                      &lit_unlocks));
+  EXPECT_TRUE(lit_unlocks);
+  EXPECT_TRUE(lit_spec.not_null.empty());
+  ASSERT_EQ(lit_spec.frame_literals.size(), 1U);
+  EXPECT_EQ(lit_spec.frame_literals[0], 2);
+  const std::array<size_t, 1> div_slots{0};
+  const std::array<std::span<const size_t>, 1> div_inputs{div_slots};
+  const std::array<int64_t, 1> two_lits{2};
+  const std::array<int64_t, 1> zero_lits{0};
+  const std::array<std::span<const int64_t>, 1> two_frame_lits{two_lits};
+  const std::array<std::span<const int64_t>, 1> zero_frame_lits{zero_lits};
+  const std::array<GuardedStageKernel::FrameGuardSpec, 1> lit_specs{lit_spec};
+  EXPECT_TRUE(BatchSatisfiesFrameGuards(null_a_tile, div_inputs, two_frame_lits,
+                                        lit_specs));
+  EXPECT_FALSE(BatchSatisfiesFrameGuards(null_a_tile, div_inputs,
+                                         zero_frame_lits, lit_specs));
+
+  // Alternating non-null -> NULL -> non-null -> kNullRowIndex through a real
+  // ProjectOp verifies zero cache-key poisoning and exact error behavior.
+  const Expression coal_expr = FunctionCallExp(
+      "COALESCE",
+      {ColumnValueExp("a"),
+       BinaryExpressionExp(ConstantValueExp(Value(100LL)),
+                           BinaryOperation::kModulo, ColumnValueExp("b"))});
+  const ScopedEnvVar eager("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ProjectOp proj(std::vector<NamedExpression>{{"r", coal_expr}}, sc);
+  ASSERT_SUCCESS(proj.Open(&ctx));
+  auto run_proj = [&](const TileView& in) -> StatusOr<std::vector<Value>> {
+    TileArena out_arena;
+    TileView out;
+    bool exhausted = false;
+    RETURN_IF_FAIL(proj.ProcessTile(&ctx, in, out_arena, &out, &exhausted));
+    std::vector<Value> vals;
+    vals.reserve(out.Size());
+    for (uint32_t r = 0; r < out.Size(); ++r) {
+      vals.push_back(out.ValueAt(0, r));
+    }
+    return vals;
+  };
+
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Value>, r1, run_proj(nn_tile));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Value>, r2, run_proj(null_a_tile));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Value>, r3, run_proj(nn_tile));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Value>, r4, run_proj(null_sel_tile));
+  const StatusOr<std::vector<Value>> err_res = run_proj(null_a_zero_b_tile);
+
+  ASSERT_EQ(r1.size(), static_cast<size_t>(kRows));
+  ASSERT_EQ(r2.size(), static_cast<size_t>(kRows));
+  EXPECT_EQ(r1, r3);
+  EXPECT_FALSE(err_res.HasValue());
+  for (int64_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(r1[i], Value(i + 1));
+    EXPECT_EQ(r2[i], i == 5 ? Value(2LL) : Value(i + 1));
+    EXPECT_EQ(r4[i], i == 10 ? Value() : Value(i + 1));
+  }
+
+  // End-to-end SQL check: packed scan + alternating NULL/non-NULL blocks +
+  // LEFT JOIN kNullRowIndex output must match AST exactly.
+  const std::string prefix = "p3b_s11_nn_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) {
+      out.push_back(std::move(row));
+    }
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_TRUE(run_sql(tx,
+                        "CREATE TABLE s11_l (id INT64 NOT NULL, a INT64, "
+                        "b INT64, s VARCHAR);")
+                    .HasValue());
+    ASSERT_TRUE(
+        run_sql(tx, "CREATE TABLE s11_r (id INT64 NOT NULL, k INT64 NOT NULL);")
+            .HasValue());
+    std::string l_ins = "INSERT INTO s11_l VALUES ";
+    std::string r_ins = "INSERT INTO s11_r VALUES ";
+    bool first_r = true;
+    for (int64_t i = 0; i < 2048; ++i) {
+      if (i > 0) l_ins += ", ";
+      const bool null_block = (i >= 512 && i < 1024);
+      const std::string a =
+          (null_block && i % 8 == 0) ? "NULL" : std::to_string(i + 1);
+      const std::string b = (null_block && i % 8 == 0) ? "7" : "0";
+      const std::string s = (null_block && i % 16 == 0)
+                                ? "NULL"
+                                : ("'v" + std::to_string(i % 5) + "'");
+      l_ins += "(" + std::to_string(i) + ", " + a + ", " + b + ", " + s + ")";
+      if (i % 3 == 0) {
+        if (!first_r) r_ins += ", ";
+        first_r = false;
+        r_ins += "(" + std::to_string(i) + ", " + std::to_string(i + 10) + ")";
+      }
+    }
+    ASSERT_TRUE(run_sql(tx, l_ins + ";").HasValue());
+    ASSERT_TRUE(run_sql(tx, r_ins + ";").HasValue());
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+  const std::string sql =
+      "SELECT COUNT(*), SUM(COALESCE(l.a, MOD(100, l.b))), "
+      "COUNT(COALESCE(l.s, 'fallback')), SUM(COALESCE(r.k, -1)) "
+      "FROM s11_l l LEFT JOIN s11_r r ON l.id = r.id "
+      "WHERE COALESCE(l.s, '') <> 'never';";
+  std::vector<Row> jit_rows;
+  std::vector<Row> ast_rows;
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got, run_sql(ro, sql));
+    jit_rows = std::move(got);
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  }
+  {
+    const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref, run_sql(ro, sql));
+    ast_rows = std::move(ref);
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  }
+  EXPECT_EQ(jit_rows, ast_rows);
 }
 
 }  // namespace
