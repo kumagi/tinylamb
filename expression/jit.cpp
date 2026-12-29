@@ -2500,7 +2500,7 @@ OptK JitInt64Kernels::Impl::Compile(
     auto pack_bits = [&](const LambScalar& gp, span<const uint8_t> op_role,
                          const StageOptResult& r, bool promote_wp) {
       string out;
-      out.reserve(r.facts.size() * 2U + 1U);
+      out.reserve(r.facts.size() * 3U + 1U);
       for (size_t i = 0; i < r.facts.size(); ++i) {
         const auto& f = r.facts[i];
         const auto& inst = gp.code[i];
@@ -2542,6 +2542,18 @@ OptK JitInt64Kernels::Impl::Compile(
             ((narrow_bucket & 2U) ? 512U : 0U));
         out.push_back(static_cast<char>(bits & 0xFFU));
         out.push_back(static_cast<char>((bits >> 8U) & 0xFFU));
+        // Encode `(pow2_shift, pow2_from_lhs)` for INT64 `*` because
+        // `jit_scalar.cpp` folds unchecked multiplies into `Shl(var, shift)`.
+        if (inst.kind == LK::kBinary && inst.type == VT::kInt64 &&
+            inst.op == BO::kMultiply) {
+          const uint8_t pow2_byte =
+              (f.pow2_shift != ScalarInstFacts::kNoPow2Shift &&
+               f.pow2_shift <= 63U)
+                  ? static_cast<uint8_t>((f.pow2_shift & 0x3FU) |
+                                         (f.pow2_from_lhs ? 0x80U : 0U))
+                  : uint8_t{0};
+          out.push_back(static_cast<char>(pow2_byte));
+        }
       }
       out.push_back(
           static_cast<char>((promote_wp || r.all_unchecked) ? 1U : 0U));

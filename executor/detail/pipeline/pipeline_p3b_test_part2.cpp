@@ -32746,5 +32746,86 @@ TEST(PipelineP3bTest, S11NonNullWithoutZoneMapAndAlternatingNullSafety) {
   EXPECT_EQ(jit_rows, ast_rows);
 }
 
+TEST(PipelineP3bTest,
+     Pow2ShiftGuardCacheKeySeparatesMultipliersAndOperandSide) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar eager("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+
+  constexpr size_t kRows = 128;
+  std::vector<int64_t> x_vals(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    x_vals[i] = static_cast<int64_t>(i % 101);
+  }
+  ZoneMap x_zm;
+  x_zm.AddIntRange(0, 100, kRows);
+  const std::array<Guard<const ZoneMap*>, 1> zm_guard{
+      Guard<const ZoneMap*>(&x_zm)};
+
+  // Distinct pow2 multipliers (2 vs 4) produce the same narrow_bucket (i16)
+  // and unchecked bit, so Int64KernelsCache must key on pow2_shift and
+  // pow2_from_lhs to avoid serving a cached shift kernel for another factor.
+  LambScalar rhs_mul;
+  rhs_mul.code = {
+      {LambScalar::Kind::kInput, 0},
+      {LambScalar::Kind::kFrameSlot, 0, 0},
+      {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kMultiply}};
+  rhs_mul.num_inputs = 1;
+  rhs_mul.num_frame_slots = 1;
+  ASSERT_TRUE(rhs_mul.Valid());
+
+  LambScalar lhs_mul;
+  lhs_mul.code = {
+      {LambScalar::Kind::kFrameSlot, 0, 0},
+      {LambScalar::Kind::kInput, 0},
+      {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kMultiply}};
+  lhs_mul.num_inputs = 1;
+  lhs_mul.num_frame_slots = 1;
+  ASSERT_TRUE(lhs_mul.Valid());
+
+  auto run_mul = [&](const LambScalar& prog, int64_t factor,
+                     bool with_zm) -> std::vector<int64_t> {
+    const std::array<int64_t, 1> lit_words{factor};
+    const StageInputGuards guards{
+        .zone_maps = with_zm ? std::span<const Guard<const ZoneMap*>>(zm_guard)
+                             : std::span<const Guard<const ZoneMap*>>{},
+        .frame_literals = lit_words,
+    };
+    const std::optional<JitInt64Kernels> k =
+        JitInt64Kernels::CompileStage(prog, nullptr, {}, nullptr, &guards);
+    if (!k.has_value()) {
+      ADD_FAILURE() << "CompileStage returned nullopt for factor=" << factor;
+      return {};
+    }
+    std::vector<int64_t> out_vals(kRows, -1);
+    std::vector<uint64_t> out_nulls((kRows + 63U) / 64U, 0ULL);
+    const std::array<LambScalar::Input, 1> inputs{
+        LambScalar::Input{.values = x_vals.data(), .nulls = nullptr}};
+    const uint64_t got = k->RunStage(inputs.data(), lit_words.data(), nullptr,
+                                     kRows, out_vals.data(), out_nulls.data());
+    EXPECT_EQ(got, kRows);
+    return out_vals;
+  };
+
+  for (const bool with_zm : {true, false}) {
+    for (const LambScalar* prog : {&rhs_mul, &lhs_mul}) {
+      const std::vector<int64_t> m2 = run_mul(*prog, 2, with_zm);
+      const std::vector<int64_t> m4 = run_mul(*prog, 4, with_zm);
+      const std::vector<int64_t> m3 = run_mul(*prog, 3, with_zm);
+      const std::vector<int64_t> m2_again = run_mul(*prog, 2, with_zm);
+      ASSERT_EQ(m2.size(), kRows);
+      ASSERT_EQ(m4.size(), kRows);
+      ASSERT_EQ(m3.size(), kRows);
+      ASSERT_EQ(m2_again.size(), kRows);
+      for (size_t i = 0; i < kRows; ++i) {
+        EXPECT_EQ(m2[i], x_vals[i] * 2);
+        EXPECT_EQ(m4[i], x_vals[i] * 4);
+        EXPECT_EQ(m3[i], x_vals[i] * 3);
+        EXPECT_EQ(m2_again[i], x_vals[i] * 2);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
