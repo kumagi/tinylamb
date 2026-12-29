@@ -14254,5 +14254,104 @@ TEST(PipelineP3aTest, E23K20GroupedConditionalAggDispatchParity) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3aTest, S11TryFactorAffineSumGuardedNonNullParity) {
+  const Schema in_schema("in", {Column("a", ValueType::kInt64)});
+  const Schema out_schema(
+      "out", {Column("s", ValueType::kInt64), Column("c", ValueType::kInt64)});
+  const Expression affine = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{3}))),
+      BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{7})));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, affine),
+      AggregateExpressionExp(AggregationType::kCount, nullptr)};
+  const auto affine_item = LambProjectionStage::Match(0, affine, in_schema);
+  ASSERT_TRUE(affine_item.has_value());
+  const std::vector<LambProjectionStage::Item> child_items{*affine_item};
+  auto run_once = [&](bool ast_mode,
+                      std::string* explain_out =
+                          nullptr) -> StatusOr<std::pair<int64_t, int64_t>> {
+    std::optional<ScopedEnvVar> ast;
+    if (ast_mode) ast.emplace("TINYLAMB_JIT_TIER", "ast");
+    PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+    OocGroupAggSink sink(in_schema, {}, aggs, out_schema);
+    sink.BindReduction({0}, {0}, nullptr, child_items);
+    RETURN_IF_FAIL(sink.Init(&ctx, 1));
+
+    // Tile 1: ZoneMap satisfies ValueCount()+NullCount()==phys_rows (123+5=128)
+    // while conservatively over-reporting NullCount()>0 on a non-null tile.
+    DataChunk c1(in_schema, 128);
+    for (int64_t i = 0; i < 128; ++i) c1.Append(Row({Value(i)}));
+    TileArena a1;
+    TileView t1;
+    RETURN_IF_FAIL(TileViewFromDataChunk(c1, a1, &t1));
+    ZoneMap zm1;
+    zm1.AddIntRange(0, 127, 123);
+    zm1.AddNulls(5);
+    t1.SetZoneMaps({&zm1});
+    RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, t1));
+
+    // Tile 2: ZoneMap reports NullCount()>0 (112+16=128) and tile has NULLs;
+    // must not reuse a null_free=true cache entry from Tile 1.
+    DataChunk c2(in_schema, 128);
+    for (int64_t i = 0; i < 128; ++i) {
+      c2.Append(Row({(i % 8 == 0) ? Value() : Value(i)}));
+    }
+    TileArena a2;
+    TileView t2;
+    RETURN_IF_FAIL(TileViewFromDataChunk(c2, a2, &t2));
+    ZoneMap zm2;
+    zm2.AddIntRange(0, 127, 112);
+    zm2.AddNulls(16);
+    t2.SetZoneMaps({&zm2});
+    RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, t2));
+
+    // Tile 3: selection contains kNullRowIndex (must not assert non-null).
+    std::vector<uint32_t> sel;
+    sel.reserve(65);
+    for (uint32_t i = 0; i < 64; ++i) sel.push_back(i);
+    sel.push_back(kNullRowIndex);
+    TileArena a3;
+    TileView t3;
+    RETURN_IF_FAIL(TileViewFromDataChunk(c1, a3, &t3));
+    t3.SetSelection(sel.data(), static_cast<uint32_t>(sel.size()));
+    t3.SetZoneMaps({&zm1});
+    RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, t3));
+
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
+    RETURN_IF_FAIL(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_RETURN(bool, more, TestNextChunk(*src, &ctx, &out));
+    if (!more || out.Size() != 1U) return Status::kCorrupt;
+    if (explain_out != nullptr) {
+      std::ostringstream oss;
+      sink.DumpExplain(oss, 0);
+      *explain_out = oss.str();
+    }
+    return std::make_pair(out.RowAt(0)[0].AsInt64(), out.RowAt(0)[1].AsInt64());
+  };
+
+  using Pair = std::pair<int64_t, int64_t>;
+  std::string explain;
+  ASSIGN_OR_ASSERT_FAIL(Pair, got, run_once(/*ast_mode=*/false, &explain));
+  ASSIGN_OR_ASSERT_FAIL(Pair, ref, run_once(/*ast_mode=*/true));
+
+  int64_t expected_sum = 0;
+  for (int64_t i = 0; i < 128; ++i) {
+    expected_sum += i * 3 + 7;
+    if (i % 8 != 0) {
+      expected_sum += i * 3 + 7;
+    }
+  }
+  for (int64_t i = 0; i < 64; ++i) {
+    expected_sum += i * 3 + 7;
+  }
+  const int64_t expected_cnt = 128 + 128 + 65;
+  EXPECT_NE(explain.find("affine_sum_batches="), std::string::npos) << explain;
+  EXPECT_EQ(got, std::make_pair(expected_sum, expected_cnt));
+  EXPECT_EQ(got, ref);
+}
+
 }  // namespace
 }  // namespace tinylamb

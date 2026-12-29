@@ -4496,6 +4496,41 @@ AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
 
 namespace {
 
+[[nodiscard]] bool TileSelectionHasNullRowIndex(
+    const TileView& input) noexcept {
+  if (!input.HasSelection()) return false;
+  const uint32_t* sel = input.SelectionData();
+  const uint32_t n = input.Size();
+  for (uint32_t i = 0; i < n; ++i) {
+    if (sel[i] == kNullRowIndex) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool TileColumnIsGuaranteedNonNull(
+    const TileView& input, size_t col_slot, bool sel_has_null_row) noexcept {
+  if (sel_has_null_row || input.PhysicalSize() == 0 ||
+      col_slot >= input.ColumnCount()) {
+    return false;
+  }
+  const TileColumnView& col = input.Col(col_slot);
+  if (col.phys_rows != input.PhysicalSize() ||
+      col.logical_type == ValueType::kNull ||
+      col.encoding == TileEncoding::kRowRef ||
+      (col.encoding == TileEncoding::kConst &&
+       (col.const_is_null || col.data == nullptr))) {
+    return false;
+  }
+  if (col.null_count != 0 || col.null_bm != nullptr) {
+    return false;
+  }
+  if (col.encoding == TileEncoding::kRle &&
+      col.meta.rle.run_null_bm != nullptr) {
+    return false;
+  }
+  return true;
+}
+
 // LambProjectionStage::Match emits SQL literals as kFrameSlot; materialize
 // signed non-predicate INT64 frame slots into kImm so stage_opt pattern
 // matchers (E7b/K9) can inspect bound constants without altering the shared
@@ -4745,6 +4780,7 @@ void InferDiscriminantMetaFromExpr(const Expression& expr, const Schema& schema,
 struct OocGroupAggSink::AffineGuardCache {
   struct Entry {
     bool valid{false};
+    bool null_free{false};
     int64_t lo{0};
     int64_t hi{0};
     AffineAggFactor factor{};
@@ -16005,10 +16041,15 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
     if (plan.proven_factor.has_value()) {
       factor = *plan.proven_factor;
     } else if (zm_ok) {
+      const bool x_null_free =
+          zm->NullCount() == 0 ||
+          TileColumnIsGuaranteedNonNull(input, plan.x_col,
+                                        TileSelectionHasNullRowIndex(input));
       bool cache_hit = false;
       if (affine_guard_cache_ && u < affine_guard_cache_->entries.size()) {
         const auto& e = affine_guard_cache_->entries[u];
-        if (e.valid && zm_lo >= e.lo && zm_hi <= e.hi) {
+        if (e.valid && zm_lo >= e.lo && zm_hi <= e.hi &&
+            (!e.null_free || x_null_free)) {
           factor = e.factor;
           cache_hit = true;
         }
@@ -16029,7 +16070,18 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
           heap_zms.assign(nslots, Guard<const ZoneMap*>(nullptr));
           zms = heap_zms;
         }
-        zms[plan.x_input_slot] = Guard<const ZoneMap*>(zm);
+        // S11: keep per-tile non-null strictly at FactStrength::kGuarded via
+        // a trusted ZoneMap with NullCount()==0 (never launder per-tile checks
+        // into StageInputGuards::not_null / Proven<bool>). Frame literals are
+        // intentionally omitted because plan.spec_prog already materialized
+        // INT64 kFrameSlots into kImm (LooksAffineInt64 rejects kFrameSlot).
+        ZoneMap zm_non_null;
+        const ZoneMap* guarded_zm = zm;
+        if (zm->NullCount() > 0 && x_null_free) {
+          zm_non_null.AddIntRange(zm_lo, zm_hi, zm->ValueCount());
+          guarded_zm = &zm_non_null;
+        }
+        zms[plan.x_input_slot] = Guard<const ZoneMap*>(guarded_zm);
         const StageInputGuards guards{.zone_maps = zms};
         auto f_opt = TryFactorAffineSum(plan.spec_prog, guards);
         if (!f_opt.has_value() ||
@@ -16048,8 +16100,11 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
             affine_guard_cache_->entries.resize(aggregates_.size());
           }));
         }
-        affine_guard_cache_->entries[u] = {
-            .valid = true, .lo = zm_lo, .hi = zm_hi, .factor = factor};
+        affine_guard_cache_->entries[u] = {.valid = true,
+                                           .null_free = x_null_free,
+                                           .lo = zm_lo,
+                                           .hi = zm_hi,
+                                           .factor = factor};
       }
     } else {
       return Status::kSuccess;
