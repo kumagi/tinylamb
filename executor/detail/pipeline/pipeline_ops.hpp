@@ -323,11 +323,15 @@ enum class StageGuardCapability : uint8_t {
 
 struct EncodedStageCache {
   static constexpr size_t kMaxEncodedInputs = 32;
-  static constexpr size_t kMaxSlots = 4;
+  static constexpr size_t kMaxEncodedRfs = StageProgram::kMaxEncodedRfs;
+  static constexpr size_t kMaxSlots = 8;
   struct Slot {
     std::once_flag claim;
     std::array<StageProgram::EncodedReadSpec, kMaxEncodedInputs> specs{};
+    std::array<StageProgram::EncodedRfSpec, kMaxEncodedRfs> rf_specs{};
     size_t spec_count{0};
+    uint8_t rf_count{0};
+    bool has_active_mask{false};
     std::atomic<size_t> rows{0};
     std::atomic<bool> lookup_done{false};
     std::atomic<bool> promoted{false};
@@ -342,7 +346,9 @@ struct EncodedStageCache {
   StageGuardCapability guard_cap{StageGuardCapability::kGeneral};
   mutable std::array<Slot, kMaxSlots> slots;
   [[nodiscard]] Slot* FindOrClaim(
-      std::span<const StageProgram::EncodedReadSpec> specs) const;
+      std::span<const StageProgram::EncodedReadSpec> specs,
+      std::span<const StageProgram::EncodedRfSpec> rf_specs = {},
+      bool has_active_mask = false) const;
 };
 
 // One promotion per activation and input layout. Only immutable generated
@@ -809,6 +815,20 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] std::vector<slot_t> VarcharRuntimeFilterColumnsForTest() const;
   [[nodiscard]] std::vector<std::vector<slot_t>>
   CompositeRuntimeFilterColumnsForTest() const;
+  [[nodiscard]] uint64_t EncodedRfFusedBatchesForTest() const noexcept {
+    return encoded_rf_fused_batches_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t EncodedActiveMaskBatchesForTest() const noexcept {
+    return encoded_active_mask_batches_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] StatusOr<bool> TryFilterPackedColumnsForTest(
+      PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
+      uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel,
+      const LSTablePageBlock* rf_block, const uint64_t* active_mask,
+      uint64_t* fused_rf_mask_out) const {
+    return TryFilterPackedColumns(ctx, columns, r0, take, out_sel, nullptr,
+                                  rf_block, active_mask, fused_rf_mask_out);
+  }
 
  private:
   struct IntRuntimeFilterEntry {
@@ -966,7 +986,10 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] StatusOr<bool> TryFilterPackedColumns(
       PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
       uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel,
-      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr,
+      const LSTablePageBlock* rf_block = nullptr,
+      const uint64_t* active_mask = nullptr,
+      uint64_t* fused_rf_mask_out = nullptr) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr,
@@ -1138,6 +1161,8 @@ class ParallelTableScanSource final : public PipelineSource {
   bool parachute_active_{false};
   mutable std::atomic<uint64_t> parachute_blocks_skipped_{0};
   mutable std::atomic<uint64_t> parachute_rows_skipped_{0};
+  mutable std::atomic<uint64_t> encoded_rf_fused_batches_{0};
+  mutable std::atomic<uint64_t> encoded_active_mask_batches_{0};
   bool opened_{false};
   size_t active_workers_{1};
   std::vector<WorkerState> workers_;

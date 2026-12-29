@@ -33215,5 +33215,284 @@ TEST(PipelineP3bTest, C15aPaxNumericTightGrantAccountingAndSpillRelease) {
   }
 }
 
+TEST(PipelineP3bTest, C15bEncodedRfFusionAndActiveMaskParity) {
+  constexpr int64_t kRows = 4096;
+  const std::string prefix = "p3b_c15b_" + RandomString();
+
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    {
+      TransactionContext ctx = db->BeginContext();
+      SqlEngine eng(*db);
+      ASSERT_TRUE(eng.Execute(ctx,
+                              "CREATE TABLE c15b_fact ("
+                              "id INT64, for_c INT64, dict_c INT64, "
+                              "rle_c INT64, flat_c INT64, dt_c DATE)")
+                      .HasValue());
+      ASSERT_TRUE(eng.Execute(ctx,
+                              "CREATE TABLE c15b_fact_ref ("
+                              "id INT64, for_c INT64, dict_c INT64, "
+                              "rle_c INT64, flat_c INT64, dt_c DATE)")
+                      .HasValue());
+      ASSERT_TRUE(
+          eng.Execute(ctx, "CREATE TABLE c15b_dim (k INT64)").HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, fact, db->GetTable(ctx, "c15b_fact"));
+      ASSIGN_OR_ASSERT_FAIL(Table, ref, db->GetTable(ctx, "c15b_fact_ref"));
+      ASSIGN_OR_ASSERT_FAIL(Table, dim, db->GetTable(ctx, "c15b_dim"));
+      for (int64_t i = 0; i < kRows; ++i) {
+        const Value dict_v = (i % 19 == 0) ? Value() : Value((i % 25) * 100LL);
+        const Value dt_v =
+            (i % 23 == 0) ? Value() : Value::DateFromDays(19000 + (i % 180));
+        Row row({Value(i), Value(1000LL + (i % 120)), dict_v,
+                 Value((i / 256) % 6), Value((i * 37) % 10000), dt_v});
+        ASSERT_EQ(fact.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+        ASSERT_EQ(ref.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+      }
+      for (int64_t k = 0; k < 25; k += 4) {
+        ASSERT_EQ(dim.Insert(ctx.txn_, Row({Value(k * 100LL)})).GetStatus(),
+                  Status::kSuccess);
+      }
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext actx = db->BeginContext();
+      for (const char* tname : {"c15b_fact", "c15b_dim"}) {
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(actx, tname));
+        TableStatistics ts(tbl.GetSchema());
+        ASSERT_EQ(ts.Update(actx.txn_, tbl), Status::kSuccess);
+        ASSERT_EQ(db->UpdateStatistics(actx, tname, ts), Status::kSuccess);
+      }
+      ASSERT_EQ(actx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext cctx = db->BeginContext();
+      ASSERT_EQ(db->CompactTableToTlcs(cctx, "c15b_fact"), Status::kSuccess);
+      ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+    }
+    ASSERT_EQ(db->WriteCheckpoint().GetStatus(), Status::kSuccess);
+  }
+
+  std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+  // 1. Direct ParallelTableScanSource test verifying fused encoded RF
+  //    (BloomWord + MinMax + DenseBits), un-fused sparse ExactSet fallback,
+  //    and non-trivial active_mask all fire and match exact reference.
+  if (JitInt64Kernels::Available()) {
+    TransactionContext ro = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, fact, reopened->GetTable(ro, "c15b_fact"));
+    const Schema& sc = fact.GetSchema();
+
+    // BloomWord RF on dict_c (col 2).
+    auto bloom = BlockedBloomRuntimeFilter::CreateBudgeted(
+        64, 1024, nullptr, /*split_block=*/false);
+    ASSERT_NE(bloom, nullptr);
+    const std::vector<int64_t> bloom_keys{0, 400, 800, 1200, 1600, 2000};
+    for (const int64_t k : bloom_keys) bloom->Insert(k);
+    ASSERT_TRUE(bloom->FinalizeOrDisable());
+    std::vector<std::unique_ptr<RuntimeFilter>> bparts;
+    bparts.push_back(std::make_unique<MinMaxRuntimeFilter>(0, 2000, 6));
+    bparts.push_back(std::move(bloom));
+    auto rf_bloom = std::make_shared<RuntimeFilterGroup>(std::move(bparts));
+    ASSERT_TRUE(rf_bloom->IsInlineBlockedBloom());
+
+    // DenseBits RF on for_c (col 1).
+    auto rf_dense = RuntimeFilterBuilder::FromKeys({1020, 1040, 1060, 1080});
+    ASSERT_TRUE(rf_dense->has_dense_bits());
+
+    // Un-fusible sparse ExactSet (span > kMaxDenseSpan) on flat_c (col 4).
+    std::vector<std::unique_ptr<RuntimeFilter>> sparts;
+    sparts.push_back(std::make_unique<ExactSetRuntimeFilter>(
+        std::vector<int64_t>{0, 1000, 2000, 3000, 200'000'000}));
+    auto rf_sparse = std::make_shared<RuntimeFilterGroup>(std::move(sparts));
+    ASSERT_FALSE(rf_sparse->has_dense_bits());
+    ASSERT_FALSE(rf_sparse->IsInlineBlockedBloom());
+
+    ParallelTableScanSource scan(&fact, sc);
+    // Filter: for_c >= 1015 AND rle_c IN (1, 3, 5)
+    Expression flt = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp("for_c"),
+                            BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{1015}))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp("rle_c"),
+                            BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{1}))));
+    auto compiled = relational_detail::CompileScanFilter({flt}, sc);
+    auto progs = relational_detail::CompileWorkerFilter(compiled, sc);
+    scan.SetRowFilter({flt}, std::move(compiled), std::move(progs));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_bloom, 2, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_dense, 1, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_sparse, 4, ValueType::kInt64));
+
+    PipelineContext pctx(&ro, QueryMemoryGrant{}, 1);
+    ASSERT_EQ(scan.Open(&pctx), Status::kSuccess);
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    std::vector<int64_t> got_ids;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, ok, scan.NextTile(&pctx, arena, &tile, 1024));
+      if (!ok) break;
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got_ids.push_back(tile.RowAt(r)[0].AsInt64());
+      }
+    }
+    EXPECT_GT(scan.EncodedRfFusedBatchesForTest(), 0U);
+    EXPECT_GT(rf_bloom->RejectedRows() + rf_dense->RejectedRows(), 0U);
+    std::ranges::sort(got_ids);
+
+    std::vector<int64_t> want_ids;
+    for (int64_t i = 0; i < kRows; ++i) {
+      if (i % 19 == 0) continue;
+      const int64_t fc = 1000LL + (i % 120);
+      const int64_t dc = (i % 25) * 100LL;
+      const int64_t rc = (i / 256) % 6;
+      const int64_t fl = (i * 37) % 10000;
+      if (fc < 1015 || rc < 1) continue;
+      if (rf_bloom->Reject(dc) || rf_dense->Reject(fc) ||
+          rf_sparse->Reject(fl)) {
+        continue;
+      }
+      want_ids.push_back(i);
+    }
+    EXPECT_EQ(got_ids, want_ids);
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+
+    // Non-trivial active_mask directly through TryFilterPackedColumnsForTest
+    // over a synthetic resident LSTablePageBlock with Dict + ForBp + BloomWord.
+    {
+      constexpr uint32_t kN = 256;
+      std::vector<int64_t> fvals(kN), dvals(kN);
+      std::vector<uint8_t> dnulls(kN, 0);
+      for (uint32_t i = 0; i < kN; ++i) {
+        fvals[i] = 1000LL + (i % 120);
+        dvals[i] = (i % 25) * 100LL;
+        if (i % 19 == 0) dnulls[i] = 1;
+      }
+      LSTablePageBlock blk;
+      blk.row_count = kN;
+      blk.columns.resize(sc.ColumnCount());
+      for (size_t c = 0; c < sc.ColumnCount(); ++c) {
+        blk.columns[c].type = sc.GetColumn(c).Type();
+      }
+      std::vector<uint8_t> for_bytes(kN);
+      for (uint32_t i = 0; i < kN; ++i) {
+        for_bytes[i] = static_cast<uint8_t>(i % 120);
+      }
+      blk.columns[1].for_width = 1;
+      blk.columns[1].for_base = 1000;
+      blk.columns[1].for_bytes = for_bytes;
+      blk.columns[2].int_cells = dvals;
+      blk.columns[2].has_null = true;
+      blk.columns[2].nulls = dnulls;
+
+      alignas(64) std::array<uint64_t, kN / 64U> active_mask{};
+      for (uint32_t i = 0; i < kN; ++i) {
+        if (i == 0 || i == 63 || i == 64 || i == 127 || i == 128 || i == 255 ||
+            (i % 3 != 0)) {
+          active_mask[i >> 6U] |= uint64_t{1} << (i & 63U);
+        }
+      }
+      ParallelTableScanSource mscan(&fact, sc);
+      Expression mflt = BinaryExpressionExp(
+          ColumnValueExp("for_c"), BinaryOperation::kGreaterThanEquals,
+          ConstantValueExp(Value(int64_t{1015})));
+      auto mcomp = relational_detail::CompileScanFilter({mflt}, sc);
+      auto mprogs = relational_detail::CompileWorkerFilter(mcomp, sc);
+      mscan.SetRowFilter({mflt}, std::move(mcomp), std::move(mprogs));
+      ASSERT_TRUE(mscan.AttachRuntimeFilter(rf_bloom, 2, ValueType::kInt64));
+      PipelineContext mctx(nullptr, QueryMemoryGrant{}, 1);
+      std::array<const LSTableColumnBlock*, 1> key_cols{&blk.columns[1]};
+      std::vector<uint32_t> sel_out;
+      uint64_t fused_mask = 0;
+      size_t take = kN;
+      // Warmup past JIT threshold if needed.
+      bool fired = false;
+      for (int iter = 0; iter < 16 && !fired; ++iter) {
+        take = kN;
+        sel_out.clear();
+        fused_mask = 0;
+        ASSIGN_OR_ASSERT_FAIL(bool, ok,
+                              mscan.TryFilterPackedColumnsForTest(
+                                  &mctx, key_cols, 0, take, &sel_out, &blk,
+                                  active_mask.data(), &fused_mask));
+        fired = ok;
+      }
+      ASSERT_TRUE(fired);
+      EXPECT_EQ(take, kN);
+      EXPECT_EQ(fused_mask, uint64_t{1});
+      EXPECT_GT(mscan.EncodedActiveMaskBatchesForTest(), 0U);
+      EXPECT_GT(mscan.EncodedRfFusedBatchesForTest(), 0U);
+      std::vector<uint32_t> want_sel;
+      for (uint32_t i = 0; i < kN; ++i) {
+        if (((active_mask[i >> 6U] >> (i & 63U)) & 1ULL) == 0ULL) continue;
+        if (fvals[i] < 1015 || dnulls[i] != 0 || rf_bloom->Reject(dvals[i])) {
+          continue;
+        }
+        want_sel.push_back(i);
+      }
+      EXPECT_EQ(sel_out, want_sel);
+    }
+  }
+
+  // 2. E2E SQL join + filter + RF before and after MVCC DELETE/UPDATE vs
+  //    uncompacted row-heap reference and TINYLAMB_JIT_TIER=ast.
+  SqlEngine eng(*reopened);
+  auto run_sql = [&](const char* sql, const char* jit_tier) {
+    const ScopedEnvVar tier("TINYLAMB_JIT_TIER", jit_tier);
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, eng.Execute(rctx, sql));
+    std::vector<Row> out = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    EXPECT_EQ(rctx.Abort(), Status::kSuccess);
+    return out;
+  };
+  const char* kJoinSql =
+      "SELECT f.id, f.for_c, f.dict_c, f.rle_c "
+      "FROM c15b_fact f INNER JOIN c15b_dim d ON f.dict_c = d.k "
+      "WHERE f.for_c >= 1020 AND f.rle_c >= 1 "
+      "ORDER BY f.id";
+  const char* kRefSql =
+      "SELECT f.id, f.for_c, f.dict_c, f.rle_c "
+      "FROM c15b_fact_ref f INNER JOIN c15b_dim d ON f.dict_c = d.k "
+      "WHERE f.for_c >= 1020 AND f.rle_c >= 1 "
+      "ORDER BY f.id";
+  {
+    const auto jit_rows = run_sql(kJoinSql, nullptr);
+    const auto ast_rows = run_sql(kJoinSql, "ast");
+    const auto ref_rows = run_sql(kRefSql, "ast");
+    EXPECT_FALSE(jit_rows.empty());
+    EXPECT_EQ(jit_rows, ast_rows);
+    EXPECT_EQ(jit_rows, ref_rows);
+  }
+  {
+    TransactionContext wctx = reopened->BeginContext();
+    ASSERT_TRUE(eng.Execute(wctx, "DELETE FROM c15b_fact WHERE MOD(id, 7) = 0")
+                    .HasValue());
+    ASSERT_TRUE(
+        eng.Execute(wctx, "DELETE FROM c15b_fact_ref WHERE MOD(id, 7) = 0")
+            .HasValue());
+    ASSERT_TRUE(eng.Execute(wctx,
+                            "UPDATE c15b_fact SET for_c = for_c + 100 "
+                            "WHERE MOD(id, 11) = 0")
+                    .HasValue());
+    ASSERT_TRUE(eng.Execute(wctx,
+                            "UPDATE c15b_fact_ref SET for_c = for_c + 100 "
+                            "WHERE MOD(id, 11) = 0")
+                    .HasValue());
+    ASSERT_EQ(wctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    const auto jit_rows = run_sql(kJoinSql, nullptr);
+    const auto ast_rows = run_sql(kJoinSql, "ast");
+    const auto ref_rows = run_sql(kRefSql, "ast");
+    EXPECT_FALSE(jit_rows.empty());
+    EXPECT_EQ(jit_rows, ast_rows);
+    EXPECT_EQ(jit_rows, ref_rows);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
