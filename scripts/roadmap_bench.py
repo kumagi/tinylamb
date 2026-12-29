@@ -655,6 +655,7 @@ def parse_cli_session_output(
 def parse_tpcds_output(stdout: str) -> dict[str, Any]:
     """Parse stdout from tinylamb_tpcds_benchmark."""
     load_s = None
+    load_summary = None
     per_q: dict[str, float | None] = {}
     plan_ms: dict[str, float] = {}
     exec_ms: dict[str, float] = {}
@@ -667,6 +668,9 @@ def parse_tpcds_output(stdout: str) -> dict[str, Any]:
         line = line.strip()
         if line.startswith("load_seconds="):
             load_s = float(line.split("=", 1)[1])
+            continue
+        if line.startswith("TPCDS_LOAD_SUMMARY "):
+            load_summary = line
             continue
         trial = re.fullmatch(r"TPCDS_TRIAL (\S+) run=(\d+) (START|OK|ERROR)(?: (.*))?", line)
         if trial:
@@ -705,6 +709,7 @@ def parse_tpcds_output(stdout: str) -> dict[str, Any]:
     partial_total_s = math.fsum(valid) / 1000.0 if valid else 0.0
     return {
         "load_seconds": load_s,
+        "load_summary": load_summary,
         "trials": trials,
         "has_summary": reported_failed is not None,
         "ok": len(valid),
@@ -1945,25 +1950,40 @@ def run_tpcds_lane(
     only_queries: Sequence[str],
     timeout_s: float,
     db_prefix_name: str = "tpcds",
+    db_path: Path | None = None,
+    load_only: bool = False,
+    reopen_existing: bool = False,
 ) -> dict[str, Any]:
+    if load_only and reopen_existing:
+        raise ValueError("load_only and reopen_existing are mutually exclusive")
+    if reopen_existing and db_path is None:
+        raise ValueError("reopen_existing requires explicit db_path")
+    if load_only and db_path is not None and len(threads_list) != 1:
+        raise ValueError("load_only with explicit db_path requires a single thread count")
     cpus = available_cpus()
     by_threads: dict[str, Any] = {}
     ref_rows: dict[str, int] | None = None
     validation_errors: list[str] = []
 
     for t in threads_list:
-        db_path = work_dir / f"{db_prefix_name}_{t}t"
+        run_db_path = db_path if db_path is not None else work_dir / f"{db_prefix_name}_{t}t"
         cmd = [
             str(tpcds_bin),
-            str(db_path),
+            str(run_db_path),
             "--scale",
             str(scale),
             "--runs",
             str(runs),
-            "--force",
         ]
-        for q in only_queries:
-            cmd.extend(["--query", q])
+        if load_only:
+            cmd.extend(["--force", "--load-only"])
+        elif reopen_existing:
+            cmd.append("--reopen-existing")
+        else:
+            cmd.append("--force")
+        if not load_only:
+            for q in only_queries:
+                cmd.extend(["--query", q])
         r = run_process_measured(cmd, cpus=cpus[:t], timeout_s=timeout_s)
         parsed = parse_tpcds_output(r["stdout"])
         parsed["threads"] = t
@@ -1976,39 +1996,51 @@ def run_tpcds_lane(
             issues.append(f"timeout after {timeout_s}s")
         if r["returncode"]:
             issues.append(f"exit code {r['returncode']}")
-        if not parsed["complete"]:
-            issues.append(f"incomplete output (failed={parsed['failed']}, summary={parsed['has_summary']})")
-        rows = parsed["rows"]
-        if parsed["trials"]:
-            expected_runs = {str(n + 1) for n in range(runs)}
-            for query, count in rows.items():
-                attempts = parsed["trials"].get(query, {})
-                if attempts.keys() != expected_runs:
-                    issues.append(f"{query} incomplete trial set")
-                for run, result in attempts.items():
-                    if result.startswith("OK") and result.split()[-1] != f"rows={count}":
-                        issues.append(f"{query} run={run} inconsistent row count")
-        expected = set(only_queries) or set(ref_rows if ref_rows is not None else rows)
-        if expected != rows.keys():
-            issues.append(f"missing={sorted(expected - rows.keys())} unexpected={sorted(rows.keys() - expected)}")
-        if ref_rows is not None:
-            for q in sorted(rows.keys() & ref_rows.keys()):
-                if ref_rows[q] != rows[q]:
-                    issues.append(f"{q} row count {rows[q]} != {ref_rows[q]}")
-        if issues:
-            parsed["complete"] = False
-            parsed["total_s"] = None
-            parsed["stderr_tail"] = r["stderr"][-4096:]
-            validation_errors.extend(f"{t}T {issue}" for issue in issues)
-        elif ref_rows is None:
-            ref_rows = rows
-        by_threads[str(t)] = parsed
-        # Clean up DB artifacts immediately between thread counts.
-        for sidecar in work_dir.glob(f"{db_prefix_name}_{t}t*"):
-            if sidecar.is_dir():
-                shutil.rmtree(sidecar, ignore_errors=True)
+        if load_only:
+            if parsed.get("load_summary") is None or parsed.get("load_seconds") is None:
+                issues.append("missing load summary")
+            if issues:
+                parsed["complete"] = False
+                parsed["total_s"] = None
+                parsed["stderr_tail"] = r["stderr"][-4096:]
+                validation_errors.extend(f"{t}T {issue}" for issue in issues)
             else:
-                sidecar.unlink(missing_ok=True)
+                parsed["complete"] = True
+        else:
+            if not parsed["complete"]:
+                issues.append(f"incomplete output (failed={parsed['failed']}, summary={parsed['has_summary']})")
+            rows = parsed["rows"]
+            if parsed["trials"]:
+                expected_runs = {str(n + 1) for n in range(runs)}
+                for query, count in rows.items():
+                    attempts = parsed["trials"].get(query, {})
+                    if attempts.keys() != expected_runs:
+                        issues.append(f"{query} incomplete trial set")
+                    for run, result in attempts.items():
+                        if result.startswith("OK") and result.split()[-1] != f"rows={count}":
+                            issues.append(f"{query} run={run} inconsistent row count")
+            expected = set(only_queries) or set(ref_rows if ref_rows is not None else rows)
+            if expected != rows.keys():
+                issues.append(f"missing={sorted(expected - rows.keys())} unexpected={sorted(rows.keys() - expected)}")
+            if ref_rows is not None:
+                for q in sorted(rows.keys() & ref_rows.keys()):
+                    if ref_rows[q] != rows[q]:
+                        issues.append(f"{q} row count {rows[q]} != {ref_rows[q]}")
+            if issues:
+                parsed["complete"] = False
+                parsed["total_s"] = None
+                parsed["stderr_tail"] = r["stderr"][-4096:]
+                validation_errors.extend(f"{t}T {issue}" for issue in issues)
+            elif ref_rows is None:
+                ref_rows = rows
+        by_threads[str(t)] = parsed
+        # Clean up DB artifacts immediately between thread counts when owned by this harness.
+        if db_path is None and not load_only and not reopen_existing:
+            for sidecar in work_dir.glob(f"{db_prefix_name}_{t}t*"):
+                if sidecar.is_dir():
+                    shutil.rmtree(sidecar, ignore_errors=True)
+                else:
+                    sidecar.unlink(missing_ok=True)
 
     return {
         "status": "ok" if not validation_errors else "validation_error",
@@ -2821,6 +2853,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     tpcds_s10_scale = args.tpcds_s10_scale
     if tpcds_s10_scale < 1:
         raise SystemExit(f"--tpcds-s10-scale must be >= 1, got {tpcds_s10_scale}")
+    if args.tpcds_load_only and args.tpcds_reopen_existing:
+        raise SystemExit("--tpcds-load-only and --tpcds-reopen-existing are mutually exclusive")
+    if args.tpcds_reopen_existing and args.tpcds_db_path is None:
+        raise SystemExit("--tpcds-reopen-existing requires --tpcds-db-path")
+    if args.tpcds_db_path is not None and "tpcds" in lanes_requested and "tpcds_s10" in lanes_requested:
+        raise SystemExit("--tpcds-db-path cannot be used when both tpcds and tpcds_s10 are requested")
     tpcds_s10_runs = (
         args.tpcds_s10_runs
         if args.tpcds_s10_runs is not None
@@ -2960,6 +2998,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                     threads_list=threads_list,
                     only_queries=tpcds_queries,
                     timeout_s=args.timeout,
+                    db_path=args.tpcds_db_path,
+                    load_only=args.tpcds_load_only,
+                    reopen_existing=args.tpcds_reopen_existing,
                 )
 
         if "tpcds_s10" in lanes_requested:
@@ -2978,6 +3019,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                     only_queries=tpcds_queries,
                     timeout_s=args.timeout,
                     db_prefix_name="tpcds_s10",
+                    db_path=args.tpcds_db_path,
+                    load_only=args.tpcds_load_only,
+                    reopen_existing=args.tpcds_reopen_existing,
                 )
 
         if "tpch_std" in lanes_requested:
@@ -3124,6 +3168,22 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Measured runs for opt-in tpcds_s10 lane (default: 1 with --quick, else --tpcds-runs)",
+    )
+    run_p.add_argument(
+        "--tpcds-db-path",
+        type=Path,
+        default=None,
+        help="Explicit database path prefix for tpcds/tpcds_s10 lanes (not deleted on exit)",
+    )
+    run_p.add_argument(
+        "--tpcds-load-only",
+        action="store_true",
+        help="Pass --load-only to tinylamb_tpcds_benchmark (load + ANALYZE + exit without querying)",
+    )
+    run_p.add_argument(
+        "--tpcds-reopen-existing",
+        action="store_true",
+        help="Pass --reopen-existing (without --force) to reuse --tpcds-db-path across runs",
     )
     run_p.add_argument("--tpch-scale", type=float, default=None,
                        help="Scale factor for opt-in tpch_std lane (default: 1.0, --quick: 0.01)")

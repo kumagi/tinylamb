@@ -917,6 +917,88 @@ class OocSpillLaneTest(_StubGitInfoMixin, unittest.TestCase):
             mismatch_rows = rb.compare_reports(rep10, rep10_bad_rows)
             self.assertIn("error", mismatch_rows["lanes"]["tpcds_s10"]["1"])
 
+    def test_tpcds_load_only_and_reopen_existing_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "preloaded_tpcds"
+            load_res = dict(
+                stdout="load_seconds=1.25\nTPCDS_LOAD_SUMMARY database=x scale=1 numeric=0 rows=100 load_seconds=1.25\n",
+                stderr="", timed_out=False, returncode=0, wall_ms=50, peak_rss_mib=64,
+            )
+            with mock.patch.object(rb, "run_process_measured", return_value=load_res) as run_mock:
+                lane = rb.run_tpcds_lane(
+                    Path("bench"), root, scale=1, runs=1, threads_list=[1],
+                    only_queries=["q3"], timeout_s=5.0, db_path=db_path, load_only=True,
+                )
+            self.assertEqual(lane["status"], "ok")
+            self.assertTrue(lane["by_threads"]["1"]["complete"])
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual(cmd[1], str(db_path))
+            self.assertIn("--load-only", cmd)
+            self.assertIn("--force", cmd)
+            self.assertNotIn("--reopen-existing", cmd)
+            self.assertNotIn("--query", cmd)
+
+            # Missing load summary fails closed.
+            bad_load_res = dict(
+                stdout="load_seconds=1.25\n",
+                stderr="", timed_out=False, returncode=0, wall_ms=50, peak_rss_mib=64,
+            )
+            with mock.patch.object(rb, "run_process_measured", return_value=bad_load_res):
+                bad_lane = rb.run_tpcds_lane(
+                    Path("bench"), root, scale=1, runs=1, threads_list=[1],
+                    only_queries=[], timeout_s=5.0, db_path=db_path, load_only=True,
+                )
+            self.assertEqual(bad_lane["status"], "validation_error")
+            self.assertFalse(bad_lane["by_threads"]["1"]["complete"])
+
+            # Reopen existing omits --force and preserves explicit db_path sidecars.
+            sentinel = root / "preloaded_tpcds.db"
+            sentinel.write_text("keep")
+            reopen_res = dict(
+                stdout=(
+                    "reopen_existing=1\n"
+                    "reopen_seconds=0.10\n"
+                    "TPCDS_TRIAL q3 run=1 START\n"
+                    "TPCDS_TRIAL q3 run=1 OK rows=7\n"
+                    "TPCDS_PROFILE q3 10.0 ms plan=1.0 exec=9.0 rows=7\n"
+                    "TPCDS_TOTAL 10.0 ms failed=0\n"
+                ),
+                stderr="", timed_out=False, returncode=0, wall_ms=20, peak_rss_mib=32,
+            )
+            with mock.patch.object(rb, "run_process_measured", return_value=reopen_res) as run_mock:
+                reopen_lane = rb.run_tpcds_lane(
+                    Path("bench"), root, scale=1, runs=1, threads_list=[1, 2],
+                    only_queries=["q3"], timeout_s=5.0, db_path=db_path, reopen_existing=True,
+                )
+            self.assertEqual(reopen_lane["status"], "ok")
+            self.assertTrue(sentinel.exists())
+            self.assertEqual(run_mock.call_count, 2)
+            for call in run_mock.call_args_list:
+                cmd = call.args[0]
+                self.assertEqual(cmd[1], str(db_path))
+                self.assertIn("--reopen-existing", cmd)
+                self.assertNotIn("--force", cmd)
+                self.assertNotIn("--load-only", cmd)
+
+            # Invalid combinations fail closed.
+            with self.assertRaises(ValueError):
+                rb.run_tpcds_lane(
+                    Path("bench"), root, scale=1, runs=1, threads_list=[1],
+                    only_queries=[], timeout_s=5.0, db_path=db_path,
+                    load_only=True, reopen_existing=True,
+                )
+            with self.assertRaises(ValueError):
+                rb.run_tpcds_lane(
+                    Path("bench"), root, scale=1, runs=1, threads_list=[1],
+                    only_queries=[], timeout_s=5.0, reopen_existing=True,
+                )
+            with self.assertRaises(ValueError):
+                rb.run_tpcds_lane(
+                    Path("bench"), root, scale=1, runs=1, threads_list=[1, 2],
+                    only_queries=[], timeout_s=5.0, db_path=db_path, load_only=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
