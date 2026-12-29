@@ -32408,4 +32408,71 @@ TEST(JitTest, SingleRleEncodedStageLoopRunParityAndIrGate) {
   }
 }
 
+TEST(JitTest, M14TierAVecPostLicmEarlyCseCollapsesDuplicateGeps) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  const JitGroupAggSpec ga_specs[] = {{.kind = JitStageAggKind::kSumDouble,
+                                       .meta_kind_byte = 3,
+                                       .nullable = false,
+                                       .lazy_exact_f64 = true}};
+  constexpr size_t kN = 64;
+  std::vector<double> vals(kN, 1.5);
+  const int64_t* col_vals[] = {reinterpret_cast<const int64_t*>(vals.data())};
+  const uint64_t* col_nulls[] = {nullptr};
+
+  IrDumpCapture dump;
+  {
+    const ScopedTier force_a(Tier::kTierA);
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(ga_specs);
+    ASSERT_TRUE(kern);
+    AggStateBuf st(kern->AggLayout(), 1);
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.col_vals = col_vals;
+    args.col_nulls = col_nulls;
+    args.state_buf = st.data();
+    args.state_bytes = static_cast<size_t>(kern->AggLayout().record_bytes);
+    args.count = kN;
+
+    ASSERT_EQ(kern->RunGroupedAggStage(args), kN);
+  }
+
+  const auto opt_files = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+  ASSERT_FALSE(opt_files.empty());
+  bool saw_k5b_preheader = false;
+  for (size_t i = 0; i < opt_files.size(); ++i) {
+    const std::string& ir = opt_files[i];
+    ExpectCommonIrInvariants(ir, "m14_group_agg_" + std::to_string(i));
+    std::set<std::string> block_geps;
+    std::istringstream iss(ir);
+    std::string line;
+    std::string cur_block;
+    while (std::getline(iss, line)) {
+      const size_t first = line.find_first_not_of(" \t");
+      if (first == std::string::npos) continue;
+      const std::string_view s = std::string_view(line).substr(first);
+      if (s.starts_with("define ")) {
+        cur_block.clear();
+        block_geps.clear();
+      } else if (first == 0 && !s.starts_with(';') &&
+                 s.find(':') != std::string_view::npos && !s.starts_with("}") &&
+                 !s.starts_with("!")) {
+        cur_block.assign(s.substr(0, s.find(':')));
+        if (cur_block == "ga.k5b.tile.b.lr.ph") saw_k5b_preheader = true;
+        block_geps.clear();
+      } else {
+        const size_t eq = s.find("= getelementptr ");
+        if (eq == std::string_view::npos) continue;
+        std::string_view rhs = s.substr(eq + 2);
+        const size_t meta = rhs.find(", !");
+        if (meta != std::string_view::npos) rhs = rhs.substr(0, meta);
+        EXPECT_TRUE(block_geps.emplace(rhs).second)
+            << "duplicate same-block GEP in " << cur_block << ": " << rhs;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_k5b_preheader);
+}
+
 }  // namespace tinylamb
