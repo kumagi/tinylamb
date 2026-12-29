@@ -4836,6 +4836,278 @@ define i64 @tinylamb_ht_probe_composite_sZZ(ptr readonly %0) {
       ws_path.write_text(json.dumps(ws_rep), encoding="utf-8")
       self.assertEqual(jg.main(["--aggregate-scale-up", str(ws_path)]), 2)
 
+  def test_wave_s1_structural_telemetry_report_only_and_aggregate(self) -> None:
+    gp_label_ir = (
+        "define i64 @tinylamb_ht_probe_u128(ptr readonly %0) {\n"
+        "entry:\n"
+        "  br label %p.gp.s1\n"
+        "p.gp.s1:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1) #3\n"
+        "  br label %p.gp.s2\n"
+        "p.gp.s2:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "attributes #3 = { nocallback nofree nosync nounwind willreturn }\n"
+    )
+    gp_md_ir = (
+        "define i64 @tinylamb_ht_probe_pairs(ptr readonly %0) {\n"
+        "entry:\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1) #1\n"
+        "  br i1 false, label %loop, label %exit, !llvm.loop !7\n"
+        "exit:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "!7 = distinct !{!7, !8}\n"
+        '!8 = !{!"tinylamb.l29.gp"}\n'
+    )
+    fake_gp_ir = (
+        "define i64 @tinylamb_ht_probe_direct(ptr readonly %0) {\n"
+        "entry:\n"
+        "  ; p.gp.s1:\n"
+        "  ; call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        '  ; !"tinylamb.l29.gp"\n'
+        "  ret i64 0\n"
+        "}\n"
+        "declare void @llvm.prefetch.p0(ptr, i32, i32, i32)\n"
+    )
+    # Non-ht_probe module using GP must not push pct_of_ht_kernels over 100%.
+    gp_agg_ir = (
+        "define i64 @tinylamb_group_agg(ptr readonly %0) {\n"
+        "entry:\n"
+        "  br label %g.gp.pf\n"
+        "g.gp.pf:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1) #2\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    # LLVM 23 `#N` attribute group on readonly non-clobbering call must not
+    # suppress unhoisted descriptor load detection.
+    llvm23_attr_ir = (
+        "define i64 @tinylamb_ht_probe_flat(ptr readonly %d) {\n"
+        "entry:\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+        "  %p = getelementptr inbounds i8, ptr %d, i64 16\n"
+        "  %v = load i64, ptr %p\n"
+        "  %r = call i64 @helper(i64 %v) #5\n"
+        "  %next = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %next, %r\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "exit:\n"
+        "  ret i64 %i\n"
+        "}\n"
+        "declare i64 @helper(i64)\n"
+        "attributes #5 = { memory(read) }\n"
+    )
+    explain_log = "\n".join([
+        # Exact new format with jit_kernel_stages -> 5 heavy interpreted stages.
+        "Pipeline: stages=7 dop=4 llvm_stages=0 interpreted_stages=7 "
+        "jit_kernel_stages=2 lamb_group_jit_batches=10 obs_rows=50000",
+        # Fully JIT-covered heavy pipeline -> 0.
+        "Pipeline: stages=4 dop=4 llvm_stages=0 interpreted_stages=4 "
+        "jit_kernel_stages=4 lamb_select_jit_batches=8 stage_io[0]{ rows=12000 }",
+        # Light query (< 10K rows) -> ignored.
+        "Pipeline: stages=7 dop=1 llvm_stages=0 interpreted_stages=7 "
+        "jit_kernel_stages=0 obs_rows=500",
+        # Legacy q7/q13 style (no jit_kernel_stages, all JIT batches 0) -> 7.
+        "Pipeline: stages=7 dop=1 llvm_stages=0 interpreted_stages=7 "
+        "lamb_select_jit_batches=0 lamb_group_jit_batches=0 "
+        "ht_probe_cpp_fallback_rows=15000",
+        # Legacy q59 style (no jit_kernel_stages, JIT batches > 0) -> ambiguous.
+        "Pipeline: stages=10 dop=4 llvm_stages=0 interpreted_stages=10 "
+        "lamb_agg_batches=1064 lamb_group_jit_batches=152 obs_rows=40000",
+    ]) + "\n"
+
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      d1 = root / "c1"
+      d2 = root / "c2"
+      d1.mkdir()
+      d2.mkdir()
+      (d1 / "tinylamb_ht_probe_u128-0.ll").write_text(
+          gp_label_ir, encoding="utf-8"
+      )
+      (d1 / "tinylamb_ht_probe_pairs-1.ll").write_text(
+          gp_md_ir, encoding="utf-8"
+      )
+      (d1 / "tinylamb_ht_probe_direct-2.ll").write_text(
+          fake_gp_ir, encoding="utf-8"
+      )
+      (d1 / "tinylamb_group_agg-3.ll").write_text(gp_agg_ir, encoding="utf-8")
+      (d1 / "tinylamb_ht_probe_flat-4.ll").write_text(
+          llvm23_attr_ir, encoding="utf-8"
+      )
+      stats1 = d1 / "jit_stats-1.json"
+      stats1.write_text(
+          json.dumps({
+              "kernels": [
+                  {
+                      "name": "tinylamb_group_agg-3",
+                      "tag": "tinylamb_group_agg",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 100,
+                      "rows": 5100,
+                  },
+                  {
+                      "name": "tinylamb_ht_probe_u128-0",
+                      "tag": "tinylamb_ht_probe_u128",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 20,
+                      "rows": 1780,
+                  },
+                  # Legacy kernel without "rows" must not dilute denominator.
+                  {
+                      "name": "tinylamb_ht_probe_pairs-1",
+                      "tag": "tinylamb_ht_probe_pairs",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 50,
+                  },
+                  # Tier D must be excluded from avg_rows_per_jit_call.
+                  {
+                      "name": "tinylamb_group_agg-9",
+                      "tag": "tinylamb_group_agg",
+                      "tier": "D",
+                      "compiled": 1,
+                      "executed": 999,
+                      "rows": 999,
+                  },
+              ],
+              "scale_up": {
+                  "L25": 1,
+                  "E21": 1,
+                  "E22": 1,
+                  "K16": 1,
+                  "K17": 1,
+                  "L12": 1,
+              },
+          }),
+          encoding="utf-8",
+      )
+      ex_log = root / "explain.log"
+      ex_log.write_text(explain_log, encoding="utf-8")
+
+      c1 = jg.analyze_dump_dir("sql", d1, objdump_bin=None, explain_paths=[ex_log])
+      su1, strict_fails = jg.build_scale_up_report(
+          {"sql": c1},
+          stats_paths_by_label={"sql": []},
+          log_paths_by_label={"sql": []},
+          strict=True,
+      )
+      s1 = su1["corpora"]["sql"]
+      self.assertEqual(s1["gp_active_modules"]["active_ht_count"], 2)
+      self.assertEqual(s1["gp_active_modules"]["ht_kernel_count"], 4)
+      self.assertEqual(s1["gp_active_modules"]["active_count"], 3)
+      self.assertEqual(s1["gp_active_modules"]["pct_of_ht_kernels"], 50.0)
+      self.assertEqual(
+          s1["avg_rows_per_jit_call"]["group_agg"],
+          {"rows": 5100, "calls": 100, "avg": 51.0},
+      )
+      self.assertEqual(
+          s1["avg_rows_per_jit_call"]["ht_probe"],
+          {"rows": 1780, "calls": 20, "avg": 89.0},
+      )
+      self.assertEqual(
+          s1["avg_rows_per_jit_call"]["overall"],
+          {"rows": 6880, "calls": 120, "avg": 57.33},
+      )
+      self.assertEqual(s1["interpreted_heavy_stages"]["status"], "available")
+      self.assertEqual(s1["interpreted_heavy_stages"]["count"], 12)
+      self.assertEqual(s1["interpreted_heavy_stages"]["heavy_pipelines"], 4)
+      self.assertEqual(s1["interpreted_heavy_stages"]["ambiguous_pipelines"], 1)
+      # LLVM 23 `#5 = { memory(read) }` must NOT clobber the loop load.
+      self.assertEqual(
+          s1["unhoisted_descriptor_loads"]["non_tier_d_total"], 1
+      )
+      self.assertEqual(
+          s1["unhoisted_descriptor_loads"]["non_tier_d_clobbered_by_call"], 0
+      )
+      # Wave S2-S4 metrics must NOT trigger --strict-scale-up failures yet.
+      self.assertFalse(
+          any(
+              tok in e
+              for e in strict_fails
+              for tok in (
+                  "simd_rows_pct",
+                  "avg_rows_per_jit_call",
+                  "gp_active_modules",
+                  "interpreted_heavy_stages",
+              )
+          )
+      )
+
+      # Cross-corpus aggregation round-trips through saved JSON.
+      (d2 / "tinylamb_ht_probe_u128-0.ll").write_text(
+          gp_label_ir, encoding="utf-8"
+      )
+      stats2 = d2 / "jit_stats-2.json"
+      stats2.write_text(
+          json.dumps({
+              "kernels": [
+                  {
+                      "name": "tinylamb_group_agg-0",
+                      "tag": "tinylamb_group_agg",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 10,
+                      "rows": 10000,
+                  }
+              ]
+          }),
+          encoding="utf-8",
+      )
+      c2 = jg.analyze_dump_dir("tpcds", d2, objdump_bin=None)
+      su2, _ = jg.build_scale_up_report(
+          {"tpcds": c2},
+          stats_paths_by_label={"tpcds": []},
+          log_paths_by_label={"tpcds": []},
+      )
+      self.assertEqual(
+          su2["corpora"]["tpcds"]["interpreted_heavy_stages"]["status"],
+          "unavailable",
+      )
+      self.assertIsNone(
+          su2["corpora"]["tpcds"]["interpreted_heavy_stages"]["count"]
+      )
+      r1 = root / "r1.json"
+      r2 = root / "r2.json"
+      r1.write_text(json.dumps({"scale_up_report": su1}), encoding="utf-8")
+      r2.write_text(json.dumps(su2), encoding="utf-8")
+      loaded = {}
+      loaded.update(jg._load_scale_up_report_file(r1))
+      loaded.update(jg._load_scale_up_report_file(r2))
+      agg = jg._aggregate_scale_up_corpora(loaded)
+      self.assertEqual(agg["gp_active_modules"]["active_ht_count"], 3)
+      self.assertEqual(agg["gp_active_modules"]["ht_kernel_count"], 5)
+      self.assertEqual(agg["gp_active_modules"]["pct_of_ht_kernels"], 60.0)
+      self.assertEqual(
+          agg["avg_rows_per_jit_call"]["group_agg"],
+          {"rows": 15100, "calls": 110, "avg": 137.27},
+      )
+      self.assertEqual(agg["interpreted_heavy_stages"]["status"], "available")
+      self.assertEqual(agg["interpreted_heavy_stages"]["count"], 12)
+      text = jg.format_scale_up_report(
+          {"mode": "report-only", "corpora": loaded, "aggregate": agg}
+      )
+      self.assertIn("s1_telemetry: simd_rows_pct=", text)
+      self.assertIn("gp_active_modules=3/5(60.0%)", text)
+      self.assertIn("interpreted_heavy_stages=12(ambig=1)", text)
+
+      # Invalid avg_rows_per_jit_call.avg fails closed with ValueError.
+      bad_rep = json.loads(r2.read_text(encoding="utf-8"))
+      bad_rep["corpora"]["tpcds"]["avg_rows_per_jit_call"]["group_agg"][
+          "avg"
+      ] = -1.0
+      bad_path = root / "bad.json"
+      bad_path.write_text(json.dumps(bad_rep), encoding="utf-8")
+      with self.assertRaises(ValueError):
+        jg._load_scale_up_report_file(bad_path)
+
 
 if __name__ == "__main__":
   unittest.main()

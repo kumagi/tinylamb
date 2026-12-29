@@ -86,6 +86,7 @@ _SCALE_UP_KEY_TO_RULE: dict[str, str] = {
 _L25_MBUF_META_RE = re.compile(r'!"(?:l1_)?mbuf(?:_\d+)?"')
 _L25_AMAC_LOOP_META_RE = re.compile(r'!"tinylamb\.l25\.amac"')
 _L25_MBUF_LOOP_META_RE = re.compile(r'!"tinylamb\.l25\.mbuf"')
+_L29_GP_LOOP_META_RE = re.compile(r'!"tinylamb\.l29\.gp"')
 _IR_STR_OR_COMMENT_RE = re.compile(r'"[^"]*"|;[^\n]*')
 _IR_MD_DEF_RE = re.compile(r"^!(\d+)\s*=\s*(?:distinct\s+)?!\{(.*)\}\s*$", re.M)
 _IR_MD_REF_RE = re.compile(r"!(\d+)\b")
@@ -111,6 +112,16 @@ _L25_AMAC_LABEL_RE = re.compile(
     rf"|\blabel\s+%[A-Za-z0-9_.$-]*{_L25_AMAC_SUFFIX}(?![A-Za-z0-9_.$-])",
     re.M,
 )
+_L29_GP_SUFFIX = (
+    r"\.gp\.(?:init|fill|hash|pf|s1|s2|active|probe|step|compact|drain|done)"
+    rf"(?:\.\d+|\d+)?(?:\.[hbxtemd])?(?:\.\d+|\d+)?{_LLVM_CFG_SUFFIX}"
+)
+_L29_GP_LABEL_RE = re.compile(
+    rf"^(?:[A-Za-z0-9_.$-]*{_L29_GP_SUFFIX}:)"
+    rf"|\blabel\s+%[A-Za-z0-9_.$-]*{_L29_GP_SUFFIX}(?![A-Za-z0-9_.$-])",
+    re.M,
+)
+INTERPRETED_HEAVY_STAGE_MIN_ROWS = 10_000
 _SCALE_UP_LOG_RULE_RE = re.compile(
     r"\b(L25|E21|E22|K16|K17|L12)\s*=\s*(-?\d+)\b", re.I
 )
@@ -423,6 +434,20 @@ _EXPLAIN_LAMB_PROJECT_BATCHES_RE = re.compile(
     r"\blamb_project_jit_batches=(\d+)\b"
 )
 _EXPLAIN_LAMB_GROUP_BATCHES_RE = re.compile(r"\blamb_group_jit_batches=(\d+)\b")
+_EXPLAIN_PIPELINE_LINE_RE = re.compile(r'Pipeline:[^\n"]*')
+_EXPLAIN_INTERPRETED_STAGES_RE = re.compile(r"\binterpreted_stages=(\d+)\b")
+_EXPLAIN_JIT_KERNEL_STAGES_RE = re.compile(r"\bjit_kernel_stages=(\d+)\b")
+_EXPLAIN_OBS_ROWS_RE = re.compile(r"\bobs_rows=(\d+)\b")
+_EXPLAIN_STAGE_IO_ROWS_RE = re.compile(
+    r"\bstage_io\[\d+\]\{[^}]*\brows=(\d+)\b"
+)
+_EXPLAIN_ANY_LAMB_JIT_BATCHES_RE = re.compile(
+    r"\blamb_(?:(?:select|dict|rle|encoded|for|project|fused|group)_jit"
+    r"|agg_fused)_batches=(\d+)\b"
+)
+_EXPLAIN_FUSED_EXEC_BATCHES_RE = re.compile(
+    r"\bfused_(?:filter_reduce|map_group_agg|star_group_agg)_batches=(\d+)\b"
+)
 _EXPLAIN_JIT_COMPILES_RE = re.compile(r"\bjit_compiles=(\d+)\b")
 _EXPLAIN_JIT_COMPILE_MS_RE = re.compile(
     r"\bjit_compile_ms=([0-9]+(?:\.[0-9]+)?)\b"
@@ -1024,6 +1049,99 @@ def _count_non_align_ptrtoint(body: str) -> int:
   return non_align
 
 
+def _empty_interpreted_heavy_stages() -> dict[str, Any]:
+  return {
+      "status": "unavailable",
+      "count": None,
+      "min_rows": INTERPRETED_HEAVY_STAGE_MIN_ROWS,
+      "heavy_pipelines": 0,
+      "ambiguous_pipelines": 0,
+      "pipelines_without_rows": 0,
+      "log_files_read": 0,
+  }
+
+
+def _parse_interpreted_heavy_stages_from_text(
+    text: str,
+) -> dict[str, int]:
+  """Count >= 10K-row stages without per-stage Lamb JIT execution.
+
+  Uses `jit_kernel_stages=` when emitted (exact `interpreted - jit_kernel`).
+  For older logs lacking `jit_kernel_stages=`, only counts pipelines whose
+  Lamb JIT batch counters are all zero; pipelines with non-zero JIT batch
+  counters are reported under `ambiguous_pipelines` instead of guessing.
+  """
+  count = 0
+  heavy_pipelines = 0
+  ambiguous_pipelines = 0
+  pipelines_without_rows = 0
+  for m in _EXPLAIN_PIPELINE_LINE_RE.finditer(text):
+    line = m.group(0)
+    im = _EXPLAIN_INTERPRETED_STAGES_RE.search(line)
+    if not im:
+      continue
+    interp = int(im.group(1))
+    row_vals: list[int] = []
+    row_vals.extend(int(rm.group(1)) for rm in _EXPLAIN_OBS_ROWS_RE.finditer(line))
+    row_vals.extend(
+        int(rm.group(1)) for rm in _EXPLAIN_STAGE_IO_ROWS_RE.finditer(line)
+    )
+    row_vals.extend(
+        int(rm.group(1))
+        for rm in _EXPLAIN_HT_PROBE_CPP_FB_ROWS_RE.finditer(line)
+    )
+    if not row_vals:
+      pipelines_without_rows += 1
+      continue
+    max_rows = max(row_vals)
+    if max_rows < INTERPRETED_HEAVY_STAGE_MIN_ROWS:
+      continue
+    heavy_pipelines += 1
+    jm = _EXPLAIN_JIT_KERNEL_STAGES_RE.search(line)
+    if jm:
+      jit_stages = int(jm.group(1))
+      count += max(0, interp - jit_stages)
+      continue
+    jit_batches = sum(
+        int(bm.group(1)) for bm in _EXPLAIN_ANY_LAMB_JIT_BATCHES_RE.finditer(line)
+    ) + sum(
+        int(bm.group(1)) for bm in _EXPLAIN_FUSED_EXEC_BATCHES_RE.finditer(line)
+    )
+    if jit_batches == 0:
+      count += interp
+    else:
+      ambiguous_pipelines += 1
+  return {
+      "count": count,
+      "heavy_pipelines": heavy_pipelines,
+      "ambiguous_pipelines": ambiguous_pipelines,
+      "pipelines_without_rows": pipelines_without_rows,
+  }
+
+
+def _parse_interpreted_heavy_stages_from_paths(
+    paths: Iterable[Path],
+) -> dict[str, Any]:
+  out = _empty_interpreted_heavy_stages()
+  total_count = 0
+  files_read = 0
+  for p in sorted(set(paths)):
+    if not p.is_file():
+      continue
+    files_read += 1
+    text = p.read_text(encoding="utf-8", errors="replace")
+    parsed = _parse_interpreted_heavy_stages_from_text(text)
+    total_count += parsed["count"]
+    out["heavy_pipelines"] += parsed["heavy_pipelines"]
+    out["ambiguous_pipelines"] += parsed["ambiguous_pipelines"]
+    out["pipelines_without_rows"] += parsed["pipelines_without_rows"]
+  out["log_files_read"] = files_read
+  if files_read > 0:
+    out["status"] = "available"
+    out["count"] = total_count
+  return out
+
+
 def parse_explain_materialization_boundaries(
     explain_paths: Iterable[Path],
 ) -> dict[str, Any]:
@@ -1049,12 +1167,23 @@ def parse_explain_materialization_boundaries(
   jit_compiles = 0
   jit_compile_ms = 0.0
   jit_compile_ms_seen = False
+  heavy_stage_info = _empty_interpreted_heavy_stages()
+  heavy_stage_count = 0
   files_read = 0
   for p in sorted(set(explain_paths)):
     if not p.is_file():
       continue
     files_read += 1
     text = p.read_text(encoding="utf-8", errors="replace")
+    parsed_heavy = _parse_interpreted_heavy_stages_from_text(text)
+    heavy_stage_count += parsed_heavy["count"]
+    heavy_stage_info["heavy_pipelines"] += parsed_heavy["heavy_pipelines"]
+    heavy_stage_info["ambiguous_pipelines"] += parsed_heavy[
+        "ambiguous_pipelines"
+    ]
+    heavy_stage_info["pipelines_without_rows"] += parsed_heavy[
+        "pipelines_without_rows"
+    ]
     ht_probe_llvm_rows += sum(
         int(m.group(1)) for m in _EXPLAIN_HT_PROBE_LLVM_ROWS_RE.finditer(text)
     )
@@ -1126,6 +1255,10 @@ def parse_explain_materialization_boundaries(
     else:
       pipelines += len(_EXPLAIN_PIPELINE_RE.findall(text))
       boundaries += len(_EXPLAIN_MAT_BOUND_RE.findall(text))
+  if files_read > 0:
+    heavy_stage_info["status"] = "available"
+    heavy_stage_info["count"] = heavy_stage_count
+    heavy_stage_info["log_files_read"] = files_read
   ratio = round(boundaries / pipelines, 4) if pipelines > 0 else None
   return {
       "files_read": files_read,
@@ -1151,6 +1284,7 @@ def parse_explain_materialization_boundaries(
       "jit_compiles": jit_compiles,
       "jit_compile_ms": round(jit_compile_ms, 4),
       "jit_compile_ms_seen": jit_compile_ms_seen,
+      "interpreted_heavy_stages": heavy_stage_info,
   }
 
 
@@ -1837,20 +1971,53 @@ def _load_jit_stats_full(
   ht_probe_kernels = []
   by_kind_non_d: dict[str, list[dict[str, Any]]] = defaultdict(list)
   executed_by_kind: Counter[str] = Counter()
+  executed_non_d_by_kind: Counter[str] = Counter()
+  rows_non_d_by_kind: Counter[str] = Counter()
+  has_rows_non_d_by_kind: set[str] = set()
   for k in kernels:
     ktag = str(k.get("tag") or "").strip()
     kname = str(k.get("name") or "").strip()
     name_prefix = re.sub(r"-\d+$", "", kname)
     kind = _classify_module_kind(ktag or name_prefix)
-    executed_by_kind[kind] += int(k.get("executed", 0))
+    exe_k = int(k.get("executed", 0))
+    executed_by_kind[kind] += exe_k
     raw_tier = str(k.get("tier") or "").strip().upper()
     if raw_tier != "D":
       by_kind_non_d[kind].append(k)
+      if "rows" in k:
+        has_rows_non_d_by_kind.add(kind)
+        executed_non_d_by_kind[kind] += exe_k
+        rows_non_d_by_kind[kind] += int(k.get("rows", 0))
     if _HT_PROBE_KERNEL_TAG_RE.match(ktag) or _HT_PROBE_KERNEL_TAG_RE.match(name_prefix):
       ht_probe_kernels.append(k)
   ht_probe_compile_ms = _summarize_compile_ms(ht_probe_kernels)
   compile_ms_by_kind = {
       kind: _summarize_compile_ms(rs) for kind, rs in sorted(by_kind_non_d.items())
+  }
+
+  def _avg_rows_entry(rows_v: int, calls_v: int, has_rows: bool) -> dict[str, Any]:
+    return {
+        "rows": rows_v,
+        "calls": calls_v,
+        "avg": round(rows_v / calls_v, 2) if (calls_v > 0 and has_rows) else None,
+    }
+
+  avg_rows_per_jit_call = {
+      "overall": _avg_rows_entry(
+          sum(rows_non_d_by_kind.values()),
+          sum(executed_non_d_by_kind.values()),
+          bool(has_rows_non_d_by_kind),
+      ),
+      "group_agg": _avg_rows_entry(
+          rows_non_d_by_kind["group_agg"],
+          executed_non_d_by_kind["group_agg"],
+          "group_agg" in has_rows_non_d_by_kind,
+      ),
+      "ht_probe": _avg_rows_entry(
+          rows_non_d_by_kind["ht_probe"],
+          executed_non_d_by_kind["ht_probe"],
+          "ht_probe" in has_rows_non_d_by_kind,
+      ),
   }
 
   # Q13b indicator: Tier A verifyModule > 20% of total AND > 0.3 ms (mean or p50).
@@ -1879,6 +2046,7 @@ def _load_jit_stats_full(
       "compile_ms_by_tier": compile_by_tier,
       "compile_ms_by_kind": compile_ms_by_kind,
       "executed_by_kind": dict(sorted(executed_by_kind.items())),
+      "avg_rows_per_jit_call": avg_rows_per_jit_call,
       "ht_probe_compile_ms": ht_probe_compile_ms,
       "q13b_verify_relax_candidate": q13b_relax_candidate,
       "stage_opt_present": stage_opt_present,
@@ -3887,6 +4055,29 @@ def _detect_l25_ir_markers(post_ir: str) -> dict[str, Any]:
   }
 
 
+def _detect_l29_gp_markers(post_ir: str) -> dict[str, Any]:
+  """Inspect post-opt LLVM IR for L29 2-stage AoS Group-Prefetch markers."""
+  prefetch_calls = 0
+  for raw in post_ir.splitlines():
+    code = raw.split(";", 1)[0]
+    if _PREFETCH_CALL_RE.search(code):
+      prefetch_calls += 1
+  gp_md_ids = _collect_loop_md_ids(post_ir, _L29_GP_LOOP_META_RE)
+  gp_fns: list[str] = []
+  for fn_name, body in _iter_ir_functions(post_ir):
+    code = _strip_ir_comments_and_strings(body)
+    loop_ids = (
+        set(_IR_LOOP_MD_ATTACH_RE.findall(code)) if gp_md_ids else set()
+    )
+    if _L29_GP_LABEL_RE.search(code) or (loop_ids & gp_md_ids):
+      gp_fns.append(fn_name)
+  return {
+      "prefetch_calls": prefetch_calls,
+      "gp_fns": gp_fns,
+      "has_l29_gp_marker": bool(prefetch_calls > 0 and gp_fns),
+  }
+
+
 def _parse_scale_up_int(val: Any, key: str, source_tag: str) -> int:
   """Validate and coerce a tracked Scale-Up JSON counter value to int."""
   if isinstance(val, bool):
@@ -4361,13 +4552,171 @@ def _load_scale_up_report_file(path: Path) -> dict[str, dict[str, Any]]:
     ]
     l25_norm = dict(l25)
     l25_norm["ir_l25_marker_modules"] = list(markers)
-    out[str(label)] = {
+    loaded_entry: dict[str, Any] = {
         **entry,
         "hot_loop_load_volatile": vl_norm,
         "unhoisted_descriptor_loads": ud_norm,
         "l25_auto_amac_mbuf": l25_norm,
         "dead_pass_counters": dp_norm,
     }
+    raw_simd = entry.get("simd_rows_pct")
+    if raw_simd is not None:
+      if not isinstance(raw_simd, dict):
+        raise ValueError(
+            f"invalid 'simd_rows_pct' for corpus {label!r} in {source_tag}: "
+            "expected dict"
+        )
+      s_rows = _parse_nonneg_report_int(
+          raw_simd.get("simd_rows", 0),
+          "simd_rows_pct.simd_rows",
+          f"{source_tag}:{label}",
+      )
+      t_rows = _parse_nonneg_report_int(
+          raw_simd.get("total_rows", 0),
+          "simd_rows_pct.total_rows",
+          f"{source_tag}:{label}",
+      )
+      loaded_entry["simd_rows_pct"] = {
+          "simd_rows": s_rows,
+          "total_rows": t_rows,
+          "pct": round(100.0 * s_rows / t_rows, 2) if t_rows > 0 else None,
+      }
+    raw_avg = entry.get("avg_rows_per_jit_call")
+    if raw_avg is not None:
+      if not isinstance(raw_avg, dict):
+        raise ValueError(
+            f"invalid 'avg_rows_per_jit_call' for corpus {label!r} in "
+            f"{source_tag}: expected dict"
+        )
+      norm_avg: dict[str, dict[str, Any]] = {}
+      for bk in ("overall", "group_agg", "ht_probe"):
+        bv = raw_avg.get(bk)
+        if bv is None:
+          norm_avg[bk] = {"rows": 0, "calls": 0, "avg": None}
+          continue
+        if not isinstance(bv, dict):
+          raise ValueError(
+              f"invalid 'avg_rows_per_jit_call.{bk}' for corpus {label!r} in "
+              f"{source_tag}: expected dict"
+          )
+        br = _parse_nonneg_report_int(
+            bv.get("rows", 0),
+            f"avg_rows_per_jit_call.{bk}.rows",
+            f"{source_tag}:{label}",
+        )
+        bc = _parse_nonneg_report_int(
+            bv.get("calls", 0),
+            f"avg_rows_per_jit_call.{bk}.calls",
+            f"{source_tag}:{label}",
+        )
+        bavg_raw = bv.get("avg")
+        if bavg_raw is not None and (
+            isinstance(bavg_raw, bool)
+            or not isinstance(bavg_raw, (int, float))
+            or not math.isfinite(bavg_raw)
+            or bavg_raw < 0
+        ):
+          raise ValueError(
+              f"invalid 'avg_rows_per_jit_call.{bk}.avg' for corpus "
+              f"{label!r} in {source_tag}: {bavg_raw!r}"
+          )
+        norm_avg[bk] = {
+            "rows": br,
+            "calls": bc,
+            "avg": (
+                round(br / bc, 2)
+                if (bc > 0 and bavg_raw is not None)
+                else None
+            ),
+        }
+      loaded_entry["avg_rows_per_jit_call"] = norm_avg
+    raw_gp = entry.get("gp_active_modules")
+    if raw_gp is not None:
+      if not isinstance(raw_gp, dict):
+        raise ValueError(
+            f"invalid 'gp_active_modules' for corpus {label!r} in "
+            f"{source_tag}: expected dict"
+        )
+      act = raw_gp.get("active_modules", [])
+      htk = raw_gp.get("ht_kernel_modules", [])
+      gp_fns = raw_gp.get("ir_gp_fns", [])
+      for fk, fv in (
+          ("active_modules", act),
+          ("ht_kernel_modules", htk),
+          ("ir_gp_fns", gp_fns),
+      ):
+        if not isinstance(fv, list) or not all(
+            isinstance(x, str) and x.strip() for x in fv
+        ):
+          raise ValueError(
+              f"invalid 'gp_active_modules.{fk}' for corpus {label!r} in "
+              f"{source_tag}: expected list of non-empty strings"
+          )
+      act_ht = sum(1 for m in act if m in set(htk))
+      loaded_entry["gp_active_modules"] = {
+          "active_modules": list(act),
+          "active_count": len(act),
+          "active_ht_count": act_ht,
+          "ht_kernel_modules": list(htk),
+          "ht_kernel_count": len(htk),
+          "pct_of_ht_kernels": (
+              round(100.0 * act_ht / len(htk), 2) if htk else None
+          ),
+          "ir_gp_fns": list(gp_fns),
+      }
+    raw_hs = entry.get("interpreted_heavy_stages")
+    if raw_hs is not None:
+      if not isinstance(raw_hs, dict):
+        raise ValueError(
+            f"invalid 'interpreted_heavy_stages' for corpus {label!r} in "
+            f"{source_tag}: expected dict"
+        )
+      hs_status = str(raw_hs.get("status", "unavailable"))
+      if hs_status not in ("available", "unavailable"):
+        raise ValueError(
+            f"invalid 'interpreted_heavy_stages.status' for corpus {label!r} "
+            f"in {source_tag}: {hs_status!r}"
+        )
+      hs_cnt_raw = raw_hs.get("count")
+      hs_cnt = (
+          None
+          if hs_cnt_raw is None
+          else _parse_nonneg_report_int(
+              hs_cnt_raw,
+              "interpreted_heavy_stages.count",
+              f"{source_tag}:{label}",
+          )
+      )
+      loaded_entry["interpreted_heavy_stages"] = {
+          "status": hs_status,
+          "count": hs_cnt,
+          "min_rows": _parse_nonneg_report_int(
+              raw_hs.get("min_rows", INTERPRETED_HEAVY_STAGE_MIN_ROWS),
+              "interpreted_heavy_stages.min_rows",
+              f"{source_tag}:{label}",
+          ),
+          "heavy_pipelines": _parse_nonneg_report_int(
+              raw_hs.get("heavy_pipelines", 0),
+              "interpreted_heavy_stages.heavy_pipelines",
+              f"{source_tag}:{label}",
+          ),
+          "ambiguous_pipelines": _parse_nonneg_report_int(
+              raw_hs.get("ambiguous_pipelines", 0),
+              "interpreted_heavy_stages.ambiguous_pipelines",
+              f"{source_tag}:{label}",
+          ),
+          "pipelines_without_rows": _parse_nonneg_report_int(
+              raw_hs.get("pipelines_without_rows", 0),
+              "interpreted_heavy_stages.pipelines_without_rows",
+              f"{source_tag}:{label}",
+          ),
+          "log_files_read": _parse_nonneg_report_int(
+              raw_hs.get("log_files_read", 0),
+              "interpreted_heavy_stages.log_files_read",
+              f"{source_tag}:{label}",
+          ),
+      }
+    out[str(label)] = loaded_entry
   return out
 
 
@@ -4420,6 +4769,21 @@ def _aggregate_scale_up_corpora(
   desc_clob_call_ntd = 0
   desc_clob_store_ntd = 0
   marker_mods: list[str] = []
+  simd_rows_sum = 0
+  total_rows_sum = 0
+  avg_buckets: dict[str, dict[str, Any]] = {
+      bk: {"rows": 0, "calls": 0, "has_rows": False}
+      for bk in ("overall", "group_agg", "ht_probe")
+  }
+  gp_active_mods: list[str] = []
+  gp_ht_mods: list[str] = []
+  gp_active_ht_count = 0
+  heavy_stages_avail = False
+  heavy_stages_sum = 0
+  heavy_stages_pipelines = 0
+  heavy_stages_ambig = 0
+  heavy_stages_no_rows = 0
+  heavy_stages_files = 0
 
   for label, su in sorted(by_corpus.items()):
     vl = su["hot_loop_load_volatile"]
@@ -4447,6 +4811,45 @@ def _aggregate_scale_up_corpora(
       tagged_mod = f"{label}:{mod}"
       if tagged_mod not in marker_mods:
         marker_mods.append(tagged_mod)
+
+    sr = su.get("simd_rows_pct")
+    if isinstance(sr, dict):
+      simd_rows_sum += int(sr.get("simd_rows", 0))
+      total_rows_sum += int(sr.get("total_rows", 0))
+
+    ar = su.get("avg_rows_per_jit_call")
+    if isinstance(ar, dict):
+      for bk in ("overall", "group_agg", "ht_probe"):
+        bv = ar.get(bk)
+        if isinstance(bv, dict):
+          avg_buckets[bk]["rows"] += int(bv.get("rows", 0))
+          avg_buckets[bk]["calls"] += int(bv.get("calls", 0))
+          if bv.get("avg") is not None:
+            avg_buckets[bk]["has_rows"] = True
+
+    gp = su.get("gp_active_modules")
+    if isinstance(gp, dict):
+      ht_set = set(gp.get("ht_kernel_modules", ()))
+      for mod in gp.get("active_modules", ()):
+        tagged_mod = f"{label}:{mod}"
+        if tagged_mod not in gp_active_mods:
+          gp_active_mods.append(tagged_mod)
+          if mod in ht_set:
+            gp_active_ht_count += 1
+      for mod in gp.get("ht_kernel_modules", ()):
+        tagged_mod = f"{label}:{mod}"
+        if tagged_mod not in gp_ht_mods:
+          gp_ht_mods.append(tagged_mod)
+
+    hs = su.get("interpreted_heavy_stages")
+    if isinstance(hs, dict):
+      heavy_stages_files += int(hs.get("log_files_read", 0))
+      heavy_stages_pipelines += int(hs.get("heavy_pipelines", 0))
+      heavy_stages_ambig += int(hs.get("ambiguous_pipelines", 0))
+      heavy_stages_no_rows += int(hs.get("pipelines_without_rows", 0))
+      if hs.get("status") == "available" and hs.get("count") is not None:
+        heavy_stages_avail = True
+        heavy_stages_sum += int(hs["count"])
 
     dp = su["dead_pass_counters"]
     _fold_counters(
@@ -4500,6 +4903,48 @@ def _aggregate_scale_up_corpora(
           "non_tier_d_clobbered_or_aliased": desc_clob_ntd,
           "non_tier_d_clobbered_by_call": desc_clob_call_ntd,
           "non_tier_d_aliased_by_store": desc_clob_store_ntd,
+      },
+      "simd_rows_pct": {
+          "simd_rows": simd_rows_sum,
+          "total_rows": total_rows_sum,
+          "pct": (
+              round(100.0 * simd_rows_sum / total_rows_sum, 2)
+              if total_rows_sum > 0
+              else None
+          ),
+      },
+      "avg_rows_per_jit_call": {
+          bk: {
+              "rows": b["rows"],
+              "calls": b["calls"],
+              "avg": (
+                  round(b["rows"] / b["calls"], 2)
+                  if (b["calls"] > 0 and b["has_rows"])
+                  else None
+              ),
+          }
+          for bk, b in avg_buckets.items()
+      },
+      "gp_active_modules": {
+          "active_modules": gp_active_mods,
+          "active_count": len(gp_active_mods),
+          "active_ht_count": gp_active_ht_count,
+          "ht_kernel_modules": gp_ht_mods,
+          "ht_kernel_count": len(gp_ht_mods),
+          "pct_of_ht_kernels": (
+              round(100.0 * gp_active_ht_count / len(gp_ht_mods), 2)
+              if gp_ht_mods
+              else None
+          ),
+      },
+      "interpreted_heavy_stages": {
+          "status": "available" if heavy_stages_avail else "unavailable",
+          "count": heavy_stages_sum if heavy_stages_avail else None,
+          "min_rows": INTERPRETED_HEAVY_STAGE_MIN_ROWS,
+          "heavy_pipelines": heavy_stages_pipelines,
+          "ambiguous_pipelines": heavy_stages_ambig,
+          "pipelines_without_rows": heavy_stages_no_rows,
+          "log_files_read": heavy_stages_files,
       },
   }
 
@@ -4622,6 +5067,9 @@ def build_scale_up_report(
     l25_mbuf_label_fns: list[str] = []
     l25_amac_sm_fns: list[str] = []
     l25_ir_marker_mods: list[str] = []
+    gp_active_mods: list[str] = []
+    gp_ht_kernel_mods: list[str] = []
+    gp_ir_fns: list[str] = []
 
     for ll_path in ll_files:
       stem = ll_path.name[:-3]
@@ -4725,6 +5173,13 @@ def build_scale_up_report(
           l25_amac_sm_fns.append(f"{stem}:{fn_name}")
         if lm["has_l25_ir_marker"]:
           l25_ir_marker_mods.append(stem)
+        if _classify_module_kind(stem) == "ht_probe":
+          gp_ht_kernel_mods.append(stem)
+        gm = _detect_l29_gp_markers(post_ir)
+        for fn_name in gm["gp_fns"]:
+          gp_ir_fns.append(f"{stem}:{fn_name}")
+        if gm["has_l29_gp_marker"]:
+          gp_active_mods.append(stem)
 
     dead_pass_info = _parse_scale_up_stats_and_logs(
         dir_stats + stats_paths_by_label.get(label, []),
@@ -4755,6 +5210,47 @@ def build_scale_up_report(
         ),
     }
 
+    c_totals = c.get("totals") or {}
+    simd_rows = int(c_totals.get("simd_executed_rows", 0))
+    total_rows = int(c_totals.get("executed_rows_total", 0))
+    simd_rows_info = {
+        "simd_rows": simd_rows,
+        "total_rows": total_rows,
+        "pct": (
+            round(100.0 * simd_rows / total_rows, 2) if total_rows > 0 else None
+        ),
+    }
+    avg_rows_info = _js.get("avg_rows_per_jit_call") or {
+        bk: {"rows": 0, "calls": 0, "avg": None}
+        for bk in ("overall", "group_agg", "ht_probe")
+    }
+    gp_ht_set = set(gp_ht_kernel_mods)
+    gp_active_ht = sum(1 for mod in gp_active_mods if mod in gp_ht_set)
+    gp_info = {
+        "active_modules": gp_active_mods,
+        "active_count": len(gp_active_mods),
+        "active_ht_count": gp_active_ht,
+        "ht_kernel_modules": gp_ht_kernel_mods,
+        "ht_kernel_count": len(gp_ht_kernel_mods),
+        "pct_of_ht_kernels": (
+            round(100.0 * gp_active_ht / len(gp_ht_kernel_mods), 2)
+            if gp_ht_kernel_mods
+            else None
+        ),
+        "ir_gp_fns": gp_ir_fns,
+    }
+    c_em = c.get("explain_materialization") or {}
+    if int(c_em.get("files_read", 0)) > 0 and isinstance(
+        c_em.get("interpreted_heavy_stages"), dict
+    ):
+      heavy_stages_info = dict(c_em["interpreted_heavy_stages"])
+    elif log_paths_by_label.get(label):
+      heavy_stages_info = _parse_interpreted_heavy_stages_from_paths(
+          log_paths_by_label[label]
+      )
+    else:
+      heavy_stages_info = _empty_interpreted_heavy_stages()
+
     by_corpus[label] = {
         "hot_loop_load_volatile": {
             "total": vol_total,
@@ -4779,6 +5275,10 @@ def build_scale_up_report(
             "non_tier_d_aliased_by_store": desc_aliased_store_ntd,
             "by_file": desc_by_file,
         },
+        "simd_rows_pct": simd_rows_info,
+        "avg_rows_per_jit_call": avg_rows_info,
+        "gp_active_modules": gp_info,
+        "interpreted_heavy_stages": heavy_stages_info,
         "l25_auto_amac_mbuf": l25_info,
         "dead_pass_counters": {
             "tracked_rules": list(TRACKED_SCALE_UP_RULES),
@@ -4860,6 +5360,30 @@ def format_scale_up_report(scale_up_report: dict[str, Any]) -> str:
         f" mbuf_label_fns={len(l25['ir_mbuf_label_fns'])},"
         f" amac_sm_fns={len(l25['ir_amac_state_machine_fns'])})"
     )
+    sr = su.get("simd_rows_pct") or {}
+    sr_s = f"{sr['pct']:.1f}%" if sr.get("pct") is not None else "n/a"
+    ar = su.get("avg_rows_per_jit_call") or {}
+    ga_avg = (ar.get("group_agg") or {}).get("avg")
+    ht_avg = (ar.get("ht_probe") or {}).get("avg")
+    ga_s = f"{ga_avg:.1f}" if ga_avg is not None else "n/a"
+    ht_s = f"{ht_avg:.1f}" if ht_avg is not None else "n/a"
+    gp = su.get("gp_active_modules") or {}
+    gp_pct = gp.get("pct_of_ht_kernels")
+    gp_pct_s = f"{gp_pct:.1f}%" if gp_pct is not None else "n/a"
+    hs = su.get("interpreted_heavy_stages") or {}
+    hs_s = (
+        str(hs["count"])
+        if hs.get("status") == "available" and hs.get("count") is not None
+        else "unavailable"
+    )
+    lines.append(
+        f"    s1_telemetry: simd_rows_pct={sr_s}"
+        f" avg_rows_per_jit_call(group_agg={ga_s},ht_probe={ht_s})"
+        f" gp_active_modules={gp.get('active_ht_count', gp.get('active_count', 0))}/"
+        f"{gp.get('ht_kernel_count', 0)}({gp_pct_s})"
+        f" interpreted_heavy_stages={hs_s}"
+        f"(ambig={hs.get('ambiguous_pipelines', 0)})"
+    )
     cnt_parts = " ".join(
         f"{r}={'unavailable' if dp['counters'][r] is None else dp['counters'][r]}"
         for r in dp["tracked_rules"]
@@ -4889,6 +5413,30 @@ def format_scale_up_report(scale_up_report: dict[str, Any]) -> str:
         f"[call={aud['clobbered_by_call']},"
         f"store={aud['aliased_by_store']}])"
         f" ir_l25_marker_modules={len(agg['ir_l25_marker_modules'])}"
+    )
+    asr = agg.get("simd_rows_pct") or {}
+    asr_s = f"{asr['pct']:.1f}%" if asr.get("pct") is not None else "n/a"
+    aar = agg.get("avg_rows_per_jit_call") or {}
+    aga_avg = (aar.get("group_agg") or {}).get("avg")
+    aht_avg = (aar.get("ht_probe") or {}).get("avg")
+    aga_s = f"{aga_avg:.1f}" if aga_avg is not None else "n/a"
+    aht_s = f"{aht_avg:.1f}" if aht_avg is not None else "n/a"
+    agp = agg.get("gp_active_modules") or {}
+    agp_pct = agp.get("pct_of_ht_kernels")
+    agp_pct_s = f"{agp_pct:.1f}%" if agp_pct is not None else "n/a"
+    ahs = agg.get("interpreted_heavy_stages") or {}
+    ahs_s = (
+        str(ahs["count"])
+        if ahs.get("status") == "available" and ahs.get("count") is not None
+        else "unavailable"
+    )
+    lines.append(
+        f"    s1_telemetry: simd_rows_pct={asr_s}"
+        f" avg_rows_per_jit_call(group_agg={aga_s},ht_probe={aht_s})"
+        f" gp_active_modules={agp.get('active_ht_count', agp.get('active_count', 0))}/"
+        f"{agp.get('ht_kernel_count', 0)}({agp_pct_s})"
+        f" interpreted_heavy_stages={ahs_s}"
+        f"(ambig={ahs.get('ambiguous_pipelines', 0)})"
     )
     lines.append(f"    dead_pass_counters: {agg_cnt_parts}")
     lines.append(
