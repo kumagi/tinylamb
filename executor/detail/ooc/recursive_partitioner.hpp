@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_OOC_RECURSIVE_PARTITIONER_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_OOC_RECURSIVE_PARTITIONER_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -15,6 +16,7 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/jit.hpp"
 #include "expression/tile_view.hpp"
 #include "page/row_position.hpp"
 #include "type/row.hpp"
@@ -171,6 +173,7 @@ class RecursivePartitioner {
   };
 
   void InitGrantCache() noexcept;
+  void InitSwcJit() noexcept;
   [[nodiscard]] size_t EffectiveBudgetBytes() const noexcept;
   [[nodiscard]] size_t BoundWriterBufferByGrant(
       size_t fanout, size_t writer_buf) const noexcept;
@@ -211,6 +214,8 @@ class RecursivePartitioner {
   TileHashFn tile_hash_fn_;
   InputMode input_mode_{InputMode::kUnset};
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+  bool swc_jit_enabled_{false};
+  std::array<std::optional<JitSwcScatterStage>, 2> swc_jit_kernels_{};
 
   uint32_t root_fanout_bits_{4};
   size_t root_writer_buf_bytes_{0};
