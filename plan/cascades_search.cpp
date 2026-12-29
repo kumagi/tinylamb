@@ -7416,6 +7416,39 @@ std::optional<Schema> TryResolveEmptyGroupSchema(  // NOLINT(misc-no-recursion)
   return std::nullopt;
 }
 
+// Higher promise pops first from the LIFO task stack; ties preserve
+// registration order (smaller rule index pops first).
+int RulePromise(std::string_view name) noexcept {
+  if (name == "matview_match") {
+    return 100;
+  }
+  if (name == "unique_semi_to_inner" ||
+      name == "inner_join_to_semijoin_idempotent_aggs" ||
+      name == "push_projection_through_join" ||
+      name == "setop_to_existence_join" || name == "cte_inline_consumer") {
+    return 80;
+  }
+  if (name == "eager_aggregation_over_join" ||
+      name == "eager_distinct_below_join" ||
+      name == "eager_distinct_agg_below_join" ||
+      name == "lazy_aggregation_over_unique_join" ||
+      name == "aggregate_union_transpose" ||
+      name == "split_multi_distinct_aggregate" ||
+      name == "self_join_agg_to_window" ||
+      name == "union_to_union_all_plus_distinct") {
+    return 60;
+  }
+  if (name == "in_list_to_semi_join" || name == "or_to_union" ||
+      name == "join_disjunction_to_union_all" ||
+      name == "full_outer_join_decomposition") {
+    return 40;
+  }
+  if (name == "join_enumeration" || name == "join_commutativity") {
+    return 20;
+  }
+  return 50;
+}
+
 }  // namespace
 
 std::optional<GroupCardinality> SearchEngine::LookupCachedGroupCardinality(
@@ -9379,11 +9412,40 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         }
         const LO op = grp.expressions[task.idx].operation;
         const auto& rule_indices = rules_->IndicesFor(op);
-        for (size_t k = rule_indices.size(); k > 0; --k) {
-          const size_t ri = rule_indices[k - 1];
+        if (rule_indices.size() <= 1) {
+          for (size_t ri : rule_indices) {
+            if (!task.is_dirty && memo_.IsRuleApplied(g, task.idx, ri)) {
+              continue;
+            }
+            task_stack.push_back(SearchTask{.kind = TaskKind::kApplyRule,
+                                            .group = g,
+                                            .idx = task.idx,
+                                            .rule_idx = ri,
+                                            .merge_epoch = task.merge_epoch,
+                                            .is_dirty = task.is_dirty});
+          }
+          break;
+        }
+        std::vector<size_t> ordered;
+        ordered.reserve(rule_indices.size());
+        for (size_t ri : rule_indices) {
           if (!task.is_dirty && memo_.IsRuleApplied(g, task.idx, ri)) {
             continue;
           }
+          ordered.push_back(ri);
+        }
+        // Push lowest promise first so highest promise pops first (LIFO); on
+        // equal promise, push larger rule index first so earlier registration
+        // order pops first.
+        rg::sort(ordered, [&](size_t a, size_t b) {
+          const int pa = RulePromise(all_rules[a].Name());
+          const int pb = RulePromise(all_rules[b].Name());
+          if (pa != pb) {
+            return pa < pb;
+          }
+          return a > b;
+        });
+        for (size_t ri : ordered) {
           task_stack.push_back(SearchTask{.kind = TaskKind::kApplyRule,
                                           .group = g,
                                           .idx = task.idx,
