@@ -324,6 +324,18 @@ enum class SsaOp : uint8_t {
   // --- Unified Database Primitives (lane-polymorphic where applicable) ---
   kHashInt64,      // Canonical K14 SplitMix64 finalizer (scalar or <W x i64>).
   kHashCombine64,  // Canonical K14 HashCombine64 (scalar or <W x i64>).
+  // Compares two 16-byte inline `StringSlice` values (`sizeof == 16`,
+  // `length@0`, `prefix@4`, `tail@8`) passed as `I128(W)` -> `Bool(W)`.
+  // PRECONDITION: ONLY sound for inline slices (`length <= 12`,
+  // `StringSlice::kInlineLimit`) with zero-padded trailing bytes
+  // `[4 + length, 16)` (`StringSlice::IsZeroPadded() == true`). Passing
+  // pointer-backed slices (`length > 12`) or non-zero-padded inline tails is
+  // unsound.
+  kSliceEq16,
+  // Canonical BlockedBloomRuntimeFilter::WordMask(uint64_t z):
+  // `(1ULL << (z & 63)) | (1ULL << ((z >> 6) & 63)) |
+  //  (1ULL << ((z >> 12) & 63))` (scalar or `<W x i64>` / `<W x u64>`).
+  kBloomWordMask,
   kSwissTagMatch16,  // Portable <16 x i8> SIMD H2 tag/empty match -> U16
                      // bitmask.
   kFastLanesUnpack,  // FastLanes 1024-value LE bitpack decode (`op[0]=packed`,
@@ -842,6 +854,12 @@ class LambSsaBuilder {
   SsaValueId ReduceFMax(SsaValueId vec);
   SsaValueId HashInt64(SsaValueId key);
   SsaValueId HashCombine64(SsaValueId h1, SsaValueId h2);
+  // Precondition: both operands are `I128(W)` holding inline zero-padded
+  // `StringSlice` values (`length <= 12`, `IsZeroPadded() == true`).
+  SsaValueId SliceEq16(SsaValueId lhs, SsaValueId rhs);
+  // Matches `BlockedBloomRuntimeFilter::WordMask(uint64_t)` bit-for-bit on
+  // scalar or `<W x i64>` / `<W x u64>`.
+  SsaValueId BloomWordMask(SsaValueId hash);
   std::array<SsaValueId, 6> ExactF64WinStep(SsaValueId bits, SsaValueId keep,
                                             SsaValueId w0,
                                             const std::array<SsaValueId, 6>& st,

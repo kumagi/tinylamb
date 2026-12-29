@@ -1270,6 +1270,27 @@ class LambSsaEmitter {
           vals[id] = EmitHashCombine64(u, V(prog.Operand(id, 0)),
                                        V(prog.Operand(id, 1)));
           break;
+        case SsaOp::kSliceEq16: {
+          static_assert(sizeof(StringSlice) == 16 &&
+                        offsetof(StringSlice, length) == 0 &&
+                        offsetof(StringSlice, prefix) == 4 &&
+                        offsetof(StringSlice, tail) == 8);
+          vals[id] =
+              u.b.CreateICmpEQ(V(prog.Operand(id, 0)), V(prog.Operand(id, 1)));
+          break;
+        }
+        case SsaOp::kBloomWordMask: {
+          llvm::Value* z = V(prog.Operand(id, 0));
+          llvm::Value* one = LaneC(z, uint64_t{1});
+          llvm::Value* c63 = LaneC(z, uint64_t{63});
+          llvm::Value* b0 = u.Shl(one, u.And(z, c63));
+          llvm::Value* b1 =
+              u.Shl(one, u.And(u.LShr(z, LaneC(z, uint64_t{6})), c63));
+          llvm::Value* b2 =
+              u.Shl(one, u.And(u.LShr(z, LaneC(z, uint64_t{12})), c63));
+          vals[id] = u.Or(u.Or(b0, b1), b2);
+          break;
+        }
         case SsaOp::kSwissTagMatch16: {
           llvm::Value* ctrl16 = V(prog.Operand(id, 0));
           llvm::Value* target = V(prog.Operand(id, 1));

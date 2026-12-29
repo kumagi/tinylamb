@@ -16,6 +16,7 @@
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/random_string.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/test_util.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/in_expression.hpp"
@@ -4774,6 +4775,206 @@ TEST(LambSsaTest, SpecBitsEliminatesDeadBranchesAndEnforcesVariantCap) {
   // Tier D must ignore spec_bits and still return the true result for a
   // different flag combination.
   EXPECT_EQ(f_d(kBit2, 10), f_gen(kBit2, 10));
+}
+
+TEST(LambSsaTest, VerifierRejectsMalformedSliceEq16AndBloomWordMask) {
+  {
+    LambSsaBuilder b("bad_slice_type", SsaType::Bool(1));
+    const SsaValueId a =
+        b.AddParam(SsaParam{.name = "a", .type = SsaType::I64()});
+    const SsaValueId c =
+        b.AddParam(SsaParam{.name = "c", .type = SsaType::I64()});
+    const SsaValueId eq =
+        b.Emit(SsaOp::kSliceEq16, SsaType::Bool(1), std::array{a, c});
+    b.Return(eq);
+    EXPECT_FALSE(VerifyLambSsa(b.Program()).ok());
+  }
+  {
+    LambSsaBuilder b("bad_slice_lanes", SsaType::Bool(4));
+    const SsaValueId a =
+        b.AddParam(SsaParam{.name = "a", .type = SsaType::I128(4)});
+    const SsaValueId c =
+        b.AddParam(SsaParam{.name = "c", .type = SsaType::I128(1)});
+    const SsaValueId eq =
+        b.Emit(SsaOp::kSliceEq16, SsaType::Bool(4), std::array{a, c});
+    b.Return(eq);
+    EXPECT_FALSE(VerifyLambSsa(b.Program()).ok());
+  }
+  {
+    LambSsaBuilder b("bad_slice_ret", SsaType::Bool(1));
+    const SsaValueId a =
+        b.AddParam(SsaParam{.name = "a", .type = SsaType::I128(4)});
+    const SsaValueId c =
+        b.AddParam(SsaParam{.name = "c", .type = SsaType::I128(4)});
+    const SsaValueId eq =
+        b.Emit(SsaOp::kSliceEq16, SsaType::Bool(1), std::array{a, c});
+    b.Return(eq);
+    EXPECT_FALSE(VerifyLambSsa(b.Program()).ok());
+  }
+  {
+    LambSsaBuilder b("bad_bloom_type", SsaType::U32());
+    const SsaValueId h =
+        b.AddParam(SsaParam{.name = "h", .type = SsaType::U32()});
+    const SsaValueId m =
+        b.Emit(SsaOp::kBloomWordMask, SsaType::U32(), std::array{h});
+    b.Return(m);
+    EXPECT_FALSE(VerifyLambSsa(b.Program()).ok());
+  }
+  {
+    LambSsaBuilder b("bad_bloom_lanes", SsaType::U64(4));
+    const SsaValueId h =
+        b.AddParam(SsaParam{.name = "h", .type = SsaType::U64(8)});
+    const SsaValueId m =
+        b.Emit(SsaOp::kBloomWordMask, SsaType::U64(4), std::array{h});
+    b.Return(m);
+    EXPECT_FALSE(VerifyLambSsa(b.Program()).ok());
+  }
+}
+
+TEST(LambSsaTest, SliceEq16ParityAcrossWidths) {
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  const std::vector<std::pair<std::string, std::string>> pairs = {
+      {"", ""},
+      {"", "a"},
+      {"a", "a"},
+      {"a", "b"},
+      {"abc", "abcd"},
+      {"abcd", "abcd"},
+      {"abcd", "abce"},
+      {"abcd", "wbcd"},
+      {"abcde", "abcde"},
+      {"abcde", "abcdf"},
+      {"12345678", "12345678"},
+      {"12345678", "12345679"},
+      {"123456789012", "123456789012"},
+      {"123456789012", "123456789013"},
+      {"123456789012", "023456789012"},
+      {"123456789012", "12345678901"},
+  };
+  const size_t n = pairs.size();
+  std::vector<StringSlice> lhs(n), rhs(n);
+  std::vector<uint8_t> expected(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    lhs[i] = StringSlice::MakeInline(pairs[i].first);
+    rhs[i] = StringSlice::MakeInline(pairs[i].second);
+    ASSERT_TRUE(lhs[i].IsZeroPadded());
+    ASSERT_TRUE(rhs[i].IsZeroPadded());
+    expected[i] = lhs[i].Equals(rhs[i]) ? uint8_t{1} : uint8_t{0};
+  }
+
+  for (const uint8_t w : {uint8_t{1}, uint8_t{4}, uint8_t{8}}) {
+    const std::string fn_name = "slice_eq16_w" + std::to_string(w);
+    LambSsaBuilder b(fn_name, SsaType::Void(), "tl_slice_eq");
+    b.Program().is_explicit_simd = w > 1;
+    const uint8_t a_lhs = b.AddAliasDomain("lhs", /*readonly=*/true);
+    const uint8_t a_rhs = b.AddAliasDomain("rhs", /*readonly=*/true);
+    const uint8_t a_out = b.AddAliasDomain("out", /*readonly=*/false);
+    const SsaValueId p_lhs = b.AddParam(SsaParam{.name = "lhs",
+                                                 .type = SsaType::Ptr(a_lhs),
+                                                 .noalias = true,
+                                                 .readonly = true});
+    const SsaValueId p_rhs = b.AddParam(SsaParam{.name = "rhs",
+                                                 .type = SsaType::Ptr(a_rhs),
+                                                 .noalias = true,
+                                                 .readonly = true});
+    const SsaValueId p_out = b.AddParam(SsaParam{.name = "out",
+                                                 .type = SsaType::Ptr(a_out),
+                                                 .noalias = true,
+                                                 .writeonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+
+    const SsaValueId zero = b.ConstI64(0);
+    auto lh = b.BeginLoop(SsaRegionKind::kLoopVec, "cmp", zero, p_n, {}, w);
+    const SsaValueId lv = b.LoadAt(p_lhs, lh.iv, SsaType::I128(w), /*align=*/8);
+    const SsaValueId rv = b.LoadAt(p_rhs, lh.iv, SsaType::I128(w), /*align=*/8);
+    const SsaValueId eq = b.SliceEq16(lv, rv);
+    const SsaValueId byte_eq = b.ZExt(eq, SsaType::U8(w));
+    b.StoreAt(p_out, lh.iv, byte_eq, /*align=*/1);
+    b.EndLoop(lh, {});
+    b.Return();
+
+    auto mod = CompileLambSsaModule(
+        std::move(b).Finish(), jit_detail::JitCompileTier::kTierA, fn_name);
+    ASSERT_TRUE(mod.Valid()) << fn_name;
+    using Fn =
+        void (*)(const StringSlice*, const StringSlice*, uint8_t*, int64_t);
+    auto fn = reinterpret_cast<Fn>(mod.Address(fn_name));
+    ASSERT_NE(fn, nullptr);
+
+    std::vector<uint8_t> actual(n, 0xFF);
+    fn(lhs.data(), rhs.data(), actual.data(), static_cast<int64_t>(n));
+    EXPECT_EQ(actual, expected) << "w=" << static_cast<int>(w);
+  }
+}
+
+TEST(LambSsaTest, BloomWordMaskParityAcrossWidths) {
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  std::vector<uint64_t> hashes = {
+      0ULL,
+      1ULL,
+      63ULL,
+      64ULL,
+      0x3FULL,
+      0xFC0ULL,
+      0x3F000ULL,
+      0x3FFFFULL,
+      0xFFFFFFFFFFFFFFFFULL,
+      0x0123456789ABCDEFULL,
+      0xFEDCBA9876543210ULL,
+      uint64_t{7} | (uint64_t{7} << 6) | (uint64_t{7} << 12),
+      uint64_t{0} | (uint64_t{31} << 6) | (uint64_t{63} << 12),
+      uint64_t{19} | (uint64_t{19} << 6) | (uint64_t{42} << 12),
+      uint64_t{62} | (uint64_t{1} << 6) | (uint64_t{62} << 12),
+      uint64_t{1} << 63,
+  };
+  for (uint64_t i = 0; i < 64; ++i) {
+    hashes.push_back(SplitMix64Finalizer(i));
+  }
+  const size_t n = hashes.size();
+  std::vector<uint64_t> expected(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    expected[i] = BlockedBloomRuntimeFilter::WordMask(hashes[i]);
+  }
+
+  for (const uint8_t w : {uint8_t{1}, uint8_t{4}, uint8_t{8}}) {
+    const std::string fn_name = "bloom_mask_w" + std::to_string(w);
+    LambSsaBuilder b(fn_name, SsaType::Void(), "tl_bloom");
+    b.Program().is_explicit_simd = w > 1;
+    const uint8_t a_in = b.AddAliasDomain("in", /*readonly=*/true);
+    const uint8_t a_out = b.AddAliasDomain("out", /*readonly=*/false);
+    const SsaValueId p_in = b.AddParam(SsaParam{.name = "in",
+                                                .type = SsaType::Ptr(a_in),
+                                                .noalias = true,
+                                                .readonly = true});
+    const SsaValueId p_out = b.AddParam(SsaParam{.name = "out",
+                                                 .type = SsaType::Ptr(a_out),
+                                                 .noalias = true,
+                                                 .writeonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+
+    const SsaValueId zero = b.ConstI64(0);
+    auto lh = b.BeginLoop(SsaRegionKind::kLoopVec, "mask", zero, p_n, {}, w);
+    const SsaValueId hv = b.LoadAt(p_in, lh.iv, SsaType::U64(w));
+    const SsaValueId mv = b.BloomWordMask(hv);
+    b.StoreAt(p_out, lh.iv, mv);
+    b.EndLoop(lh, {});
+    b.Return();
+
+    auto mod = CompileLambSsaModule(
+        std::move(b).Finish(), jit_detail::JitCompileTier::kTierA, fn_name);
+    ASSERT_TRUE(mod.Valid()) << fn_name;
+    using Fn = void (*)(const uint64_t*, uint64_t*, int64_t);
+    auto fn = reinterpret_cast<Fn>(mod.Address(fn_name));
+    ASSERT_NE(fn, nullptr);
+
+    std::vector<uint64_t> actual(n, 0);
+    fn(hashes.data(), actual.data(), static_cast<int64_t>(n));
+    EXPECT_EQ(actual, expected) << "w=" << static_cast<int>(w);
+  }
 }
 
 }  // namespace

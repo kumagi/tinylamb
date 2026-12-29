@@ -962,6 +962,17 @@ SsaValueId LambSsaBuilder::HashCombine64(SsaValueId h1, SsaValueId h2) {
   return Emit(SsaOp::kHashCombine64, prog_.insts[h1].type, ops);
 }
 
+SsaValueId LambSsaBuilder::SliceEq16(SsaValueId lhs, SsaValueId rhs) {
+  const std::array<SsaValueId, 2> ops{lhs, rhs};
+  return Emit(SsaOp::kSliceEq16, SsaType::Bool(prog_.insts[lhs].type.lanes),
+              ops);
+}
+
+SsaValueId LambSsaBuilder::BloomWordMask(SsaValueId hash) {
+  const std::array<SsaValueId, 1> ops{hash};
+  return Emit(SsaOp::kBloomWordMask, prog_.insts[hash].type, ops);
+}
+
 std::array<SsaValueId, 6> LambSsaBuilder::ExactF64WinStep(
     SsaValueId bits, SsaValueId keep, SsaValueId w0,
     const std::array<SsaValueId, 6>& st, bool two_limb, bool split_oow) {
@@ -1555,6 +1566,43 @@ Status VerifyLambSsaImpl(const LambSsaProgram& prog, size_t shared_const_tables,
         cleanup();
         return StatusError(Status::kInvalidArgument,
                            "LambSSA: const table index out of bounds");
+      }
+      if (inst.op == SsaOp::kSliceEq16) {
+        if (inst.op_count != 2U) {
+          cleanup();
+          return StatusError(Status::kInvalidArgument,
+                             "LambSSA: kSliceEq16 requires 2 operands");
+        }
+        const SsaType lt = prog.insts[prog.Operand(id, 0)].type;
+        const SsaType rt = prog.insts[prog.Operand(id, 1)].type;
+        if (lt.kind != SsaScalarKind::kI128 ||
+            rt.kind != SsaScalarKind::kI128 || lt.lanes != rt.lanes ||
+            inst.type != SsaType::Bool(lt.lanes)) {
+          cleanup();
+          return StatusError(
+              Status::kInvalidArgument,
+              "LambSSA: kSliceEq16 requires matching I128(W) operands and "
+              "Bool(W) result");
+        }
+      }
+      if (inst.op == SsaOp::kBloomWordMask) {
+        if (inst.op_count != 1U) {
+          cleanup();
+          return StatusError(Status::kInvalidArgument,
+                             "LambSSA: kBloomWordMask requires 1 operand");
+        }
+        const SsaType ht = prog.insts[prog.Operand(id, 0)].type;
+        const bool ok_h =
+            ht.kind == SsaScalarKind::kI64 || ht.kind == SsaScalarKind::kU64;
+        const bool ok_r = inst.type.kind == SsaScalarKind::kI64 ||
+                          inst.type.kind == SsaScalarKind::kU64;
+        if (!ok_h || !ok_r || inst.type.lanes != ht.lanes) {
+          cleanup();
+          return StatusError(
+              Status::kInvalidArgument,
+              "LambSSA: kBloomWordMask requires matching I64/U64(W) operand "
+              "and result");
+        }
       }
       if (inst.op == SsaOp::kRegion) {
         if (auto st = self(self, inst.sub_region); !st.ok()) {
@@ -8651,6 +8699,10 @@ const char* OpName(SsaOp op) noexcept {
       return "hash.i64";
     case SsaOp::kHashCombine64:
       return "hash.combine64";
+    case SsaOp::kSliceEq16:
+      return "slice.eq16";
+    case SsaOp::kBloomWordMask:
+      return "bloom.word_mask";
     case SsaOp::kSwissTagMatch16:
       return "swiss.tag16";
     case SsaOp::kFastLanesUnpack:
