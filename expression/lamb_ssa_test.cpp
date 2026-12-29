@@ -3194,11 +3194,19 @@ TEST(LambSsaTest, L25ChainU32PrefetchZeroPrefetchAndNoDeadL26Wrapper) {
     EXPECT_EQ(st.Value().amac_loops_lowered, 1U);
     EXPECT_TRUE(VerifyLambSsa(prog).ok());
 
-    // Confirm the `.gp.hop` re-queue prefetch index is recomputed in `.gp.hop`
+    // Confirm the re-queue prefetch lives inside `.gp.next` (not
+    // unconditionally in `.gp.hop` or `.gp.done`) and its index is recomputed
     // from the hop result (`nxt32`), not the old hop's `slot64`.
     bool checked_reinj_pf = false;
     for (const auto& reg : prog.regions) {
-      if (reg.tag != "rnpf.gp.hop") continue;
+      if (reg.tag == "rnpf.gp.hop" || reg.tag == "rnpf.gp.done") {
+        for (const SsaInstId iid : reg.insts) {
+          EXPECT_NE(prog.insts[iid].op, SsaOp::kPrefetch)
+              << "unexpected prefetch in " << reg.tag;
+        }
+        continue;
+      }
+      if (reg.tag != "rnpf.gp.next") continue;
       std::unordered_set<SsaValueId> reinj_defs(reg.insts.begin(),
                                                 reg.insts.end());
       for (const SsaInstId iid : reg.insts) {
@@ -4589,8 +4597,10 @@ struct GpLoweredShape {
   bool has_all_stages{false};
   bool has_old_ring{false};
   bool has_alloca{false};
-  size_t s1_prefetches{0};   // First-hop prefetches per Stage 1 row.
-  size_t hop_prefetches{0};  // Next-hop prefetches per Stage 2 re-queue.
+  size_t s1_prefetches{0};    // First-hop prefetches per Stage 1 row.
+  size_t hop_prefetches{0};   // Unconditional Stage 2 prefetches (must be 0).
+  size_t done_prefetches{0};  // Resolved-branch prefetches (must be 0).
+  size_t next_prefetches{0};  // Unresolved-branch next-hop prefetches.
 };
 
 GpLoweredShape InspectGpLowering(const LambSsaProgram& prog) {
@@ -4607,12 +4617,20 @@ GpLoweredShape InspectGpLowering(const LambSsaProgram& prog) {
     if (reg.tag.ends_with(".am.ring") || reg.tag.ends_with(".am.fill")) {
       s.has_old_ring = true;
     }
-    const bool is_s1 = reg.tag.ends_with(".gp.s1");
-    const bool is_hop = reg.tag.ends_with(".gp.hop");
+    const std::string& owner_tag =
+        (reg.tag.ends_with(".am.pf") && reg.parent != kInvalidSsaRegion)
+            ? prog.regions[reg.parent].tag
+            : reg.tag;
+    const bool is_s1 = owner_tag.ends_with(".gp.s1");
+    const bool is_hop = owner_tag.ends_with(".gp.hop");
+    const bool is_done = owner_tag.ends_with(".gp.done");
+    const bool is_next = owner_tag.ends_with(".gp.next");
     for (const SsaInstId id : reg.insts) {
       if (prog.insts[id].op != SsaOp::kPrefetch) continue;
       if (is_s1) ++s.s1_prefetches;
       if (is_hop) ++s.hop_prefetches;
+      if (is_done) ++s.done_prefetches;
+      if (is_next) ++s.next_prefetches;
     }
   }
   s.has_all_stages = stages >= 6U;
@@ -4669,9 +4687,11 @@ TEST(LambSsaTest, L29GroupPrefetchSlotLayoutAndScratchBoundary) {
       EXPECT_EQ(st.Value().amac_loops_lowered, 1U) << "cap=" << c.cap;
       EXPECT_EQ(shape.group, c.want_group) << "cap=" << c.cap;
       EXPECT_TRUE(shape.has_all_stages) << ExplainLambSsa(prog);
-      // SoA `nkey[]` + `nnext[]`: one prefetch per array for every hop.
+      // SoA `nkey[]` + `nnext[]`: one prefetch per array for unresolved hops.
       EXPECT_EQ(shape.s1_prefetches, 2U) << "cap=" << c.cap;
-      EXPECT_EQ(shape.hop_prefetches, 2U) << "cap=" << c.cap;
+      EXPECT_EQ(shape.hop_prefetches, 0U) << "cap=" << c.cap;
+      EXPECT_EQ(shape.done_prefetches, 0U) << "cap=" << c.cap;
+      EXPECT_EQ(shape.next_prefetches, 2U) << "cap=" << c.cap;
     }
   }
 }
@@ -4874,9 +4894,12 @@ TEST(LambSsaTest, L29GroupPrefetchFlatPairsProbeShapeParity) {
   const GpLoweredShape shape = InspectGpLowering(lowered);
   EXPECT_EQ(shape.group, 32U);  // {h, k, pos, out} = 32 B slots.
   EXPECT_TRUE(shape.has_all_stages);
-  // Key and head share the slot's cache line: a single prefetch per hop.
+  // Key and head share the slot's cache line: a single prefetch per
+  // unresolved hop.
   EXPECT_EQ(shape.s1_prefetches, 1U);
-  EXPECT_EQ(shape.hop_prefetches, 1U);
+  EXPECT_EQ(shape.hop_prefetches, 0U);
+  EXPECT_EQ(shape.done_prefetches, 0U);
+  EXPECT_EQ(shape.next_prefetches, 1U);
   EXPECT_FALSE(shape.has_alloca);
 
   if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
@@ -5027,7 +5050,9 @@ TEST(LambSsaTest, L29GroupPrefetchRemapsS0DefinedSecondaryBase) {
   EXPECT_TRUE(VerifyLambSsa(lowered).ok());
   const GpLoweredShape shape = InspectGpLowering(lowered);
   EXPECT_EQ(shape.s1_prefetches, 2U);
-  EXPECT_EQ(shape.hop_prefetches, 2U);
+  EXPECT_EQ(shape.hop_prefetches, 0U);
+  EXPECT_EQ(shape.done_prefetches, 0U);
+  EXPECT_EQ(shape.next_prefetches, 2U);
 
   if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
   using Fn = int64_t (*)(const int64_t*, const uint32_t*, const int64_t*,
@@ -5064,6 +5089,132 @@ TEST(LambSsaTest, L29GroupPrefetchRemapsS0DefinedSecondaryBase) {
 
   EXPECT_EQ(got, want);
   EXPECT_GT(want, 0);
+}
+
+TEST(LambSsaTest, L29GroupPrefetchSkipsPrefetchOnResolvedRows) {
+  // On resolved rows, `chain_break_yields` may hold a payload or sentinel
+  // (e.g. `UINT32_MAX` or a negative/large row ID) rather than a next-chain
+  // slot. Prefetches must execute only inside `.gp.next` using
+  // `chain_next_yields`, never unconditionally in `.gp.hop` or `.gp.done`.
+  auto make_sentinel_chain = [](const std::string& name, uint32_t cap) {
+    LambSsaBuilder b(name, SsaType::I64(), "l29_skip_pf");
+    const uint8_t a_keys = b.AddAliasDomain("keys", /*readonly=*/true);
+    const uint8_t a_heads = b.AddAliasDomain("heads", /*readonly=*/true);
+    const uint8_t a_nkey = b.AddAliasDomain("nkey", /*readonly=*/true);
+    const uint8_t a_nnext = b.AddAliasDomain("nnext", /*readonly=*/true);
+    const SsaValueId p_keys = b.AddParam(SsaParam{.name = "keys",
+                                                  .type = SsaType::Ptr(a_keys),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_heads =
+        b.AddParam(SsaParam{.name = "heads",
+                            .type = SsaType::Ptr(a_heads),
+                            .noalias = true,
+                            .readonly = true});
+    const SsaValueId p_nkey = b.AddParam(SsaParam{.name = "nkey",
+                                                  .type = SsaType::Ptr(a_nkey),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_nnext =
+        b.AddParam(SsaParam{.name = "nnext",
+                            .type = SsaType::Ptr(a_nnext),
+                            .noalias = true,
+                            .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const GpScratch gp_scr = AddGpScratchParam(b);
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId z32 = b.ConstI(SsaType::U32(), 0);
+    const SsaValueId end32 = b.ConstI(SsaType::U32(), UINT32_MAX);
+    // Deliberately bogus payload returned on hit (not a valid chain slot).
+    const SsaValueId hit_payload = b.ConstI(SsaType::U32(), 0x7FFF0000U);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "skp", z, p_n, std::array{z}, 1);
+    const SsaValueId key = b.LoadAt(p_keys, lp.iv, SsaType::I64());
+    const SsaValueId head = b.LoadAt(p_heads, lp.iv, SsaType::U32());
+    auto wh = b.BeginWhile("skp.w", std::array{head});
+    const SsaValueId cur = wh.carried[0];
+    const SsaValueId is_end = b.ICmp(SsaCmpPred::kEq, cur, end32);
+    const SsaValueId safe = b.ZExt(b.Select(is_end, z32, cur), SsaType::I64());
+    const SsaValueId ck = b.LoadAt(p_nkey, safe, SsaType::I64());
+    b.SetInstLocality(ck, SsaMemLocality::kChained);
+    const SsaValueId is_hit =
+        b.And(b.Not(is_end), b.ICmp(SsaCmpPred::kEq, ck, key));
+    b.BreakIf(b.Or(is_end, is_hit),
+              std::array{b.Select(is_hit, hit_payload, end32)});
+    const SsaValueId nxt = b.LoadAt(p_nnext, safe, SsaType::U32());
+    const SsaValueId res = b.EndLoop(wh, std::array{nxt})[0];
+    const SsaValueId found = b.ICmp(SsaCmpPred::kEq, res, hit_payload);
+    const auto out = b.EndLoop(
+        lp,
+        std::array{b.Add(lp.carried[0], b.Select(found, b.ConstI64(1), z))});
+    b.Return(out[0]);
+    if (cap > 0U) AttachGpScratch(b, lp.region, gp_scr, cap);
+    return std::move(b).Finish();
+  };
+
+  LambSsaOptOptions opts;
+  opts.allow_stack_scratch = false;
+  opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+  LambSsaProgram lowered = make_sentinel_chain("l29_skip_pf_opt", 2048U);
+  const auto st = OptimizeLambSsa(lowered, opts);
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  ASSERT_EQ(st.Value().amac_loops_lowered, 1U);
+  ASSERT_TRUE(VerifyLambSsa(lowered).ok());
+
+  const GpLoweredShape shape = InspectGpLowering(lowered);
+  EXPECT_EQ(shape.s1_prefetches, 2U);
+  EXPECT_EQ(shape.hop_prefetches, 0U);
+  EXPECT_EQ(shape.done_prefetches, 0U);
+  EXPECT_EQ(shape.next_prefetches, 2U);
+
+  // Confirm the bogus `0x7FFF0000` break payload never feeds a prefetch GEP.
+  for (const auto& reg : lowered.regions) {
+    if (!reg.tag.ends_with(".gp.next")) continue;
+    for (const SsaInstId id : reg.insts) {
+      if (lowered.insts[id].op != SsaOp::kPrefetch) continue;
+      const SsaValueId addr = lowered.Operand(id, 0);
+      ASSERT_EQ(lowered.insts[addr].op, SsaOp::kGep);
+      const SsaValueId idx = lowered.Operand(addr, 1);
+      EXPECT_NE(lowered.insts[idx].imm, static_cast<int64_t>(0x7FFF0000U));
+    }
+  }
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+  using Fn = int64_t (*)(const int64_t*, const uint32_t*, const int64_t*,
+                         const uint32_t*, int64_t, uint8_t*);
+  LambSsaOptOptions ref_opts = opts;
+  ref_opts.enable_micro_buffer = false;
+  auto gp_mod = CompileLambSsaModule(make_sentinel_chain("l29_skip_pf", 2048U),
+                                     jit_detail::JitCompileTier::kTierA,
+                                     "l29_skip_pf", opts);
+  auto ref_mod = CompileLambSsaModule(
+      make_sentinel_chain("l29_skip_pf_ref", 0U),
+      jit_detail::JitCompileTier::kTierA, "l29_skip_pf_ref", ref_opts);
+  ASSERT_TRUE(gp_mod.Valid() && ref_mod.Valid());
+  auto gp_fn = reinterpret_cast<Fn>(gp_mod.Address("l29_skip_pf"));
+  auto ref_fn = reinterpret_cast<Fn>(ref_mod.Address("l29_skip_pf_ref"));
+  ASSERT_NE(gp_fn, nullptr);
+  ASSERT_NE(ref_fn, nullptr);
+
+  alignas(64) std::array<uint8_t, 2048> scratch{};
+  auto check_data = [&](const GpChainData& d, const char* label) {
+    const auto n = static_cast<int64_t>(d.keys.size());
+    const int64_t want = ref_fn(d.keys.data(), d.heads.data(), d.nkey.data(),
+                                d.nnext.data(), n, nullptr);
+    const int64_t got = gp_fn(d.keys.data(), d.heads.data(), d.nkey.data(),
+                              d.nnext.data(), n, scratch.data());
+    EXPECT_EQ(got, want) << label;
+  };
+  check_data(MakeGpChainData(128U, /*all_empty=*/true), "all_empty_sentinel");
+  check_data(MakeGpChainData(128U, /*all_empty=*/false), "mixed_chains");
+  GpChainData all_hit = MakeGpChainData(64U, /*all_empty=*/true);
+  all_hit.nkey = all_hit.keys;
+  all_hit.nnext.assign(64U, UINT32_MAX);
+  for (uint32_t i = 0; i < 64U; ++i) all_hit.heads[i] = i;
+  all_hit.keys[0] = -42;
+  all_hit.nkey[0] = -42;
+  check_data(all_hit, "all_resolved_with_negative_key");
 }
 
 TEST(LambSsaTest, SsaFactTableMeetLatticeLaws) {

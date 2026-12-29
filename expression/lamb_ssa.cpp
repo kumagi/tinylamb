@@ -8021,10 +8021,16 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
         if (prog.insts[old_id].op == SsaOp::kPrefetch) continue;
         clone_into(next_r, old_id, rmap);
       }
+      std::unordered_map<SsaValueId, SsaValueId> pf_map = base_map;
       std::vector<SsaValueId> ny{c_false};
-      for (const SsaValueId yv : ana.chain_next_yields) {
-        ny.push_back(remap_in(rmap, yv));
+      for (size_t j = 0; j < ana.chain_next_yields.size(); ++j) {
+        const SsaValueId nv = remap_in(rmap, ana.chain_next_yields[j]);
+        ny.push_back(nv);
+        pf_map[w_carried[j]] = nv;
       }
+      // Prefetch the next hop only for unresolved rows using
+      // `chain_next_yields` (resolved rows carry break payloads / sentinels).
+      emit_chain_prefetch(next_r, pf_map);
       emit_yield(next_r, ny);
     }
     const SsaValueId resolved =
@@ -8032,7 +8038,6 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
     // Branch-free retire/re-queue: the slot always receives the hop result
     // (break yields or next hop state) and `act[nn]` is overwritten until a
     // re-queued row advances `nn`.
-    std::unordered_map<SsaValueId, SsaValueId> pf_map = base_map;
     for (size_t j = 0; j < w_carried.size(); ++j) {
       const SsaValueId v =
           AppendSsaInst(prog, hop_r,
@@ -8041,13 +8046,11 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
                                 .aux = static_cast<uint32_t>(j + 1U)},
                         std::array{resolved});
       store_field(hop_r, sp, carried_field + j, v);
-      pf_map[w_carried[j]] = v;
     }
     (void)AppendSsaInst(
         prog, hop_r,
         SsaInst{.op = SsaOp::kStoreAt, .type = SsaType::Void(), .aux = 1},
         std::array{act_ring, nn, k8});
-    emit_chain_prefetch(hop_r, pf_map);
     const SsaValueId nn_next =
         AppendSsaInst(prog, hop_r, SsaInst{.op = SsaOp::kSelect, .type = iv_ty},
                       std::array{resolved, nn,
