@@ -42,9 +42,13 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "expression/aggregate_expression.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/window_function_expression.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
@@ -2084,6 +2088,471 @@ TEST_F(WindowCoEvalTest, ProjectOpConstSlotZeroRowConversions) {
   EXPECT_EQ(out_tile.ValueAt(2, 2), Value("store channel"));
   EXPECT_EQ(out_tile.ValueAt(0, 1), Value(int64_t{20}));
   EXPECT_TRUE(out_tile.ValueAt(3, 2).IsNull());
+}
+
+TEST_F(WindowCoEvalTest, DescribePartitionChainParticipantGuardsAndParity) {
+  auto make_vc_col = [](const std::string& name, Collation coll) {
+    Column col(name, ValueType::kVarChar);
+    col.SetCollation(static_cast<uint8_t>(coll));
+    return col;
+  };
+  const Schema in_s(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_s = in_s + Schema("", {Column("rn", ValueType::kInt64)});
+  const Schema out2_s = out_s + Schema("", {Column("sv", ValueType::kInt64)});
+  const std::vector<NamedExpression> part_k{
+      {"rn", WindowFunctionCallExp(
+                 "ROW_NUMBER", {}, {ColumnValueExp("k")},
+                 {WindowOrderTerm{ColumnValueExp("v"), true, std::nullopt}})}};
+
+  // Positive: partitioned, unordered, non-partition-ordered.
+  {
+    OocWindowSink sink(in_s, out_s, part_k, /*preserve_input_order=*/false,
+                       /*spill_capable_plan=*/true);
+    const auto part = sink.DescribePartitionChainParticipant();
+    ASSERT_TRUE(part.has_value());
+    ASSERT_EQ(part->in_keys.size(), 1U);
+    ASSERT_EQ(part->out_keys.size(), 1U);
+    EXPECT_EQ(part->in_keys[0].slot, 0U);
+    EXPECT_EQ(part->out_keys[0].slot, 0U);
+    EXPECT_EQ(part->in_keys[0].type, ValueType::kInt64);
+    EXPECT_EQ(part->in_keys[0].collation, Collation::kNone);
+    ASSERT_TRUE(part->factory != nullptr);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSink>, created,
+                          part->factory(nullptr, 0, false));
+    ASSERT_NE(created, nullptr);
+  }
+
+  // Positive: multi-window sharing the same PARTITION BY, plus ranking limit.
+  {
+    const std::vector<NamedExpression> shared{
+        {"rn", WindowFunctionCallExp(
+                   "RANK", {}, {ColumnValueExp("k")},
+                   {WindowOrderTerm{ColumnValueExp("v"), true, std::nullopt}})},
+        {"sv", WindowFunctionCallExp("COUNT", {ColumnValueExp("v")},
+                                     {ColumnValueExp("k")}, {})}};
+    OocWindowSink multi(in_s, out2_s, shared, false, true);
+    EXPECT_TRUE(multi.DescribePartitionChainParticipant().has_value());
+
+    const std::vector<NamedExpression> rank_only{
+        {"rn", WindowFunctionCallExp("RANK", {}, {ColumnValueExp("k")},
+                                     {WindowOrderTerm{ColumnValueExp("v"), true,
+                                                      std::nullopt}})}};
+    OocWindowSink limited(in_s, out_s, rank_only, false, true);
+    ASSERT_TRUE(limited.TryEnableRankingLimit(0, 2));
+    const auto part = limited.DescribePartitionChainParticipant();
+    ASSERT_TRUE(part.has_value());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSink>, created,
+                          part->factory(nullptr, 0, false));
+    auto* win = dynamic_cast<OocWindowSink*>(created.get());
+    ASSERT_NE(win, nullptr);
+    EXPECT_EQ(win->RankingLimit(), std::optional<size_t>(2));
+  }
+
+  // Positive: matching und:ci and binary VARCHAR partition keys.
+  for (const Collation coll :
+       {Collation::kCaseInsensitive, Collation::kBinary}) {
+    const Schema vc_in(
+        "s", {make_vc_col("k", coll), Column("v", ValueType::kInt64)});
+    const Schema vc_out = vc_in + Schema("", {Column("rn", ValueType::kInt64)});
+    OocWindowSink sink(vc_in, vc_out, part_k, false, true);
+    const auto part = sink.DescribePartitionChainParticipant();
+    ASSERT_TRUE(part.has_value());
+    EXPECT_EQ(part->in_keys[0].collation, coll);
+  }
+
+  // Negative: preserve_input_order, input_partition_ordered, empty outputs,
+  // unpartitioned, mismatched PARTITION BY, computed key, parameter slot,
+  // vector/null key, output width mismatch, and und:ci vs binary conflict.
+  EXPECT_FALSE(OocWindowSink(in_s, out_s, part_k, true, true)
+                   .DescribePartitionChainParticipant()
+                   .has_value());
+  EXPECT_FALSE(OocWindowSink(in_s, out_s, part_k, false, true, 0, true)
+                   .DescribePartitionChainParticipant()
+                   .has_value());
+  EXPECT_FALSE(OocWindowSink(in_s, in_s, {}, false, true)
+                   .DescribePartitionChainParticipant()
+                   .has_value());
+  EXPECT_FALSE(OocWindowSink(in_s, out_s, part_k, false, true)
+                   .DescribePartitionChainParticipant()
+                   ->in_keys.empty());
+  {
+    const std::vector<NamedExpression> unpart{
+        {"rn", WindowFunctionCallExp("ROW_NUMBER", {}, {},
+                                     {WindowOrderTerm{ColumnValueExp("v"), true,
+                                                      std::nullopt}})}};
+    EXPECT_FALSE(OocWindowSink(in_s, out_s, unpart, false, true)
+                     .DescribePartitionChainParticipant()
+                     .has_value());
+  }
+  {
+    const std::vector<NamedExpression> mismatched{
+        {"rn",
+         WindowFunctionCallExp("ROW_NUMBER", {}, {ColumnValueExp("k")}, {})},
+        {"sv", WindowFunctionCallExp("SUM", {ColumnValueExp("v")},
+                                     {ColumnValueExp("v")}, {})}};
+    EXPECT_FALSE(OocWindowSink(in_s, out2_s, mismatched, false, true)
+                     .DescribePartitionChainParticipant()
+                     .has_value());
+  }
+  {
+    const std::vector<NamedExpression> computed{
+        {"rn",
+         WindowFunctionCallExp(
+             "ROW_NUMBER", {},
+             {BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(int64_t{1})))},
+             {})}};
+    EXPECT_FALSE(OocWindowSink(in_s, out_s, computed, false, true)
+                     .DescribePartitionChainParticipant()
+                     .has_value());
+  }
+  {
+    Column vec_col("k", ValueType::kBytes);
+    vec_col.SetVectorDimension(4);
+    const Schema vec_in("tv", {vec_col, Column("v", ValueType::kInt64)});
+    const Schema vec_out =
+        vec_in + Schema("", {Column("rn", ValueType::kInt64)});
+    EXPECT_FALSE(OocWindowSink(vec_in, vec_out, part_k, false, true)
+                     .DescribePartitionChainParticipant()
+                     .has_value());
+
+    const Schema null_in(
+        "tn", {Column("k", ValueType::kNull), Column("v", ValueType::kInt64)});
+    const Schema null_out =
+        null_in + Schema("", {Column("rn", ValueType::kInt64)});
+    EXPECT_FALSE(OocWindowSink(null_in, null_out, part_k, false, true)
+                     .DescribePartitionChainParticipant()
+                     .has_value());
+
+    // Mismatched output schema width.
+    EXPECT_FALSE(OocWindowSink(in_s, in_s, part_k, false, true)
+                     .DescribePartitionChainParticipant()
+                     .has_value());
+
+    // und:ci input column vs binary output column.
+    const Schema ci_in("sc", {make_vc_col("k", Collation::kCaseInsensitive),
+                              Column("v", ValueType::kInt64)});
+    const Schema bin_out = Schema("sc", {make_vc_col("k", Collation::kBinary),
+                                         Column("v", ValueType::kInt64)}) +
+                           Schema("", {Column("rn", ValueType::kInt64)});
+    EXPECT_FALSE(OocWindowSink(ci_in, bin_out, part_k, false, true)
+                     .DescribePartitionChainParticipant()
+                     .has_value());
+
+    // und:ci input column vs binary COLLATE expression.
+    const Schema ci_out = ci_in + Schema("", {Column("rn", ValueType::kInt64)});
+    const std::vector<NamedExpression> bin_expr_win{
+        {"rn", WindowFunctionCallExp(
+                   "ROW_NUMBER", {},
+                   {ApplyCollationSpec(ColumnValueExp("k"), "binary")}, {})}};
+    EXPECT_FALSE(OocWindowSink(ci_in, ci_out, bin_expr_win, false, true)
+                     .DescribePartitionChainParticipant()
+                     .has_value());
+
+    // ParameterSlot in PARTITION BY must decline.
+    const std::vector<NamedExpression> param_win{
+        {"rn",
+         WindowFunctionCallExp(
+             "ROW_NUMBER", {},
+             {std::make_shared<ParameterSlot>(0, Value(int64_t{1}))}, {})}};
+    EXPECT_FALSE(OocWindowSink(in_s, out_s, param_win, false, true)
+                     .DescribePartitionChainParticipant()
+                     .has_value());
+  }
+
+  // E2E AutoWirePartitionChains parity helpers.
+  auto drain_exec = [](PipelineExecutor* exec) {
+    std::vector<Row> rows;
+    DataChunk chunk;
+    while (true) {
+      const size_t n = exec->NextBatch(&chunk, kDefaultVectorSize);
+      if (n == 0) break;
+      for (size_t i = 0; i < n; ++i) rows.push_back(chunk.RowAt(i));
+    }
+    return rows;
+  };
+  auto sort_rows = [](std::vector<Row> rows) {
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      const size_t n = std::min(a.Count(), b.Count());
+      for (size_t i = 0; i < n; ++i) {
+        if (a[i].IsNull() != b[i].IsNull()) return a[i].IsNull();
+        if (a[i].IsNull()) continue;
+        if (a[i] != b[i]) {
+          if (a[i].type == ValueType::kVarChar &&
+              b[i].type == ValueType::kVarChar) {
+            return a[i].AsString() < b[i].AsString();
+          }
+          return a[i].AsInt64() < b[i].AsInt64();
+        }
+      }
+      return a.Count() < b.Count();
+    });
+    return rows;
+  };
+  struct SpillGuard {
+    bool prev_spill;
+    explicit SpillGuard(size_t budget, bool always_spill)
+        : prev_spill(ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+      auto& mb = ProcessMemoryBudget::Global();
+      mb.SetTestAlwaysSpill(always_spill);
+      mb.SetTestOpMemoryBytes(always_spill ? budget : 0);
+    }
+    ~SpillGuard() {
+      auto& mb = ProcessMemoryBudget::Global();
+      mb.SetTestAlwaysSpill(prev_spill);
+      mb.SetTestOpMemoryBytes(0);
+    }
+  };
+
+  // E2E HashJoin -> Window (NULL keys, ties, empty input, AlwaysSpill, DOP=4).
+  const Schema ls(
+      "l", {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  const Schema js = ls + rs;
+  const Schema jw_out = js + Schema("", {Column("rn", ValueType::kInt64),
+                                         Column("rk_tie", ValueType::kInt64),
+                                         Column("drk", ValueType::kInt64),
+                                         Column("sv", ValueType::kInt64)});
+  const std::vector<NamedExpression> jw_exprs{
+      {"rn", WindowFunctionCallExp(
+                 "ROW_NUMBER", {}, {ColumnValueExp(ColumnName("l", "lk"))},
+                 {WindowOrderTerm{ColumnValueExp(ColumnName("l", "lv")), true,
+                                  std::nullopt},
+                  WindowOrderTerm{ColumnValueExp(ColumnName("r", "rv")), true,
+                                  std::nullopt}})},
+      {"rk_tie", WindowFunctionCallExp(
+                     "RANK", {}, {ColumnValueExp(ColumnName("l", "lk"))},
+                     {WindowOrderTerm{ColumnValueExp(ColumnName("l", "lv")),
+                                      true, std::nullopt}})},
+      {"drk", WindowFunctionCallExp(
+                  "DENSE_RANK", {}, {ColumnValueExp(ColumnName("l", "lk"))},
+                  {WindowOrderTerm{ColumnValueExp(ColumnName("l", "lv")), true,
+                                   std::nullopt}})},
+      {"sv",
+       WindowFunctionCallExp("SUM", {ColumnValueExp(ColumnName("r", "rv"))},
+                             {ColumnValueExp(ColumnName("l", "lk"))}, {})}};
+
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 200; ++i) {
+    const Value key = (i % 10 == 0) ? Value() : Value(i % 17);
+    left_rows.emplace_back(std::vector<Value>{key, Value(i % 5)});
+  }
+  for (int64_t i = 0; i < 40; ++i) {
+    const Value key = (i % 8 == 0) ? Value() : Value(i % 17);
+    right_rows.emplace_back(std::vector<Value>{key, Value(i + 1)});
+  }
+
+  auto run_join_win = [&](const std::vector<Row>& lrows,
+                          const std::vector<Row>& rrows, JoinKind kind,
+                          bool constrained, size_t dop,
+                          std::string* explain_out) {
+    OocHashJoinSpec jspec;
+    jspec.kind = kind;
+    jspec.left_cols = {0};
+    jspec.right_cols = {0};
+    jspec.left_schema = ls;
+    jspec.right_schema = rs;
+    auto jc = std::make_shared<OocHashJoinContext>(jspec);
+    PipelineGraph g;
+    g.output_schema = jw_out;
+    g.requested_dop = dop;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Build",
+        .source = std::make_shared<RowVectorSource>(rrows),
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(jc, "Build"),
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "ProbeWin",
+        .source = std::make_shared<OocAdaptiveHashProbeSource>(
+            jc, std::make_shared<RowVectorSource>(lrows),
+            std::vector<std::shared_ptr<PipelineOperator>>{}),
+        .operators = {},
+        .sink =
+            std::make_shared<OocWindowSink>(js, jw_out, jw_exprs, false, true),
+        .output_binding = nullptr,
+    });
+    std::optional<SpillGuard> guard;
+    if (constrained) guard.emplace(size_t{64} << 10, true);
+    PipelineExecutor exec(context_.get(), std::move(g));
+    std::vector<Row> out = drain_exec(&exec);
+    EXPECT_SUCCESS(exec.GetStatus());
+    if (explain_out != nullptr) *explain_out = exec.ExplainPipeline();
+    return sort_rows(std::move(out));
+  };
+
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter}) {
+    const auto ref =
+        run_join_win(left_rows, right_rows, kind, false, 1, nullptr);
+    std::string ex1;
+    std::string ex4;
+    const auto ch1 = run_join_win(left_rows, right_rows, kind, true, 1, &ex1);
+    const auto ch4 = run_join_win(left_rows, right_rows, kind, true, 4, &ex4);
+    EXPECT_EQ(ch1, ref);
+    EXPECT_EQ(ch4, ref);
+    EXPECT_NE(ex1.find("JoinPartitionChain("), std::string::npos) << ex1;
+    EXPECT_NE(ex1.find("partition_chains=1/"), std::string::npos) << ex1;
+    EXPECT_NE(ex4.find("JoinPartitionChain("), std::string::npos) << ex4;
+    EXPECT_EQ(run_join_win({}, {}, kind, true, 1, nullptr).size(), 0U);
+    EXPECT_EQ(run_join_win(left_rows, {}, kind, true, 1, nullptr),
+              run_join_win(left_rows, {}, kind, false, 1, nullptr));
+  }
+
+  // E2E GroupAgg -> Window (NULL partition keys, ties, empty, AlwaysSpill,
+  // DOP=4).
+  const Schema agg_s(
+      "a", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema aw_out = agg_s + Schema("", {Column("rn", ValueType::kInt64),
+                                            Column("sv", ValueType::kInt64)});
+  const std::vector<NamedExpression> aw_exprs{
+      {"rn", WindowFunctionCallExp(
+                 "RANK", {}, {ColumnValueExp("k")},
+                 {WindowOrderTerm{ColumnValueExp("v"), true, std::nullopt}})},
+      {"sv", WindowFunctionCallExp("SUM", {ColumnValueExp("v")},
+                                   {ColumnValueExp("k")}, {})}};
+  std::vector<Row> agg_rows;
+  for (int64_t i = 0; i < 300; ++i) {
+    const Value key = (i % 15 == 0) ? Value() : Value(i % 25);
+    agg_rows.emplace_back(std::vector<Value>{key, Value(i % 7)});
+  }
+  auto run_agg_win = [&](const std::vector<Row>& rows, bool constrained,
+                         size_t dop, std::string* explain_out) {
+    PipelineGraph g;
+    g.output_schema = aw_out;
+    g.requested_dop = dop;
+    auto def0 = std::make_shared<DeferredPipelineSource>("AggOut");
+    def0->SetUpstreamStageId(0);
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Agg",
+        .source = std::make_shared<RowVectorSource>(rows),
+        .operators = {},
+        .sink = std::make_shared<OocGroupAggSink>(
+            agg_s, std::vector<Expression>{ColumnValueExp("k")},
+            std::vector<Expression>{AggregateExpressionExp(
+                AggregationType::kSum, ColumnValueExp("v"))},
+            agg_s, "GroupAgg"),
+        .output_binding = def0,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "Win",
+        .source = def0,
+        .operators = {},
+        .sink = std::make_shared<OocWindowSink>(agg_s, aw_out, aw_exprs, false,
+                                                true),
+        .output_binding = nullptr,
+    });
+    std::optional<SpillGuard> guard;
+    if (constrained) guard.emplace(size_t{64} << 10, true);
+    PipelineExecutor exec(context_.get(), std::move(g));
+    std::vector<Row> out = drain_exec(&exec);
+    EXPECT_SUCCESS(exec.GetStatus());
+    if (explain_out != nullptr) *explain_out = exec.ExplainPipeline();
+    return sort_rows(std::move(out));
+  };
+
+  const auto aw_ref = run_agg_win(agg_rows, false, 1, nullptr);
+  std::string aw_ex1;
+  std::string aw_ex4;
+  const auto aw_ch1 = run_agg_win(agg_rows, true, 1, &aw_ex1);
+  const auto aw_ch4 = run_agg_win(agg_rows, true, 4, &aw_ex4);
+  EXPECT_EQ(aw_ch1, aw_ref);
+  EXPECT_EQ(aw_ch4, aw_ref);
+  EXPECT_NE(aw_ex1.find("PartitionWiseChain("), std::string::npos) << aw_ex1;
+  EXPECT_NE(aw_ex1.find("partition_chains=1/"), std::string::npos) << aw_ex1;
+  EXPECT_NE(aw_ex4.find("PartitionWiseChain("), std::string::npos) << aw_ex4;
+  EXPECT_EQ(run_agg_win({}, true, 1, nullptr).size(), 0U);
+
+  // E2E HashJoin(und:ci VARCHAR) -> Window(PARTITION BY und:ci VARCHAR).
+  const Schema lcs("lc", {make_vc_col("lk", Collation::kCaseInsensitive),
+                          Column("lv", ValueType::kInt64)});
+  const Schema rcs("rc", {make_vc_col("rk", Collation::kCaseInsensitive),
+                          Column("rv", ValueType::kInt64)});
+  const Schema jcs = lcs + rcs;
+  const Schema jcw_out = jcs + Schema("", {Column("rk_tie", ValueType::kInt64),
+                                           Column("sv", ValueType::kInt64)});
+  const std::vector<NamedExpression> jcw_exprs{
+      {"rk_tie", WindowFunctionCallExp(
+                     "RANK", {}, {ColumnValueExp(ColumnName("lc", "lk"))},
+                     {WindowOrderTerm{ColumnValueExp(ColumnName("lc", "lv")),
+                                      true, std::nullopt}})},
+      {"sv",
+       WindowFunctionCallExp("SUM", {ColumnValueExp(ColumnName("rc", "rv"))},
+                             {ColumnValueExp(ColumnName("lc", "lk"))}, {})}};
+  std::vector<Row> ci_left;
+  std::vector<Row> ci_right;
+  const std::vector<std::string> tokens{"Alpha", "alpha", "ALPHA",
+                                        "Beta",  "beta",  "Gamma"};
+  for (int64_t i = 0; i < 120; ++i) {
+    const Value key =
+        (i % 12 == 0)
+            ? Value()
+            : Value(std::string(tokens[static_cast<size_t>(i) % tokens.size()]))
+                  .WithCollation(
+                      static_cast<uint8_t>(Collation::kCaseInsensitive));
+    ci_left.emplace_back(std::vector<Value>{key, Value(i % 4)});
+  }
+  for (int64_t i = 0; i < 12; ++i) {
+    const Value key =
+        (i % 6 == 0)
+            ? Value()
+            : Value(std::string(tokens[static_cast<size_t>(i) % tokens.size()]))
+                  .WithCollation(
+                      static_cast<uint8_t>(Collation::kCaseInsensitive));
+    ci_right.emplace_back(std::vector<Value>{key, Value(i + 1)});
+  }
+  auto run_ci_join_win = [&](bool constrained, std::string* explain_out) {
+    OocHashJoinSpec jspec;
+    jspec.kind = JoinKind::kInner;
+    jspec.left_cols = {0};
+    jspec.right_cols = {0};
+    jspec.left_schema = lcs;
+    jspec.right_schema = rcs;
+    auto jc = std::make_shared<OocHashJoinContext>(jspec);
+    PipelineGraph g;
+    g.output_schema = jcw_out;
+    g.requested_dop = 2;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "BuildCi",
+        .source = std::make_shared<RowVectorSource>(ci_right),
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(jc, "BuildCi"),
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "ProbeWinCi",
+        .source = std::make_shared<OocAdaptiveHashProbeSource>(
+            jc, std::make_shared<RowVectorSource>(ci_left),
+            std::vector<std::shared_ptr<PipelineOperator>>{}),
+        .operators = {},
+        .sink = std::make_shared<OocWindowSink>(jcs, jcw_out, jcw_exprs, false,
+                                                true),
+        .output_binding = nullptr,
+    });
+    std::optional<SpillGuard> guard;
+    if (constrained) guard.emplace(size_t{64} << 10, true);
+    PipelineExecutor exec(context_.get(), std::move(g));
+    std::vector<Row> out = drain_exec(&exec);
+    EXPECT_SUCCESS(exec.GetStatus());
+    if (explain_out != nullptr) *explain_out = exec.ExplainPipeline();
+    return sort_rows(std::move(out));
+  };
+  const auto ci_ref = run_ci_join_win(false, nullptr);
+  std::string ci_ex;
+  const auto ci_ch = run_ci_join_win(true, &ci_ex);
+  EXPECT_EQ(ci_ch, ci_ref);
+  EXPECT_FALSE(ci_ch.empty());
+  EXPECT_NE(ci_ex.find("JoinPartitionChain("), std::string::npos) << ci_ex;
+  EXPECT_NE(ci_ex.find("partition_chains=1/"), std::string::npos) << ci_ex;
 }
 
 }  // namespace

@@ -55,6 +55,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/tier_c0.hpp"
 #include "expression/unary_expression.hpp"
@@ -14105,6 +14106,129 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
       input_schema_, output_schema_, outputs_.size(), std::move(cur_sorter),
       last_group, budget_bytes_, std::move(consumer_guard_), runtime_spilled_,
       runtime_partitions_, runtime_peak_resident_rows_);
+}
+
+std::optional<PartitionChainParticipant>
+OocWindowSink::DescribePartitionChainParticipant(
+    const OocHashJoinContext* /*absorbed_join_ctx*/) const {
+  if (preserve_input_order_ || input_partition_ordered_ || outputs_.empty() ||
+      input_schema_.ColumnCount() == 0 ||
+      input_schema_.ColumnCount() + outputs_.size() !=
+          output_schema_.ColumnCount()) {
+    return std::nullopt;
+  }
+  std::vector<const WindowFunctionCallExpression*> calls;
+  calls.reserve(outputs_.size());
+  for (const NamedExpression& item : outputs_) {
+    if (!item.expression ||
+        item.expression->Type() != TypeTag::kWindowFunctionExp) {
+      return std::nullopt;
+    }
+    calls.push_back(&item.expression->AsWindowFunctionCallExpression());
+  }
+  const std::vector<Expression>* parts =
+      relational_detail::FindSharedPartitionKey(calls);
+  if (parts == nullptr || parts->empty()) {
+    return std::nullopt;
+  }
+  for (const WindowFunctionCallExpression* call : calls) {
+    if (call->partition_by.size() != parts->size()) {
+      return std::nullopt;
+    }
+    for (size_t k = 0; k < parts->size(); ++k) {
+      if (CollationOfExpression(call->partition_by[k]) !=
+          CollationOfExpression((*parts)[k])) {
+        return std::nullopt;
+      }
+    }
+  }
+  std::optional<size_t> ranking_limit_idx;
+  if (ranking_limit_.has_value()) {
+    for (size_t i = 0; i < calls.size(); ++i) {
+      if (calls[i]->function == ranking_function_ &&
+          HighRankingLimit::Supports(outputs_, i, *ranking_limit_,
+                                     &input_schema_)) {
+        ranking_limit_idx = i;
+        break;
+      }
+    }
+    if (!ranking_limit_idx.has_value()) {
+      return std::nullopt;
+    }
+  }
+
+  PartitionChainParticipant part;
+  part.input_schema = input_schema_;
+  part.in_keys.reserve(parts->size());
+  part.out_keys.reserve(parts->size());
+  for (const Expression& expr : *parts) {
+    if (!expr || expr->Type() != TypeTag::kColumnValue ||
+        ContainsParameterSlot(expr)) {
+      return std::nullopt;
+    }
+    const int off = input_schema_.Offset(expr->AsColumnValue().GetColumnName());
+    if (off < 0 || std::cmp_greater_equal(off, input_schema_.ColumnCount()) ||
+        std::cmp_greater_equal(off, output_schema_.ColumnCount())) {
+      return std::nullopt;
+    }
+    const auto slot = static_cast<slot_t>(off);
+    const Column& in_col = input_schema_.GetColumn(slot);
+    const Column& out_col = output_schema_.GetColumn(slot);
+    if (in_col.Type() == ValueType::kNull || in_col.IsVector() ||
+        in_col.Type() != out_col.Type() ||
+        in_col.IsUnsigned() != out_col.IsUnsigned()) {
+      return std::nullopt;
+    }
+    const Collation expr_coll = CollationOfExpression(expr);
+    const Collation in_coll = static_cast<Collation>(in_col.GetCollation());
+    const Collation out_coll = static_cast<Collation>(out_col.GetCollation());
+    const bool any_ci = expr_coll == Collation::kCaseInsensitive ||
+                        in_coll == Collation::kCaseInsensitive ||
+                        out_coll == Collation::kCaseInsensitive;
+    const bool any_bin = expr_coll == Collation::kBinary ||
+                         in_coll == Collation::kBinary ||
+                         out_coll == Collation::kBinary;
+    if (any_ci && any_bin) {
+      return std::nullopt;
+    }
+    const Collation eff_coll = any_ci    ? Collation::kCaseInsensitive
+                               : any_bin ? Collation::kBinary
+                                         : in_coll;
+    const PartitionKeyColumn pk{
+        .slot = slot,
+        .type = in_col.Type(),
+        .is_unsigned = in_col.IsUnsigned(),
+        .collation = eff_coll,
+    };
+    part.in_keys.push_back(pk);
+    part.out_keys.push_back(pk);
+  }
+
+  part.estimated_working_set_bytes =
+      std::max<size_t>(size_t{256} << 10, PreferredGrantBytes(1));
+  Schema in_schema = input_schema_;
+  Schema out_schema = output_schema_;
+  std::vector<NamedExpression> outputs = outputs_;
+  const bool spill_capable = spill_capable_plan_;
+  const size_t plan_budget = plan_memory_budget_bytes_;
+  const std::optional<size_t> rank_limit = ranking_limit_;
+  part.factory =
+      [in_schema = std::move(in_schema), out_schema = std::move(out_schema),
+       outputs = std::move(outputs), spill_capable, plan_budget,
+       ranking_limit_idx, rank_limit](
+          PipelineContext* /*ctx*/, size_t /*partition_id*/,
+          bool /*skew_fallback*/) -> StatusOr<std::shared_ptr<PipelineSink>> {
+    auto s = std::make_shared<OocWindowSink>(
+        in_schema, out_schema, outputs, /*preserve_input_order=*/false,
+        spill_capable, plan_budget, /*input_partition_ordered=*/false);
+    if (rank_limit.has_value() && ranking_limit_idx.has_value() &&
+        !s->TryEnableRankingLimit(*ranking_limit_idx, *rank_limit)) {
+      return StatusError(SC::kInvalidArgument,
+                         "failed to enable ranking limit on L12 window sink");
+    }
+    return std::shared_ptr<PipelineSink>(std::move(s));
+  };
+  return part;
 }
 
 bool OocWindowSink::Spilled() const noexcept {

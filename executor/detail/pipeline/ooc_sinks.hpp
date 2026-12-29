@@ -2337,6 +2337,9 @@ class OocWindowSink final : public PipelineSink {
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
+  [[nodiscard]] std::optional<PartitionChainParticipant>
+  DescribePartitionChainParticipant(
+      const OocHashJoinContext* absorbed_join_ctx = nullptr) const override;
   [[nodiscard]] std::string Describe() const override;
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
