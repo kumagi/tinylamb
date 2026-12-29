@@ -5677,9 +5677,8 @@ void HydrateLogicalTreeLeaves(  // NOLINT(misc-no-recursion)
       op == Op::kSemiJoin || op == Op::kAntiJoin || op == Op::kApply ||
       op == Op::kAggregation || op == Op::kWindow || op == Op::kSort ||
       op == Op::kTopN || op == Op::kDistinct || op == Op::kUnion ||
-      op == Op::kUnionAll || op == Op::kIntersect || op == Op::kIntersectAll ||
-      op == Op::kExcept || op == Op::kExceptAll || op == Op::kCteProducer ||
-      op == Op::kVectorSearch) {
+      op == Op::kIntersect || op == Op::kIntersectAll || op == Op::kExcept ||
+      op == Op::kExceptAll || op == Op::kCteProducer) {
     ++(*blocking_ops);
   }
   if (node.sample_barrier || op == Op::kSample) {
