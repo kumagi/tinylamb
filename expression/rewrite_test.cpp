@@ -5059,6 +5059,186 @@ TEST(ExpressionRewriteTest,
   EXPECT_EQ(rw.Rewrite(ci_like_conflict)->Type(), TypeTag::kBinaryExp);
 }
 
+TEST(ExpressionRewriteTest,
+     StaticTypeResolutionUnlocksRewritesWithoutWeakeningTotality) {
+  using BO = BinaryOperation;
+  Column nn_i("nn_i", ValueType::kInt64);
+  nn_i.SetNotNull(true);
+  Column nn_s("nn_s", ValueType::kVarChar);
+  nn_s.SetNotNull(true);
+  Column nn_d("nn_d", ValueType::kDouble);
+  nn_d.SetNotNull(true);
+  Column nn_dt("nn_dt", ValueType::kDate);
+  nn_dt.SetNotNull(true);
+  const Schema schema(
+      "t",
+      {nn_i, nn_s, nn_d, nn_dt, Column("a", ValueType::kInt64),
+       Column("b", ValueType::kInt64), Column("s", ValueType::kVarChar),
+       Column("d", ValueType::kDate), Column("ts", ValueType::kTimestamp),
+       Column("x", ValueType::kDouble), Column("flag", ValueType::kInt64)});
+
+  const Expression add_ab =
+      BinaryExpressionExp(ColumnValueExp("a"), BO::kAdd, ColumnValueExp("b"));
+  const Expression mul_ab = BinaryExpressionExp(
+      ColumnValueExp("a"), BO::kMultiply, ColumnValueExp("b"));
+  const Expression concat_sb = FunctionCallExp(
+      "concat",
+      {ColumnValueExp("s"), ConstantValueExp(Value(std::string("!")))});
+  const Expression date_add_expr = FunctionCallExp(
+      "date_add", {ColumnValueExp("d"), IntervalExpressionExp(1, "DAY")});
+  const Expression date_trunc_expr = FunctionCallExp(
+      "date_trunc",
+      {date_add_expr, ConstantValueExp(Value(std::string("MONTH")))});
+  const Expression round_x = FunctionCallExp(
+      "round", {ColumnValueExp("x"), ConstantValueExp(Value(int64_t{2}))});
+  const Expression if_ab = FunctionCallExp(
+      "if", {ColumnValueExp("flag"), ColumnValueExp("a"), ColumnValueExp("b")});
+  const Expression date_diff_expr = FunctionCallExp(
+      "date_diff",
+      {ColumnValueExp("d"), ConstantValueExp(Value::Date("2024-01-01")),
+       ConstantValueExp(Value(std::string("DAY")))});
+  const Expression extract_ts =
+      FunctionCallExp("extract_year", {ColumnValueExp("ts")});
+  const Expression int64_max_plus_1 = BinaryExpressionExp(
+      ConstantValueExp(Value(std::numeric_limits<int64_t>::max())), BO::kAdd,
+      ConstantValueExp(Value(int64_t{1})));
+  const Expression div_zero =
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                          ConstantValueExp(Value(int64_t{0})));
+  const Expression false_lit = ConstantValueExp(Value(false));
+
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema, /*trust_not_null=*/true);
+
+  const Expression concat_like_all =
+      rw.Rewrite(BinaryExpressionExp(concat_sb, BO::kLike,
+                                     ConstantValueExp(Value(std::string("%")))),
+                 RewriteContext::kPredicate);
+  const Expression concat_in_one = rw.Rewrite(
+      InExpressionExp(concat_sb, {ConstantValueExp(Value(std::string("hi")))}),
+      RewriteContext::kPredicate);
+  const Expression add_is_ndf =
+      rw.Rewrite(BinaryExpressionExp(add_ab, BO::kIsNotDistinctFrom,
+                                     ConstantValueExp(Value(int64_t{5}))),
+                 RewriteContext::kPredicate);
+  // Test IF static type directly before simplify_if lowers IF to CASE (and
+  // push_case pushes IS NOT DISTINCT FROM into kValue THEN/ELSE branches).
+  ExpressionRuleSet no_if_rules = ExpressionRuleSet::Default();
+  no_if_rules.Remove("simplify_if");
+  ExpressionRewriter no_if_rw(no_if_rules);
+  no_if_rw.set_schema(&schema, /*trust_not_null=*/true);
+  const Expression if_is_ndf =
+      no_if_rw.Rewrite(BinaryExpressionExp(if_ab, BO::kIsNotDistinctFrom,
+                                           ConstantValueExp(Value(int64_t{5}))),
+                       RewriteContext::kPredicate);
+  const Expression coal_if = no_if_rw.Rewrite(
+      FunctionCallExp("coalesce", {ColumnValueExp("nn_i"), if_ab}));
+  const Expression diff_is_ndf =
+      rw.Rewrite(BinaryExpressionExp(date_diff_expr, BO::kIsNotDistinctFrom,
+                                     ConstantValueExp(Value(int64_t{3}))),
+                 RewriteContext::kPredicate);
+  const Expression extract_ts_is_ndf =
+      rw.Rewrite(BinaryExpressionExp(extract_ts, BO::kIsNotDistinctFrom,
+                                     ConstantValueExp(Value(int64_t{2024}))),
+                 RewriteContext::kPredicate);
+  const Expression coal_add =
+      rw.Rewrite(FunctionCallExp("coalesce", {ColumnValueExp("nn_i"), add_ab}));
+  const Expression coal_mul =
+      rw.Rewrite(FunctionCallExp("coalesce", {ColumnValueExp("nn_i"), mul_ab}));
+  const Expression coal_concat = rw.Rewrite(
+      FunctionCallExp("coalesce", {ColumnValueExp("nn_s"), concat_sb}));
+  const Expression coal_round = rw.Rewrite(
+      FunctionCallExp("coalesce", {ColumnValueExp("nn_d"), round_x}));
+  const Expression coal_date_add = rw.Rewrite(
+      FunctionCallExp("coalesce", {ColumnValueExp("nn_dt"), date_add_expr}));
+  const Expression trunc_ge = rw.Rewrite(
+      BinaryExpressionExp(date_trunc_expr, BO::kGreaterThanEquals,
+                          ConstantValueExp(Value::Date("2024-03-01"))),
+      RewriteContext::kPredicate);
+  const Expression extract_year_ge = rw.Rewrite(
+      BinaryExpressionExp(FunctionCallExp("extract_year", {date_add_expr}),
+                          BO::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{2024}))),
+      RewriteContext::kPredicate);
+  // Duplicating DATE_ADD for `=` still requires SafeDup (totality).
+  const Expression extract_year_eq = rw.Rewrite(
+      BinaryExpressionExp(FunctionCallExp("extract_year", {date_add_expr}),
+                          BO::kEquals, ConstantValueExp(Value(int64_t{2024}))),
+      RewriteContext::kPredicate);
+  // Negative tests: potentially throwing expressions stay non-total and are
+  // never silently dropped under AND FALSE.
+  const Expression overflow_and_false =
+      rw.Rewrite(BinaryExpressionExp(
+                     BinaryExpressionExp(int64_max_plus_1, BO::kEquals,
+                                         ConstantValueExp(Value(int64_t{0}))),
+                     BO::kAnd, false_lit),
+                 RewriteContext::kPredicate);
+  const Expression divzero_and_false = rw.Rewrite(
+      BinaryExpressionExp(BinaryExpressionExp(div_zero, BO::kEquals,
+                                              ConstantValueExp(Value(0.0))),
+                          BO::kAnd, false_lit),
+      RewriteContext::kPredicate);
+  const Expression add_and_false =
+      rw.Rewrite(BinaryExpressionExp(
+                     BinaryExpressionExp(add_ab, BO::kEquals,
+                                         ConstantValueExp(Value(int64_t{0}))),
+                     BO::kAnd, false_lit),
+                 RewriteContext::kPredicate);
+  const Expression typed_neg =
+      RewriteTypedArithmetic(BinaryExpressionExp(ConstantValueExp(Value(-1.0)),
+                                                 BO::kMultiply, round_x),
+                             schema);
+
+  ASSERT_EQ(concat_like_all->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(concat_like_all->AsUnaryExpression().Op(),
+            UnaryOperation::kIsNotNull);
+  ASSERT_EQ(concat_in_one->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(concat_in_one->AsBinaryExpression().Op(), BO::kEquals);
+  ASSERT_EQ(add_is_ndf->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(add_is_ndf->AsBinaryExpression().Op(), BO::kEquals);
+  ASSERT_EQ(if_is_ndf->Type(), TypeTag::kBinaryExp) << if_is_ndf->ToString();
+  EXPECT_EQ(if_is_ndf->AsBinaryExpression().Op(), BO::kEquals);
+  EXPECT_EQ(coal_if->ToString(), ColumnValueExp("nn_i")->ToString());
+  ASSERT_EQ(diff_is_ndf->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(diff_is_ndf->AsBinaryExpression().Op(), BO::kEquals);
+  ASSERT_EQ(extract_ts_is_ndf->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(extract_ts_is_ndf->AsBinaryExpression().Op(), BO::kEquals);
+  EXPECT_EQ(coal_add->ToString(), ColumnValueExp("nn_i")->ToString());
+  EXPECT_EQ(coal_mul->ToString(), ColumnValueExp("nn_i")->ToString());
+  EXPECT_EQ(coal_concat->ToString(), ColumnValueExp("nn_s")->ToString());
+  EXPECT_EQ(coal_round->ToString(), ColumnValueExp("nn_d")->ToString());
+  EXPECT_EQ(coal_date_add->ToString(), ColumnValueExp("nn_dt")->ToString());
+  ASSERT_EQ(trunc_ge->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(trunc_ge->AsBinaryExpression().Left()->ToString(),
+            date_add_expr->ToString());
+  ASSERT_EQ(extract_year_ge->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(extract_year_ge->AsBinaryExpression().Left()->ToString(),
+            date_add_expr->ToString());
+  ASSERT_EQ(extract_year_eq->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(extract_year_eq->AsBinaryExpression().Left()->Type(),
+            TypeTag::kFunctionCallExp);
+  EXPECT_EQ(typed_neg->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(typed_neg->AsUnaryExpression().Op(), UnaryOperation::kMinus);
+
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(add_ab, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(mul_ab, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(concat_sb, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(date_add_expr, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(date_trunc_expr, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(date_diff_expr, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(extract_ts, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(round_x, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(if_ab, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(int64_max_plus_1, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(div_zero, schema));
+  EXPECT_EQ(overflow_and_false->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(overflow_and_false->AsBinaryExpression().Op(), BO::kAnd);
+  EXPECT_EQ(divzero_and_false->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(divzero_and_false->AsBinaryExpression().Op(), BO::kAnd);
+  EXPECT_EQ(add_and_false->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(add_and_false->AsBinaryExpression().Op(), BO::kAnd);
+}
+
 TEST(ExpressionRewriteTest, InternalBitwiseOpsAreSafeToReduceOnInt64AndNull) {
   Column u_col("u", ValueType::kInt64);
   u_col.SetUnsigned(true);
