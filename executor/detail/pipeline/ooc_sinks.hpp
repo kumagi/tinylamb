@@ -1849,6 +1849,8 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   std::string filter_description_;
 };
 
+class OocDhjExpandSource;
+
 class OocAdaptiveHashProbeSource final : public PipelineSource {
  public:
   struct ActiveProbeRowState {
@@ -2070,6 +2072,8 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   struct ParallelProbeWorkerState;
   struct StarProbeChain;
   bool TryBuildStarProbeChain(PipelineContext* ctx, bool parallel);
+  bool TryBuildDhjChain(PipelineContext* ctx,
+                        OocAdaptiveHashProbeSource** innermost_out = nullptr);
   StatusOr<bool> PullStarProbeTile(PipelineContext* ctx,
                                    std::optional<size_t> worker,
                                    TileArena& arena, TileView* out,
@@ -2165,6 +2169,8 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   bool ordered_grace_prepared_{false};
   std::unique_ptr<HybridGraceProbeState> hybrid_state_;
   std::unique_ptr<StarProbeChain> star_chain_;
+  std::shared_ptr<OocDhjExpandSource> dhj_chain_;
+  std::vector<size_t> dhj_output_slots_;
   bool allow_single_step_star_{false};
   std::vector<std::unique_ptr<ParallelProbeWorkerState>> parallel_workers_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
@@ -2197,6 +2203,10 @@ struct OocDhjState {
   size_t probe_width{0};
   size_t build_width{0};
   size_t lookup_width{0};
+  std::vector<slot_t> probe_cols;
+  std::vector<size_t> tuple_probe_keys;
+  std::vector<size_t> inner_output_slots;
+  Schema probe_schema;
   bool short_circuit_empty{false};
   bool use_resident_tuple{false};
   bool use_resident_int64{false};
@@ -2242,7 +2252,8 @@ class OocDhjExpandSource final : public PipelineSource {
   OocDhjExpandSource(std::shared_ptr<OocDhjState> state,
                      std::shared_ptr<PipelineSource> upstream,
                      Schema probe_schema, Schema build_schema,
-                     Schema lookup_schema, std::string label = "DhjExpand");
+                     Schema lookup_schema, std::string label = "DhjExpand",
+                     std::vector<size_t> inner_output_slots = {});
   ~OocDhjExpandSource() override;
 
   Status Open(PipelineContext* ctx) override;
@@ -2251,8 +2262,25 @@ class OocDhjExpandSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return label_; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
+  [[nodiscard]] bool IsOpened() const noexcept { return opened_; }
+  [[nodiscard]] size_t InnerOutputWidth() const noexcept;
+  [[nodiscard]] std::optional<slot_t> MapOutputSlotToUpstream(
+      size_t out_slot) const noexcept;
+  [[nodiscard]] std::shared_ptr<PipelineSource> UpstreamSource()
+      const noexcept {
+    return upstream_;
+  }
+  [[nodiscard]] const Schema& ProbeSchema() const noexcept {
+    return probe_schema_;
+  }
+  [[nodiscard]] const Schema& LookupSchema() const noexcept {
+    return lookup_schema_;
+  }
+  void ReplaceUpstream(std::shared_ptr<PipelineSource> new_upstream,
+                       Schema new_lookup_schema);
 
  private:
+  void RebuildSlotMaps();
   void RenderTree(std::ostream& out, int indent, bool is_dump) const;
   Status AppendFallbackRow(PipelineContext* ctx, const TileView& up_tile,
                            uint32_t row_idx);
@@ -2265,9 +2293,14 @@ class OocDhjExpandSource final : public PipelineSource {
   Schema build_schema_;
   Schema lookup_schema_;
   std::string label_;
+  std::vector<size_t> inner_output_slots_;
   std::vector<size_t> probe_slot_ids_;
   std::vector<size_t> lookup_slot_ids_;
+  std::vector<size_t> needed_build_cols_;
+  std::vector<size_t> build_col_remap_;
   std::vector<size_t> fallback_reorder_slots_;
+  std::optional<JitEncodedCodecStage> row_ref_gather_codec_;
+  bool inner_output_slots_valid_{true};
   bool opened_{false};
   bool upstream_eof_{false};
   bool have_up_tile_{false};
