@@ -8996,6 +8996,7 @@ StatusOr<bool> ParallelTableScanSource::TryApplyEncodedRuntimeFilters(
   const size_t threshold = row_filter_batch_ ? row_filter_batch_->threshold
                                              : JitDefaultThresholdRows();
   if (sel_n > kDefaultVectorSize || take == 0U || take > UINT32_MAX - r0 ||
+      r0 > rf_block.row_count || take > rf_block.row_count - r0 ||
       threshold == SIZE_MAX || !stage_jit_enabled_ || !StageEvalEnabled() ||
       !JitInt64Kernels::Available() || runtime_filters_.empty()) {
     return false;

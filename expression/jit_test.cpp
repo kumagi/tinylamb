@@ -34098,6 +34098,9 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
       std::vector<uint32_t> tmp(kRows);
       EXPECT_FALSE(stg->Run(m_safe, nullptr, nullptr, kRows, tmp.data(),
                             nullptr, nullptr, &out_n, nullptr));
+      // Negative control: full_mask exposes inactive rows holding INT64_MAX+1.
+      EXPECT_FALSE(stg->Run(m_ovf, nullptr, nullptr, kRows, tmp.data(), nullptr,
+                            nullptr, &out_n, full_mask.data()));
     }
 
     // 2. active_mask in projection mode (inactive rows emit 0/NULL, no ovf).
@@ -34256,6 +34259,24 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
       size_t bad_out = 99;
       EXPECT_FALSE(rf_stg->Run(bad_cols, nullptr, nullptr, kRows, nout.data(),
                                nullptr, nullptr, &bad_out, nullptr, bad_rts));
+
+      // Inlined single-RF RF-only path also bails out cleanly on corrupt kDict
+      // codes.
+      LambScalar always_true;
+      always_true.imm_words.push_back(1);
+      always_true.code.push_back(
+          {LambScalar::Kind::kImm, 0, 0, BO::kAdd, ValueType::kInt64});
+      always_true.SyncSlotCounts();
+      const std::vector<StageProgram::EncodedReadSpec> one_dict_spec{specs[3]};
+      const std::vector<StageProgram::EncodedRfSpec> inlined_dict_rf{
+          {.col_idx = 0, .kind = RK::kBloomWord, .has_bounds = true}};
+      const auto inlined_rf_stg = JitEncodedStage::Compile(
+          always_true, one_dict_spec,
+          /*is_filter=*/true, nullptr, inlined_dict_rf, false);
+      ASSERT_TRUE(inlined_rf_stg.has_value());
+      EXPECT_FALSE(inlined_rf_stg->Run(
+          std::span(&bad_cols[3], 1), nullptr, nullptr, kRows, nout.data(),
+          nullptr, nullptr, &bad_out, nullptr, std::span(&bad_rts[1], 1)));
 
       for (const uint64_t bad_mask :
            {uint64_t{UINT64_MAX}, (uint64_t{1} << 33U) - uint64_t{1}}) {
