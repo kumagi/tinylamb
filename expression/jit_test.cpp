@@ -12202,6 +12202,33 @@ TEST(JitTest, UnifiedGroupedAggStageDenseKeyAndL11MissRows) {
     EXPECT_EQ(exec_fn.find("llvm.licm.disable"), std::string::npos);
     EXPECT_NE(dense_fn.find("dk.miss"), std::string::npos);
     EXPECT_NE(dense_fn.find("dk.mst:"), std::string::npos);
+
+    const auto opts = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+    std::string dense_opt_ir, dense_opt_fn, miss_opt_fn;
+    for (const auto& ir : opts) {
+      const std::string fn = ExtractIrFunction(ir, "tinylamb_group_agg_dense");
+      if (!fn.empty()) {
+        dense_opt_ir = ir;
+        dense_opt_fn = fn;
+        miss_opt_fn = ExtractIrFunction(ir, "dk.miss.slow");
+        break;
+      }
+    }
+    ASSERT_FALSE(dense_opt_fn.empty());
+    ASSERT_FALSE(miss_opt_fn.empty());
+    EXPECT_EQ(dense_opt_fn.find("llvm.licm.disable"), std::string::npos);
+    EXPECT_EQ(dense_opt_fn.find("load volatile"), std::string::npos);
+    EXPECT_NE(dense_opt_fn.find("dereferenceable(64)"), std::string::npos);
+    EXPECT_NE(dense_opt_fn.find("dereferenceable(40)"), std::string::npos);
+    EXPECT_NE(dense_opt_fn.find("dereferenceable(4096)"), std::string::npos);
+    EXPECT_NE(dense_opt_fn.find("call preserve_mostcc i1 @dk.miss.slow"),
+              std::string::npos);
+    EXPECT_NE(miss_opt_fn.find("define internal preserve_mostcc i1 "
+                               "@dk.miss.slow"),
+              std::string::npos);
+    EXPECT_NE(miss_opt_fn.find("dereferenceable(40)"), std::string::npos);
+    EXPECT_NE(dense_opt_ir.find("cold "), std::string::npos);
+    EXPECT_NE(dense_opt_ir.find("noinline "), std::string::npos);
   }
 
   auto k = JitInt64Kernels::CompileGroupedAggStage(low_card);
@@ -12661,6 +12688,239 @@ TEST(JitTest, UnifiedGroupedAggStageDenseKeyAndL11MissRows) {
               0U);
     EXPECT_EQ(keys[0], 100);
   }
+}
+
+TEST(JitTest, GroupAggDenseHotColdMultiTileParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  const JitGroupAggSpec specs[] = {
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+  };
+  auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(k);
+
+  constexpr size_t kOff = 5;
+  constexpr size_t kCnt = 1500;
+  constexpr size_t kPhys = kOff + kCnt + 32;
+  std::vector<int64_t> keys(kPhys), v1(kPhys);
+  std::vector<double> v2(kPhys, 1.0);
+  std::vector<uint64_t> key_nulls((kPhys + 63U) / 64U, 0);
+  std::vector<uint32_t> mapping(kOff + kCnt);
+  std::vector<uint32_t> dense_gids = {0, 1, 2, 3, 4, 5, 6, UINT32_MAX};
+  for (size_t i = 0; i < kPhys; ++i) {
+    keys[i] = 100 + static_cast<int64_t>(i % 7);
+    v1[i] = static_cast<int64_t>(i % 13) - 6;
+  }
+  for (size_t i = 0; i < mapping.size(); ++i) {
+    mapping[i] = static_cast<uint32_t>((i * 3U + 1U) % kPhys);
+  }
+  // Place misses in both tile 1 (<1024) and tile 2 (>=1024), plus a NULL hit.
+  keys[mapping[kOff + 10]] = 99;
+  keys[mapping[kOff + 1023]] = 108;
+  keys[mapping[kOff + 1024]] = 98;
+  keys[mapping[kOff + 1200]] = 107;  // UINT32_MAX slot
+  keys[mapping[kOff + 1400]] = 109;
+  const uint32_t null_phys = mapping[kOff + 1100];
+  key_nulls[null_phys >> 6U] |= uint64_t{1} << (null_phys & 63U);
+  const int64_t* cv[] = {nullptr, v1.data(),
+                         reinterpret_cast<const int64_t*>(v2.data())};
+
+  auto ref_misses = [&](size_t n, AggStateBuf* st_out) {
+    std::vector<uint16_t> out;
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t pr = mapping[kOff + i];
+      const bool is_n = ((key_nulls[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL;
+      uint32_t gid = UINT32_MAX;
+      if (is_n) {
+        gid = 7;
+      } else if (keys[pr] >= 100 && keys[pr] < 108) {
+        gid = dense_gids[static_cast<size_t>(keys[pr] - 100)];
+      }
+      if (gid == UINT32_MAX) {
+        out.push_back(static_cast<uint16_t>(i));
+      } else if (st_out != nullptr) {
+        const uint32_t m1 = pr;
+        EXPECT_EQ(k->RunGroupedAggStage({.gids = &gid,
+                                         .col_vals = cv,
+                                         .state_buf = st_out->data(),
+                                         .mapping = &m1,
+                                         .count = 1}),
+                  1U);
+      }
+    }
+    return out;
+  };
+
+  AggStateBuf st_dense(k->AggLayout(), 8), st_ref(k->AggLayout(), 8);
+  const std::vector<uint16_t> exp_all = ref_misses(kCnt, &st_ref);
+  std::vector<uint16_t> miss_rows(32, 0xFFFFU);
+  uint32_t miss_cnt = 99;
+
+  const size_t done = k->RunGroupedAggStage({
+      .dense_keys = keys.data(),
+      .dense_key_nulls = key_nulls.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = dense_gids.size(),
+      .dense_null_gid = 7,
+      .miss_rows = miss_rows.data(),
+      .miss_cap = static_cast<uint32_t>(miss_rows.size()),
+      .miss_count = &miss_cnt,
+      .col_vals = cv,
+      .state_buf = st_dense.data(),
+      .mapping = mapping.data(),
+      .offset = kOff,
+      .count = kCnt,
+  });
+
+  ASSERT_EQ(done, kCnt);
+  ASSERT_EQ(miss_cnt, exp_all.size());
+  for (size_t i = 0; i < exp_all.size(); ++i) {
+    EXPECT_EQ(miss_rows[i], exp_all[i]);
+  }
+  EXPECT_EQ(st_dense.words, st_ref.words);
+
+  // Stop mid-tile-2 when miss_cap is exhausted, with no premature miss writes.
+  ASSERT_GE(exp_all.size(), 4U);
+  const uint32_t cap = static_cast<uint32_t>(exp_all.size() - 1U);
+  AggStateBuf st_cap(k->AggLayout(), 8);
+  std::vector<uint16_t> miss_cap(cap, 0xFFFFU);
+  uint32_t cap_cnt = 99;
+
+  const size_t done_cap = k->RunGroupedAggStage({
+      .dense_keys = keys.data(),
+      .dense_key_nulls = key_nulls.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = dense_gids.size(),
+      .dense_null_gid = 7,
+      .miss_rows = miss_cap.data(),
+      .miss_cap = cap,
+      .miss_count = &cap_cnt,
+      .col_vals = cv,
+      .state_buf = st_cap.data(),
+      .mapping = mapping.data(),
+      .offset = kOff,
+      .count = kCnt,
+  });
+
+  EXPECT_EQ(done_cap, exp_all.back());
+  EXPECT_EQ(cap_cnt, cap);
+  for (size_t i = 0; i < cap; ++i) {
+    EXPECT_EQ(miss_cap[i], exp_all[i]);
+  }
+
+  // TwoSum promotion in tile 2 stops at the exact row when unpromoted.
+  keys[mapping[kOff + 1150]] = 100;
+  keys[mapping[kOff + 1151]] = 100;
+  v2[mapping[kOff + 1150]] = 1e100;
+  v2[mapping[kOff + 1151]] = 1.0;
+  AggStateBuf st_ts(k->AggLayout(), 8);
+  std::vector<uint16_t> miss_ts(32, 0xFFFFU);
+  uint32_t ts_cnt = 99;
+
+  const size_t done_ts = k->RunGroupedAggStage({
+      .dense_keys = keys.data(),
+      .dense_key_nulls = key_nulls.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = dense_gids.size(),
+      .dense_null_gid = 7,
+      .miss_rows = miss_ts.data(),
+      .miss_cap = static_cast<uint32_t>(miss_ts.size()),
+      .miss_count = &ts_cnt,
+      .col_vals = cv,
+      .state_buf = st_ts.data(),
+      .mapping = mapping.data(),
+      .offset = kOff,
+      .count = kCnt,
+  });
+
+  EXPECT_EQ(done_ts, 1150U);
+  EXPECT_EQ(miss_ts[0], 10U);
+  EXPECT_EQ(ts_cnt, ref_misses(1150U, nullptr).size());
+
+  // Miss past UINT16_MAX stops at exact index without uint16_t truncation.
+  constexpr size_t kBig = 65540U;
+  std::vector<int64_t> big_keys(kBig, 100), big_v1(kBig, 1);
+  std::vector<double> big_v2(kBig, 1.0);
+  big_keys[65536] = 999;
+  const int64_t* big_cv[] = {nullptr, big_v1.data(),
+                             reinterpret_cast<const int64_t*>(big_v2.data())};
+  AggStateBuf st_big(k->AggLayout(), 8);
+  std::vector<uint16_t> big_miss(8, 0xFFFFU);
+  uint32_t big_mc = 77;
+
+  const size_t done_big = k->RunGroupedAggStage({
+      .dense_keys = big_keys.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = dense_gids.size(),
+      .miss_rows = big_miss.data(),
+      .miss_cap = static_cast<uint32_t>(big_miss.size()),
+      .miss_count = &big_mc,
+      .col_vals = big_cv,
+      .state_buf = st_big.data(),
+      .count = kBig,
+  });
+
+  EXPECT_EQ(done_big, 65536U);
+  EXPECT_EQ(big_mc, 0U);
+  EXPECT_EQ(big_miss[0], 0xFFFFU);
+
+  // DECIMAL64 dense aggregation reads col_scales from GroupAggDenseColdCtx.
+  const JitGroupAggSpec d64_specs[] = {
+      {.kind = Agg::kSumInt64,
+       .meta_kind_byte = 7,
+       .nullable = true,
+       .needs_count = true,
+       .polymorphic = true,
+       .needs_scale = true},
+      {.kind = Agg::kCountStar, .needs_count = true},
+  };
+  auto kd64 = JitInt64Kernels::CompileGroupedAggStage(d64_specs);
+  ASSERT_TRUE(kd64);
+  constexpr size_t kDN = 1100U;
+  std::vector<int64_t> d_keys(kDN, 100), d_vals(kDN, 25);
+  std::vector<uint64_t> d_nulls((kDN + 63U) / 64U, 0);
+  d_nulls[0] |= uint64_t{1} << 3U;
+  d_nulls[16] |= uint64_t{1} << 5U;  // row 1029 in tile 2
+  const uint8_t d_scales[] = {2U, 0U};
+  const int64_t* d_cv[] = {d_vals.data(), nullptr};
+  const uint64_t* d_cn[] = {d_nulls.data(), nullptr};
+  AggStateBuf st_d64(kd64->AggLayout(), 1);
+  std::vector<uint16_t> d_miss(4, 0);
+  uint32_t d_mc = 0;
+
+  const size_t d_done = kd64->RunGroupedAggStage({
+      .dense_keys = d_keys.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = 1,
+      .miss_rows = d_miss.data(),
+      .miss_cap = static_cast<uint32_t>(d_miss.size()),
+      .miss_count = &d_mc,
+      .col_vals = d_cv,
+      .col_nulls = d_cn,
+      .col_scales = d_scales,
+      .state_buf = st_d64.data(),
+      .count = kDN,
+  });
+
+  const auto& d_f0 = kd64->AggLayout().fields[0];
+  const auto& d_f1 = kd64->AggLayout().fields[1];
+  ASSERT_EQ(d_done, kDN);
+  EXPECT_EQ(d_mc, 0U);
+  EXPECT_EQ(st_d64.words[d_f0.value_offset / 8U],
+            static_cast<uint64_t>((kDN - 2U) * 25U));
+  EXPECT_EQ(st_d64.words[d_f0.count_offset / 8U], kDN - 2U);
+  EXPECT_EQ(st_d64.words[d_f1.count_offset / 8U], kDN);
+  EXPECT_EQ(st_d64.data()[d_f0.scale_offset], 2U);
 }
 
 TEST(JitTest, LogicalAndOrShortCircuitsNonBoolRhsInScalarAndSimd) {

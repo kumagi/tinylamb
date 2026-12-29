@@ -1041,41 +1041,41 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   static constexpr size_t kLazyUndoFailWord =
       kMaxTileLazySums * kLazyUndoRows * kLazyUndoWords;
   static constexpr size_t kLazyUndoBufWords = kLazyUndoFailWord + 1U;
-  // Mirrors `GroupAggDesc` (identical `[0, 48)` prefix) with 1-pass K2
-  // `DenseArray` lookup fields and cold-BB-only L11 `miss_rows` fields.
-  struct GroupAggDenseDesc {
-    const int64_t* const* values{nullptr};
-    const uint64_t* const* nulls{nullptr};
-    const uint32_t* mapping{nullptr};
-    const uint32_t* weights{nullptr};
-    uint64_t offset{0};
-    uint64_t flags{0};
-    const int64_t* dense_keys{nullptr};
-    const uint64_t* dense_key_nulls{nullptr};
-    int64_t dense_base{0};
-    uint64_t dense_span{0};
-    uint64_t dense_null_gid{UINT32_MAX};
-    uint16_t* miss_rows{nullptr};
-    uint32_t* miss_count{nullptr};
-    uint64_t miss_cap{0};
-    const uint8_t* col_scales{nullptr};
+  // Hot/Cold ABI split (M14): `GroupAggDenseHotDesc` carries only immutable
+  // hot lookup/column pointers and scalars (64 B = 1 cache line) so LLVM can
+  // hoist hot fields without pulling cold `miss_*` state into loop preheaders.
+  struct GroupAggDenseHotDesc {
+    const int64_t* const* values{nullptr};     // [0] off 0
+    const uint64_t* const* nulls{nullptr};     // [1] off 8
+    const uint32_t* mapping{nullptr};          // [2] off 16
+    uint64_t offset{0};                        // [3] off 24
+    const int64_t* dense_keys{nullptr};        // [4] off 32
+    const uint64_t* dense_key_nulls{nullptr};  // [5] off 40
+    int64_t dense_base{0};                     // [6] off 48
+    uint64_t dense_span{0};                    // [7] off 56
   };
-  static_assert(sizeof(GroupAggDenseDesc) == 120 &&
-                offsetof(GroupAggDenseDesc, values) == 0 &&
-                offsetof(GroupAggDenseDesc, nulls) == 8 &&
-                offsetof(GroupAggDenseDesc, mapping) == 16 &&
-                offsetof(GroupAggDenseDesc, weights) == 24 &&
-                offsetof(GroupAggDenseDesc, offset) == 32 &&
-                offsetof(GroupAggDenseDesc, flags) == 40 &&
-                offsetof(GroupAggDenseDesc, dense_keys) == 48 &&
-                offsetof(GroupAggDenseDesc, dense_key_nulls) == 56 &&
-                offsetof(GroupAggDenseDesc, dense_base) == 64 &&
-                offsetof(GroupAggDenseDesc, dense_span) == 72 &&
-                offsetof(GroupAggDenseDesc, dense_null_gid) == 80 &&
-                offsetof(GroupAggDenseDesc, miss_rows) == 88 &&
-                offsetof(GroupAggDenseDesc, miss_count) == 96 &&
-                offsetof(GroupAggDenseDesc, miss_cap) == 104 &&
-                offsetof(GroupAggDenseDesc, col_scales) == 112);
+  static_assert(sizeof(GroupAggDenseHotDesc) == 64 &&
+                offsetof(GroupAggDenseHotDesc, values) == 0 &&
+                offsetof(GroupAggDenseHotDesc, nulls) == 8 &&
+                offsetof(GroupAggDenseHotDesc, mapping) == 16 &&
+                offsetof(GroupAggDenseHotDesc, offset) == 24 &&
+                offsetof(GroupAggDenseHotDesc, dense_keys) == 32 &&
+                offsetof(GroupAggDenseHotDesc, dense_key_nulls) == 40 &&
+                offsetof(GroupAggDenseHotDesc, dense_base) == 48 &&
+                offsetof(GroupAggDenseHotDesc, dense_span) == 56);
+  struct GroupAggDenseColdCtx {
+    uint16_t* miss_rows{nullptr};         // [0] off 0
+    uint32_t* miss_count{nullptr};        // [1] off 8
+    uint64_t miss_cap{0};                 // [2] off 16
+    uint64_t dense_null_gid{UINT32_MAX};  // [3] off 24
+    const uint8_t* col_scales{nullptr};   // [4] off 32
+  };
+  static_assert(sizeof(GroupAggDenseColdCtx) == 40 &&
+                offsetof(GroupAggDenseColdCtx, miss_rows) == 0 &&
+                offsetof(GroupAggDenseColdCtx, miss_count) == 8 &&
+                offsetof(GroupAggDenseColdCtx, miss_cap) == 16 &&
+                offsetof(GroupAggDenseColdCtx, dense_null_gid) == 24 &&
+                offsetof(GroupAggDenseColdCtx, col_scales) == 32);
   static constexpr size_t kSoaMaxGroups = 256;
   static_assert(kSoaMaxGroups <= 256U);
   static constexpr size_t kSoaSparseMinGroups = 16;
@@ -1165,8 +1165,11 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   static constexpr size_t kGroupAggVariantCount = 13;
   using GroupAggFn = uint64_t (*)(const uint32_t*, uint64_t,
                                   const GroupAggDesc*, uint8_t*);
+  static constexpr size_t kDenseTileRows = kSoaTileRows;
   using GroupAggDenseFn = uint64_t (*)(const uint32_t*, uint64_t,
-                                       const GroupAggDenseDesc*, uint8_t*);
+                                       const GroupAggDenseHotDesc*,
+                                       const GroupAggDenseColdCtx*, uint8_t*,
+                                       uint32_t*);
   using GroupAggSoaFn = uint64_t (*)(const uint32_t*, uint64_t,
                                      const GroupAggSoaDesc*, uint8_t*);
   alignas(64) array<std::atomic<void*>, kGroupAggVariantCount> group_agg_fns{};
