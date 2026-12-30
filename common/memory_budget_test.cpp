@@ -2,9 +2,13 @@
 
 #include "common/memory_budget.hpp"
 
+#include <array>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <limits>
+#include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -929,14 +933,24 @@ TEST(MemoryBudgetTest, ExplicitLargeLimitScalesPoolsAndEliminatesDeadMemory) {
 
   b.ApplyConfigForTest(cfg, /*check_rss_pressure=*/false);
   const size_t soft = b.SoftLimit();
+  // Only kHigh kColumnar reservations (JIT) may use the reserve.
+  const size_t jit_reserve = cfg.columnar_high_prio_reserve;
+  EXPECT_EQ(jit_reserve, size_t{64} << 20);
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), jit_reserve);
   ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kStorage, cfg.storage_limit));
-  const size_t q_room = soft - cfg.storage_limit - cfg.tx_floor;
+  const size_t q_room = soft - cfg.storage_limit - cfg.tx_floor - jit_reserve;
   ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, q_room));
   ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kTx, cfg.tx_floor));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kQuery, 1));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, jit_reserve, true,
+                           MemoryReservePriority::kHigh));
   EXPECT_EQ(b.TotalUsed(), soft);
   b.Release(MemoryPoolKind::kStorage, cfg.storage_limit);
   b.Release(MemoryPoolKind::kQuery, q_room);
   b.Release(MemoryPoolKind::kTx, cfg.tx_floor);
+  b.Release(MemoryPoolKind::kColumnar, jit_reserve,
+            MemoryReservePriority::kHigh);
+  EXPECT_EQ(b.ColumnarHighPriorityUsed(), 0U);
 
   constexpr size_t kSmallStorage = size_t{2} << 30;
   ASSERT_EQ(platform::SetEnv("TINYLAMB_BUFFER_POOL_BYTES",
@@ -949,11 +963,16 @@ TEST(MemoryBudgetTest, ExplicitLargeLimitScalesPoolsAndEliminatesDeadMemory) {
   b.ApplyConfigForTest(clamped_cfg, /*check_rss_pressure=*/false);
   EXPECT_LE(b.PoolFloorBytes(MemoryPoolKind::kStorage), kSmallStorage);
   const size_t query_max = b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
-  EXPECT_EQ(query_max, soft - clamped_cfg.storage_floor - clamped_cfg.tx_floor);
+  EXPECT_EQ(query_max, soft - clamped_cfg.storage_floor - clamped_cfg.tx_floor -
+                           clamped_cfg.columnar_high_prio_reserve);
   ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kStorage, kSmallStorage));
   ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery,
-                           soft - kSmallStorage - clamped_cfg.tx_floor));
+                           soft - kSmallStorage - clamped_cfg.tx_floor -
+                               clamped_cfg.columnar_high_prio_reserve));
   ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kTx, clamped_cfg.tx_floor));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar,
+                           clamped_cfg.columnar_high_prio_reserve, true,
+                           MemoryReservePriority::kHigh));
   EXPECT_EQ(b.TotalUsed(), soft);
 
   b.SetStoragePoolLimitForTest(0);
@@ -1063,6 +1082,558 @@ TEST(MemoryBudgetTest, ReclaimHookSnapshotDoesNotSkipUnderChurn) {
   churn.join();
 
   EXPECT_EQ(persistent_hits.load(std::memory_order_relaxed), kIters);
+}
+
+namespace {
+
+constexpr MemoryReservePriority kHigh = MemoryReservePriority::kHigh;
+constexpr MemoryReservePriority kNormal = MemoryReservePriority::kNormal;
+
+using Stages = std::vector<ReclaimStage>;
+
+// One hook per ReclaimStage recording the order TryReserveWithReclaim visits
+// them (the two kSpillableQuery phases count once). The reclaimer decides
+// what each hook frees and reports.
+class StageRecorder {
+ public:
+  using Reclaimer = std::function<size_t(ReclaimStage, size_t)>;
+
+  StageRecorder() {
+    for (ReclaimStage stage :
+         {ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
+          ReclaimStage::kCleanStorage, ReclaimStage::kCodegen,
+          ReclaimStage::kSpillableQuery}) {
+      hooks_.emplace_back(stage, [this, stage](size_t target) -> size_t {
+        if (order.empty() || order.back() != stage) {
+          order.push_back(stage);
+        }
+        return reclaimer ? reclaimer(stage, target) : 0;
+      });
+    }
+  }
+  StageRecorder(const StageRecorder&) = delete;
+  StageRecorder& operator=(const StageRecorder&) = delete;
+  StageRecorder(StageRecorder&&) = delete;
+  StageRecorder& operator=(StageRecorder&&) = delete;
+  ~StageRecorder() = default;
+
+  Stages order;
+  Reclaimer reclaimer;
+
+ private:
+  std::vector<ScopedReclaimHook> hooks_;
+};
+
+const Stages kTableCacheStages = {ReclaimStage::kColumnar,
+                                  ReclaimStage::kQueryMetadataCache,
+                                  ReclaimStage::kCleanStorage};
+const Stages kAllReclaimStages = {
+    ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
+    ReclaimStage::kCleanStorage, ReclaimStage::kCodegen,
+    ReclaimStage::kSpillableQuery};
+
+}  // namespace
+
+TEST(MemoryBudgetTest, HighPriorityReserveHoldsBackColumnarCapFromNormal) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/size_t{1} << 20, 0,
+                 /*columnar_limit_bytes=*/1000, false);
+  b.SetColumnarHighPriorityReserveForTest(5000);
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), 1000U);
+  b.SetColumnarHighPriorityReserveForTest(200);
+
+  EXPECT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 800));
+
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1, false));
+  EXPECT_FALSE(b.CanReserve(MemoryPoolKind::kColumnar, 1));
+  EXPECT_TRUE(b.CanReserve(MemoryPoolKind::kColumnar, 200, kHigh));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 200, true, kHigh));
+  EXPECT_EQ(b.ColumnarHighPriorityUsed(), 200U);
+  EXPECT_EQ(b.ColumnarUsed(), 1000U);
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1, true, kHigh));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1, false, kHigh));
+  b.Release(MemoryPoolKind::kColumnar, 200, kHigh);
+  EXPECT_EQ(b.ColumnarHighPriorityUsed(), 0U);
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1));
+  // kHigh may grow past its reserve up to the pool cap.
+  b.Release(MemoryPoolKind::kColumnar, 800);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 1000, true, kHigh));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1));
+  b.Release(MemoryPoolKind::kColumnar, 1000, kHigh);
+  // kHigh on another pool is plain kNormal accounting.
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 10, true, kHigh));
+  EXPECT_EQ(b.ColumnarHighPriorityUsed(), 0U);
+  b.Release(MemoryPoolKind::kQuery, 10, kHigh);
+  // A reserve covering the whole pool leaves nothing to kNormal.
+  b.SetColumnarHighPriorityReserveForTest(1000);
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1));
+  EXPECT_FALSE(b.CanReserve(MemoryPoolKind::kColumnar, 1));
+
+  EXPECT_EQ(b.ColumnarUsed(), 0U);
+  EXPECT_EQ(b.ColumnarHighPriorityUsed(), 0U);
+  EXPECT_EQ(b.TotalUsed(), 0U);
+}
+
+TEST(MemoryBudgetTest, OtherPoolsCannotConsumeUnusedHighPriorityReserve) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/1000, 0, 0, false);  // soft limit 800
+  b.SetColumnarHighPriorityReserveForTest(100);
+
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), 700U);
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kQuery, 701));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 700));
+
+  for (MemoryPoolKind pool : {MemoryPoolKind::kStorage, MemoryPoolKind::kQuery,
+                              MemoryPoolKind::kTx, MemoryPoolKind::kColumnar}) {
+    EXPECT_FALSE(b.TryReserve(pool, 1)) << MemoryPoolName(pool);
+    EXPECT_FALSE(b.CanReserve(pool, 1)) << MemoryPoolName(pool);
+  }
+  EXPECT_TRUE(b.IsQueryRequestTight(1));
+  ASSERT_TRUE(
+      b.TryReserve(MemoryPoolKind::kTx, 1, /*respect_soft_limit=*/false));
+  b.Release(MemoryPoolKind::kTx, 1);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 100, true, kHigh));
+  EXPECT_EQ(b.TotalUsed(), 800U);
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1, true, kHigh));
+  // A consumed reserve no longer holds back the other pools.
+  b.Release(MemoryPoolKind::kQuery, 700);
+  EXPECT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 700));
+  b.Release(MemoryPoolKind::kQuery, 700);
+  b.Release(MemoryPoolKind::kColumnar, 100, kHigh);
+  // The columnar floor and the reserve overlap: the larger one protects.
+  b.SetPoolFloorsForTest(0, 50, 0, 0);
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), 700U);
+  b.SetPoolFloorsForTest(0, 150, 0, 0);
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), 650U);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 650));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kQuery, 1));
+  // kNormal columnar fills its floor only up to the unused reserve.
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 51));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 50));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 100, true, kHigh));
+
+  EXPECT_EQ(b.TotalUsed(), 800U);
+  b.Release(MemoryPoolKind::kColumnar, 100, kHigh);
+  b.Release(MemoryPoolKind::kColumnar, 50);
+  b.Release(MemoryPoolKind::kQuery, 650);
+  EXPECT_EQ(b.ColumnarHighPriorityUsed(), 0U);
+  EXPECT_EQ(b.TotalUsed(), 0U);
+}
+
+TEST(MemoryBudgetTest, HighPriorityChargeTracksReserveThroughMoves) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/size_t{1} << 20, 0,
+                 /*columnar_limit_bytes=*/4096, false);
+  b.SetColumnarHighPriorityReserveForTest(1024);
+  {
+    ProcessMemoryCharge jit(MemoryPoolKind::kColumnar, 512, false, kHigh);
+
+    EXPECT_TRUE(jit.Ok());
+    EXPECT_EQ(jit.Priority(), kHigh);
+    EXPECT_EQ(b.ColumnarHighPriorityUsed(), 512U);
+    EXPECT_TRUE(jit.TryAdd(256));
+    EXPECT_EQ(b.ColumnarHighPriorityUsed(), 768U);
+    EXPECT_TRUE(jit.TryAddWithReclaim(256));
+    EXPECT_EQ(b.ColumnarHighPriorityUsed(), 1024U);
+    jit.AddForced(16);
+    EXPECT_EQ(b.ColumnarHighPriorityUsed(), 1040U);
+
+    ProcessMemoryCharge moved(std::move(jit));
+    EXPECT_EQ(jit.Bytes(), 0U);  // NOLINT(bugprone-use-after-move)
+    EXPECT_EQ(moved.Bytes(), 1040U);
+    EXPECT_EQ(moved.Priority(), kHigh);
+    moved.Release(40);
+    EXPECT_EQ(b.ColumnarHighPriorityUsed(), 1000U);
+    EXPECT_EQ(b.ColumnarUsed(), 1000U);
+
+    ProcessMemoryCharge table(MemoryPoolKind::kColumnar, 100);
+    ASSERT_TRUE(table.Ok());
+    EXPECT_EQ(b.ColumnarUsed(), 1100U);
+    EXPECT_EQ(b.ColumnarHighPriorityUsed(), 1000U);
+    ProcessMemoryCharge normal_dst(MemoryPoolKind::kColumnar);
+    EXPECT_EQ(moved.TransferTo(normal_dst, 10), 0U);
+
+    table = std::move(moved);
+    EXPECT_EQ(table.Priority(), kHigh);
+    EXPECT_EQ(b.ColumnarUsed(), 1000U);
+    EXPECT_EQ(b.ColumnarHighPriorityUsed(), 1000U);
+    table.ReleaseAll();
+    EXPECT_EQ(b.ColumnarHighPriorityUsed(), 0U);
+    EXPECT_EQ(b.ColumnarUsed(), 0U);
+  }
+
+  EXPECT_EQ(b.TotalUsed(), 0U);
+}
+
+TEST(MemoryBudgetTest, NormalColumnarReclaimNeverEvictsCodegenOrSpills) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  StageRecorder rec;
+  b.ResetForTest(/*limit_bytes=*/0, 0, /*columnar_limit_bytes=*/1000, false);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 1000));
+
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1));
+
+  EXPECT_EQ(rec.order, (Stages{ReclaimStage::kColumnar,
+                               ReclaimStage::kQueryMetadataCache}));
+  b.Release(MemoryPoolKind::kColumnar, 1000);
+  // Soft-limit deficit: clean storage too, but still no code or spills.
+  b.ResetForTest(/*limit_bytes=*/1000, 0, 0, false);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 800));
+  rec.order.clear();
+  Status st;
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1, &st));
+  EXPECT_EQ(st.GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(rec.order, kTableCacheStages);
+  b.Release(MemoryPoolKind::kQuery, 800);
+  // Blocked only by the unused kHigh reserve: evicting a table cache helps.
+  b.ResetForTest(/*limit_bytes=*/0, 0, /*columnar_limit_bytes=*/1000, false);
+  b.SetColumnarHighPriorityReserveForTest(200);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 800));
+  rec.order.clear();
+  rec.reclaimer = [&](ReclaimStage stage, size_t need) -> size_t {
+    if (stage != ReclaimStage::kColumnar) {
+      return 0;
+    }
+    b.Release(MemoryPoolKind::kColumnar, need);
+    return need;
+  };
+  EXPECT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1));
+  EXPECT_EQ(rec.order, Stages{ReclaimStage::kColumnar});
+  EXPECT_EQ(b.ColumnarUsed(), 800U);
+  b.Release(MemoryPoolKind::kColumnar, 800);
+}
+
+TEST(MemoryBudgetTest, HighColumnarReclaimTouchesCodegenOnlyAfterCaches) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  StageRecorder rec;
+  b.ResetForTest(/*limit_bytes=*/0, 0, /*columnar_limit_bytes=*/1000, false);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 1000));
+
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1, kHigh));
+
+  EXPECT_EQ(rec.order,
+            (Stages{ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
+                    ReclaimStage::kCodegen}));
+  // A metadata cache that frees enough spares the compiled code.
+  for (ReclaimStage freeing :
+       {ReclaimStage::kQueryMetadataCache, ReclaimStage::kCodegen}) {
+    rec.order.clear();
+    rec.reclaimer = [&](ReclaimStage stage, size_t need) -> size_t {
+      if (stage != freeing) {
+        return 0;
+      }
+      b.Release(MemoryPoolKind::kColumnar, need);
+      return need;
+    };
+    ASSERT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1, kHigh));
+    EXPECT_EQ(rec.order.back(), freeing);
+    EXPECT_EQ(rec.order.size(),
+              freeing == ReclaimStage::kCodegen ? size_t{3} : size_t{2});
+    b.Release(MemoryPoolKind::kColumnar, 1, kHigh);
+    ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 1));
+  }
+  rec.reclaimer = nullptr;
+  b.Release(MemoryPoolKind::kColumnar, 1000);
+  // Soft-limit deficit: every stage, spilling queries last.
+  b.ResetForTest(/*limit_bytes=*/1000, 0, 0, false);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 800));
+  rec.order.clear();
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1, kHigh));
+  EXPECT_EQ(rec.order, kAllReclaimStages);
+  EXPECT_EQ(b.ColumnarHighPriorityUsed(), 0U);
+  b.Release(MemoryPoolKind::kQuery, 800);
+}
+
+TEST(MemoryBudgetTest, OtherPoolReclaimDrainsCachesBeforeCodegenAndSpill) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  StageRecorder rec;
+  b.ResetForTest(/*limit_bytes=*/1000, 0, 0, false);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 400));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 400));
+
+  for (MemoryPoolKind pool : {MemoryPoolKind::kQuery, MemoryPoolKind::kStorage,
+                              MemoryPoolKind::kTx}) {
+    rec.order.clear();
+    EXPECT_FALSE(b.TryReserveWithReclaim(pool, 100));
+    EXPECT_EQ(rec.order, kAllReclaimStages) << MemoryPoolName(pool);
+  }
+  // Compiled code that frees enough spares the running queries.
+  rec.order.clear();
+  rec.reclaimer = [&](ReclaimStage stage, size_t need) -> size_t {
+    if (stage != ReclaimStage::kCodegen) {
+      return 0;
+    }
+    b.Release(MemoryPoolKind::kColumnar, need);
+    return need;
+  };
+  ASSERT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, 100));
+  EXPECT_EQ(rec.order,
+            (Stages{ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
+                    ReclaimStage::kCleanStorage, ReclaimStage::kCodegen}));
+  rec.reclaimer = nullptr;
+  // A storage pool-cap deficit reclaims clean pages only.
+  b.ResetForTest(/*limit_bytes=*/0, /*storage_limit_bytes=*/1000, 0, false);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kStorage, 1000));
+  rec.order.clear();
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, 1));
+  EXPECT_EQ(rec.order, Stages{ReclaimStage::kCleanStorage});
+  b.Release(MemoryPoolKind::kStorage, 1000);
+}
+
+TEST(MemoryBudgetTest, PureRssOvershootTargetsOvershootAndResamplesRss) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  (void)platform::ReleaseFreeHeapToOs();
+  const uint64_t rss0 = platform::CurrentProcessRssBytes();
+  if (rss0 < (size_t{16} << 20)) {
+    GTEST_SKIP() << "RSS reporting unavailable: " << rss0;
+  }
+  // RssWarnLimit() (7/8 of the limit) sits far below live RSS while tracked
+  // usage stays 0, so only the RSS gate refuses.
+  b.ResetForTest(static_cast<size_t>(rss0 / 2), 0, 0,
+                 /*check_rss_pressure=*/true);
+  constexpr size_t kBytes = 4096;
+  constexpr size_t kBallast = size_t{64} << 20;
+  StageRecorder rec;
+  std::vector<char> ballast;
+  bool saw_rss_pressure = false;
+  size_t columnar_target = 0;
+  uint64_t rss_at_columnar = 0;
+  uint64_t rss_at_metadata = 0;
+  rec.reclaimer = [&](ReclaimStage stage, size_t target) -> size_t {
+    if (stage == ReclaimStage::kColumnar) {
+      saw_rss_pressure =
+          ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure;
+      columnar_target = target;
+      rss_at_columnar = b.CachedRssBytes();
+      // Resident pages appear while the hook reports 0 tracked bytes.
+      ballast.assign(kBallast, 1);
+    } else if (stage == ReclaimStage::kQueryMetadataCache) {
+      rss_at_metadata = b.CachedRssBytes();
+    }
+    return 0;
+  };
+  const uint64_t epoch = b.ColumnarReleaseEpoch();
+
+  Status st;
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, kBytes, &st));
+
+  EXPECT_TRUE(saw_rss_pressure);
+  ASSERT_GT(rss_at_columnar, b.RssWarnLimit());
+  EXPECT_GE(columnar_target, rss_at_columnar - b.RssWarnLimit() + kBytes);
+  EXPECT_GE(rss_at_metadata, rss_at_columnar + kBallast / 2)
+      << "RSS was not re-sampled after the kColumnar stage";
+  EXPECT_GT(b.ColumnarReleaseEpoch(), epoch);
+  // Trimming query credit cannot lower RSS: no spill for a kQuery request.
+  EXPECT_EQ(rec.order,
+            (Stages{ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
+                    ReclaimStage::kCleanStorage, ReclaimStage::kCodegen}));
+  EXPECT_FALSE(ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure);
+  ballast.clear();
+  ballast.shrink_to_fit();
+  rec.reclaimer = nullptr;
+  rec.order.clear();
+  EXPECT_FALSE(
+      b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kBytes, kHigh));
+  EXPECT_EQ(rec.order, kAllReclaimStages);
+  rec.order.clear();
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kBytes));
+  EXPECT_EQ(rec.order, kTableCacheStages);
+}
+
+TEST(MemoryBudgetTest, ColumnarReleaseEpochAdvancesOnColumnarReleaseOnly) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/1000, 0, 0, false);
+  uint64_t epoch = b.ColumnarReleaseEpoch();
+  EXPECT_GT(epoch, 0U);
+
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 100));
+  EXPECT_EQ(b.ColumnarReleaseEpoch(), epoch);
+  b.Release(MemoryPoolKind::kColumnar, 40);
+  EXPECT_GT(b.ColumnarReleaseEpoch(), epoch);
+  epoch = b.ColumnarReleaseEpoch();
+  b.Release(MemoryPoolKind::kColumnar, 60, kHigh);
+  EXPECT_GT(b.ColumnarReleaseEpoch(), epoch);
+  epoch = b.ColumnarReleaseEpoch();
+  b.Release(MemoryPoolKind::kColumnar, 10);  // nothing left to release
+  b.Release(MemoryPoolKind::kQuery, 10);
+  EXPECT_EQ(b.ColumnarReleaseEpoch(), epoch);
+  // Reclaim reports count for cache stages but not for clean storage.
+  StageRecorder rec;
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 800));
+  rec.reclaimer = [](ReclaimStage stage, size_t) -> size_t {
+    return stage == ReclaimStage::kCleanStorage ? 8 : 0;
+  };
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, 1));
+  EXPECT_EQ(b.ColumnarReleaseEpoch(), epoch);
+  rec.reclaimer = [](ReclaimStage stage, size_t) -> size_t {
+    return stage == ReclaimStage::kCodegen ? 8 : 0;
+  };
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, 1));
+  EXPECT_GT(b.ColumnarReleaseEpoch(), epoch);
+  epoch = b.ColumnarReleaseEpoch();
+  b.ResetForTest(0);
+  EXPECT_GE(b.ColumnarReleaseEpoch(), epoch);
+}
+
+TEST(MemoryBudgetTest, ConfigSizesHighPriorityReserveFromLimits) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  static constexpr std::array<const char*, 6> kEnvs = {
+      "TINYLAMB_MEMORY_LIMIT_BYTES", "TINYLAMB_COLUMNAR_CACHE_BYTES",
+      "TINYLAMB_STORAGE_FLOOR_PCT",  "TINYLAMB_COLUMNAR_FLOOR_PCT",
+      "TINYLAMB_QUERY_FLOOR_PCT",    "TINYLAMB_TX_FLOOR_PCT"};
+  struct RestoreEnv {  // NOLINT(cppcoreguidelines-special-member-functions)
+    std::array<std::optional<std::string>, kEnvs.size()> saved;
+    ~RestoreEnv() {
+      for (size_t i = 0; i < kEnvs.size(); ++i) {
+        if (saved[i].has_value()) {
+          (void)platform::SetEnv(kEnvs[i], saved[i]->c_str(), 1);
+        } else {
+          (void)platform::UnsetEnv(kEnvs[i]);
+        }
+      }
+    }
+  } restore_env;
+  for (size_t i = 0; i < kEnvs.size(); ++i) {
+    restore_env.saved[i] = platform::GetEnvString(kEnvs[i]);
+    if (i > 0) {
+      ASSERT_EQ(platform::UnsetEnv(kEnvs[i]), 0);
+    }
+  }
+  auto config_for = [](size_t limit, const char* columnar) {
+    EXPECT_EQ(platform::SetEnv("TINYLAMB_MEMORY_LIMIT_BYTES",
+                               std::to_string(limit).c_str(), 1),
+              0);
+    if (columnar == nullptr) {
+      EXPECT_EQ(platform::UnsetEnv("TINYLAMB_COLUMNAR_CACHE_BYTES"), 0);
+    } else {
+      EXPECT_EQ(platform::SetEnv("TINYLAMB_COLUMNAR_CACHE_BYTES", columnar, 1),
+                0);
+    }
+    return ProcessMemoryBudget::ComputeConfigFromEnv();
+  };
+
+  const auto cfg_1g = config_for(size_t{1} << 30, nullptr);
+  const auto cfg_16g = config_for(size_t{16} << 30, nullptr);
+  const auto cfg_small_cache = config_for(size_t{16} << 30, "8388608");
+  const auto cfg_unlimited = config_for(0, nullptr);
+  // Floors of the other pools covering 99% of the soft limit cap the reserve.
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_STORAGE_FLOOR_PCT", "25", 1), 0);
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_QUERY_FLOOR_PCT", "70", 1), 0);
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_TX_FLOOR_PCT", "4", 1), 0);
+  const auto cfg_floors = config_for(size_t{1} << 30, nullptr);
+
+  EXPECT_EQ(cfg_1g.columnar_high_prio_reserve,
+            ((size_t{1} << 30) / 5 * 4) / 32);
+  EXPECT_GT(cfg_1g.columnar_high_prio_reserve, size_t{25} << 20);
+  EXPECT_LT(cfg_1g.columnar_high_prio_reserve, size_t{26} << 20);
+  EXPECT_EQ(cfg_16g.columnar_high_prio_reserve, size_t{64} << 20);
+  EXPECT_EQ(cfg_small_cache.columnar_high_prio_reserve, 0U);
+  EXPECT_EQ(cfg_unlimited.columnar_high_prio_reserve, 0U);
+  const size_t soft_1g = (size_t{1} << 30) / 5 * 4;
+  EXPECT_EQ(cfg_floors.columnar_high_prio_reserve,
+            soft_1g - cfg_floors.storage_floor - cfg_floors.query_floor -
+                cfg_floors.tx_floor);
+  EXPECT_GT(cfg_floors.columnar_high_prio_reserve, 0U);
+  EXPECT_LT(cfg_floors.columnar_high_prio_reserve, size_t{9} << 20);
+  b.ApplyConfigForTest(cfg_floors, /*check_rss_pressure=*/false);
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery),
+            soft_1g - cfg_floors.storage_floor - cfg_floors.tx_floor -
+                cfg_floors.columnar_high_prio_reserve);
+  EXPECT_GE(b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery),
+            cfg_floors.query_floor);
+}
+
+// A derived reserve follows test pool caps like the startup budget: a small
+// cap must not hand the whole pool to kHigh, and restoring the cap restores
+// the reserve. Explicit and ResetForTest reserves stay put.
+TEST(MemoryBudgetTest, DerivedHighPriorityReserveFollowsTestPoolCap) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  ProcessMemoryBudget::PoolBudgetConfig cfg{
+      .limit = size_t{16} << 30,
+      .storage_limit = size_t{4} << 30,
+      .columnar_limit = size_t{8} << 30,
+      .emergency_limit = size_t{64} << 20,
+      .columnar_high_prio_reserve = size_t{64} << 20,
+  };
+  b.ApplyConfigForTest(cfg, /*check_rss_pressure=*/false);
+  constexpr size_t kSmallCap = size_t{132} << 10;
+
+  b.SetColumnarPoolLimitForTest(kSmallCap);
+
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), 0U);
+  ASSERT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kSmallCap));
+  b.Release(MemoryPoolKind::kColumnar, kSmallCap);
+  b.SetColumnarPoolLimitForTest(size_t{32} << 20);
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{8} << 20);
+  b.SetColumnarPoolLimitForTest(cfg.columnar_limit);
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{64} << 20);
+  b.SetColumnarPoolLimitForTest(kSmallCap);
+  b.SetColumnarPoolLimitForTest(0);  // default cap: M / 2
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{64} << 20);
+  b.SetColumnarHighPriorityReserveForTest(size_t{1} << 20);
+  b.SetColumnarPoolLimitForTest(size_t{32} << 20);
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{1} << 20);
+  // A config whose reserve is not the derived one stays explicit.
+  cfg.columnar_high_prio_reserve = size_t{2} << 20;
+  b.ApplyConfigForTest(cfg, /*check_rss_pressure=*/false);
+  b.SetColumnarPoolLimitForTest(size_t{4} << 30);
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{2} << 20);
+  b.ResetForTest(size_t{16} << 30, 0, size_t{8} << 30, false);
+  b.SetColumnarPoolLimitForTest(size_t{4} << 30);
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), 0U);
+}
+
+TEST(MemoryBudgetTest, ConcurrentNormalAndHighColumnarReservationsBalance) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/size_t{1} << 20, 0,
+                 /*columnar_limit_bytes=*/size_t{64} << 10, false);
+  b.SetColumnarHighPriorityReserveForTest(size_t{16} << 10);
+  constexpr int kThreads = 8;
+  constexpr int kIters = 4000;
+  std::atomic<size_t> normal_ok{0};
+  std::atomic<size_t> high_ok{0};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t] {
+      const MemoryReservePriority prio = (t % 2) != 0 ? kHigh : kNormal;
+      std::atomic<size_t>& ok = (t % 2) != 0 ? high_ok : normal_ok;
+      for (int i = 0; i < kIters; ++i) {
+        const size_t bytes = 512 + (static_cast<size_t>(i % 4) * 2048);
+        if (i % 16 == 0) {
+          ProcessMemoryCharge charge(MemoryPoolKind::kColumnar, 0, false, prio);
+          if (charge.TryAddWithReclaim(bytes)) {
+            ok.fetch_add(1, std::memory_order_relaxed);
+          }
+        } else if (b.TryReserve(MemoryPoolKind::kColumnar, bytes, true, prio)) {
+          ok.fetch_add(1, std::memory_order_relaxed);
+          b.Release(MemoryPoolKind::kColumnar, bytes, prio);
+        }
+      }
+    });
+  }
+  for (std::thread& w : workers) {
+    w.join();
+  }
+
+  EXPECT_GT(normal_ok.load(), 0U);
+  EXPECT_GT(high_ok.load(), 0U);
+  EXPECT_EQ(b.ColumnarHighPriorityUsed(), 0U);
+  EXPECT_EQ(b.ColumnarUsed(), 0U);
+  EXPECT_EQ(b.TotalUsed(), 0U);
 }
 
 }  // namespace tinylamb

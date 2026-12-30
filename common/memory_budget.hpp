@@ -35,11 +35,23 @@ enum class MemoryPoolKind : uint8_t {
   return idx < kNames.size() ? kNames[idx] : "unknown";
 }
 
+// Priority within a pool. Only kColumnar distinguishes them: kHigh (JIT code
+// and metadata) may use the reserve held back from kNormal (table caches).
+// kHigh on any other pool behaves exactly like kNormal.
+enum class MemoryReservePriority : uint8_t {
+  kNormal = 0,
+  kHigh = 1,
+};
+
 // Reclaim order (ADR 0003); hooks must use try_lock and never block.
+// Table caches go first and compiled code last among caches, so a kNormal
+// kColumnar reservation never reaches kCodegen or kSpillableQuery.
 enum class ReclaimStage : uint8_t {
   kColumnar = 0,
-  kCleanStorage = 1,
-  kSpillableQuery = 2,
+  kQueryMetadataCache = 1,
+  kCleanStorage = 2,
+  kCodegen = 3,
+  kSpillableQuery = 4,
 };
 
 using ReclaimRecency = std::shared_ptr<std::atomic<uint64_t>>;
@@ -285,21 +297,49 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
     return emergency_limit_.load(std::memory_order_acquire);
   }
   [[nodiscard]] size_t Available() const noexcept;
-  [[nodiscard]] bool CanReserve(MemoryPoolKind pool,
-                                size_t bytes) const noexcept;
+  [[nodiscard]] bool CanReserve(
+      MemoryPoolKind pool, size_t bytes,
+      MemoryReservePriority priority =
+          MemoryReservePriority::kNormal) const noexcept;
   [[nodiscard]] bool CanReserve(size_t bytes) const noexcept {
     return CanReserve(MemoryPoolKind::kQuery, bytes);
   }
   [[nodiscard]] bool IsQueryRequestTight(size_t bytes) const noexcept;
-  [[nodiscard]] bool TryReserve(MemoryPoolKind pool, size_t bytes,
-                                bool respect_soft_limit = true) noexcept;
-  [[nodiscard]] bool TryReserveNoFault(MemoryPoolKind pool, size_t bytes,
-                                       bool respect_soft_limit = true) noexcept;
+  [[nodiscard]] bool TryReserve(
+      MemoryPoolKind pool, size_t bytes, bool respect_soft_limit = true,
+      MemoryReservePriority priority = MemoryReservePriority::kNormal) noexcept;
+  [[nodiscard]] bool TryReserveNoFault(
+      MemoryPoolKind pool, size_t bytes, bool respect_soft_limit = true,
+      MemoryReservePriority priority = MemoryReservePriority::kNormal) noexcept;
   [[nodiscard]] bool TryReserve(size_t bytes) noexcept {
     return TryReserve(MemoryPoolKind::kQuery, bytes, true);
   }
+  [[nodiscard]] bool TryReserveWithReclaim(
+      MemoryPoolKind pool, size_t bytes, Status* status_out = nullptr,
+      MemoryReservePriority priority = MemoryReservePriority::kNormal);
   [[nodiscard]] bool TryReserveWithReclaim(MemoryPoolKind pool, size_t bytes,
-                                           Status* status_out = nullptr);
+                                           MemoryReservePriority priority,
+                                           Status* status_out = nullptr) {
+    return TryReserveWithReclaim(pool, bytes, status_out, priority);
+  }
+  // The kColumnar bytes held back from kNormal reservations (and from other
+  // pools' soft-limit headroom) for kHigh ones, clamped to the pool cap.
+  [[nodiscard]] size_t ColumnarHighPriorityReserve() const noexcept {
+    const size_t reserve =
+        columnar_high_prio_reserve_.load(std::memory_order_acquire);
+    const size_t cap = pool_cap_[1].load(std::memory_order_acquire);
+    return cap > 0 ? std::min(reserve, cap) : reserve;
+  }
+  // kHigh kColumnar bytes; a subset of ColumnarUsed() and TotalUsed().
+  [[nodiscard]] size_t ColumnarHighPriorityUsed() const noexcept {
+    return columnar_high_prio_used_.load(std::memory_order_acquire);
+  }
+  // Monotonic; advances whenever kColumnar bytes are released or a kColumnar,
+  // kQueryMetadataCache or kCodegen stage reclaims, so a consumer that failed
+  // a kColumnar reservation can tell when retrying may succeed.
+  [[nodiscard]] uint64_t ColumnarReleaseEpoch() const noexcept {
+    return columnar_reclaim_or_release_epoch_.load(std::memory_order_acquire);
+  }
   bool ReserveEmergency(MemoryPoolKind pool, size_t bytes) noexcept;
   void ReleaseEmergency(MemoryPoolKind pool, size_t bytes) noexcept;
 
@@ -312,6 +352,9 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
     ReclaimPhase phase{ReclaimPhase::kRequestSpill};
     bool from_pressure{false};
     bool from_waiter{false};
+    // Process RSS (not only tracked usage) is over RssWarnLimit(): hooks
+    // should also return untracked resident pages (e.g. MADV_DONTNEED).
+    bool from_rss_pressure{false};
     size_t request_bytes{0};
   };
   [[nodiscard]] static ReclaimCallContext CurrentReclaimContext() noexcept;
@@ -330,6 +373,7 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
     size_t query_floor{0};
     size_t tx_floor{0};
     size_t emergency_limit{0};
+    size_t columnar_high_prio_reserve{0};
   };
   [[nodiscard]] static PoolBudgetConfig ComputeConfigFromEnv() noexcept;
 
@@ -369,10 +413,15 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
     ProcessMemoryBudget* budget_{nullptr};
   };
 
-  void ReserveForced(MemoryPoolKind pool, size_t bytes) noexcept;
-  void Release(MemoryPoolKind pool, size_t bytes) noexcept;
+  void ReserveForced(
+      MemoryPoolKind pool, size_t bytes,
+      MemoryReservePriority priority = MemoryReservePriority::kNormal) noexcept;
+  void Release(
+      MemoryPoolKind pool, size_t bytes,
+      MemoryReservePriority priority = MemoryReservePriority::kNormal) noexcept;
   void SetPoolFloorsForTest(size_t storage_floor, size_t columnar_floor,
                             size_t query_floor, size_t tx_floor) noexcept;
+  void SetColumnarHighPriorityReserveForTest(size_t bytes) noexcept;
   [[nodiscard]] bool UnderMemoryPressure() const noexcept;
   [[nodiscard]] uint64_t SampledRssBytes(
       bool force_refresh = false) const noexcept;
@@ -458,17 +507,33 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
                ? pool_cap_[PoolIdx(pool)].load(std::memory_order_acquire)
                : 0;
   }
+  static constexpr bool IsHighColumnar(
+      MemoryPoolKind pool, MemoryReservePriority priority) noexcept {
+    return pool == MemoryPoolKind::kColumnar &&
+           priority == MemoryReservePriority::kHigh;
+  }
+  [[nodiscard]] size_t UnusedColumnarHighReserve() const noexcept;
+  // The reserve a reservation must leave untouched: the unused kHigh reserve
+  // for kNormal kColumnar requests, 0 otherwise.
+  [[nodiscard]] size_t HeldBackHighReserve(
+      MemoryPoolKind pool, MemoryReservePriority priority) const noexcept {
+    return pool == MemoryPoolKind::kColumnar && !IsHighColumnar(pool, priority)
+               ? UnusedColumnarHighReserve()
+               : 0;
+  }
   void AddPoolBytesAndTrackPeak(MemoryPoolKind pool, size_t bytes,
                                 size_t next_total) noexcept;
   void SetPoolCapForTest(size_t idx, size_t bytes) noexcept;
+  [[nodiscard]] size_t AutoHighPriorityReserve(
+      size_t storage_cap, size_t columnar_cap) const noexcept;
   void RecordRssObservation(uint64_t rss_bytes) const noexcept;
   [[nodiscard]] size_t SumOtherPoolFloors(MemoryPoolKind pool,
                                           bool only_unused) const noexcept;
   [[nodiscard]] size_t RssHeadroom(bool respect_soft) const noexcept;
-  size_t InvokeReclaimStageUnlocked(ReclaimStage stage,
-                                    size_t target_bytes) noexcept;
-  size_t InvokeReclaimStage(ReclaimStage stage, size_t target_bytes) noexcept;
-  size_t InvokeReclaimHooks(size_t target_bytes) noexcept;
+  size_t InvokeReclaimStageUnlocked(ReclaimStage stage, size_t target_bytes,
+                                    bool* hooks_ran = nullptr) noexcept;
+  size_t InvokeReclaimStage(ReclaimStage stage, size_t target_bytes,
+                            bool* hooks_ran = nullptr) noexcept;
   void NotifyReleaseListeners();
   void PublishReleaseListenerView();
   void PublishReclaimHookView();
@@ -502,8 +567,13 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::atomic<size_t> temp_limit_bytes_{0};
   std::atomic<uint64_t> inject_memory_fail_countdown_{0};
   std::atomic<uint64_t> inject_spill_io_fail_countdown_{0};
+  std::atomic<size_t> columnar_high_prio_reserve_{0};
+  // False while the reserve is derived from the limit, caps and floors.
+  std::atomic<bool> columnar_high_prio_reserve_explicit_{false};
 
   std::array<AlignedAtomicSize, 4> pool_used_{};
+  alignas(64) std::atomic<size_t> columnar_high_prio_used_{0};
+  alignas(64) std::atomic<uint64_t> columnar_reclaim_or_release_epoch_{1};
   alignas(64) std::atomic<size_t> total_used_{0};
   alignas(64) std::atomic<size_t> emergency_used_{0};
   alignas(64) std::atomic<size_t> temp_bytes_used_{0};
@@ -562,12 +632,17 @@ class ScopedReclaimHook {
 
 class ProcessMemoryCharge {
  public:
-  explicit ProcessMemoryCharge(MemoryPoolKind pool = MemoryPoolKind::kQuery,
-                               size_t bytes = 0, bool forced = false) noexcept;
+  explicit ProcessMemoryCharge(
+      MemoryPoolKind pool = MemoryPoolKind::kQuery, size_t bytes = 0,
+      bool forced = false,
+      MemoryReservePriority priority = MemoryReservePriority::kNormal) noexcept;
   ProcessMemoryCharge(const ProcessMemoryCharge&) = delete;
   ProcessMemoryCharge& operator=(const ProcessMemoryCharge&) = delete;
   ProcessMemoryCharge(ProcessMemoryCharge&& other) noexcept
-      : pool_(other.pool_), bytes_(other.bytes_), valid_(other.valid_) {
+      : pool_(other.pool_),
+        priority_(other.priority_),
+        bytes_(other.bytes_),
+        valid_(other.valid_) {
     other.bytes_ = 0;
     other.valid_ = false;
   }
@@ -580,13 +655,18 @@ class ProcessMemoryCharge {
   void AddForced(size_t bytes) noexcept;
   void Release(size_t bytes) noexcept;
   void ReleaseAll() noexcept;
+  // Moves accounting only between charges of the same pool and priority.
   size_t TransferTo(ProcessMemoryCharge& dst, size_t bytes) noexcept;
   [[nodiscard]] size_t Bytes() const noexcept { return bytes_; }
+  [[nodiscard]] MemoryReservePriority Priority() const noexcept {
+    return priority_;
+  }
   [[nodiscard]] bool Ok() const noexcept { return valid_; }
 
  private:
   [[nodiscard]] bool RecordAttempt(size_t bytes, bool ok) noexcept;
   MemoryPoolKind pool_;
+  MemoryReservePriority priority_;
   size_t bytes_{0};
   bool valid_{true};
 };
