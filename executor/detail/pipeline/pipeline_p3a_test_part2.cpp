@@ -12162,5 +12162,456 @@ TEST(PipelineP3aTest, DhjSqlThreeStepLookupPushdownAndProjection) {
   EXPECT_EQ(NormalizeDhjRows(jit_rows), NormalizeDhjRows(ast_rows));
 }
 
+TEST(PipelineP3aTest, DirectTupleBuildSingleKeyVarCharDynamicFilter) {
+  struct RecordingFilterTarget final : public PipelineSource {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t column{0};
+    ValueType type{ValueType::kNull};
+    size_t attached_count{0};
+
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
+      return false;
+    }
+    bool AttachRuntimeFilter(const std::shared_ptr<const RuntimeFilterGroup>& g,
+                             slot_t col, ValueType t) override {
+      group = g;
+      column = col;
+      type = t;
+      ++attached_count;
+      return true;
+    }
+    std::string Describe() const override { return "RecordingFilterTarget"; }
+  };
+
+  using OptStr = std::optional<std::string>;
+  using KeyPair = std::tuple<OptStr, int64_t, int64_t>;
+  const auto make_chunks = [](const Schema& schema,
+                              const std::vector<OptStr>& keys,
+                              uint8_t runtime_collation = 0) {
+    std::vector<DataChunk> chunks;
+    constexpr size_t kChunkRows = 512;
+    for (size_t off = 0; off < keys.size(); off += kChunkRows) {
+      DataChunk chunk(schema);
+      const size_t end = std::min(keys.size(), off + kChunkRows);
+      for (size_t i = off; i < end; ++i) {
+        Value kv = keys[i].has_value() ? Value(std::string(*keys[i])) : Value();
+        if (keys[i].has_value() && runtime_collation != 0) {
+          kv = kv.WithCollation(runtime_collation);
+        }
+        chunk.Append(Row({std::move(kv), Value(static_cast<int64_t>(i))}));
+      }
+      chunks.push_back(std::move(chunk));
+    }
+    return chunks;
+  };
+  const auto ascii_lower = [](const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return out;
+  };
+  const auto run_str_join =
+      [&](JoinKind kind, bool build_left, const Schema& left_schema,
+          const Schema& right_schema, const std::vector<OptStr>& build_keys,
+          const std::vector<OptStr>& probe_keys, ValueType rf_probe_type,
+          uint8_t build_runtime_collation, bool always_spill,
+          std::vector<KeyPair>* out_actual, bool* out_tuple_ready_after_build,
+          bool* out_build_rows_empty_after_build,
+          std::shared_ptr<OocHashJoinContext>* out_jc,
+          std::shared_ptr<RecordingFilterTarget>* out_target) -> void {
+    auto& mb = ProcessMemoryBudget::Global();
+    const ScopeExit reset_spill([&mb, always_spill] {
+      if (always_spill) mb.SetTestAlwaysSpill(false);
+    });
+    if (always_spill) mb.SetTestAlwaysSpill(true);
+    OpBudgetOverrideGuard budget_guard(always_spill ? (64U << 10) : 0U);
+    QueryMemoryCoordinator coordinator(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(32U << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    auto target = std::make_shared<RecordingFilterTarget>();
+    OocHashJoinSpec spec;
+    spec.left_cols = spec.right_cols = {0};
+    spec.left_schema = left_schema;
+    spec.right_schema = right_schema;
+    spec.kind = kind;
+    spec.build_left = build_left;
+    spec.dynamic_filter = true;
+    spec.runtime_filter_probe_target = target;
+    spec.runtime_filter_probe_col = slot_t{0};
+    spec.runtime_filter_probe_type = rf_probe_type;
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    OocHashBuildSink build(jc);
+    OocQueryScope scope(&ctx.ooc_metrics);
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    const Schema& bschema = build_left ? left_schema : right_schema;
+    const Schema& pschema = build_left ? right_schema : left_schema;
+    const uint8_t bcoll = build_runtime_collation != 0
+                              ? build_runtime_collation
+                              : bschema.GetColumn(0).GetCollation();
+    const uint8_t pcoll = pschema.GetColumn(0).GetCollation();
+    for (const auto& chunk : make_chunks(bschema, build_keys, bcoll)) {
+      ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, chunk));
+    }
+    ASSERT_SUCCESS(build.Combine(&ctx));
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+    *out_tuple_ready_after_build = jc->tuple_index_ready;
+    *out_build_rows_empty_after_build = jc->build_rows.empty();
+
+    auto probe_src = MakeTestTileSource(make_chunks(pschema, probe_keys, pcoll),
+                                        "VarCharTupleProbe");
+    OocAdaptiveHashProbeSource probe(jc, probe_src, {});
+    ASSERT_SUCCESS(probe.Open(&ctx));
+    std::vector<KeyPair> actual;
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(probe, &ctx, &out, 128));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        const Row row = out.RowAt(r);
+        OptStr k =
+            row[0].IsNull() ? OptStr{} : OptStr{row[0].value.varchar_value};
+        const int64_t lv = row[1].IsNull() ? -1 : row[1].AsInt64();
+        const int64_t rv =
+            (row.Count() > 3 && !row[3].IsNull()) ? row[3].AsInt64() : -1;
+        actual.emplace_back(std::move(k), lv, rv);
+      }
+    }
+    std::ranges::sort(actual);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    *out_jc = std::move(jc);
+    *out_target = std::move(target);
+    *out_actual = std::move(actual);
+  };
+  const auto expected_join =
+      [&](JoinKind kind, bool build_left, const std::vector<OptStr>& build_keys,
+          const std::vector<OptStr>& probe_keys, bool ci = false) {
+        const auto& left = build_left ? build_keys : probe_keys;
+        const auto& right = build_left ? probe_keys : build_keys;
+        const auto eq = [&](const OptStr& a, const OptStr& b) {
+          if (!a.has_value() || !b.has_value()) return false;
+          return ci ? ascii_lower(*a) == ascii_lower(*b) : *a == *b;
+        };
+        std::vector<KeyPair> expected;
+        for (size_t li = 0; li < left.size(); ++li) {
+          bool matched = false;
+          for (size_t ri = 0; ri < right.size(); ++ri) {
+            if (!eq(left[li], right[ri])) continue;
+            matched = true;
+            if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter) {
+              expected.emplace_back(left[li], static_cast<int64_t>(li),
+                                    static_cast<int64_t>(ri));
+            } else if (kind == JoinKind::kSemi) {
+              expected.emplace_back(left[li], static_cast<int64_t>(li), -1);
+              break;
+            }
+          }
+          if (!matched && kind == JoinKind::kLeftOuter) {
+            expected.emplace_back(left[li], static_cast<int64_t>(li), -1);
+          } else if (!matched && kind == JoinKind::kAnti) {
+            expected.emplace_back(left[li], static_cast<int64_t>(li), -1);
+          }
+        }
+        std::ranges::sort(expected);
+        return expected;
+      };
+
+  const Schema str_schema(
+      "t", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const std::string exact_12 = "123456789012";
+  const std::string long_22 = "long-key-over-12-bytes";
+  const std::string long_5k(5000, 'x');
+  const std::vector<OptStr> small_build = {
+      std::string(""), std::nullopt, std::string("alpha"),
+      exact_12,        long_22,      long_5k};
+  const std::vector<OptStr> small_probe = {
+      std::string(""),
+      std::nullopt,
+      std::string("alpha"),
+      std::string("ALPHA"),
+      exact_12,
+      long_22,
+      long_5k,
+      std::string("missing"),
+      std::string("123456789013"),
+      std::string("long-key-over-12-byteZ"),
+      long_5k + "y"};
+
+  // Empty build emits RejectAll cleanly.
+  {
+    std::vector<KeyPair> got;
+    bool tuple_ready = false;
+    bool build_rows_empty = false;
+    std::shared_ptr<OocHashJoinContext> jc;
+    std::shared_ptr<RecordingFilterTarget> target;
+    run_str_join(JoinKind::kInner, false, str_schema, str_schema, {},
+                 small_probe, ValueType::kVarChar, 0, false, &got, &tuple_ready,
+                 &build_rows_empty, &jc, &target);
+    EXPECT_TRUE(got.empty());
+    EXPECT_FALSE(jc->spilled);
+    EXPECT_TRUE(build_rows_empty);
+    EXPECT_TRUE(jc->dynamic_filter_published);
+    ASSERT_NE(target->group, nullptr);
+    EXPECT_TRUE(target->group->RejectsAll());
+    EXPECT_EQ(target->attached_count, 1U);
+  }
+
+  // All-NULL build uses direct tuple build and emits RejectAll cleanly.
+  {
+    std::vector<KeyPair> got;
+    bool tuple_ready = false;
+    bool build_rows_empty = false;
+    std::shared_ptr<OocHashJoinContext> jc;
+    std::shared_ptr<RecordingFilterTarget> target;
+    run_str_join(JoinKind::kInner, false, str_schema, str_schema,
+                 {std::nullopt, std::nullopt}, small_probe, ValueType::kVarChar,
+                 0, false, &got, &tuple_ready, &build_rows_empty, &jc, &target);
+    EXPECT_TRUE(got.empty());
+    EXPECT_TRUE(tuple_ready);
+    EXPECT_TRUE(build_rows_empty);
+    EXPECT_TRUE(jc->dynamic_filter_published);
+    ASSERT_NE(target->group, nullptr);
+    EXPECT_TRUE(target->group->RejectsAll());
+  }
+
+  // Small exact domain across INNER/SEMI/ANTI/LEFT (both build sides for
+  // INNER/LEFT), covering "", NULL, <=12B, >12B, and >4 KiB strings.
+  const struct {
+    JoinKind kind;
+    bool build_left;
+    bool expect_rf;
+  } cases[] = {
+      {JoinKind::kInner, false, true},      {JoinKind::kInner, true, true},
+      {JoinKind::kSemi, false, true},       {JoinKind::kAnti, false, false},
+      {JoinKind::kLeftOuter, false, false}, {JoinKind::kLeftOuter, true, true},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(testing::Message() << "kind=" << static_cast<int>(tc.kind)
+                                    << " build_left=" << tc.build_left);
+    std::vector<KeyPair> got;
+    bool tuple_ready = false;
+    bool build_rows_empty = false;
+    std::shared_ptr<OocHashJoinContext> jc;
+    std::shared_ptr<RecordingFilterTarget> target;
+    run_str_join(tc.kind, tc.build_left, str_schema, str_schema, small_build,
+                 small_probe, ValueType::kVarChar, 0, false, &got, &tuple_ready,
+                 &build_rows_empty, &jc, &target);
+    EXPECT_EQ(got,
+              expected_join(tc.kind, tc.build_left, small_build, small_probe));
+    EXPECT_TRUE(tuple_ready);
+    EXPECT_TRUE(build_rows_empty);
+    EXPECT_EQ(jc->dynamic_filter_published, tc.expect_rf);
+    if (tc.expect_rf) {
+      EXPECT_EQ(target->attached_count, 1U);
+      EXPECT_EQ(target->column, slot_t{0});
+      EXPECT_EQ(target->type, ValueType::kVarChar);
+      EXPECT_NE(jc->dynamic_filter_description.find("string_exact(ci)"),
+                std::string::npos)
+          << jc->dynamic_filter_description;
+      ASSERT_NE(target->group, nullptr);
+      EXPECT_FALSE(target->group->RejectString(""));
+      EXPECT_FALSE(target->group->RejectString("alpha"));
+      EXPECT_FALSE(target->group->RejectString("ALPHA"));
+      EXPECT_FALSE(target->group->RejectString(exact_12));
+      EXPECT_FALSE(target->group->RejectString(long_22));
+      EXPECT_FALSE(target->group->RejectString(long_5k));
+      EXPECT_TRUE(target->group->RejectString("missing"));
+      EXPECT_TRUE(target->group->RejectString("long-key-over-12-byteZ"));
+      EXPECT_TRUE(target->group->RejectString(long_5k + "y"));
+    } else {
+      EXPECT_EQ(target->attached_count, 0U);
+      EXPECT_EQ(target->group, nullptr);
+    }
+  }
+
+  // Larger domain (> kMaxExactStringKeys = 4096) emits string_bloom(ci) from
+  // build_tuples with zero false negatives and real rejections on misses.
+  {
+    std::vector<OptStr> bloom_build = small_build;
+    bloom_build.reserve(4200);
+    for (int i = 0; i < 4194; ++i) {
+      bloom_build.emplace_back(i % 2 == 0
+                                   ? ("k" + std::to_string(i))
+                                   : ("long-bloom-key-" + std::to_string(i)));
+    }
+    std::vector<OptStr> bloom_probe = {std::string(""),
+                                       std::nullopt,
+                                       std::string("ALPHA"),
+                                       exact_12,
+                                       long_22,
+                                       long_5k,
+                                       std::string("k10"),
+                                       std::string("long-bloom-key-11")};
+    for (int i = 0; i < 256; ++i) {
+      bloom_probe.emplace_back("absent-probe-key-" + std::to_string(i));
+    }
+    std::vector<KeyPair> got;
+    bool tuple_ready = false;
+    bool build_rows_empty = false;
+    std::shared_ptr<OocHashJoinContext> jc;
+    std::shared_ptr<RecordingFilterTarget> target;
+    run_str_join(JoinKind::kInner, false, str_schema, str_schema, bloom_build,
+                 bloom_probe, ValueType::kVarChar, 0, false, &got, &tuple_ready,
+                 &build_rows_empty, &jc, &target);
+    EXPECT_EQ(got,
+              expected_join(JoinKind::kInner, false, bloom_build, bloom_probe));
+    EXPECT_TRUE(tuple_ready);
+    EXPECT_TRUE(build_rows_empty);
+    EXPECT_TRUE(jc->dynamic_filter_published);
+    EXPECT_NE(jc->dynamic_filter_description.find("string_bloom(ci)"),
+              std::string::npos)
+        << jc->dynamic_filter_description;
+    ASSERT_NE(target->group, nullptr);
+    for (const auto& k : bloom_build) {
+      if (k.has_value()) {
+        EXPECT_FALSE(target->group->RejectString(*k)) << *k;
+      }
+    }
+    EXPECT_FALSE(target->group->RejectString("ALPHA"));
+    size_t rejected_misses = 0;
+    for (int i = 0; i < 256; ++i) {
+      if (target->group->RejectString("absent-probe-key-" +
+                                      std::to_string(i))) {
+        ++rejected_misses;
+      }
+    }
+    EXPECT_GT(rejected_misses, 0U);
+  }
+
+  // Schema und:ci (on either side) and runtime und:ci build tiles fall back
+  // safely to build_rows.
+  {
+    Column ci_col("k", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema ci_schema("t",
+                           {std::move(ci_col), Column("v", ValueType::kInt64)});
+    const std::vector<OptStr> ci_build = {std::string("alpha"), long_22};
+    const std::vector<OptStr> ci_probe = {std::string("ALPHA"),
+                                          std::string("LONG-KEY-OVER-12-BYTES"),
+                                          std::string("miss")};
+    const auto want =
+        expected_join(JoinKind::kInner, false, ci_build, ci_probe, /*ci=*/true);
+    ASSERT_EQ(want.size(), 2U);
+
+    for (const auto& [ls, rs, rt_coll] : {
+             std::tuple{str_schema, ci_schema, uint8_t{0}},
+             std::tuple{ci_schema, str_schema, uint8_t{0}},
+             std::tuple{str_schema, str_schema,
+                        static_cast<uint8_t>(Collation::kCaseInsensitive)},
+         }) {
+      std::vector<KeyPair> got;
+      bool tuple_ready = false;
+      bool build_rows_empty = false;
+      std::shared_ptr<OocHashJoinContext> jc;
+      std::shared_ptr<RecordingFilterTarget> target;
+      run_str_join(JoinKind::kInner, false, ls, rs, ci_build, ci_probe,
+                   ValueType::kVarChar, rt_coll, false, &got, &tuple_ready,
+                   &build_rows_empty, &jc, &target);
+      EXPECT_EQ(got, want);
+      EXPECT_FALSE(tuple_ready);
+      EXPECT_FALSE(build_rows_empty);
+    }
+  }
+
+  // Mismatched runtime_filter_probe_type stays off direct tuple build.
+  {
+    std::vector<KeyPair> got;
+    bool tuple_ready = false;
+    bool build_rows_empty = false;
+    std::shared_ptr<OocHashJoinContext> jc;
+    std::shared_ptr<RecordingFilterTarget> target;
+    run_str_join(JoinKind::kInner, false, str_schema, str_schema, small_build,
+                 small_probe, ValueType::kInt64, 0, false, &got, &tuple_ready,
+                 &build_rows_empty, &jc, &target);
+    EXPECT_EQ(got,
+              expected_join(JoinKind::kInner, false, small_build, small_probe));
+    // Takes the build_rows path (not direct build_tuples);
+    // TryBuildTupleJoinIndex may still attach tuple_index_ready afterwards.
+    EXPECT_FALSE(build_rows_empty);
+  }
+
+  // Single-key non-VARCHAR types with dynamic_filter stay off direct tuple
+  // build so rf_builder is preserved.
+  {
+    Column u64_col("k", ValueType::kInt64);
+    u64_col.SetUnsigned(true);
+    const Schema u64_schema(
+        "t", {std::move(u64_col), Column("v", ValueType::kInt64)});
+    const Schema dbl_schema(
+        "t", {Column("k", ValueType::kDouble), Column("v", ValueType::kInt64)});
+    const Schema ts_schema("t", {Column("k", ValueType::kTimestamp),
+                                 Column("v", ValueType::kInt64)});
+    const auto check_non_varchar = [&](const Schema& sc, const Value& k0,
+                                       const Value& k1, ValueType rf_type) {
+      QueryMemoryCoordinator coordinator(nullptr);
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            coordinator.AcquireGrant(16U << 20));
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+      auto target = std::make_shared<RecordingFilterTarget>();
+      OocHashJoinSpec spec;
+      spec.left_cols = spec.right_cols = {0};
+      spec.left_schema = spec.right_schema = sc;
+      spec.kind = JoinKind::kInner;
+      spec.dynamic_filter = true;
+      spec.runtime_filter_probe_target = target;
+      spec.runtime_filter_probe_col = slot_t{0};
+      spec.runtime_filter_probe_type = rf_type;
+      auto jc = std::make_shared<OocHashJoinContext>(spec);
+      OocHashBuildSink build(jc);
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      DataChunk bchunk(sc);
+      bchunk.Append(Row({k0, Value(int64_t{10})}));
+      bchunk.Append(Row({Value(), Value(int64_t{11})}));
+      ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bchunk));
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+      // Takes the build_rows path (not direct build_tuples) so rf_builder is
+      // preserved; TryBuildTupleJoinIndex may still attach tuple_index_ready
+      // afterwards over build_rows.
+      EXPECT_FALSE(jc->build_rows.empty());
+      DataChunk pchunk(sc);
+      pchunk.Append(Row({k0, Value(int64_t{20})}));
+      pchunk.Append(Row({k1, Value(int64_t{21})}));
+      auto probe_src = MakeTestTileSource(
+          std::vector<DataChunk>{std::move(pchunk)}, "NonVarCharProbe");
+      OocAdaptiveHashProbeSource probe(jc, probe_src, {});
+      ASSERT_SUCCESS(probe.Open(&ctx));
+      DataChunk out;
+      size_t matched = 0;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(probe, &ctx, &out, 16));
+        if (!more) break;
+        matched += out.Size();
+      }
+      EXPECT_EQ(matched, 1U);
+    };
+    check_non_varchar(u64_schema, Value(int64_t{7}).WithUnsigned(),
+                      Value(int64_t{9}).WithUnsigned(), ValueType::kInt64);
+    check_non_varchar(dbl_schema, Value(1.5), Value(2.5), ValueType::kDouble);
+    check_non_varchar(ts_schema, Value::Timestamp({100, 5, 0}),
+                      Value::Timestamp({200, 9, 0}), ValueType::kTimestamp);
+  }
+
+  // Spill/hybrid fallback with AlwaysSpill preserves exact results.
+  {
+    std::vector<OptStr> spill_build = small_build;
+    spill_build.push_back(std::string("alpha"));
+    spill_build.push_back(long_22);
+    std::vector<KeyPair> got;
+    bool tuple_ready = false;
+    bool build_rows_empty = false;
+    std::shared_ptr<OocHashJoinContext> jc;
+    std::shared_ptr<RecordingFilterTarget> target;
+    run_str_join(JoinKind::kInner, false, str_schema, str_schema, spill_build,
+                 small_probe, ValueType::kVarChar, 0, true, &got, &tuple_ready,
+                 &build_rows_empty, &jc, &target);
+    EXPECT_TRUE(jc->spilled);
+    EXPECT_EQ(got,
+              expected_join(JoinKind::kInner, false, spill_build, small_probe));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

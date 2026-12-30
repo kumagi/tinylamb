@@ -8028,10 +8028,20 @@ bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept;
 
 bool CanUseDirectTupleBuild(const OocHashJoinContext& jc) noexcept {
   const Spec& spec = jc.spec;
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  const Schema& bschema = BuildSchema(spec);
+  const Schema& pschema = ProbeSchema(spec);
+  const bool single_key_varchar_rf =
+      bcols.size() == 1 && bcols[0] < bschema.ColumnCount() &&
+      bschema.GetColumn(bcols[0]).Type() == ValueType::kVarChar &&
+      spec.runtime_filter_probe_type == ValueType::kVarChar;
   // TupleDataCollection::AppendTile rejects collated/mixed/heterogeneous build
   // tiles, and collated probe tiles lazily demote build_tuples to a row index.
+  // Single-key dynamic filters are only supported on build_tuples for VARCHAR
+  // (built via BuildStringRuntimeFilter in PublishDynamicFilters).
   if (jc.any_null_safe || jc.semi_intake_completed ||
-      (spec.dynamic_filter && BuildCols(spec).size() == 1) ||
+      (spec.dynamic_filter && bcols.size() == 1 && !single_key_varchar_rf) ||
       CanUseColumnarBuild(jc)) {
     return false;
   }
@@ -8043,10 +8053,6 @@ bool CanUseDirectTupleBuild(const OocHashJoinContext& jc) noexcept {
   if (spec.kind != JoinKind::kInner && !is_semi && !is_anti && !is_outer) {
     return false;
   }
-  const auto& bcols = BuildCols(spec);
-  const auto& pcols = ProbeCols(spec);
-  const Schema& bschema = BuildSchema(spec);
-  const Schema& pschema = ProbeSchema(spec);
   if (bcols.empty() || bcols.size() != pcols.size() ||
       bschema.ColumnCount() == 0 || pschema.ColumnCount() == 0 ||
       !ooc::TupleRowLayout::CanRepresent(bschema) ||
