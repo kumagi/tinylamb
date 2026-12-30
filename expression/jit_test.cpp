@@ -34383,13 +34383,19 @@ TEST(JitTest, HighPriorityJitCompilesWhenNormalColumnarPinFillsHeadroom) {
   (void)cache.Reclaim(SIZE_MAX);
   const size_t saved_col_limit = budget.ColumnarPoolLimit();
   const size_t saved_high_reserve = budget.ColumnarHighPriorityReserve();
+  const bool was_explicit =
+      budget.IsColumnarHighPriorityReserveExplicitForTest();
   bool override_high = false;
   const ScopeExit restore([&] {
     DrainBackgroundTasksForTest();
     (void)cache.Reclaim(SIZE_MAX);
     budget.SetColumnarPoolLimitForTest(saved_col_limit);
     if (override_high) {
-      budget.SetColumnarHighPriorityReserveForTest(saved_high_reserve);
+      if (was_explicit) {
+        budget.SetColumnarHighPriorityReserveForTest(saved_high_reserve);
+      } else {
+        budget.ResetColumnarHighPriorityReserveToAutoForTest();
+      }
     }
   });
   const size_t baseline_col = budget.ColumnarUsed();
@@ -34444,6 +34450,8 @@ TEST(JitTest, ColumnarReclaimOrderProtectsJitFromNormalAndEvictsCachesFirst) {
   (void)cache.Reclaim(SIZE_MAX);
   const size_t saved_col_limit = budget.ColumnarPoolLimit();
   const size_t saved_high_reserve = budget.ColumnarHighPriorityReserve();
+  const bool was_explicit =
+      budget.IsColumnarHighPriorityReserveExplicitForTest();
   bool override_high = false;
   size_t col_held = 0;
   size_t meta_held = 0;
@@ -34460,7 +34468,11 @@ TEST(JitTest, ColumnarReclaimOrderProtectsJitFromNormalAndEvictsCachesFirst) {
     (void)cache.Reclaim(SIZE_MAX);
     budget.SetColumnarPoolLimitForTest(saved_col_limit);
     if (override_high) {
-      budget.SetColumnarHighPriorityReserveForTest(saved_high_reserve);
+      if (was_explicit) {
+        budget.SetColumnarHighPriorityReserveForTest(saved_high_reserve);
+      } else {
+        budget.ResetColumnarHighPriorityReserveToAutoForTest();
+      }
     }
   });
   const size_t baseline_col = budget.ColumnarUsed();
@@ -34601,6 +34613,88 @@ TEST(JitTest, LazyKernelFamilyRetriesAfterColumnarReleaseAdvancesEpoch) {
   ASSERT_TRUE(recovered.has_value());
   EXPECT_TRUE(JitHtProbeStage::Lookup(kKernel).has_value());
   recovered.reset();
+  (void)cache.Reclaim(SIZE_MAX);
+  EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_col);
+}
+
+TEST(JitTest, PostPreReserveFailureSuppressesRecompileUntilEpochAdvances) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  constexpr auto kKernel = JitHtProbeStage::Kernel::kFlatHeads;
+  ASSERT_FALSE(JitHtProbeStage::Lookup(kKernel).has_value());
+  const size_t baseline_col = budget.ColumnarUsed();
+  const size_t baseline_high = budget.ColumnarHighPriorityUsed();
+  std::optional<jit_detail::ScopedJitSlabCapForTest> cap;
+  const ScopeExit restore([&] {
+    cap.reset();
+    DrainBackgroundTasksForTest();
+    (void)cache.Reclaim(SIZE_MAX);
+  });
+  std::atomic<uint64_t> reclaim_hits{0};
+  const ScopedReclaimHook observer(
+      ReclaimStage::kQueryMetadataCache, [&](size_t) {
+        reclaim_hits.fetch_add(1, std::memory_order_relaxed);
+        return size_t{0};
+      });
+  auto acquire_and_drain = [&] {
+    auto res = JitHtProbeStage::Acquire(kKernel, /*allow_async_compile=*/true);
+    DrainBackgroundTasksForTest();
+    return res ? res : JitHtProbeStage::Lookup(kKernel);
+  };
+  auto stage = JitInt64Kernels::CompileStage(AffineStage());
+  ASSERT_TRUE(stage.has_value());
+
+  cap.emplace(0);
+  const uint64_t ep0 = budget.ColumnarReleaseEpoch();
+  const uint64_t exh0 = jit_detail::GetJitSlabStatsForTest().exhaustion_count;
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  const uint64_t ep1 = budget.ColumnarReleaseEpoch();
+  const uint64_t exh1 = jit_detail::GetJitSlabStatsForTest().exhaustion_count;
+  const uint64_t hits1 = reclaim_hits.load(std::memory_order_relaxed);
+  EXPECT_GT(ep1, ep0);
+  EXPECT_GT(exh1, exh0);
+
+  // Subsequent Acquire calls must stay suppressed even though pre_guard
+  // released its initial_est reservation and bumped ColumnarReleaseEpoch()
+  // during the failed compile.
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  EXPECT_EQ(budget.ColumnarReleaseEpoch(), ep1);
+  EXPECT_EQ(jit_detail::GetJitSlabStatsForTest().exhaustion_count, exh1);
+  EXPECT_EQ(reclaim_hits.load(std::memory_order_relaxed), hits1);
+
+  // Same contract for EnsureCompiledSlot via WarmStage.
+  EXPECT_FALSE(WarmStage(stage));
+  const uint64_t ep2 = budget.ColumnarReleaseEpoch();
+  const uint64_t exh2 = jit_detail::GetJitSlabStatsForTest().exhaustion_count;
+  const uint64_t hits2 = reclaim_hits.load(std::memory_order_relaxed);
+  EXPECT_GT(ep2, ep1);
+  EXPECT_GT(exh2, exh1);
+
+  EXPECT_FALSE(WarmStage(stage));
+  EXPECT_FALSE(WarmStage(stage));
+  EXPECT_EQ(budget.ColumnarReleaseEpoch(), ep2);
+  EXPECT_EQ(jit_detail::GetJitSlabStatsForTest().exhaustion_count, exh2);
+  EXPECT_EQ(reclaim_hits.load(std::memory_order_relaxed), hits2);
+
+  // Lifting the slab cap advances the retry epoch so both retry and succeed.
+  cap.reset();
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, 1,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kHigh));
+  budget.Release(MemoryPoolKind::kColumnar, 1, MemoryReservePriority::kHigh);
+  ASSERT_GT(budget.ColumnarReleaseEpoch(), ep2);
+
+  auto recovered = acquire_and_drain();
+  EXPECT_TRUE(recovered.has_value());
+  EXPECT_TRUE(WarmStage(stage));
+  recovered.reset();
+  stage.reset();
+  DrainBackgroundTasksForTest();
   (void)cache.Reclaim(SIZE_MAX);
   EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
   EXPECT_EQ(budget.ColumnarUsed(), baseline_col);

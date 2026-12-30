@@ -1420,7 +1420,8 @@ inline FnPtr EnsureCompiledSlot(
     const auto t0 = compile_ms != nullptr ? Clock::now() : Clock::time_point{};
     CompiledSlotResult<FnPtr> res = compile_fn();
     if (!res.fn || !res.handle) {
-      failed_slot.store(res.permanent_error ? UINT64_MAX : epoch_before, kRel);
+      failed_slot.store(
+          res.permanent_error ? UINT64_MAX : CurrentJitRetryEpoch(), kRel);
       return nullptr;
     }
     CompiledModPtr pin = res.charged_bytes > 0 ? res.handle : nullptr;
@@ -1864,8 +1865,7 @@ class LazyKernelFamily {
           !HasJitCompileBudget()) {
         return nullptr;
       }
-      auto compile = [this, key, kernel, tier,
-                      epoch_before]() -> CompiledModPtr {
+      auto compile = [this, key, kernel, tier]() -> CompiledModPtr {
         if (IsJitProcessExiting()) return nullptr;
         auto h = cache_.GetOrCompile(
             key, [this, kernel, tier] { return emit_(kernel, tier); },
@@ -1873,7 +1873,7 @@ class LazyKernelFamily {
         if (!h || h->Lookup<void*>(syms_[kernel]) == nullptr) {
           if (!IsJitProcessExiting() && failed_epoch_ &&
               key < failed_epoch_size_) {
-            failed_epoch_[key].store(epoch_before, kRel);
+            failed_epoch_[key].store(CurrentJitRetryEpoch(), kRel);
           }
           return nullptr;
         }
