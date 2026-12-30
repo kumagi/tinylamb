@@ -6408,6 +6408,61 @@ struct OocGroupAggSink::CompactState {
   };
   static_assert(sizeof(BucketEntry) == 8);
   static constexpr size_t kBucketEntryBytes = sizeof(BucketEntry);
+  // Stored VARCHAR group key, laid out like `StringSlice`: <= 12 bytes live
+  // zero-padded in `prefix` + `tail_or_off`, longer keys keep a 4-byte
+  // prefix and a byte offset into `str_arena` (never a pointer, because the
+  // arena reallocates as it grows).
+  struct CompactStringKey {
+    static constexpr size_t kInlineLimit = 12;
+    uint32_t length{0};
+    char prefix[4]{};
+    uint64_t tail_or_off{0};
+
+    [[nodiscard]] bool IsInlined() const noexcept {
+      return length <= kInlineLimit;
+    }
+    [[nodiscard]] uint64_t LoWord() const noexcept {
+      uint64_t w = 0;
+      std::memcpy(&w, this, sizeof(w));
+      return w;
+    }
+    [[nodiscard]] static CompactStringKey MakeInline(
+        std::string_view sv) noexcept {
+      assert(sv.size() <= kInlineLimit);
+      CompactStringKey k;
+      k.length = static_cast<uint32_t>(sv.size());
+      if (!sv.empty()) {
+        std::memcpy(k.prefix, sv.data(), std::min<size_t>(sv.size(), 4));
+      }
+      if (sv.size() > 4) {
+        std::memcpy(&k.tail_or_off, sv.data() + 4, sv.size() - 4);
+      }
+      return k;
+    }
+    // Length and the first four bytes, as stored in the first word.
+    [[nodiscard]] static uint64_t LoWordOf(std::string_view sv) noexcept {
+      CompactStringKey k;
+      k.length = static_cast<uint32_t>(sv.size());
+      if (!sv.empty()) {
+        std::memcpy(k.prefix, sv.data(), std::min<size_t>(sv.size(), 4));
+      }
+      return k.LoWord();
+    }
+    [[nodiscard]] bool InlineEquals(const CompactStringKey& o) const noexcept {
+      return LoWord() == o.LoWord() && tail_or_off == o.tail_or_off;
+    }
+  };
+  static_assert(sizeof(CompactStringKey) == 16);
+  static_assert(alignof(CompactStringKey) == 8);
+  static_assert(std::is_trivially_copyable_v<CompactStringKey>);
+  static_assert(std::is_standard_layout_v<CompactStringKey>);
+  static_assert(std::has_unique_object_representations_v<CompactStringKey>);
+  static_assert(offsetof(CompactStringKey, length) ==
+                offsetof(StringSlice, length));
+  static_assert(offsetof(CompactStringKey, prefix) ==
+                offsetof(StringSlice, prefix));
+  static_assert(offsetof(CompactStringKey, tail_or_off) ==
+                offsetof(StringSlice, tail));
   static constexpr uint32_t kMissSplitBackoffTiles = 16;
   static constexpr size_t kMissSplitMinProbeRows = 64;
   static constexpr uint32_t kPreAggBypassSampleInterval = 16;
@@ -7237,7 +7292,9 @@ struct OocGroupAggSink::CompactState {
         state_layout(std::move(layout_in)),
         key_types(ng_in, VT::kNull),
         agg_expected_types(na, VT::kNull),
-        initialized_sums(layout.updates.size()) {}
+        initialized_sums(layout.updates.size()) {
+    str_key_ord.fill(kNoStrKeyOrd);
+  }
 
   [[nodiscard]] bool Empty() const noexcept { return num_groups == 0; }
   [[nodiscard]] size_t Size() const noexcept { return num_groups; }
@@ -7245,8 +7302,11 @@ struct OocGroupAggSink::CompactState {
     return keys * sizeof(int64_t) + sizeof(uint16_t) + sizeof(uint64_t) +
            record_bytes + sizeof(uint32_t);
   }
+  // Non-VARCHAR keys add nothing beyond `GroupBytes`. Each VARCHAR key slot
+  // adds one `CompactStringKey`; payloads > 12 bytes are charged separately.
   [[nodiscard]] size_t GroupCostBytes() const noexcept {
-    return GroupBytes(ng, state_layout.record_bytes);
+    return GroupBytes(ng, state_layout.record_bytes) +
+           num_str_keys * sizeof(CompactStringKey);
   }
 
   // The caller adds the source arenas for non-inline key payloads.
@@ -7279,7 +7339,12 @@ struct OocGroupAggSink::CompactState {
   }
 
   static constexpr uint64_t kInlineStrFlag = uint64_t{1} << 63;
-  static constexpr size_t kMaxInlineStrLen = 7;
+  // `ANY_VALUE(varchar)` 8-byte `AggStateLayout` handles inline this many
+  // bytes. The same packed word is the exact probe/compare word of a VARCHAR
+  // group key that short (see `StrKeyWord`).
+  static constexpr size_t kMaxInlineAggStrLen = 7;
+  // VARCHAR group keys up to this length never touch `str_arena`.
+  static constexpr size_t kMaxInlineKeyStrLen = CompactStringKey::kInlineLimit;
   static constexpr size_t kMaxArenaStrLen = (size_t{1} << 23) - 1;
   static constexpr uint64_t kArenaOffsetMask = (uint64_t{1} << 40) - 1;
 
@@ -7314,14 +7379,144 @@ struct OocGroupAggSink::CompactState {
     return {str_arena.data() + off, len};
   }
 
-  [[nodiscard]] std::string_view StoredStringView(
+  [[nodiscard]] std::string_view StoredAggStringView(
       int64_t handle, std::array<char, 8>* buf) const noexcept {
     return IsInlineString(handle) ? UnpackInlineString(handle, buf)
                                   : UnpackArenaString(handle);
   }
 
+  // Probe/compare word stored in `keys` for a non-NULL VARCHAR key: the exact
+  // packed handle for <= 7 bytes, otherwise the length + 4-byte prefix word
+  // without the inline flag (a prefilter; the full key is in `str_keys`).
+  [[nodiscard]] static int64_t StrKeyWord(std::string_view sv) noexcept {
+    if (sv.size() <= kMaxInlineAggStrLen) {
+      return PackInlineString(sv);
+    }
+    return static_cast<int64_t>(CompactStringKey::LoWordOf(sv) &
+                                ~kInlineStrFlag);
+  }
+
+  // Bytes a VARCHAR key of this length adds to `str_arena`.
+  [[nodiscard]] static size_t KeyArenaBytes(size_t len) noexcept {
+    return len > kMaxInlineKeyStrLen ? len : 0;
+  }
+
+  [[nodiscard]] static std::string_view StoredKeyStringView(
+      const CompactStringKey& sk, const std::string& arena) noexcept {
+    if (sk.IsInlined()) {
+      return {sk.prefix, sk.length};
+    }
+    return {arena.data() + sk.tail_or_off, sk.length};
+  }
+
+  [[nodiscard]] const CompactStringKey& StrKeyAt(size_t g,
+                                                 size_t k) const noexcept {
+    assert(str_key_ord[k] != kNoStrKeyOrd);
+    return str_keys[(g * num_str_keys) + str_key_ord[k]];
+  }
+
+  // Stored value of non-NULL VARCHAR key `k` of group `g`. Views into
+  // `str_keys` / `str_arena` stay valid until the next insertion.
+  [[nodiscard]] std::string_view StoredKeyStr(size_t g,
+                                              size_t k) const noexcept {
+    return StoredKeyStringView(StrKeyAt(g, k), str_arena);
+  }
+
+  [[nodiscard]] bool StrKeyEquals(const CompactStringKey& sk,
+                                  std::string_view sv) const noexcept {
+    if (sk.length != sv.size()) {
+      return false;
+    }
+    if (sk.IsInlined()) {
+      return sk.InlineEquals(CompactStringKey::MakeInline(sv));
+    }
+    return std::memcmp(sk.prefix, sv.data(), sizeof(sk.prefix)) == 0 &&
+           std::memcmp(str_arena.data() + sk.tail_or_off + sizeof(sk.prefix),
+                       sv.data() + sizeof(sk.prefix),
+                       sv.size() - sizeof(sk.prefix)) == 0;
+  }
+
+  // Requires `sv` not to alias `str_arena`.
+  CompactStringKey InternKeyString(std::string_view sv) {
+    if (sv.size() <= kMaxInlineKeyStrLen) {
+      return CompactStringKey::MakeInline(sv);
+    }
+    CompactStringKey sk;
+    sk.length = static_cast<uint32_t>(sv.size());
+    std::memcpy(sk.prefix, sv.data(), sizeof(sk.prefix));
+    sk.tail_or_off = str_arena.size();
+    str_arena.append(sv.data(), sv.size());
+    return sk;
+  }
+
+  [[nodiscard]] size_t MissingStrKeySlots(
+      const CompactState* other = nullptr) const noexcept {
+    size_t missing = 0;
+    for (size_t k = 0; k < ng; ++k) {
+      const bool varchar = key_types[k] == VT::kVarChar ||
+                           (other != nullptr && key_types[k] == VT::kNull &&
+                            other->key_types[k] == VT::kVarChar);
+      if (varchar && str_key_ord[k] == kNoStrKeyOrd) {
+        ++missing;
+      }
+    }
+    return missing;
+  }
+
+  // Bit k set when key slot k is VARCHAR.
+  [[nodiscard]] uint32_t VarCharKeyMask() const noexcept {
+    uint32_t mask = 0;
+    for (size_t k = 0; k < ng; ++k) {
+      if (key_types[k] == VT::kVarChar) mask |= uint32_t{1} << k;
+    }
+    return mask;
+  }
+
+  // Adopts `other`'s key types (when given) and gives every VARCHAR key slot
+  // a `str_keys` ordinal. A slot latched after groups exist was NULL in all
+  // of them, so its new descriptors are zero. Allocates only when groups
+  // exist (callers charge `num_groups * MissingStrKeySlots(other) *
+  // sizeof(CompactStringKey)` first); on failure nothing changes.
+  Status SyncStrKeyLayout(const CompactState* other = nullptr) {
+    const size_t missing = MissingStrKeySlots(other);
+    if (missing == 0) {
+      if (other != nullptr) AdoptKeyTypes(*other);
+      return Status::kSuccess;
+    }
+    const size_t old_n = num_str_keys;
+    const size_t new_n = old_n + missing;
+    if (num_groups > 0) {
+      if (num_groups > SIZE_MAX / sizeof(CompactStringKey) / new_n) {
+        return StatusError(SC::kMemoryLimitExceeded,
+                           "compact string key layout exceeds size_t");
+      }
+      std::vector<CompactStringKey> next;
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() -> Status {
+            next.resize(num_groups * new_n);
+            return Status::kSuccess;
+          },
+          "compact string key layout out of memory", SC::kMemoryLimitExceeded));
+      for (size_t g = 0; g < num_groups; ++g) {
+        std::copy_n(str_keys.begin() + static_cast<ptrdiff_t>(g * old_n), old_n,
+                    next.begin() + static_cast<ptrdiff_t>(g * new_n));
+      }
+      str_keys.swap(next);
+    }
+    if (other != nullptr) AdoptKeyTypes(*other);
+    size_t next_ord = old_n;
+    for (size_t k = 0; k < ng; ++k) {
+      if (key_types[k] == VT::kVarChar && str_key_ord[k] == kNoStrKeyOrd) {
+        str_key_ord[k] = static_cast<uint8_t>(next_ord++);
+      }
+    }
+    assert(next_ord == new_n);
+    num_str_keys = new_n;
+    return Status::kSuccess;
+  }
+
   int64_t InternString(std::string_view sv) {
-    if (sv.size() <= kMaxInlineStrLen) {
+    if (sv.size() <= kMaxInlineAggStrLen) {
       return PackInlineString(sv);
     }
     const uint64_t off = str_arena.size();
@@ -7331,7 +7526,7 @@ struct OocGroupAggSink::CompactState {
   }
 
   StatusOr<int64_t> InternAggStringChecked(std::string_view sv) {
-    if (sv.size() <= kMaxInlineStrLen) {
+    if (sv.size() <= kMaxInlineAggStrLen) {
       return PackInlineString(sv);
     }
     if (sv.size() > kMaxArenaStrLen ||
@@ -7404,6 +7599,9 @@ struct OocGroupAggSink::CompactState {
     dict2_valid = false;
     std::vector<uint32_t>().swap(dict2_pair_to_gid);
     std::vector<int64_t>().swap(keys);
+    std::vector<CompactStringKey>().swap(str_keys);
+    num_str_keys = 0;
+    str_key_ord.fill(kNoStrKeyOrd);
     std::vector<uint16_t>().swap(key_nulls);
     std::vector<uint64_t>().swap(key_hashes);
     std::vector<uint64_t>().swap(state_words);
@@ -7597,6 +7795,8 @@ struct OocGroupAggSink::CompactState {
     for (size_t i = 0; i < ng; ++i) {
       keys.push_back(kvals[i]);
     }
+    // Dense domains hold integer keys only; VARCHAR slots stay NULL.
+    str_keys.resize(str_keys.size() + num_str_keys);
     key_nulls.push_back(null_mask);
     key_hashes.push_back(MixKey(kvals, null_mask, ng));
     ResizeGroups(num_groups);
@@ -7689,7 +7889,7 @@ struct OocGroupAggSink::CompactState {
       uint64_t elem_h = 0;
       if ((nm & (1U << i)) == 0U && key_types[i] == VT::kVarChar &&
           !IsInlineString(kv[i])) {
-        elem_h = HashBytes64(UnpackArenaString(kv[i]));
+        elem_h = HashBytes64(StoredKeyStr(gid, i));
       } else {
         elem_h = HashInt64(kv[i]);
       }
@@ -7705,6 +7905,7 @@ struct OocGroupAggSink::CompactState {
   void ReserveGroups(size_t expected) {
     if (expected > num_groups) {
       keys.reserve(expected * ng);
+      str_keys.reserve(expected * num_str_keys);
       key_nulls.reserve(expected);
       key_hashes.reserve(expected);
       state_words.reserve(expected *
@@ -7810,6 +8011,7 @@ struct OocGroupAggSink::CompactState {
                                       const uint16_t* run_ends, size_t num_runs,
                                       size_t start_idx,
                                       uint32_t* out_gids) noexcept {
+    assert(num_str_keys == 0);
     std::array<uint64_t, kDefaultVectorSize> hashes;
     for (size_t r = 0; r < num_runs; ++r) {
       hashes[r] = MixSingleKey(run_keys[r], run_nulls[r]);
@@ -7922,20 +8124,13 @@ struct OocGroupAggSink::CompactState {
       if ((null_mask & (1U << i)) != 0U) {
         continue;
       }
-      if (key_types[i] == VT::kVarChar) {
-        const bool s_inl = IsInlineString(stored[i]);
-        const bool p_inl = IsInlineString(kvals[i]);
-        if (s_inl != p_inl) {
-          return false;
-        }
-        if (s_inl) {
-          if (stored[i] != kvals[i]) {
-            return false;
-          }
-        } else if (UnpackArenaString(stored[i]) != strs[i]) {
-          return false;
-        }
-      } else if (stored[i] != kvals[i]) {
+      if (stored[i] != kvals[i]) {
+        return false;
+      }
+      // A packed word is the whole key; longer keys matched only the
+      // length + prefix word so far.
+      if (key_types[i] == VT::kVarChar && !IsInlineString(stored[i]) &&
+          !StrKeyEquals(StrKeyAt(gid, i), strs[i])) {
         return false;
       }
     }
@@ -7964,11 +8159,23 @@ struct OocGroupAggSink::CompactState {
     }
     const auto gid = static_cast<uint32_t>(num_groups++);
     for (size_t i = 0; i < ng; ++i) {
-      if (has_varchar_key && (null_mask & (1U << i)) == 0U &&
-          key_types[i] == VT::kVarChar && !IsInlineString(kvals[i])) {
-        keys.push_back(InternString(strs[i]));
-      } else {
-        keys.push_back(kvals[i]);
+      keys.push_back(kvals[i]);
+    }
+    if (num_str_keys > 0) {
+      const size_t base = str_keys.size();
+      str_keys.resize(base + num_str_keys);
+      for (size_t i = 0; i < ng; ++i) {
+        const uint8_t ord = str_key_ord[i];
+        if (ord == kNoStrKeyOrd || (null_mask & (1U << i)) != 0U) {
+          continue;
+        }
+        if (IsInlineString(kvals[i])) {
+          std::array<char, 8> buf{};
+          str_keys[base + ord] =
+              CompactStringKey::MakeInline(UnpackInlineString(kvals[i], &buf));
+        } else {
+          str_keys[base + ord] = InternKeyString(strs[i]);
+        }
       }
     }
     key_nulls.push_back(null_mask);
@@ -8015,11 +8222,10 @@ struct OocGroupAggSink::CompactState {
     if ((key_nulls[g] & (1U << k)) != 0U) {
       return {};
     }
-    const int64_t raw = keys[(g * ng) + k];
     if (key_types[k] == VT::kVarChar) {
-      std::array<char, 8> buf{};
-      return Value(std::string(StoredStringView(raw, &buf)));
+      return Value(std::string(StoredKeyStr(g, k)));
     }
+    const int64_t raw = keys[(g * ng) + k];
     if (key_types[k] == VT::kDouble) {
       return Value(std::bit_cast<double>(raw));
     }
@@ -8125,7 +8331,7 @@ struct OocGroupAggSink::CompactState {
         }
         if (kind == kKindVarChar) {
           std::array<char, 8> sbuf{};
-          return Value(std::string(StoredStringView(
+          return Value(std::string(StoredAggStringView(
               AggStateLayout::LoadI64(rec, f.value_offset), &sbuf)));
         }
         if (kind == kKindTimestamp) {
@@ -8620,9 +8826,22 @@ struct OocGroupAggSink::CompactState {
     for (size_t k = 0; k < ng; ++k) {
       if ((nm & (1U << k)) == 0U && other.key_types[k] == VT::kVarChar &&
           !IsInlineString(kv[k])) {
-        (*out_strs)[k] = other.UnpackArenaString(kv[k]);
+        (*out_strs)[k] = other.StoredKeyStr(src_gid, k);
       }
     }
+  }
+
+  // `str_arena` bytes the VARCHAR keys of group `g` occupy.
+  [[nodiscard]] size_t GroupKeyArenaBytes(size_t g) const noexcept {
+    if (!has_varchar_key || str_arena.empty()) {
+      return 0;
+    }
+    size_t total = 0;
+    const CompactStringKey* sk = str_keys.data() + (g * num_str_keys);
+    for (size_t o = 0; o < num_str_keys; ++o) {
+      total = SaturatingAddBytes(total, KeyArenaBytes(sk[o].length));
+    }
+    return total;
   }
 
   // A refusal leaves this source group untouched for the spill suffix.
@@ -8631,10 +8850,19 @@ struct OocGroupAggSink::CompactState {
   StatusOr<bool> TryMergeGroup(
       const CompactState& other, size_t src_gid,
       const std::vector<const AggregateExpression*>& aggs, Reserve reserve) {
-    AdoptKeyTypes(other);
+    // VARCHAR slots `other` latched but this table has not: every resident
+    // group is NULL there, so a probe needs no ordinal. Adopt them (and re-lay
+    // out `str_keys`) only when this group is inserted, charging the existing
+    // groups' new descriptors plus the new group's, which a GroupCostBytes()
+    // taken before adoption cannot include.
+    const size_t missing_str_slots =
+        other.has_varchar_key ? MissingStrKeySlots(&other) : 0;
+    if (missing_str_slots == 0) {
+      AdoptKeyTypes(other);
+    }
     std::array<std::string_view, kMaxCompactKeys> src_strs{};
     ExtractOtherStrings(other, src_gid, &src_strs);
-    const auto* strings = has_varchar_key ? src_strs.data() : nullptr;
+    const auto* strings = other.has_varchar_key ? src_strs.data() : nullptr;
     const auto* key = &other.keys[src_gid * ng];
     const auto mask = other.key_nulls[src_gid];
     const auto hash = other.key_hashes[src_gid];
@@ -8648,9 +8876,14 @@ struct OocGroupAggSink::CompactState {
           demote ? HashCapacityForGroups(num_groups + 1) * kBucketEntryBytes
                  : NextRehashDeltaBytes();
       if (strings)
-        for (size_t c = 0; c < ng; ++c) growth += strings[c].size();
+        for (size_t c = 0; c < ng; ++c)
+          growth += KeyArenaBytes(strings[c].size());
+      growth += (num_groups + 1) * missing_str_slots * sizeof(CompactStringKey);
       const size_t released = dense_gids.size() * kDenseSlotBytes;
       if (!reserve(growth, demote ? released : 0)) return false;
+      if (missing_str_slots > 0) {
+        RETURN_IF_FAIL(SyncStrKeyLayout(&other));
+      }
       if (in_domain) {
         dst = DenseInsertInDomain(key, mask);
       } else {
@@ -9016,7 +9249,7 @@ struct OocGroupAggSink::CompactState {
         if ((null_mask & (1U << k)) == 0U &&
             state.key_types[k] == VT::kVarChar &&
             !CompactState::IsInlineString(kvals[k])) {
-          kstrs[k] = state.UnpackArenaString(kvals[k]);
+          kstrs[k] = state.StoredKeyStr(g, k);
         }
       }
       ASSIGN_OR_RETURN(uint64_t, h,
@@ -9593,9 +9826,7 @@ struct OocGroupAggSink::CompactState {
           for (uint32_t i = 0; i < count; ++i) {
             const size_t g = gids[base + i];
             if ((key_nulls[g] & mask) != 0U) continue;
-            std::array<char, 8> sbuf{};
-            const size_t len =
-                StoredStringView(keys[(g * ng) + k], &sbuf).size();
+            const size_t len = StrKeyAt(g, k).length;
             if (len > StringSlice::kInlineLimit) {
               est_bytes = SaturatingAddBytes(est_bytes, len);
             }
@@ -9656,13 +9887,14 @@ struct OocGroupAggSink::CompactState {
                   tile_detail::SetNullBit(bm, i);
                   ++null_count;
                 } else {
-                  std::array<char, 8> sbuf{};
-                  const std::string_view sv =
-                      StoredStringView(keys[(g * ng) + k], &sbuf);
-                  if (sv.size() <= StringSlice::kInlineLimit) {
-                    slices[i] = StringSlice::MakeInline(sv);
+                  const CompactStringKey& sk = StrKeyAt(g, k);
+                  if (sk.IsInlined()) {
+                    // Same zero-padded 16-byte layout as an inline slice.
+                    std::memcpy(&slices[i], &sk, sizeof(StringSlice));
                   } else {
-                    ASSIGN_OR_RETURN(StringSlice, sl, arena.StoreSlice(sv));
+                    ASSIGN_OR_RETURN(
+                        StringSlice, sl,
+                        arena.StoreSlice(StoredKeyStringView(sk, str_arena)));
                     slices[i] = sl;
                   }
                 }
@@ -9936,7 +10168,7 @@ struct OocGroupAggSink::CompactState {
                     ++null_count;
                   } else {
                     std::array<char, 8> sbuf{};
-                    const std::string_view sv = StoredStringView(
+                    const std::string_view sv = StoredAggStringView(
                         AggStateLayout::LoadI64(rec, f.value_offset), &sbuf);
                     if (sv.size() <= StringSlice::kInlineLimit) {
                       slices[i] = StringSlice::MakeInline(sv);
@@ -10357,12 +10589,8 @@ struct OocGroupAggSink::CompactState {
           continue;
         }
         if (key_types[s] == VT::kVarChar) {
-          std::array<char, 8> ba{};
-          std::array<char, 8> bb{};
-          const std::string_view sa =
-              StoredStringView(keys[(static_cast<size_t>(ga) * ng) + s], &ba);
-          const std::string_view sb =
-              StoredStringView(keys[(static_cast<size_t>(gb) * ng) + s], &bb);
+          const std::string_view sa = StoredKeyStr(ga, s);
+          const std::string_view sb = StoredKeyStr(gb, s);
           if (const int raw_c = sa.compare(sb); raw_c != 0) {
             const int c = raw_c < 0 ? -1 : 1;
             return tk.ascending ? c : -c;
@@ -10450,9 +10678,9 @@ struct OocGroupAggSink::CompactState {
           if (ka == kKindVarChar && kb == kKindVarChar) {
             std::array<char, 8> ba{};
             std::array<char, 8> bb{};
-            const std::string_view sa = StoredStringView(
+            const std::string_view sa = StoredAggStringView(
                 AggStateLayout::LoadI64(ra, f.value_offset), &ba);
-            const std::string_view sb = StoredStringView(
+            const std::string_view sb = StoredAggStringView(
                 AggStateLayout::LoadI64(rb, f.value_offset), &bb);
             if (const int raw_c = sa.compare(sb); raw_c != 0) {
               const int c = raw_c < 0 ? -1 : 1;
@@ -11153,7 +11381,15 @@ struct OocGroupAggSink::CompactState {
   size_t dense_stride1{0};
   uint32_t dense_null_gid{kEmptyBucket};
   std::vector<uint32_t> dense_gids;
+  // `keys[g * ng + k]` holds integer/double keys and, for VARCHAR slots, the
+  // `StrKeyWord` probe word (0 when NULL).
   std::vector<int64_t> keys;
+  // Full VARCHAR keys at `g * num_str_keys + str_key_ord[k]`. Empty (and
+  // uncharged) unless a key slot is VARCHAR.
+  static constexpr uint8_t kNoStrKeyOrd = 0xFFU;
+  std::array<uint8_t, kMaxCompactKeys> str_key_ord{};
+  size_t num_str_keys{0};
+  std::vector<CompactStringKey> str_keys;
   std::vector<uint16_t> key_nulls;
   std::vector<uint64_t> key_hashes;
   std::vector<uint64_t> state_words;
@@ -11726,8 +11962,17 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
         return Status::kSuccess;
       }
       if (state_.key_types[k] == VT::kNull) {
+        // A VARCHAR slot latched after groups exist would need a
+        // `str_keys` re-layout; let the row path merge this tile instead.
+        if (vt == VT::kVarChar && !state_.Empty()) {
+          *fallback = true;
+          return Status::kSuccess;
+        }
         state_.key_types[k] = vt;
-        if (vt == VT::kVarChar) state_.has_varchar_key = true;
+        if (vt == VT::kVarChar) {
+          state_.has_varchar_key = true;
+          RETURN_IF_FAIL(state_.SyncStrKeyLayout());  // Empty: no allocation.
+        }
       } else if (state_.key_types[k] != vt) {
         *fallback = true;
         return Status::kSuccess;
@@ -11795,14 +12040,10 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
             *fallback = true;
             return Status::kSuccess;
           }
-          if (sv.size() <= CS::kMaxInlineStrLen) {
-            kvals[k] = CS::PackInlineString(sv);
-            kstrs[k] = {};
-          } else {
-            kvals[k] = 0;
-            kstrs[k] = sv;
-            extra_str_bytes = SaturatingAddBytes(extra_str_bytes, sv.size());
-          }
+          kvals[k] = CS::StrKeyWord(sv);
+          kstrs[k] = sv;
+          extra_str_bytes =
+              SaturatingAddBytes(extra_str_bytes, CS::KeyArenaBytes(sv.size()));
         } else if (vt == VT::kDouble) {
           const auto* f64 = static_cast<const double*>(vals);
           kvals[k] = CS::CanonicalDoubleKeyBits(f64[idx]);
@@ -13237,7 +13478,7 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(PipelineContext* ctx,
             RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
             return Status::kSuccess;
           }
-          if (len > CompactState::kMaxInlineStrLen) {
+          if (len > CompactState::kMaxInlineAggStrLen) {
             tile_any_str_bytes = SaturatingAddBytes(tile_any_str_bytes, len);
           }
         }
@@ -14390,9 +14631,16 @@ size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
   const AggStateLayout sl = CompactState::BuildStateLayout(
       *compact_layout_, aggregates_, input_schema_, agg_direct_slots_,
       stage_types, child_stages_ ? &child_stages_->outputs : nullptr);
+  size_t str_key_bytes = 0;
+  for (size_t k = 0; k < group_keys_.size() && k < output_schema_.ColumnCount();
+       ++k) {
+    if (output_schema_.GetColumn(k).Type() == VT::kVarChar) {
+      str_key_bytes += sizeof(CompactState::CompactStringKey);
+    }
+  }
   const size_t bytes =
       CompactState::GroupBytes(group_keys_.size(), sl.record_bytes) +
-      SumStorage(aggregates_, types, updates);
+      str_key_bytes + SumStorage(aggregates_, types, updates);
   constexpr auto max = std::numeric_limits<size_t>::max();
   if (local > max / bytes || local > max / 16) return max;
   const size_t resident = SaturatingAddBytes(
@@ -18381,9 +18629,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             if (dvals[c].length > CompactState::kMaxArenaStrLen) {
               return demote();
             }
-            if (dvals[c].length <= CompactState::kMaxInlineStrLen) {
-              key_dict_packed[k][c] =
-                  CompactState::PackInlineString(dvals[c].View());
+            if (dvals[c].length <= CompactState::kMaxInlineAggStrLen) {
+              key_dict_packed[k][c] = CompactState::StrKeyWord(dvals[c].View());
             } else {
               all_in = false;
             }
@@ -18523,8 +18770,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       bool all_in = true;
       for (size_t c = 0; c < entries.size() && c < 256; ++c) {
         if (entries[c].size() > CompactState::kMaxArenaStrLen) return demote();
-        if (entries[c].size() <= CompactState::kMaxInlineStrLen) {
-          key_dict_packed[k][c] = CompactState::PackInlineString(entries[c]);
+        if (entries[c].size() <= CompactState::kMaxInlineAggStrLen) {
+          key_dict_packed[k][c] = CompactState::StrKeyWord(entries[c]);
         } else {
           all_in = false;
         }
@@ -18542,6 +18789,16 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     chunk_key_types[k] = col_type;
     if (is_plain_varchar) {
       chunk_has_varchar = true;
+    }
+  }
+  // A VARCHAR slot first seen after groups exist (all earlier tiles typed
+  // it NULL) would need a `str_keys` re-layout; demote instead.
+  if (!compact_->Empty()) {
+    for (size_t k = 0; k < ng; ++k) {
+      if (chunk_key_types[k] == VT::kVarChar &&
+          compact_->key_types[k] == VT::kNull) {
+        return demote();
+      }
     }
   }
 
@@ -19070,7 +19327,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           if (len > CompactState::kMaxArenaStrLen) {
             return demote();
           }
-          if (len > CompactState::kMaxInlineStrLen) {
+          if (len > CompactState::kMaxInlineAggStrLen) {
             tile_any_str_bytes = SaturatingAddBytes(tile_any_str_bytes, len);
           }
         }
@@ -19094,6 +19351,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     if (chunk_has_varchar) {
       compact_->has_varchar_key = true;
+      // Empty, or every VARCHAR slot already has an ordinal (see above), so
+      // this neither allocates nor fails.
+      assert(compact_->Empty() || compact_->MissingStrKeySlots() == 0);
+      const Status layout_st = compact_->SyncStrKeyLayout();
+      assert(layout_st == Status::kSuccess);
+      (void)layout_st;
     }
     for (size_t a = 0; a < na; ++a) {
       if (aggregates_[a] != nullptr && !compact_agg_views_[a].is_count_star &&
@@ -19144,10 +19407,23 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   std::array<int64_t, CompactState::kMaxCompactKeys> kvals{};
   std::array<std::string_view, CompactState::kMaxCompactKeys> kstrs{};
   const bool use_varchar_keys = compact_->has_varchar_key;
+  // Set by `load_key`: some VARCHAR key of the row is longer than its packed
+  // word, so hashing and probing must read `kstrs`. `extra_str_bytes` counts
+  // only keys that will occupy `str_arena` (> 12 bytes).
+  bool key_has_long_str = false;
   auto load_key = [&](size_t phys_r, uint16_t* null_mask_out,
                       size_t* extra_str_bytes_out) {
     uint16_t null_mask = 0;
     size_t extra_str_bytes = 0;
+    key_has_long_str = false;
+    const auto set_str_key = [&](size_t k, std::string_view sv) noexcept {
+      kvals[k] = CompactState::StrKeyWord(sv);
+      kstrs[k] = sv;
+      if (sv.size() > CompactState::kMaxInlineAggStrLen) {
+        key_has_long_str = true;
+        extra_str_bytes += CompactState::KeyArenaBytes(sv.size());
+      }
+    };
     if (!use_varchar_keys) {
       if (ng == 1) {
         const bool is_null =
@@ -19185,44 +19461,24 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           kvals[k] = 0;
         } else if (key_dict_codes16[k] != nullptr) {
           const uint32_t code = key_dict_codes16[k][phys_r];
-          const std::string_view sv = code >= key_dict_sizes[k]
-                                          ? std::string_view{}
-                                          : key_dict_slices[k][code].View();
-          if (sv.size() <= CompactState::kMaxInlineStrLen) {
-            kvals[k] = CompactState::PackInlineString(sv);
-          } else {
-            kvals[k] = 0;
-            kstrs[k] = sv;
-            extra_str_bytes += sv.size();
-          }
+          set_str_key(k, code >= key_dict_sizes[k]
+                             ? std::string_view{}
+                             : key_dict_slices[k][code].View());
         } else if (key_dict_codes[k] != nullptr) {
           const uint8_t code = key_dict_codes[k][phys_r];
           if (key_dict_all_inline[k]) {
             kvals[k] = key_dict_packed[k][code];
           } else {
-            const std::string_view sv =
+            set_str_key(
+                k,
                 code >= key_dict_sizes[k]
                     ? std::string_view{}
                     : (key_dict_slices[k] != nullptr
                            ? key_dict_slices[k][code].View()
-                           : std::string_view((*key_dict_entries[k])[code]));
-            if (sv.size() <= CompactState::kMaxInlineStrLen) {
-              kvals[k] = key_dict_packed[k][code];
-            } else {
-              kvals[k] = 0;
-              kstrs[k] = sv;
-              extra_str_bytes += sv.size();
-            }
+                           : std::string_view((*key_dict_entries[k])[code])));
           }
         } else if (key_str_ptrs[k] != nullptr) {
-          const std::string_view sv = key_str_ptrs[k][phys_r].View();
-          if (sv.size() <= CompactState::kMaxInlineStrLen) {
-            kvals[k] = CompactState::PackInlineString(sv);
-          } else {
-            kvals[k] = 0;
-            kstrs[k] = sv;
-            extra_str_bytes += sv.size();
-          }
+          set_str_key(k, key_str_ptrs[k][phys_r].View());
         } else if (key_dbl_ptrs[k] != nullptr) {
           kvals[k] =
               CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[k][phys_r]);
@@ -21244,11 +21500,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         uint16_t nm = 0;
         size_t es = 0;
         load_key(rows[i], &nm, &es);
-        compact_hashes_[i] =
-            es > 0 ? CompactState::MixKeyWithStrings(kvals.data(), kstrs.data(),
-                                                     nm, ng,
-                                                     compact_->key_types.data())
-                   : CompactState::MixKey(kvals.data(), nm, ng);
+        compact_hashes_[i] = key_has_long_str
+                                 ? CompactState::MixKeyWithStrings(
+                                       kvals.data(), kstrs.data(), nm, ng,
+                                       compact_->key_types.data())
+                                 : CompactState::MixKey(kvals.data(), nm, ng);
       }
       compact_hashes_ready = true;
     }
@@ -21322,16 +21578,16 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
       }
     } else {
-      const bool has_arena_str = extra_str_bytes > 0;
+      const bool has_long_str = key_has_long_str;
       const uint64_t khash =
           use_prefetch
               ? compact_hashes_[idx]
-              : (has_arena_str
+              : (has_long_str
                      ? CompactState::MixKeyWithStrings(
                            kvals.data(), kstrs.data(), null_mask, ng,
                            compact_->key_types.data())
                      : CompactState::MixKey(kvals.data(), null_mask, ng));
-      const auto* strings = has_arena_str ? kstrs.data() : nullptr;
+      const auto* strings = has_long_str ? kstrs.data() : nullptr;
       const auto hit =
           compact_->Locate(kvals.data(), null_mask, khash, strings);
       gid = hit.gid;
@@ -21355,7 +21611,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       last_i64_key = kvals[0];
       last_i64_null = null_mask;
       last_i64_gid = gid;
-    } else if (ng == 2 && extra_str_bytes == 0) {
+    } else if (ng == 2 && !key_has_long_str) {
       has_last_pair_key = true;
       last_pair_k0 = kvals[0];
       last_pair_k1 = kvals[1];
@@ -22254,8 +22510,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           bool in_domain = false;
           gid = compact_->DenseFind(kvals.data(), null_mask, &in_domain);
         } else {
-          const bool has_arena_str = extra_str_bytes > 0;
-          if (ng == 2 && !has_arena_str && has_last_pair_key &&
+          const bool has_long_str = key_has_long_str;
+          if (ng == 2 && !has_long_str && has_last_pair_key &&
               null_mask == last_pair_null && kvals[0] == last_pair_k0 &&
               kvals[1] == last_pair_k1) {
             compact_gids_[idx] = last_pair_gid;
@@ -22264,13 +22520,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           const uint64_t khash =
               use_prefetch
                   ? compact_hashes_[idx]
-                  : (has_arena_str
+                  : (has_long_str
                          ? CompactState::MixKeyWithStrings(
                                kvals.data(), kstrs.data(), null_mask, ng,
                                compact_->key_types.data())
                          : CompactState::MixKey(kvals.data(), null_mask, ng));
           prefetch_ahead(idx, active_rows, [](size_t i) { return i; });
-          const auto* strings = has_arena_str ? kstrs.data() : nullptr;
+          const auto* strings = has_long_str ? kstrs.data() : nullptr;
           gid = compact_->Locate(kvals.data(), null_mask, khash, strings).gid;
         }
         compact_gids_[idx] = gid;
@@ -22281,7 +22537,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           last_i64_key = kvals[0];
           last_i64_null = null_mask;
           last_i64_gid = gid;
-        } else if (ng == 2 && extra_str_bytes == 0) {
+        } else if (ng == 2 && !key_has_long_str) {
           has_last_pair_key = true;
           last_pair_k0 = kvals[0];
           last_pair_k1 = kvals[1];
@@ -22342,7 +22598,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           compact_gids_[idx] = last_i64_gid;
           continue;
         }
-        if (!large_any_str_tile && ng == 2 && extra_str_bytes == 0 &&
+        if (!large_any_str_tile && ng == 2 && !key_has_long_str &&
             has_last_pair_key && null_mask == last_pair_null &&
             kvals[0] == last_pair_k0 && kvals[1] == last_pair_k1) {
           compact_gids_[idx] = last_pair_gid;
@@ -22356,16 +22612,16 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             bool in_domain = false;
             gid = compact_->DenseFind(kvals.data(), null_mask, &in_domain);
           } else {
-            const bool has_arena_str = extra_str_bytes > 0;
+            const bool has_long_str = key_has_long_str;
             const uint64_t khash =
                 use_prefetch
                     ? compact_hashes_[idx]
-                    : (has_arena_str
+                    : (has_long_str
                            ? CompactState::MixKeyWithStrings(
                                  kvals.data(), kstrs.data(), null_mask, ng,
                                  compact_->key_types.data())
                            : CompactState::MixKey(kvals.data(), null_mask, ng));
-            const auto* strings = has_arena_str ? kstrs.data() : nullptr;
+            const auto* strings = has_long_str ? kstrs.data() : nullptr;
             gid = compact_->Locate(kvals.data(), null_mask, khash, strings).gid;
           }
           if (gid == CompactState::kEmptyBucket) {
@@ -22383,7 +22639,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             last_i64_key = kvals[0];
             last_i64_null = null_mask;
             last_i64_gid = gid;
-          } else if (ng == 2 && extra_str_bytes == 0) {
+          } else if (ng == 2 && !key_has_long_str) {
             has_last_pair_key = true;
             last_pair_k0 = kvals[0];
             last_pair_k1 = kvals[1];
@@ -23972,11 +24228,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               const auto p = part(g);
               ++dst.offsets[p + 1];
               if (!src.str_arena.empty() && p < num_parts) {
-                std::array<std::string_view, CompactState::kMaxCompactKeys>
-                    strings{};
-                src.ExtractOtherStrings(src, g, &strings);
-                for (size_t k = 0; k < src.ng; ++k)
-                  dst.arena_bytes[p] += strings[k].size();
+                // Keys <= 12 bytes live inline in `str_keys` (charged by
+                // GroupCostBytes); only longer keys re-intern into the arena.
+                dst.arena_bytes[p] += src.GroupKeyArenaBytes(g);
                 if (src.has_varchar_agg) {
                   dst.arena_bytes[p] += src.GroupAggArenaBytes(g, aggregates_);
                 }
@@ -24248,16 +24502,33 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           std::array<size_t, kMaxRadixParts> groups{};
           std::array<uint32_t, kMaxRadixParts> contrib_workers{};
           const size_t wide_sum_bytes = ExactF64Sum::WideBufferBytes();
+          // A destination group carries a CompactStringKey for every slot
+          // any contributor latched VARCHAR (a worker that only saw NULLs
+          // keeps the slot untyped and charges none).
+          std::array<uint32_t, kMaxRadixParts> part_str_mask{};
+          for (size_t ai = 0; ai < num_active; ++ai) {
+            const uint32_t mask =
+                workers_[active_indices[ai]]->compact_->VarCharKeyMask();
+            for (size_t p = 0; p < num_parts; ++p) {
+              if (!buckets[ai].Slice(p).empty()) part_str_mask[p] |= mask;
+            }
+          }
           for (size_t ai = 0; ai < num_active; ++ai) {
             const auto& src = *workers_[active_indices[ai]]->compact_;
-            const auto bytes = src.GroupCostBytes() +
-                               SumStorage(aggregates_, src.agg_expected_types,
-                                          src.layout.updates);
+            const size_t base_bytes =
+                CompactState::GroupBytes(src.ng,
+                                         src.state_layout.record_bytes) +
+                SumStorage(aggregates_, src.agg_expected_types,
+                           src.layout.updates);
             for (size_t p = 0; p < num_parts; ++p) {
               const auto n = buckets[ai].Slice(p).size();
               if (n == 0) continue;
               groups[p] += n;
               ++contrib_workers[p];
+              const Wide bytes =
+                  Wide{base_bytes} +
+                  Wide{static_cast<size_t>(std::popcount(part_str_mask[p]))} *
+                      sizeof(CompactState::CompactStringKey);
               costs[p] +=
                   Wide{n} * bytes + Wide{3} * buckets[ai].arena_bytes[p];
               wide_costs[p] += Wide{buckets[ai].wide_sums[p]} * wide_sum_bytes;
@@ -24462,8 +24733,23 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                         group_keys_.size(), *compact_layout_,
                         workers_[active_indices[max_ai]]
                             ->compact_->state_layout);
-                    local->ReserveGroups(
-                        std::min<size_t>(sum_len, total_partial_groups));
+                    // Latch every contributor's key types while `local` is
+                    // empty so `str_keys` never re-lays out mid-merge and
+                    // is reserved with the other columns.
+                    for (size_t ai = 0; ai < num_active; ++ai) {
+                      if (!buckets[ai].Slice(p).empty()) {
+                        RETURN_IF_FAIL(local->SyncStrKeyLayout(
+                            workers_[active_indices[ai]]->compact_.get()));
+                      }
+                    }
+                    RETURN_IF_FAIL(RunAllocSafe(
+                        [&]() -> Status {
+                          local->ReserveGroups(
+                              std::min<size_t>(sum_len, total_partial_groups));
+                          return Status::kSuccess;
+                        },
+                        "compact merge reservation out of memory",
+                        SC::kMemoryLimitExceeded));
                     size_t step_iter = 0;
                     auto merge_slice = [&](size_t ai) -> Status {
                       const CompactState& src =
@@ -24801,8 +25087,21 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               CompactState local_compact(
                   group_keys_.size(), *compact_layout_,
                   workers_[active_indices[max_ai]]->compact_->state_layout);
-              local_compact.ReserveGroups(
-                  std::min<size_t>(sum_len, total_partial_groups));
+              // See the streaming merge: latch key types while empty.
+              for (size_t ai = 0; ai < num_active; ++ai) {
+                if (!buckets[ai].Slice(p).empty()) {
+                  RETURN_IF_FAIL(local_compact.SyncStrKeyLayout(
+                      workers_[active_indices[ai]]->compact_.get()));
+                }
+              }
+              RETURN_IF_FAIL(RunAllocSafe(
+                  [&]() -> Status {
+                    local_compact.ReserveGroups(
+                        std::min<size_t>(sum_len, total_partial_groups));
+                    return Status::kSuccess;
+                  },
+                  "compact merge reservation out of memory",
+                  SC::kMemoryLimitExceeded));
               size_t step_iter = 0;
               auto merge_worker_slice = [&](size_t ai) -> Status {
                 const CompactState& src =
@@ -25053,9 +25352,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               SumStorage(aggregates_, w->compact_->agg_expected_types,
                          w->compact_->layout.updates);
           const size_t merge_sum_slots = merge_sum_storage / kSumStorageBytes;
-          const size_t group_cost =
-              compact_->GroupCostBytes() + merge_sum_storage;
           auto reserve_group = [&](size_t growth, size_t freed) {
+            // Read per insertion: adopting a VARCHAR slot grows the cost.
+            const size_t group_cost =
+                compact_->GroupCostBytes() + merge_sum_storage;
             const auto gross = SaturatingAddBytes(group_cost, growth);
             if (gross < freed) {
               ReleaseMemBytes(freed - gross);
