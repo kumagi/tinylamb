@@ -525,13 +525,19 @@ struct SignedDivMagicI64 {
   uint64_t shift_and_flags{};
 };
 [[nodiscard]] SignedDivMagicI64 ComputeSignedDivMagicI64(int64_t d) noexcept;
+[[nodiscard]] inline uint64_t CurrentJitRetryEpoch() noexcept {
+  const uint64_t raw = g_jit_reclaim_epoch.load(kAcq) +
+                       ProcessMemoryBudget::Global().ColumnarReleaseEpoch();
+  // Avoid 0 ("never failed") and UINT64_MAX ("permanent failure") sentinels.
+  return (raw == 0 || raw == UINT64_MAX) ? uint64_t{1} : raw;
+}
 [[nodiscard]] inline bool FailedEpochSuppressed(uint64_t failed_ep,
                                                 uint64_t cur_epoch) noexcept {
   return failed_ep == UINT64_MAX || (failed_ep != 0 && failed_ep == cur_epoch);
 }
 [[nodiscard]] inline bool FailedEpochSuppressed(uint64_t failed_ep) noexcept {
   return failed_ep == UINT64_MAX ||
-         (failed_ep != 0 && failed_ep == g_jit_reclaim_epoch.load(kAcq));
+         (failed_ep != 0 && failed_ep == CurrentJitRetryEpoch());
 }
 [[nodiscard]] inline bool HasJitCompileBudget() noexcept {
   const auto& b = ProcessMemoryBudget::Global();
@@ -1405,7 +1411,7 @@ inline FnPtr EnsureCompiledSlot(
   }
   if (IsJitProcessExiting()) return nullptr;
   if (FnPtr existing = fn_slot.load(kRlx)) return existing;
-  const uint64_t epoch_before = g_jit_reclaim_epoch.load(kAcq);
+  const uint64_t epoch_before = CurrentJitRetryEpoch();
   if (FailedEpochSuppressed(failed_slot.load(kRlx), epoch_before)) {
     return nullptr;
   }
@@ -1451,7 +1457,7 @@ inline AsyncScheduleStatus TryScheduleAsyncSlot(
   if (fn_slot.load(kAcq) != nullptr) {
     return AsyncScheduleStatus::kReady;
   }
-  const uint64_t epoch = g_jit_reclaim_epoch.load(kAcq);
+  const uint64_t epoch = CurrentJitRetryEpoch();
   SetOpt(out_epoch, epoch);
   if (FailedEpochSuppressed(failed_slot.load(kAcq), epoch) ||
       !HasJitCompileBudget() || IsStatementCanceledOrExpired()) {
@@ -1803,8 +1809,9 @@ uint8_t PreferWidthCacheTag(uint16_t prefer_bits) noexcept;
 // M12 lazy per-kernel single-function module family shared by every
 // process-cached fixed kernel set (`JitHtProbeStage`, `JitWindowStage`,
 // `JitEncodedCodecStage`): one cache key per (tier, opt-disabled, kernel), a
-// per-(tier_opt, kernel) async single-flight latch, and a permanent-failure
-// latch so a query only ever compiles the exact kernel it invokes.
+// per-(tier_opt, kernel) async single-flight latch, and an epoch-based retry
+// latch so transient kColumnar/slab failures retry once budget is released or
+// reclaimed.
 using LazyKernelEmitFn = CompiledModPtr (*)(uint8_t kernel,
                                             JitCompileTier tier);
 class LazyKernelFamily {
@@ -1814,7 +1821,12 @@ class LazyKernelFamily {
       : syms_(syms),
         emit_(emit),
         default_tier_(default_tier),
-        cache_(8U * syms.size(), size_t{4} << 20) {
+        cache_(8U * syms.size(), size_t{4} << 20),
+        failed_epoch_size_(8U * syms.size()),
+        failed_epoch_(
+            failed_epoch_size_ > 0
+                ? std::make_unique<std::atomic<uint64_t>[]>(failed_epoch_size_)
+                : nullptr) {
     CHECK_MSG(!syms.empty() && syms.size() <= 32U, "invalid kernel family");
   }
 
@@ -1834,8 +1846,9 @@ class LazyKernelFamily {
 
   // Returns the pinned single-function module for `kernel`, or nullptr when
   // LLVM is unavailable, the global JIT budget is too small, compilation
-  // failed, or an async M12 compile was submitted / is still in flight (the
-  // caller serves the batch through its Tier C0 reference).
+  // failed in the current retry epoch, or an async M12 compile was submitted /
+  // is still in flight (the caller serves the batch through its Tier C0
+  // reference).
   [[nodiscard]] CompiledModPtr Acquire(uint8_t kernel,
                                        bool allow_async_compile) noexcept {
     if (!Usable(kernel)) return nullptr;
@@ -1845,21 +1858,27 @@ class LazyKernelFamily {
       const uint16_t key = Key(tier_opt, kernel);
       const uint32_t bit = 1U << kernel;
       if (CompiledModPtr hit = cache_.Lookup(key)) return hit;
-      if ((failed_[tier_opt].load(kAcq) & bit) != 0U ||
+      const uint64_t epoch_before = CurrentJitRetryEpoch();
+      if (!failed_epoch_ || key >= failed_epoch_size_ ||
+          FailedEpochSuppressed(failed_epoch_[key].load(kAcq), epoch_before) ||
           !HasJitCompileBudget()) {
         return nullptr;
       }
-      auto compile = [this, key, tier_opt, bit, kernel,
-                      tier]() -> CompiledModPtr {
+      auto compile = [this, key, kernel, tier,
+                      epoch_before]() -> CompiledModPtr {
         if (IsJitProcessExiting()) return nullptr;
         auto h = cache_.GetOrCompile(
             key, [this, kernel, tier] { return emit_(kernel, tier); },
             kChargedBytesOf);
         if (!h || h->Lookup<void*>(syms_[kernel]) == nullptr) {
-          if (!IsJitProcessExiting()) {
-            failed_[tier_opt].fetch_or(bit, std::memory_order_acq_rel);
+          if (!IsJitProcessExiting() && failed_epoch_ &&
+              key < failed_epoch_size_) {
+            failed_epoch_[key].store(epoch_before, kRel);
           }
           return nullptr;
+        }
+        if (failed_epoch_ && key < failed_epoch_size_) {
+          failed_epoch_[key].store(0, kRel);
         }
         return h;
       };
@@ -1907,7 +1926,8 @@ class LazyKernelFamily {
   JitCompileTier default_tier_;
   SingleflightJitCache<uint16_t, CompiledModPtr> cache_;
   array<std::atomic<uint32_t>, 8> inflight_{};
-  array<std::atomic<uint32_t>, 8> failed_{};
+  size_t failed_epoch_size_{0};
+  std::unique_ptr<std::atomic<uint64_t>[]> failed_epoch_;
 };
 
 inline bool IsByteAlignedWidth(uint8_t w) noexcept {

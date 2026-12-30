@@ -34534,4 +34534,76 @@ TEST(JitTest, ColumnarReclaimOrderProtectsJitFromNormalAndEvictsCachesFirst) {
   EXPECT_EQ(budget.ColumnarUsed(), baseline_col);
 }
 
+TEST(JitTest, LazyKernelFamilyRetriesAfterColumnarReleaseAdvancesEpoch) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  const size_t saved_col_limit = budget.ColumnarPoolLimit();
+  size_t pin_bytes = 0;
+  const ScopeExit restore([&] {
+    DrainBackgroundTasksForTest();
+    if (pin_bytes > 0) {
+      budget.Release(MemoryPoolKind::kColumnar, pin_bytes,
+                     MemoryReservePriority::kHigh);
+    }
+    (void)cache.Reclaim(SIZE_MAX);
+    budget.SetColumnarPoolLimitForTest(saved_col_limit);
+  });
+
+  const size_t baseline_col = budget.ColumnarUsed();
+  const size_t baseline_high = budget.ColumnarHighPriorityUsed();
+  constexpr auto kKernel = JitHtProbeStage::Kernel::kFlatHeads;
+  ASSERT_FALSE(JitHtProbeStage::Lookup(kKernel).has_value());
+
+  const size_t col_cap = baseline_col + (size_t{8} << 20);
+  budget.SetColumnarPoolLimitForTest(col_cap);
+  pin_bytes = col_cap - baseline_col;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, pin_bytes,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kHigh));
+  ASSERT_FALSE(budget.TryReserve(MemoryPoolKind::kColumnar, 1,
+                                 /*respect_soft_limit=*/true,
+                                 MemoryReservePriority::kHigh));
+
+  // Observe CompileModule reclaim attempts without advancing
+  // ColumnarReleaseEpoch() (returning 0 from kQueryMetadataCache never bumps
+  // the epoch, even under RSS pressure).
+  std::atomic<uint64_t> reclaim_hits{0};
+  const ScopedReclaimHook observer(
+      ReclaimStage::kQueryMetadataCache, [&](size_t) {
+        reclaim_hits.fetch_add(1, std::memory_order_relaxed);
+        return size_t{0};
+      });
+  auto acquire_and_drain = [&] {
+    auto res = JitHtProbeStage::Acquire(kKernel, /*allow_async_compile=*/true);
+    DrainBackgroundTasksForTest();
+    return res ? res : JitHtProbeStage::Lookup(kKernel);
+  };
+
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  const uint64_t hits_after_fail = reclaim_hits.load(std::memory_order_relaxed);
+  const uint64_t epoch_after_fail = budget.ColumnarReleaseEpoch();
+  EXPECT_GT(hits_after_fail, 0U);
+
+  // While the epoch is unchanged, LazyKernelFamily suppresses re-attempts.
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  EXPECT_EQ(budget.ColumnarReleaseEpoch(), epoch_after_fail);
+  EXPECT_EQ(reclaim_hits.load(std::memory_order_relaxed), hits_after_fail);
+
+  // Releasing kColumnar advances ColumnarReleaseEpoch() and triggers retry.
+  budget.Release(MemoryPoolKind::kColumnar, std::exchange(pin_bytes, 0),
+                 MemoryReservePriority::kHigh);
+  ASSERT_GT(budget.ColumnarReleaseEpoch(), epoch_after_fail);
+
+  auto recovered = acquire_and_drain();
+  ASSERT_TRUE(recovered.has_value());
+  EXPECT_TRUE(JitHtProbeStage::Lookup(kKernel).has_value());
+  recovered.reset();
+  (void)cache.Reclaim(SIZE_MAX);
+  EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_col);
+}
+
 }  // namespace tinylamb

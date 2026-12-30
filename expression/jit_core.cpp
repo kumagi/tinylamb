@@ -857,9 +857,9 @@ void JitCacheRegistry::RegisterCache(ReclaimFn reclaim_fn,
   target = std::move(next);
 }
 namespace {
-// Monotonic reclaim/slab-cap epoch (starts at 1 so 0 means "never failed").
-// Transient variant compile failures (slab/kColumnar shortfall) are suppressed
-// until this epoch advances rather than permanently latched.
+// Monotonic reclaim/slab-cap epoch (combined with ColumnarReleaseEpoch() in
+// CurrentJitRetryEpoch() so transient slab/kColumnar shortfalls retry after
+// reclaim or release rather than staying permanently latched).
 }  // namespace
 std::atomic<uint64_t> g_jit_reclaim_epoch{1};
 size_t JitCacheRegistry::Reclaim(size_t target_bytes, Mode mode) noexcept {
