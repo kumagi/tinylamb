@@ -3578,8 +3578,7 @@ size_t TlcsFile::EstimateDecodedChunkBytes(
 }
 
 void TlcsFile::TouchCacheRecency() const noexcept {
-  cache_recency_->store(TableIncarnation::NextRecencyTick(),
-                        std::memory_order_relaxed);
+  TableIncarnation::TouchRecency(*cache_recency_);
 }
 
 MmapPtr TlcsFile::SnapshotResidentMmap() const noexcept {
@@ -3787,10 +3786,11 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
       std::unique_lock lk(resident_mu_, std::try_to_lock);
       if (lk.owns_lock() && resident_mmap_ != nullptr) {
         // Only drop an unpinned mapping (preserves repeat AdviseDontNeed and
-        // avoids duplicate mmaps while readers hold a pin).
+        // avoids duplicate mmaps while readers hold a pin). Skip advising a
+        // pinned mapping when reclaim is purely tracked-budget pressure.
         if (freed < target_bytes && resident_mmap_.use_count() == 1) {
           old_mmap = std::move(resident_mmap_);
-        } else {
+        } else if (from_rss_pressure) {
           snap = resident_mmap_;
         }
       }

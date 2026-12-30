@@ -8759,6 +8759,31 @@ TEST(TlcsFileTest, PinnedResidentMmapAdviseDontNeedReclaimsRssPressure) {
   constexpr uint64_t kMinFaultRise = 12U << 20;
   if (rss_before_open > 0 && rss_after_fault > rss_before_open &&
       (rss_after_fault - rss_before_open) >= kMinFaultRise) {
+    // Pure tracked-budget reclaim (from_rss_pressure == false) must not call
+    // AdviseDontNeed on a pinned resident_mmap_.
+    budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{256} << 20,
+                        /*check_rss_pressure=*/false);
+    bool saw_columnar_reclaim = false;
+    bool saw_rss_pressure = true;
+    {
+      const ScopedReclaimHook observer(ReclaimStage::kColumnar, [&](size_t) {
+        saw_columnar_reclaim = true;
+        saw_rss_pressure =
+            ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure;
+        return size_t{0};
+      });
+      const size_t tracked_req = size_t{64} << 20;
+      budget.ReserveForced(MemoryPoolKind::kQuery, budget.SoftLimit());
+      EXPECT_FALSE(
+          budget.TryReserveWithReclaim(MemoryPoolKind::kQuery, tracked_req));
+      budget.Release(MemoryPoolKind::kQuery, budget.SoftLimit());
+    }
+    EXPECT_TRUE(saw_columnar_reclaim);
+    EXPECT_FALSE(saw_rss_pressure);
+    EXPECT_TRUE(tlcs->HasResidentMmapForTest());
+    const uint64_t rss_after_tracked = platform::CurrentProcessRssBytes();
+    EXPECT_GE(rss_after_tracked + (size_t{4} << 20), rss_after_fault);
+
     const size_t target_warn =
         static_cast<size_t>(rss_after_fault - (4U << 20));
     const size_t tight_limit = (target_warn / 7U) * 8U;

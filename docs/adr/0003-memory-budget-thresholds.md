@@ -100,8 +100,9 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
   `freed > 0 || total_used` が低下したときのみ呼び、20 ms の purge クールダウンを温存する。
 - `TlcsFile::EvictDecodedCacheForReclaim` は `freed < target_bytes || from_rss_pressure` のとき、
   `MemoryMap::AdviseDontNeed`（POSIX では `MADV_DONTNEED`、Windows は no-op）で
-  クリーンなファイルマップページを OS へ返す。ピン止め中の `resident_mmap_`（または `freed >= target_bytes`）は
-  繰り返しの `AdviseDontNeed` のため保持し、`freed < target_bytes && resident_mmap_.use_count() == 1`
+  クリーンなファイルマップページを OS へ返す。ピン止め中の `resident_mmap_` は
+  `from_rss_pressure == true` のときのみ繰り返しの `AdviseDontNeed` のため保持して返却し、
+  `freed < target_bytes && resident_mmap_.use_count() == 1`
   のときのみアンマップする。追跡量は減らないため `Size()` は `freed` に加算しない。
 
 エポックベースの JIT 再試行:

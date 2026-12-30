@@ -186,8 +186,16 @@ class TableIncarnation {
   }
 
   [[nodiscard]] static uint64_t NextRecencyTick() noexcept {
-    static std::atomic<uint64_t> global_clock{1};
-    return global_clock.fetch_add(1, std::memory_order_relaxed);
+    return RecencyClock().fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  static void TouchRecency(std::atomic<uint64_t>& slot) noexcept {
+    auto& clock = RecencyClock();
+    const uint64_t now = clock.load(std::memory_order_relaxed);
+    if (slot.load(std::memory_order_relaxed) == now) {
+      return;
+    }
+    const uint64_t next = clock.fetch_add(1, std::memory_order_relaxed) + 1;
+    slot.store(next, std::memory_order_relaxed);
   }
   [[nodiscard]] uint64_t LayoutGeneration() const noexcept {
     return layout_gen_.load(std::memory_order_acquire);
@@ -780,10 +788,17 @@ class TableIncarnation {
     }
   }
 
+  struct alignas(64) RecencyClockLine {
+    std::atomic<uint64_t> tick{1};
+  };
+  [[nodiscard]] static std::atomic<uint64_t>& RecencyClock() noexcept {
+    static RecencyClockLine global_clock;
+    return global_clock.tick;
+  }
+
   void TouchCache() const noexcept {
-    const uint64_t tick = NextRecencyTick();
-    cache_->clock = tick;
-    cache_->recency->store(tick, std::memory_order_relaxed);
+    TouchRecency(*cache_->recency);
+    ++cache_->clock;
   }
   void TouchProjectionLocked(uint64_t gen, const std::vector<uint32_t>& proj,
                              uint64_t tick) const noexcept {
