@@ -26732,10 +26732,37 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         scratch.ReleaseAll();
         // The tables own their frozen arenas: an arena now dies (and returns
         // its charge) with the last table referencing it, as each donor is
-        // released or the destination table spills.
+        // released or the destination table spills. No arena is in any
+        // `mem_bytes_`, so `pending_bytes` charges each one until it dies: a
+        // donor's arena at the donor's release unless `compact_` adopted it,
+        // and `compact_`'s arenas when it flushes unless the donor merging
+        // then still holds them (that one dies at the donor's release). The
+        // weak references see exactly when, so each arena leaves once.
+        struct PendingArena {
+          std::weak_ptr<const CompactState::RetainedArena> arena;
+          size_t bytes{0};
+        };
+        std::vector<PendingArena> pending_arenas;
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() -> Status {
+              pending_arenas.reserve(retained_key_arenas.size());
+              for (const auto& a : retained_key_arenas) {
+                pending_arenas.push_back({a, a->data.size()});
+              }
+              return Status::kSuccess;
+            },
+            "compact serial merge out of memory", SC::kMemoryLimitExceeded));
         retained_key_arenas.clear();
         adopt_worker(active_indices[largest_pos], /*is_compact=*/true);
         size_t pending_bytes = total_partial_bytes - mem_bytes_;
+        auto drop_dead_arenas = [&]() noexcept {
+          for (PendingArena& pa : pending_arenas) {
+            if (pa.bytes > 0 && pa.arena.expired()) {
+              pending_bytes -= std::min(pending_bytes, pa.bytes);
+              pa.bytes = 0;
+            }
+          }
+        };
         for (size_t ai = 0; ai < active_indices.size(); ++ai) {
           if (ai == largest_pos) {
             continue;
@@ -26744,7 +26771,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           const size_t donor_bytes = w->mem_bytes_;
           const ScopeExit retire([&]() noexcept {
             release_worker(w);
-            pending_bytes -= donor_bytes;
+            pending_bytes -= std::min(pending_bytes, donor_bytes);
+            drop_dead_arenas();
           });
           // The donor remains readable until its last group has merged
           // or spilled. Only return unused credit before then.
@@ -26806,6 +26834,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             }
             RETURN_IF_FAIL(ensure_parent_partitioner());
             RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+            drop_dead_arenas();
             if (g < w->compact_->Size()) {
               if (!partitioner_->IsRowMode() &&
                   CanUseTileSpill(budget_bytes_)) {

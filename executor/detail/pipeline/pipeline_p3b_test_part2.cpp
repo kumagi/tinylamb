@@ -29286,22 +29286,30 @@ TEST(PipelineP3bTest, CompactRadixMergeSerialFallbackReleasesRetiredArenas) {
       << base.explain;
   RetainedKeyAggOptions tight = opt;
   tight.grant_bytes = base.used_after_consume + (size_t{64} << 10);
+  // The same bound as the operator budget, which the fallback checks against
+  // the destination's bytes plus every donor byte and arena still resident.
+  RetainedKeyAggOptions tight_op = tight;
+  tight_op.op_budget = tight.grant_bytes;
 
-  const RetainedKeyAggRun run =
-      RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks, tight);
+  for (const RetainedKeyAggOptions& o : {tight, tight_op}) {
+    SCOPED_TRACE(testing::Message() << "op budget=" << o.op_budget);
 
-  ASSERT_EQ(run.rows.size(), expected.size());
-  for (const Row& r : run.rows) {
-    const std::string k(r[0].value.varchar_value);
-    ASSERT_TRUE(expected.contains(k)) << k;
-    EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
-    EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    const RetainedKeyAggRun run =
+        RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks, o);
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    for (const Row& r : run.rows) {
+      const std::string k(r[0].value.varchar_value);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+    EXPECT_GT(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.explain.find("compact_merge_width"), std::string::npos)
+        << run.explain;
+    EXPECT_EQ(run.spill_bytes, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
   }
-  EXPECT_GT(run.retained_key_arenas, 0U);
-  EXPECT_EQ(run.explain.find("compact_merge_width"), std::string::npos)
-      << run.explain;
-  EXPECT_EQ(run.spill_bytes, 0U);
-  EXPECT_EQ(run.used_after_release, 0U);
 }
 
 TEST(PipelineP3bTest, CompactKeyCacheParityAcrossPrefetchMissSplitAndSpill) {
