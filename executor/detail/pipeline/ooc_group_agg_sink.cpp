@@ -6437,6 +6437,18 @@ struct OocGroupAggSink::StarDimStringDict {
   [[nodiscard]] bool Matches(const TileView& tile, size_t col) const noexcept {
     return col < tile.ColumnCount() && src == Source::Of(tile, col);
   }
+  // The static admission of a build column, the same as an uncollated
+  // VARCHAR key in TryConsumeCompactChunk. `Build` may still refuse an
+  // admitted column (too many distinct values or bytes, an oversized string,
+  // or the grant).
+  [[nodiscard]] static bool Admits(const TileColumnView& raw) noexcept {
+    return raw.phys_rows > 0 && raw.phys_rows <= kMaxBuildRows &&
+           raw.logical_type == VT::kVarChar &&
+           raw.phys_type.kind == PhysTypeKind::kSlice16 && !raw.is_json &&
+           !raw.is_heterogeneous && !raw.has_mixed_collation &&
+           raw.collation == Collation::kNone && !raw.IsAllNull() &&
+           raw.encoding != TileEncoding::kRowRef;
+  }
   [[nodiscard]] size_t Distinct() const noexcept {
     return offsets.empty() ? 0 : offsets.size() - 1;
   }
@@ -17237,17 +17249,13 @@ OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
   if (col >= tile.ColumnCount()) return none;
   const TileColumnView& raw = tile.Col(col);
   const size_t rows = raw.phys_rows;
-  // Same admission as an uncollated VARCHAR key in TryConsumeCompactChunk.
-  if (rows == 0 || rows > kMaxBuildRows || raw.logical_type != VT::kVarChar ||
-      raw.phys_type.kind != PhysTypeKind::kSlice16 || raw.is_json ||
-      raw.is_heterogeneous || raw.has_mixed_collation ||
-      raw.collation != Collation::kNone || raw.IsAllNull() ||
-      raw.encoding == TileEncoding::kRowRef) {
-    return none;
-  }
+  if (!Admits(raw)) return none;
   try {
     const size_t max_bytes =
         ctx != nullptr ? ctx->OperatorBudgetBytes() / 4 : SIZE_MAX;
+    // A budget under 4 bytes affords no dictionary (and `WillAddExceed`
+    // reads a 0 cap as unlimited).
+    if (max_bytes == 0) return none;
     auto dict = std::make_shared<StarDimStringDict>();
     if (ctx != nullptr) {
       dict->charge.emplace(&ctx->grant, /*refill_bytes=*/0);
@@ -17320,10 +17328,35 @@ OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
         if (d >= kMaxDistinct) return none;
         const size_t need = dict->bytes.size() + sv.size();
         if (need > bytes_charged) {
-          const size_t target = std::max(need, 2 * bytes_charged);
-          if (!reserve(target - bytes_charged)) return none;
+          // Grow geometrically, but never past what `max_bytes` still leaves
+          // (`charged` includes the row buffers): a dictionary that fits must
+          // not fail on its last doubling. When the grant refuses the step,
+          // the exact need plus the largest halved cushion that fits keeps
+          // the regrowth copies logarithmic.
+          const size_t doubled = bytes_charged <= SIZE_MAX / 2
+                                     ? 2 * bytes_charged
+                                     : std::numeric_limits<size_t>::max();
+          const size_t room = max_bytes > charged ? max_bytes - charged : 0;
+          size_t target =
+              std::max(need, std::min(bytes_charged + room, doubled));
+          if (!reserve(target - bytes_charged)) {
+            if (target == need || !reserve(need - bytes_charged)) return none;
+            const size_t cushion = target - need;
+            target = need;
+            for (size_t extra = cushion / 2; extra >= 256; extra /= 2) {
+              if (reserve(extra)) {
+                target += extra;
+                break;
+              }
+            }
+          }
           bytes_charged = target;
-          dict->bytes.reserve(target);
+          // `std::string::reserve` may round a growing capacity up to twice
+          // the old one, past the charge; a fresh buffer gets `target`.
+          std::string grown;
+          grown.reserve(target);
+          grown.append(dict->bytes);
+          dict->bytes.swap(grown);
           if (dict->bytes.capacity() > bytes_charged) {
             if (!reserve(dict->bytes.capacity() - bytes_charged)) return none;
             bytes_charged = dict->bytes.capacity();
@@ -17793,45 +17826,54 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
              JitInt64Kernels::kMaxFusedGroupKeys>
       sur_dicts{};
   bool any_sur = false;
+  // A dictionary is built (and charged to the grant) only once the whole
+  // batch is known to fuse; the key loop records the columns it still needs.
+  struct PendingDimKey {
+    size_t k{0};
+    const TileView* tile{nullptr};
+    size_t col{0};
+  };
+  std::array<PendingDimKey, JitInt64Kernels::kMaxFusedGroupKeys> pending_dims{};
+  size_t num_pending_dims = 0;
   enum class DimKey : uint8_t { kOther, kBound, kReject };
   auto bind_dim_varchar_key =
-      [&](size_t k,
-          const StarProbeLeafView::ColOrigin& orig) -> StatusOr<DimKey> {
-    if (orig.from_leaf || orig.dim_idx >= K) return DimKey::kOther;
-    const auto& st = view.steps[orig.dim_idx];
-    if (st.build_tile == nullptr || st.is_semi || st.is_anti ||
-        orig.col_idx >= st.build_tile->ColumnCount() ||
-        st.build_tile->Col(orig.col_idx).logical_type != VT::kVarChar) {
-      return DimKey::kOther;
-    }
-    const size_t sink_col = *group_key_slots_[k];
-    if (sink_col >= input_schema_.ColumnCount() ||
-        input_schema_.GetColumn(sink_col).GetCollation() != 0) {
-      return DimKey::kReject;
-    }
-    std::shared_ptr<const StarDimStringDict> dict;
-    if (k < star_dim_dicts_.size() && star_dim_dicts_[k] != nullptr &&
-        star_dim_dicts_[k]->Matches(*st.build_tile, orig.col_idx)) {
-      dict = star_dim_dicts_[k];
-    } else {
-      ASSIGN_OR_RETURN(std::shared_ptr<const StarDimStringDict>, acquired,
-                       AcquireStarDimDict(ctx, *st.build_tile, orig.col_idx));
-      dict = std::move(acquired);
-    }
-    if (dict == nullptr) return DimKey::kReject;
-    dk_vals[k] = dict->row_to_code.data();
-    dk_nulls[k] = dict->null_bm.empty() ? nullptr : dict->null_bm.data();
-    key_bindings[k] = {
-        .expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
-        .root_index = 0U,
-        .nullable = dk_nulls[k] != nullptr,
-        .is_double = false,
-        .row_source = static_cast<uint8_t>(orig.dim_idx + 1U)};
-    exp_key_types[k] = VT::kInt64;
-    sur_dicts[k] = std::move(dict);
-    any_sur = true;
-    return DimKey::kBound;
-  };
+      [&](size_t k, const StarProbeLeafView::ColOrigin& orig) noexcept {
+        if (orig.from_leaf || orig.dim_idx >= K) return DimKey::kOther;
+        const auto& st = view.steps[orig.dim_idx];
+        if (st.build_tile == nullptr || st.is_semi || st.is_anti ||
+            orig.col_idx >= st.build_tile->ColumnCount() ||
+            st.build_tile->Col(orig.col_idx).logical_type != VT::kVarChar) {
+          return DimKey::kOther;
+        }
+        const TileColumnView& raw = st.build_tile->Col(orig.col_idx);
+        const size_t sink_col = *group_key_slots_[k];
+        if (sink_col >= input_schema_.ColumnCount() ||
+            input_schema_.GetColumn(sink_col).GetCollation() != 0 ||
+            !StarDimStringDict::Admits(raw)) {
+          return DimKey::kReject;
+        }
+        if (k < star_dim_dicts_.size() && star_dim_dicts_[k] != nullptr &&
+            star_dim_dicts_[k]->Matches(*st.build_tile, orig.col_idx)) {
+          sur_dicts[k] = star_dim_dicts_[k];
+          dk_vals[k] = sur_dicts[k]->row_to_code.data();
+          dk_nulls[k] = sur_dicts[k]->null_bm.empty()
+                            ? nullptr
+                            : sur_dicts[k]->null_bm.data();
+        } else {
+          pending_dims[num_pending_dims++] = {
+              .k = k, .tile = st.build_tile, .col = orig.col_idx};
+        }
+        // `Build` keeps a null bitmap exactly when the column has a NULL.
+        key_bindings[k] = {
+            .expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+            .root_index = 0U,
+            .nullable = raw.HasNulls(),
+            .is_double = false,
+            .row_source = static_cast<uint8_t>(orig.dim_idx + 1U)};
+        exp_key_types[k] = VT::kInt64;
+        any_sur = true;
+        return DimKey::kBound;
+      };
   for (size_t k = 0; k < ng; ++k) {
     if (plan.key_root[k] != SIZE_MAX) {
       uint32_t rid = 0;
@@ -17849,7 +17891,7 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
     }
     const auto* orig = origin_of(*group_key_slots_[k]);
     if (orig == nullptr) return not_fused;
-    ASSIGN_OR_RETURN(DimKey, dim_key, bind_dim_varchar_key(k, *orig));
+    const DimKey dim_key = bind_dim_varchar_key(k, *orig);
     if (dim_key == DimKey::kReject) return not_fused;
     if (dim_key == DimKey::kBound) continue;
     const TileColumnView* col = nullptr;
@@ -17895,11 +17937,6 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
       return not_fused;
     }
     if (compact_->has_varchar_key) return not_fused;
-  } else if (!star_dim_dicts_.empty() &&
-             !std::equal(sur_dicts.begin(), sur_dicts.begin() + ng,
-                         star_dim_dicts_.begin(), star_dim_dicts_.end())) {
-    // Another build column now feeds a key: re-encode against it below.
-    RETURN_IF_FAIL(DecodeStarDimKeys());
   }
 
   std::array<StageAggBinding, kMaxReduceStageAggs> agg_bindings{};
@@ -18133,6 +18170,41 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
     if (plan.kernel) active_kernel = plan.kernel;
   }
   if (!active_kernel) return not_fused;
+
+  if (num_pending_dims > 1) {
+    // A column whose dictionary was already refused fails the batch anyway,
+    // so the other columns are not built first.
+    std::scoped_lock lk(plan.star_dim_mu);
+    for (size_t i = 0; i < num_pending_dims; ++i) {
+      const auto src = StarDimStringDict::Source::Of(*pending_dims[i].tile,
+                                                     pending_dims[i].col);
+      if (std::ranges::any_of(
+              plan.star_dim_entries,
+              [&](const FusedMapPlan::StarDimDictEntry& e) noexcept {
+                return e.src == src && !e.building && e.dict == nullptr;
+              })) {
+        return not_fused;
+      }
+    }
+  }
+  for (size_t i = 0; i < num_pending_dims; ++i) {
+    const PendingDimKey& p = pending_dims[i];
+    ASSIGN_OR_RETURN(std::shared_ptr<const StarDimStringDict>, dict,
+                     AcquireStarDimDict(ctx, *p.tile, p.col));
+    if (dict == nullptr ||
+        dict->null_bm.empty() == key_bindings[p.k].nullable) {
+      return not_fused;
+    }
+    dk_vals[p.k] = dict->row_to_code.data();
+    dk_nulls[p.k] = dict->null_bm.empty() ? nullptr : dict->null_bm.data();
+    sur_dicts[p.k] = std::move(dict);
+  }
+  if (any_sur && !star_dim_dicts_.empty() &&
+      !std::equal(sur_dicts.begin(), sur_dicts.begin() + ng,
+                  star_dim_dicts_.begin(), star_dim_dicts_.end())) {
+    // Another build column now feeds a key: re-encode against it below.
+    RETURN_IF_FAIL(DecodeStarDimKeys());
+  }
 
   std::fill_n(out_step_hits.data(), K, uint64_t{0});
   std::fill_n(out_step_null_rej.data(), K, uint64_t{0});

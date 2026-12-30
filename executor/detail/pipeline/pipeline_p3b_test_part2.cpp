@@ -35767,6 +35767,365 @@ TEST(PipelineP3bTest, StarDimVarcharSurrogateKeysDirectParity) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+// One dimension (64 rows: a short `region` and a 1 KiB `blob` per row) joined
+// to fact leaves, for the star-fused GROUP BY admission tests below.
+struct StarDimDictFixture {
+  static constexpr size_t kDimRows = 64;
+  static constexpr size_t kLeafRows = 256;
+  TileArena arena;
+  TileView dim_tile;
+  TileView leaf;
+  std::vector<uint32_t> heads;
+  std::array<OocGroupAggSink::StarProbeLeafView::StepView, 1> steps{};
+  // Join output columns: region, blob, yr, amt, url.
+  std::array<OocGroupAggSink::StarProbeLeafView::ColOrigin, 5> out_cols{{
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 2},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 2},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 3},
+  }};
+
+  Status Init() {
+    const Schema dim_schema("d", {Column("id", ValueType::kInt64),
+                                  Column("region", ValueType::kVarChar),
+                                  Column("blob", ValueType::kVarChar)});
+    DataChunk dim(dim_schema, kDimRows);
+    for (size_t r = 0; r < kDimRows; ++r) {
+      dim.Append(Row({Value(static_cast<int64_t>(r)),
+                      Value("region-" + std::to_string(r % 8)),
+                      Value(PaddedKey(static_cast<int64_t>(r), 1024))}));
+    }
+    RETURN_IF_FAIL(TileViewFromDataChunk(dim, arena, &dim_tile));
+    const Schema leaf_schema(
+        "f",
+        {Column("fk", ValueType::kInt64), Column("yr", ValueType::kInt64),
+         Column("amt", ValueType::kInt64), Column("url", ValueType::kVarChar)});
+    DataChunk facts(leaf_schema, kLeafRows);
+    for (size_t i = 0; i < kLeafRows; ++i) {
+      const auto id = static_cast<int64_t>(i);
+      facts.Append(Row({Value(id % static_cast<int64_t>(kDimRows)),
+                        Value(2000 + (id % 3)), Value(id),
+                        Value("u" + std::to_string(i % 5))}));
+    }
+    RETURN_IF_FAIL(TileViewFromDataChunk(facts, arena, &leaf));
+    heads.resize(kDimRows);
+    for (size_t i = 0; i < kDimRows; ++i) heads[i] = static_cast<uint32_t>(i);
+    steps[0] = {.layout = StageProgram::HtLayout::kDirectArray,
+                .key_from_leaf = true,
+                .key_dim_idx = 0,
+                .key_col_idx = 0,
+                .table_ptr = heads.data(),
+                .param0 = 0,
+                .param1 = static_cast<uint64_t>(kDimRows - 1),
+                .entries_ptr = nullptr,
+                .build_tile = &dim_tile,
+                .is_semi = false,
+                .is_anti = false};
+    return Status::kSuccess;
+  }
+
+  StatusOr<std::optional<size_t>> Consume(OocGroupAggSink& sink,
+                                          PipelineContext& ctx,
+                                          std::span<const size_t> col_map) {
+    const OocGroupAggSink::StarProbeLeafView view{
+        .steps = steps,
+        .out_cols = out_cols,
+        .leaf = &leaf,
+        .leaf_row_map = nullptr,
+        .slice_n = kLeafRows,
+    };
+    std::array<uint64_t, 1> hits{};
+    std::array<uint64_t, 1> nrej{};
+    return sink.TryConsumeStarProbeLeaf(&ctx, 0, view, col_map, hits, nrej);
+  }
+};
+
+// P3-2: a dimension VARCHAR key's surrogate dictionary is built only for a
+// batch that fuses. Shapes that bail later in admission (a fact VARCHAR key,
+// an ANY_VALUE(VARCHAR), a batch below the JIT threshold), a pair of dim keys
+// whose second column was already refused, and an operator budget too small
+// for any dictionary build nothing.
+TEST(PipelineP3bTest, StarDimVarcharSurrogateDictsWaitForAFusibleBatch) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_op([&mb] { mb.SetTestOpMemoryBytes(0); });
+  StarDimDictFixture fx;
+  ASSERT_SUCCESS(fx.Init());
+  struct Case {
+    const char* name;
+    const char* threshold_rows;
+    // The default refuses dictionaries over 32 KiB (the 64 KiB `blob`).
+    size_t op_bytes{size_t{128} << 10};
+    std::vector<Column> sink_cols;
+    std::vector<std::string> keys;
+    std::vector<Expression> aggs;
+    std::vector<ValueType> agg_types;
+    // Join output column of each sink column, one view per call.
+    std::vector<std::vector<size_t>> calls;
+  };
+  const std::vector<Case> cases{
+      {.name = "dim VARCHAR key then fact VARCHAR key",
+       .threshold_rows = "16",
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kVarChar),
+                     Column("amt", ValueType::kInt64)},
+       .keys = {"k0", "k1"},
+       .aggs = {AggregateExpressionExp(AggregationType::kSum,
+                                       ColumnValueExp("amt"))},
+       .agg_types = {ValueType::kInt64},
+       .calls = {{0, 4, 3}}},
+      {.name = "ANY_VALUE(fact VARCHAR)",
+       .threshold_rows = "16",
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kInt64),
+                     Column("url", ValueType::kVarChar)},
+       .keys = {"k0", "k1"},
+       .aggs = {AggregateExpressionExp(AggregationType::kAnyValue,
+                                       ColumnValueExp("url"))},
+       .agg_types = {ValueType::kVarChar},
+       .calls = {{0, 2, 4}}},
+      {.name = "below the JIT threshold",
+       .threshold_rows = "1000000000",
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kInt64),
+                     Column("amt", ValueType::kInt64)},
+       .keys = {"k0", "k1"},
+       .aggs = {
+           AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+           AggregateExpressionExp(AggregationType::kMax,
+                                  ColumnValueExp("amt"))},
+       .agg_types = {ValueType::kInt64, ValueType::kInt64},
+       .calls = {{0, 2, 3}}},
+      // The first call binds an INT64 first key and caches the refused
+      // `blob` dictionary; the second must not build `region` first.
+      {.name = "dim VARCHAR key with a refused second dim key",
+       .threshold_rows = "16",
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kVarChar),
+                     Column("amt", ValueType::kInt64)},
+       .keys = {"k0", "k1"},
+       .aggs = {
+           AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+           AggregateExpressionExp(AggregationType::kCount, nullptr)},
+       .agg_types = {ValueType::kInt64, ValueType::kInt64},
+       .calls = {{2, 1, 3}, {0, 1, 3}}},
+      // A 1-byte operator budget leaves a 0-byte dictionary budget.
+      {.name = "operator budget under 4 bytes",
+       .threshold_rows = "16",
+       .op_bytes = 1,
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kInt64),
+                     Column("amt", ValueType::kInt64)},
+       .keys = {"k0", "k1"},
+       .aggs = {
+           AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+           AggregateExpressionExp(AggregationType::kCount, nullptr)},
+       .agg_types = {ValueType::kInt64, ValueType::kInt64},
+       .calls = {{0, 2, 3}}},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS",
+                                 c.threshold_rows);
+    mb.SetTestOpMemoryBytes(c.op_bytes);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{16} << 20, size_t{16} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    const Schema sink_schema("in", c.sink_cols);
+    std::vector<Column> out_cols(c.sink_cols.begin(),
+                                 c.sink_cols.begin() + c.keys.size());
+    for (size_t a = 0; a < c.agg_types.size(); ++a) {
+      out_cols.emplace_back("a" + std::to_string(a), c.agg_types[a]);
+    }
+    std::vector<Expression> keys;
+    for (const std::string& k : c.keys) keys.push_back(ColumnValueExp(k));
+    OocGroupAggSink sink(sink_schema, keys, c.aggs, Schema("out", out_cols));
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    ASSERT_TRUE(sink.CanConsumeStarProbeLeaf());
+
+    for (const std::vector<size_t>& col_map : c.calls) {
+      ASSIGN_OR_ASSERT_FAIL(std::optional<size_t>, matched,
+                            fx.Consume(sink, ctx, col_map));
+
+      EXPECT_FALSE(matched.has_value());
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    }
+  }
+}
+
+// P3-2: a dictionary whose strings need between half and all of the bytes its
+// budget leaves must still build instead of failing on its last doubling,
+// whether `max_bytes` or the query grant bounds it.
+TEST(PipelineP3bTest, StarDimVarcharSurrogateDictFillsItsBudget) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "16");
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_op([&mb] { mb.SetTestOpMemoryBytes(0); });
+  constexpr size_t kDimRows = 1100;
+  struct Config {
+    const char* name;
+    size_t str_len;
+    int64_t fk_mod;
+    size_t op_bytes;
+    size_t grant_bytes;
+  };
+  for (const Config cfg : {
+           // A 128 KiB dictionary budget: 70400 string bytes fit beside the
+           // ~34 KiB of row buffers, while doubling the 64 KiB string buffer
+           // to 128 KiB does not.
+           Config{.name = "max_bytes bound",
+                  .str_len = 64,
+                  .fk_mod = 1100,
+                  .op_bytes = size_t{512} << 10,
+                  .grant_bytes = size_t{16} << 20},
+           // A 16 MiB dictionary budget under a grant that cannot double the
+           // 1000 KiB string buffer (2 MiB with the row buffers) but fits
+           // the 1.1 MB of strings plus a halved cushion, 64 groups and the
+           // output.
+           Config{.name = "grant bound",
+                  .str_len = 1000,
+                  .fk_mod = 64,
+                  .op_bytes = size_t{64} << 20,
+                  .grant_bytes = 2040000},
+       }) {
+    SCOPED_TRACE(cfg.name);
+    mb.SetTestOpMemoryBytes(cfg.op_bytes);
+    const Schema dim_schema("d", {Column("id", ValueType::kInt64),
+                                  Column("s", ValueType::kVarChar)});
+    DataChunk dim(dim_schema, kDimRows);
+    for (size_t r = 0; r < kDimRows; ++r) {
+      dim.Append(Row({Value(static_cast<int64_t>(r)),
+                      Value(PaddedKey(static_cast<int64_t>(r), cfg.str_len))}));
+    }
+    TileArena dim_arena;
+    TileView dim_tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(dim, dim_arena, &dim_tile));
+    std::vector<uint32_t> heads(kDimRows);
+    for (size_t i = 0; i < kDimRows; ++i) heads[i] = static_cast<uint32_t>(i);
+    const std::array<OocGroupAggSink::StarProbeLeafView::StepView, 1> steps{{
+        {.layout = StageProgram::HtLayout::kDirectArray,
+         .key_from_leaf = true,
+         .key_dim_idx = 0,
+         .key_col_idx = 0,
+         .table_ptr = heads.data(),
+         .param0 = 0,
+         .param1 = static_cast<uint64_t>(kDimRows - 1),
+         .entries_ptr = nullptr,
+         .build_tile = &dim_tile,
+         .is_semi = false,
+         .is_anti = false},
+    }};
+    const std::array<OocGroupAggSink::StarProbeLeafView::ColOrigin, 3> out_cols{
+        {
+            {.from_leaf = false, .dim_idx = 0, .col_idx = 1},
+            {.from_leaf = true, .dim_idx = 0, .col_idx = 1},
+            {.from_leaf = true, .dim_idx = 0, .col_idx = 2},
+        }};
+    const Schema leaf_schema(
+        "f", {Column("fk", ValueType::kInt64), Column("yr", ValueType::kInt64),
+              Column("amt", ValueType::kInt64)});
+    const Schema sink_schema("in", {Column("s", ValueType::kVarChar),
+                                    Column("yr", ValueType::kInt64),
+                                    Column("amt", ValueType::kInt64)});
+    const Schema out_schema(
+        "out",
+        {Column("s", ValueType::kVarChar), Column("yr", ValueType::kInt64),
+         Column("sm", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+    constexpr size_t kTiles = 8;
+    constexpr size_t kTileRows = 256;
+    std::map<std::pair<std::string, int64_t>, std::pair<int64_t, int64_t>>
+        expected;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              cfg.grant_bytes, cfg.grant_bytes));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    std::map<std::pair<std::string, int64_t>, std::pair<int64_t, int64_t>> got;
+    uint64_t surrogate_batches = 0;
+    uint64_t first_call_denials = 0;
+    {
+      OocGroupAggSink sink(
+          sink_schema, {ColumnValueExp("s"), ColumnValueExp("yr")},
+          {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+           AggregateExpressionExp(AggregationType::kCount, nullptr)},
+          out_schema);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      ASSERT_TRUE(sink.CanConsumeStarProbeLeaf());
+      for (size_t t = 0; t < kTiles; ++t) {
+        DataChunk facts(leaf_schema, kTileRows);
+        DataChunk joined(sink_schema, kTileRows);
+        for (size_t j = 0; j < kTileRows; ++j) {
+          const auto i = static_cast<int64_t>((t * kTileRows) + j);
+          const int64_t fk = (i * 7) % cfg.fk_mod;
+          const int64_t yr = 2000 + (i % 3);
+          facts.Append(Row({Value(fk), Value(yr), Value(i)}));
+          std::string key = PaddedKey(fk, cfg.str_len);
+          joined.Append(Row({Value(std::string(key)), Value(yr), Value(i)}));
+          auto& [sm, cnt] = expected[{std::move(key), yr}];
+          sm += i;
+          ++cnt;
+        }
+        TileArena arena;
+        TileView leaf;
+        ASSERT_SUCCESS(TileViewFromDataChunk(facts, arena, &leaf));
+        const OocGroupAggSink::StarProbeLeafView view{
+            .steps = steps,
+            .out_cols = out_cols,
+            .leaf = &leaf,
+            .leaf_row_map = nullptr,
+            .slice_n = kTileRows,
+        };
+        std::array<uint64_t, 1> hits{};
+        std::array<uint64_t, 1> nrej{};
+        OocQueryMetrics metrics;
+        std::optional<size_t> matched;
+        {
+          const OocQueryScope scope(&metrics);
+          ASSIGN_OR_ASSERT_FAIL(
+              std::optional<size_t>, fused,
+              sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
+          matched = fused;
+        }
+        if (t == 0) first_call_denials = metrics.Snapshot().grant_denials;
+        if (!matched.has_value()) {
+          TileView tile;
+          ASSERT_SUCCESS(TileViewFromDataChunk(joined, arena, &tile));
+          ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+        }
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      surrogate_batches = sink.StarDimSurrogateBatches();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      for (;;) {
+        DataChunk out;
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+        if (!more) break;
+        for (size_t i = 0; i < out.Size(); ++i) {
+          const Row r = out.RowAt(i);
+          got[{std::string(r[0].AsStringView()), r[1].AsInt64()}] = {
+              r[2].AsInt64(), r[3].AsInt64()};
+        }
+      }
+    }
+
+    EXPECT_EQ(got, expected);
+    EXPECT_GT(surrogate_batches, 0U);
+    // The first call builds the dictionary: a refused doubling costs one
+    // grant denial and a few halved cushions, not one per later string.
+    EXPECT_LE(first_call_denials, 4U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 // P3-2 (BigBench B3 shape): 3-dim star join grouped by two dimension VARCHAR
 // columns and a fact INT64 column, compared against the unfused reference
 // across 1/4 threads, forced spill, ORDER BY / HAVING on a surrogate key and
