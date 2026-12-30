@@ -389,6 +389,9 @@ class PipelineContext {
   [[nodiscard]] size_t WaveStageCount() const noexcept {
     return wave_stage_count_;
   }
+  [[nodiscard]] size_t WaveStartUsedBytes() const noexcept {
+    return wave_start_used_;
+  }
   [[nodiscard]] bool HasWaveMemoryOverride() const noexcept {
     return wave_dop_budget_ > 0;
   }

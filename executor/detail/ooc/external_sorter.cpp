@@ -566,6 +566,19 @@ void ExternalSorter::SharedOpBudgetCache::ReleaseAll() noexcept {
 ExternalSorter::~ExternalSorter() { Reset(); }
 
 namespace {
+size_t WaveAwareGrantBudget(const ExternalSorter::Options& options) noexcept {
+  const size_t grant_op = options.grant->OperatorBudgetBytes();
+  if (options.wave_stage_count == 0) {
+    return grant_op;
+  }
+  const size_t granted = options.grant->GrantedBytes();
+  const size_t cap = granted > options.wave_start_used
+                         ? (granted - options.wave_start_used)
+                         : 0;
+  const size_t wave_share = std::max<size_t>(1, cap / options.wave_stage_count);
+  return std::min(wave_share, grant_op);
+}
+
 bool TryGrowGrantForExternalSorter(const ExternalSorter::Options& options,
                                    size_t budget, size_t run_bytes,
                                    size_t row_bytes, bool op_denied,
@@ -577,11 +590,14 @@ bool TryGrowGrantForExternalSorter(const ExternalSorter::Options& options,
       ProcessMemoryBudget::Global().OpMemoryOverrideBytes() != 0) {
     return false;
   }
-  const size_t grant_op = options.grant->OperatorBudgetBytes();
+  const size_t grant_op = options.follow_grant_budget
+                              ? WaveAwareGrantBudget(options)
+                              : options.grant->OperatorBudgetBytes();
   const bool grant_is_binding = options.follow_grant_budget ||
                                 options.memory_budget_bytes == 0 ||
                                 grant_op < options.memory_budget_bytes;
-  if (!grant_is_binding || budget != grant_op) {
+  if (!grant_is_binding ||
+      (!options.follow_grant_budget && budget != grant_op)) {
     return false;
   }
   size_t deficit = 0;
@@ -596,23 +612,33 @@ bool TryGrowGrantForExternalSorter(const ExternalSorter::Options& options,
     deficit = std::max<size_t>(row_bytes, size_t{64} << 10);
   }
   if (deficit == 0) {
-    return false;
+    return options.follow_grant_budget && grant_op > budget;
   }
   auto sat_add = [](size_t a, size_t b) noexcept {
     return a > std::numeric_limits<size_t>::max() - b
                ? std::numeric_limits<size_t>::max()
                : a + b;
   };
+  if (options.follow_grant_budget && !op_denied && !grant_denied &&
+      grant_op >= sat_add(budget, deficit)) {
+    return true;
+  }
   auto sat_mul = [](size_t a, size_t b) noexcept {
     return (b > 0 && a > std::numeric_limits<size_t>::max() / b)
                ? std::numeric_limits<size_t>::max()
                : a * b;
   };
+  const bool use_wave =
+      options.follow_grant_budget && options.wave_stage_count > 0;
   const size_t growing =
       std::max<size_t>(1, options.grant->GrowingConsumerCount());
+  const size_t mult =
+      use_wave ? std::max(growing, options.wave_stage_count) : growing;
   const size_t fixed = options.grant->FixedResidentBytes();
+  const size_t base_used =
+      use_wave ? std::max(fixed, options.wave_start_used) : fixed;
   const size_t needed_granted =
-      sat_add(fixed, sat_mul(sat_add(budget, deficit), growing));
+      sat_add(base_used, sat_mul(sat_add(budget, deficit), mult));
   const size_t cur_granted = options.grant->GrantedBytes();
   const size_t exact_delta = std::max(
       needed_granted > cur_granted ? (needed_granted - cur_granted) : size_t{0},
@@ -630,7 +656,7 @@ size_t ExternalSorter::EffectiveBudgetBytes() const noexcept {
   if (options_.follow_grant_budget && options_.grant != nullptr &&
       !options_.grant->Unlimited() &&
       ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
-    return options_.grant->OperatorBudgetBytes();
+    return WaveAwareGrantBudget(options_);
   }
   size_t b = options_.memory_budget_bytes;
   if (options_.grant != nullptr) {

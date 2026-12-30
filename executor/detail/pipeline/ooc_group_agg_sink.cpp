@@ -1165,10 +1165,10 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
          !ctx->grant.Unlimited() && !ctx->grant.SpillRequested() &&
          !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
          ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
-         ctx->DopBudgetBytes() == ctx->OperatorBudgetBytes();
+         !ctx->HasWaveMemoryOverride();
 }
 
-// Advances `*budget` up to `ctx->grant.OperatorBudgetBytes()` and, when needed,
+// Advances `*budget` up to `ctx->OperatorBudgetBytes()` and, when needed,
 // grows the query grant from idle pool headroom via `TryGrow`. When `geometric`
 // is true (consume-side growth), requests at least `max(256 KiB, min(*budget/2,
 // 64 MiB))` with a fallback to the exact deficit so growth stays amortized
@@ -1190,21 +1190,25 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
     return req > avail ? (req - avail) : 0;
   };
   if (needed_peak > *budget) {
-    const size_t grant_op = ctx->grant.OperatorBudgetBytes();
-    if (grant_op >= needed_peak) {
-      *budget = grant_op;
+    const size_t op_budget = ctx->OperatorBudgetBytes();
+    if (op_budget >= needed_peak) {
+      *budget = op_budget;
     } else {
       const size_t cur_granted = ctx->grant.GrantedBytes();
       const size_t growing =
           std::max<size_t>(1, ctx->grant.GrowingConsumerCount());
+      const size_t wave_stages = ctx->WaveStageCount();
+      const size_t mult = std::max(growing, wave_stages);
       const size_t fixed = ctx->grant.FixedResidentBytes();
-      // OperatorBudgetBytes() == max(1, (granted - fixed) / growing).
-      // Solve (needed_granted - fixed) / growing >= needed_peak.
+      const size_t base_used =
+          wave_stages > 0 ? std::max(fixed, ctx->WaveStartUsedBytes()) : fixed;
+      // Match PipelineContext::LiveWaveShare() / OperatorBudgetBytes():
+      // solve (needed_granted - base_used) / mult >= needed_peak.
       const size_t needed_growing =
-          needed_peak > SIZE_MAX / growing ? SIZE_MAX : (needed_peak * growing);
-      const size_t needed_granted = needed_growing > SIZE_MAX - fixed
+          needed_peak > SIZE_MAX / mult ? SIZE_MAX : (needed_peak * mult);
+      const size_t needed_granted = needed_growing > SIZE_MAX - base_used
                                         ? SIZE_MAX
-                                        : (needed_growing + fixed);
+                                        : (needed_growing + base_used);
       const size_t op_grow =
           needed_granted == SIZE_MAX
               ? SIZE_MAX
@@ -1225,7 +1229,7 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
         (void)(ctx->grant.TryGrow(grow) ||
                (grow > min_grow && ctx->grant.TryGrow(min_grow)));
       }
-      const size_t new_op = ctx->grant.OperatorBudgetBytes();
+      const size_t new_op = ctx->OperatorBudgetBytes();
       if (new_op < needed_peak) {
         return false;
       }
@@ -1238,7 +1242,7 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
       if (!ctx->grant.TryGrow(deficit)) {
         return false;
       }
-      *budget = std::max(*budget, ctx->grant.OperatorBudgetBytes());
+      *budget = std::max(*budget, ctx->OperatorBudgetBytes());
     }
   }
   return true;

@@ -11671,7 +11671,7 @@ bool OocHashBuildSink::CanGrowBudget(const PipelineContext* ctx,
          !ctx->grant.Unlimited() && !ctx->grant.SpillRequested() &&
          !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
          ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
-         ctx->DopBudgetBytes() == ctx->OperatorBudgetBytes();
+         !ctx->HasWaveMemoryOverride();
 }
 
 size_t OocHashBuildSink::TryGrowBudget(PipelineContext* ctx,
@@ -11693,9 +11693,9 @@ size_t OocHashBuildSink::TryGrowBudget(PipelineContext* ctx,
     const size_t avail = granted > used ? (granted - used) : 0;
     return req > avail ? (req - avail) : 0;
   };
-  const size_t grant_op = ctx->grant.OperatorBudgetBytes();
-  size_t updated = std::max(cur, grant_op);
-  if (grant_op >= needed_total) {
+  const size_t op_budget = ctx->OperatorBudgetBytes();
+  size_t updated = std::max(cur, op_budget);
+  if (op_budget >= needed_total) {
     const size_t alloc_deficit = grant_deficit_for(alloc_bytes);
     if (alloc_deficit > 0) {
       const size_t cur_granted = ctx->grant.GrantedBytes();
@@ -11707,7 +11707,7 @@ size_t OocHashBuildSink::TryGrowBudget(PipelineContext* ctx,
       if (!grew) {
         return cur;
       }
-      updated = std::max(updated, ctx->grant.OperatorBudgetBytes());
+      updated = std::max(updated, ctx->OperatorBudgetBytes());
     }
     if (updated > cur) {
       budget_bytes_.store(updated, std::memory_order_release);
@@ -11716,20 +11716,24 @@ size_t OocHashBuildSink::TryGrowBudget(PipelineContext* ctx,
   }
   const size_t cur_granted = ctx->grant.GrantedBytes();
   const size_t growing = std::max<size_t>(1, ctx->grant.GrowingConsumerCount());
+  const size_t wave_stages = ctx->WaveStageCount();
+  const size_t mult = std::max(growing, wave_stages);
   const size_t fixed = ctx->grant.FixedResidentBytes();
-  if (needed_total > SIZE_MAX / growing) {
+  const size_t base_used =
+      wave_stages > 0 ? std::max(fixed, ctx->WaveStartUsedBytes()) : fixed;
+  if (needed_total > SIZE_MAX / mult) {
     return cur;
   }
-  const size_t needed_growing = needed_total * growing;
-  if (needed_growing > SIZE_MAX - fixed) {
+  const size_t needed_growing = needed_total * mult;
+  if (needed_growing > SIZE_MAX - base_used) {
     return cur;
   }
-  const size_t needed_granted = fixed + needed_growing;
+  const size_t needed_granted = base_used + needed_growing;
   const size_t op_grow =
       needed_granted > cur_granted ? (needed_granted - cur_granted) : 0;
   const size_t min_grow = std::max(op_grow, grant_deficit_for(alloc_bytes));
   if (min_grow == 0) {
-    updated = std::max(updated, ctx->grant.OperatorBudgetBytes());
+    updated = std::max(updated, ctx->OperatorBudgetBytes());
     if (updated > cur) {
       budget_bytes_.store(updated, std::memory_order_release);
     }
@@ -11742,10 +11746,10 @@ size_t OocHashBuildSink::TryGrowBudget(PipelineContext* ctx,
   const size_t geom_op = std::max(
       needed_total, cur > SIZE_MAX - op_step ? SIZE_MAX : (cur + op_step));
   size_t geom_grow = min_grow;
-  if (geom_op <= SIZE_MAX / growing) {
-    const size_t geom_growing = geom_op * growing;
-    if (geom_growing <= SIZE_MAX - fixed) {
-      const size_t target_granted = fixed + geom_growing;
+  if (geom_op <= SIZE_MAX / mult) {
+    const size_t geom_growing = geom_op * mult;
+    if (geom_growing <= SIZE_MAX - base_used) {
+      const size_t target_granted = base_used + geom_growing;
       if (target_granted > cur_granted) {
         geom_grow = std::max(min_grow, target_granted - cur_granted);
       }
@@ -11757,7 +11761,7 @@ size_t OocHashBuildSink::TryGrowBudget(PipelineContext* ctx,
   if (!grew) {
     return cur;
   }
-  updated = std::max(updated, ctx->grant.OperatorBudgetBytes());
+  updated = std::max(updated, ctx->OperatorBudgetBytes());
   if (updated > cur) {
     budget_bytes_.store(updated, std::memory_order_release);
   }

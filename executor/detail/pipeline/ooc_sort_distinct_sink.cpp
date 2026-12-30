@@ -695,7 +695,8 @@ enum class DistinctInsertOutcome : uint8_t { kDuplicate, kInserted, kOverflow };
 StatusOr<DistinctInsertOutcome> InsertNewDistinctRow(
     FlatIndex* index, std::vector<Row>* rows, Row* row,
     std::optional<Row>* ckey, uint64_t hash, size_t budget, OptCache* opt_cache,
-    size_t* mem_bytes, SharedOpBudgetLease* op_lease = nullptr) {
+    size_t* mem_bytes, SharedOpBudgetLease* op_lease = nullptr,
+    size_t* needed_add = nullptr) {
   const size_t cur_cap = index->slots.size();
   const size_t new_cap =
       (cur_cap == 0 || (rows->size() + 1) * 10 >= cur_cap * 7)
@@ -712,14 +713,23 @@ StatusOr<DistinctInsertOutcome> InsertNewDistinctRow(
       (opt_cache != nullptr && opt_cache->has_value()) ? &**opt_cache : nullptr;
   if (op_lease != nullptr) {
     if (!op_lease->Reserve(add)) {
+      if (needed_add != nullptr) {
+        *needed_add = add;
+      }
       return DistinctInsertOutcome::kOverflow;
     }
   } else if (WillAddExceed(*mem_bytes, add, budget)) {
+    if (needed_add != nullptr) {
+      *needed_add = add;
+    }
     return DistinctInsertOutcome::kOverflow;
   }
   if (cache != nullptr && !cache->Reserve(add)) {
     if (op_lease != nullptr) {
       op_lease->Release(add);
+    }
+    if (needed_add != nullptr) {
+      *needed_add = add;
     }
     return DistinctInsertOutcome::kOverflow;
   }
@@ -778,7 +788,7 @@ StatusOr<DistinctInsertOutcome> TryInsertDistinctRow(
     FlatIndex* index, std::vector<Row>* rows, Row* row,
     const DistinctKeySpec& spec, size_t strip_width, size_t budget,
     OptCache* opt_cache, size_t* mem_bytes,
-    SharedOpBudgetLease* op_lease = nullptr) {
+    SharedOpBudgetLease* op_lease = nullptr, size_t* needed_add = nullptr) {
   std::optional<Row> ckey;
   uint64_t hash = 0;
   if (!spec.exprs.empty()) {
@@ -803,7 +813,7 @@ StatusOr<DistinctInsertOutcome> TryInsertDistinctRow(
     row->values_.resize(strip_width);
   }
   return InsertNewDistinctRow(index, rows, row, &ckey, hash, budget, opt_cache,
-                              mem_bytes, op_lease);
+                              mem_bytes, op_lease, needed_add);
 }
 
 class DistinctOutputSource final : public PipelineSource {
@@ -1525,11 +1535,12 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
         opts.grant_refill_bytes = grant_refill;
         opts.merge_budget_bytes = worker_floor;
         opts.min_worker_budget_bytes = worker_floor;
+        opts.wave_stage_count = ctx->WaveStageCount();
+        opts.wave_start_used = ctx->WaveStartUsedBytes();
         opts.follow_grant_budget =
             !ctx->grant.Unlimited() &&
             ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
-            !ctx->HasWaveMemoryOverride() && ctx->WaveStageCount() <= 1 &&
-            init_op_budget == ctx->grant.OperatorBudgetBytes();
+            !ctx->HasWaveMemoryOverride();
         opts.shared_op_refill_bytes =
             (init_op_budget > 0 && worker_count_ > 1)
                 ? std::min(
@@ -1605,11 +1616,12 @@ Status OocSortSink::EnsureWorkerSorter(PipelineContext* ctx, size_t worker_id,
   opts.grant_refill_bytes = grant_refill;
   opts.merge_budget_bytes = worker_floor;
   opts.min_worker_budget_bytes = worker_floor;
+  opts.wave_stage_count = ctx->WaveStageCount();
+  opts.wave_start_used = ctx->WaveStartUsedBytes();
   opts.follow_grant_budget =
       !ctx->grant.Unlimited() &&
       ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
-      !ctx->HasWaveMemoryOverride() && ctx->WaveStageCount() <= 1 &&
-      cur_op_budget == ctx->grant.OperatorBudgetBytes();
+      !ctx->HasWaveMemoryOverride();
   opts.shared_op_refill_bytes =
       (cur_op_budget > 0 && worker_count_ > 1)
           ? std::min(grant_refill,
@@ -3234,16 +3246,18 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     if (!w.spilled) {
       SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes, cur_op,
                                 w.op_refill_bytes};
+      size_t overflow_add = 0;
       ASSIGN_OR_RETURN(
           DistinctInsertOutcome, res,
           TryInsertDistinctRow(&w.index, &w.unique_rows, &row, spec, kMaxSize,
                                w.budget_bytes, &w.grant_cache, &w.mem_bytes,
-                               &lease));
+                               &lease, &overflow_add));
       if (res == DistinctInsertOutcome::kOverflow && ctx != nullptr &&
           !AlwaysSpill() && !ctx->grant.SpillRequested()) {
         const size_t grow_need =
-            EstimateRowMemoryBytes(row) +
-            std::max<size_t>(w.op_refill_bytes, size_t{65536});
+            std::max(overflow_add,
+                     EstimateRowMemoryBytes(row) +
+                         std::max<size_t>(w.op_refill_bytes, size_t{65536}));
         const size_t target_op =
             cur_op > std::numeric_limits<size_t>::max() - grow_need
                 ? std::numeric_limits<size_t>::max()

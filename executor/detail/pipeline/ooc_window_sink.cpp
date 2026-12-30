@@ -5339,6 +5339,8 @@ StatusOr<std::unique_ptr<ExternalSorter>> MakeWindowGroupSorter(
       &ctx->spill_store, budget_bytes, &ctx->grant, std::move(keys));
   opts.force_spill = force_spill;
   opts.follow_grant_budget = follow_grant_budget;
+  opts.wave_stage_count = ctx->WaveStageCount();
+  opts.wave_start_used = ctx->WaveStartUsedBytes();
   return std::make_unique<ExternalSorter>(std::move(opts));
 }
 
@@ -8993,8 +8995,7 @@ Status OocWindowSink::StartSorterFromBufferedRows(
       !force_spill && plan_memory_budget_bytes_ == 0 &&
       !ctx->grant.Unlimited() &&
       ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
-      !ctx->HasWaveMemoryOverride() && ctx->WaveStageCount() <= 1 &&
-      ctx->OperatorBudgetBytes() == ctx->grant.OperatorBudgetBytes();
+      !ctx->HasWaveMemoryOverride();
   ASSIGN_OR_RETURN(
       std::unique_ptr<ExternalSorter>, local_sorter,
       MakeWindowGroupSorter(ctx, input_schema_, base_cols, groups_[0],

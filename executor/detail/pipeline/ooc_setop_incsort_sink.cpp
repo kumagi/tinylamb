@@ -917,7 +917,8 @@ struct SetOpGroupTable {
   // Grant denial leaves the row intact for the spill transition.
   StatusOr<bool> AddRow(Row&& row, size_t src_idx, size_t budget,
                         OptCache& opt_cache, size_t* charged,
-                        std::optional<Probe> probed = std::nullopt) {
+                        std::optional<Probe> probed = std::nullopt,
+                        size_t* needed_add = nullptr) {
     Probe probe = probed ? *probed : Probe{hasher.GroupKey(row)};
     const uint64_t hash = probe.hash;
     if (!probed && Accumulate(probe, src_idx, [&](const Row& stored) {
@@ -937,8 +938,12 @@ struct SetOpGroupTable {
                        EstimateRowMemoryBytes(row);
     BatchCache* cache = opt_cache.has_value() ? &*opt_cache : nullptr;
     if (WillAddExceed(*charged, add, budget) ||
-        (cache != nullptr && !cache->Reserve(add)))
+        (cache != nullptr && !cache->Reserve(add))) {
+      if (needed_add != nullptr) {
+        *needed_add = add;
+      }
       return false;
+    }
     auto release = [&]() {
       if (cache != nullptr && add > 0) {
         cache->Release(add);
@@ -3532,12 +3537,14 @@ Status OocSetOpCoordinator::ConsumeNativeLocked(PipelineContext* ctx,
               [&] { groups_ = std::make_unique<ResidentGroups>(cols, slots); },
               "set operation group initialization failed"));
         }
+        size_t overflow_add = 0;
         ASSIGN_OR_RETURN(
             bool, accepted,
             groups_->AddRow(std::move(row), source_idx, in_mem_budget_,
-                            grant_cache_, &mem_bytes_, probed));
+                            grant_cache_, &mem_bytes_, probed, &overflow_add));
         if (!accepted && !ctx->grant.SpillRequested()) {
-          const size_t grow_need = EstimateRowMemoryBytes(row) + size_t{65536};
+          const size_t grow_need = std::max(
+              overflow_add, EstimateRowMemoryBytes(row) + size_t{65536});
           const size_t target_op =
               mem_bytes_ > std::numeric_limits<size_t>::max() - grow_need
                   ? std::numeric_limits<size_t>::max()
@@ -3927,11 +3934,12 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
       if (!fits) {
         ExternalSorter::Options sopts = MakeOocSorterOptions(
             &ctx->spill_store, budget_bytes_, &ctx->grant, sort_keys);
+        sopts.wave_stage_count = ctx->WaveStageCount();
+        sopts.wave_start_used = ctx->WaveStartUsedBytes();
         sopts.follow_grant_budget =
             !force_spill && !ctx->grant.Unlimited() &&
             ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
-            !ctx->HasWaveMemoryOverride() && ctx->WaveStageCount() <= 1 &&
-            budget_bytes_ == ctx->grant.OperatorBudgetBytes();
+            !ctx->HasWaveMemoryOverride();
         sorter = std::make_unique<ExternalSorter>(std::move(sopts));
         for (Row& prev : in_mem_group_rows_) {
           RETURN_IF_FAIL(sorter->AddRow(std::move(prev)));

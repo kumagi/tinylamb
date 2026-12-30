@@ -10905,5 +10905,322 @@ TEST(PipelineP3bTest,
   EXPECT_TRUE(ShouldRunPartitionChain(chain, ctx));
 }
 
+TEST(PipelineP3bTest, WaveAwareAutoGrowAndExternalSorterShare) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&] {
+    budget.ResetTestKnobs();
+    budget.ResetForTest(ProcessMemoryBudget::kDefaultLimitBytes);
+  });
+  budget.ResetForTest(size_t{64} << 20, 0, 0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator qmc(&budget);
+  const Schema s(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  const std::string pad(1024, 'W');
+
+  // ExternalSorter respects wave_start_used_ > FixedResidentBytes() and grows
+  // the grant instead of assuming the full grant is available.
+  {
+    constexpr size_t kInitGrant = size_t{1} << 20;
+    constexpr size_t kPreUsed = size_t{768} << 10;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(kInitGrant, kInitGrant));
+    grant.EnableAutoGrow(true);
+    PipelineContext ctx(nullptr, std::move(grant), 1, {});
+    ASSERT_TRUE(ctx.grant.TryConsume(kPreUsed));
+    const ScopeExit rel_pre([&] { ctx.grant.ReleaseConsumed(kPreUsed); });
+    auto sink = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{
+            {.expression = ColumnValueExp("k"), .column_slot = 0}},
+        s);
+    std::array<PipelineStageState, 1> one_stage{};
+    one_stage[0].ordinal = 0;
+    one_stage[0].sink = sink;
+    ctx.BeginWave(one_stage);
+    ASSERT_EQ(ctx.WaveStageCount(), 1U);
+    ASSERT_EQ(ctx.WaveStartUsedBytes(), kPreUsed);
+    ASSERT_EQ(ctx.OperatorBudgetBytes(), kInitGrant - kPreUsed);
+
+    ExternalSorter::Options opts;
+    opts.spill_store = &ctx.spill_store;
+    opts.memory_budget_bytes = kInitGrant - kPreUsed;
+    opts.grant = &ctx.grant;
+    opts.keys = {{.column_index = 0}};
+    opts.follow_grant_budget = true;
+    opts.wave_stage_count = ctx.WaveStageCount();
+    opts.wave_start_used = ctx.WaveStartUsedBytes();
+    ExternalSorter sorter(std::move(opts));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(
+          sorter.AddRow(Row({Value(400 - i), Value(std::string(pad))})));
+    }
+    ASSERT_SUCCESS(sorter.Finish());
+    EXPECT_FALSE(sorter.Spilled());
+    EXPECT_GT(ctx.grant.GrantedBytes(), kInitGrant);
+  }
+
+  // ExternalSorter inside a 2-stage wave uses LiveWaveShare() and grows the
+  // grant to cover mult = 2 instead of jumping past its share.
+  {
+    constexpr size_t kInitGrant = size_t{1} << 20;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(kInitGrant, kInitGrant));
+    grant.EnableAutoGrow(true);
+    PipelineContext ctx(nullptr, std::move(grant), 1, {});
+    auto s0 = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{
+            {.expression = ColumnValueExp("k"), .column_slot = 0}},
+        s);
+    auto s1 = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{
+            {.expression = ColumnValueExp("k"), .column_slot = 0}},
+        s);
+    std::array<PipelineStageState, 2> two_stages{};
+    two_stages[0].ordinal = 0;
+    two_stages[0].sink = s0;
+    two_stages[1].ordinal = 1;
+    two_stages[1].sink = s1;
+    ctx.BeginWave(two_stages);
+    ASSERT_EQ(ctx.WaveStageCount(), 2U);
+    ASSERT_EQ(ctx.OperatorBudgetBytes(), kInitGrant / 2);
+
+    ExternalSorter::Options opts;
+    opts.spill_store = &ctx.spill_store;
+    opts.memory_budget_bytes = kInitGrant / 2;
+    opts.grant = &ctx.grant;
+    opts.keys = {{.column_index = 0}};
+    opts.follow_grant_budget = true;
+    opts.wave_stage_count = ctx.WaveStageCount();
+    opts.wave_start_used = ctx.WaveStartUsedBytes();
+    ExternalSorter sorter(std::move(opts));
+    // ~700 KiB exceeds the 512 KiB wave share while fitting inside 1 MiB.
+    for (int64_t i = 0; i < 640; ++i) {
+      ASSERT_SUCCESS(
+          sorter.AddRow(Row({Value(640 - i), Value(std::string(pad))})));
+    }
+    ASSERT_SUCCESS(sorter.Finish());
+    EXPECT_FALSE(sorter.Spilled());
+    EXPECT_GT(ctx.grant.GrantedBytes(), kInitGrant);
+  }
+
+  // OocHashBuildSink inside a 2-stage wave grows the grant for mult = 2
+  // instead of jumping budget_bytes_ past LiveWaveShare().
+  {
+    constexpr size_t kInitGrant = size_t{512} << 10;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(kInitGrant, kInitGrant));
+    grant.EnableAutoGrow(true);
+    PipelineContext ctx(nullptr, std::move(grant), 1, {});
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.left_schema = spec.right_schema = s;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build = std::make_shared<OocHashBuildSink>(jc, "WaveHashBuild");
+    auto peer = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{
+            {.expression = ColumnValueExp("k"), .column_slot = 0}},
+        s);
+    std::array<PipelineStageState, 2> two_stages{};
+    two_stages[0].ordinal = 0;
+    two_stages[0].sink = build;
+    two_stages[1].ordinal = 1;
+    two_stages[1].sink = peer;
+    ctx.BeginWave(two_stages);
+    ASSERT_EQ(ctx.WaveStageCount(), 2U);
+    ASSERT_EQ(ctx.OperatorBudgetBytes(), kInitGrant / 2);
+    ASSERT_SUCCESS(build->Init(&ctx, 1));
+    DataChunk chunk(s, 360);
+    for (int64_t i = 0; i < 360; ++i) {
+      chunk.Append(Row({Value(i), Value(std::string(pad))}));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(*build, &ctx, 0, chunk));
+    ASSERT_SUCCESS(build->Combine(&ctx));
+    ASSERT_SUCCESS(build->Finalize(&ctx).GetStatus());
+    EXPECT_GT(ctx.grant.GrantedBytes(), kInitGrant);
+    EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+  }
+
+  // OocGroupAggSink inside a 2-stage wave grows the grant for mult = 2
+  // instead of jumping its operator budget past LiveWaveShare().
+  {
+    constexpr size_t kInitGrant = size_t{512} << 10;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(kInitGrant, kInitGrant));
+    grant.EnableAutoGrow(true);
+    PipelineContext ctx(nullptr, std::move(grant), 1, {});
+    const Schema agg_out("agg", {Column("v", ValueType::kVarChar),
+                                 Column("c", ValueType::kInt64)});
+    auto agg = std::make_shared<OocGroupAggSink>(
+        s, std::vector<Expression>{ColumnValueExp("v")},
+        std::vector<Expression>{AggregateExpressionExp(AggregationType::kCount,
+                                                       ColumnValueExp("k"))},
+        agg_out, "WaveGroupAgg");
+    auto peer = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{
+            {.expression = ColumnValueExp("k"), .column_slot = 0}},
+        s);
+    std::array<PipelineStageState, 2> two_stages{};
+    two_stages[0].ordinal = 0;
+    two_stages[0].sink = agg;
+    two_stages[1].ordinal = 1;
+    two_stages[1].sink = peer;
+    ctx.BeginWave(two_stages);
+    ASSERT_EQ(ctx.WaveStageCount(), 2U);
+    ASSERT_EQ(ctx.OperatorBudgetBytes(), kInitGrant / 2);
+    ASSERT_SUCCESS(agg->Init(&ctx, 1));
+    DataChunk chunk(s, 360);
+    for (int64_t i = 0; i < 360; ++i) {
+      chunk.Append(Row({Value(i), Value(std::to_string(i) + "_" + pad)}));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(*agg, &ctx, 0, chunk));
+    ASSERT_SUCCESS(agg->Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          agg->Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    size_t total = 0;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 128));
+      if (!more) break;
+      total += out.Size();
+    }
+    EXPECT_EQ(total, 360U);
+    EXPECT_GT(ctx.grant.GrantedBytes(), kInitGrant);
+    EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, DistinctAndSetOpRehashGrowthUsesExactOverflowAdd) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const auto saved_env = platform::GetEnvString("TINYLAMB_QUERY_MEMORY_BYTES");
+  const ScopeExit restore([&] {
+    if (saved_env.has_value()) {
+      (void)platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES", saved_env->c_str(),
+                             1);
+    } else {
+      (void)platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
+    }
+    budget.ResetTestKnobs();
+    budget.ResetForTest(ProcessMemoryBudget::kDefaultLimitBytes);
+  });
+  ASSERT_EQ(platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES"), 0);
+  const Schema s("t", {Column("k", ValueType::kInt64)});
+  constexpr int64_t kRows = 12000;
+  constexpr size_t kInitGrant = size_t{256} << 10;
+
+  auto run_distinct = [&](size_t pool_limit, size_t* used_out,
+                          size_t* granted_out, size_t* spilled_out) {
+    budget.ResetForTest(pool_limit, 0, 0, /*check_rss_pressure=*/false);
+    QueryMemoryCoordinator qmc(&budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(kInitGrant, kInitGrant));
+    grant.EnableAutoGrow(true);
+    PipelineContext ctx(nullptr, std::move(grant), 1, {});
+    auto sink = std::make_shared<OocDistinctSink>(
+        s, std::vector<slot_t>{0}, "DistinctRehash", std::vector<Expression>{},
+        /*preserve_input_order=*/true);
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    for (int64_t base = 0; base < kRows; base += 1024) {
+      const int64_t end = std::min(kRows, base + 1024);
+      DataChunk chunk(s, static_cast<size_t>(end - base));
+      for (int64_t i = base; i < end; ++i) {
+        chunk.Append(Row({Value(i)}));
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+    }
+    if (used_out != nullptr) *used_out = ctx.grant.UsedBytes();
+    ASSERT_SUCCESS(sink->Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    size_t total = 0;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 1024));
+      if (!more) break;
+      total += out.Size();
+    }
+    EXPECT_EQ(total, static_cast<size_t>(kRows));
+    if (granted_out != nullptr) *granted_out = ctx.grant.GrantedBytes();
+    if (spilled_out != nullptr) {
+      *spilled_out = ctx.spill_store.Stats().bytes_written;
+    }
+  };
+
+  auto run_setop = [&](size_t pool_limit, size_t* used_out, size_t* granted_out,
+                       size_t* spilled_out) {
+    budget.ResetForTest(pool_limit, 0, 0, /*check_rss_pressure=*/false);
+    QueryMemoryCoordinator qmc(&budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(kInitGrant, kInitGrant));
+    grant.EnableAutoGrow(true);
+    PipelineContext ctx(nullptr, std::move(grant), 1, {});
+    auto consume_setop = [&](OocSetOpCoordinator& c, size_t src_idx,
+                             const DataChunk& ch) -> Status {
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView tile;
+      RETURN_IF_FAIL(TileViewFromDataChunk(ch, arena, &tile));
+      return c.ConsumeFromSource(&ctx, src_idx, tile);
+    };
+    auto coord = std::make_shared<OocSetOpCoordinator>(
+        SetOperationKind::kUnion, s, std::vector<Schema>{s, s});
+    for (int64_t base = 0; base < kRows; base += 1024) {
+      const int64_t end = std::min(kRows, base + 1024);
+      DataChunk chunk(s, static_cast<size_t>(end - base));
+      for (int64_t i = base; i < end; ++i) {
+        chunk.Append(Row({Value(i)}));
+      }
+      ASSERT_SUCCESS(consume_setop(*coord, 0, chunk));
+      ASSERT_SUCCESS(consume_setop(*coord, 1, chunk));
+    }
+    if (used_out != nullptr) *used_out = ctx.grant.UsedBytes();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          coord->Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    size_t total = 0;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 1024));
+      if (!more) break;
+      total += out.Size();
+    }
+    EXPECT_EQ(total, static_cast<size_t>(kRows));
+    if (granted_out != nullptr) *granted_out = ctx.grant.GrantedBytes();
+    if (spilled_out != nullptr) {
+      *spilled_out = ctx.spill_store.Stats().bytes_written;
+    }
+  };
+
+  // Measure resident grant usage under a generous pool, then re-run with a
+  // tight pool just above that usage so geometric doubling fails and
+  // TryGrowOperatorBudget must fall back to the exact rehash overflow_add.
+  size_t distinct_used = 0;
+  size_t distinct_granted = 0;
+  size_t distinct_spilled = 0;
+  run_distinct(size_t{64} << 20, &distinct_used, nullptr, nullptr);
+  ASSERT_GT(distinct_used, kInitGrant);
+  const size_t distinct_soft = distinct_used + (size_t{64} << 10);
+  const size_t distinct_limit = ((distinct_soft + 3) / 4) * 5;
+  run_distinct(distinct_limit, nullptr, &distinct_granted, &distinct_spilled);
+  EXPECT_GT(distinct_granted, kInitGrant);
+  EXPECT_LE(distinct_granted, budget.SoftLimit());
+  EXPECT_NE(distinct_granted & (distinct_granted - 1), 0U);
+  EXPECT_EQ(distinct_spilled, 0U);
+
+  size_t setop_used = 0;
+  size_t setop_granted = 0;
+  size_t setop_spilled = 0;
+  run_setop(size_t{64} << 20, &setop_used, nullptr, nullptr);
+  ASSERT_GT(setop_used, kInitGrant);
+  const size_t setop_soft = setop_used + (size_t{64} << 10);
+  const size_t setop_limit = ((setop_soft + 3) / 4) * 5;
+  run_setop(setop_limit, nullptr, &setop_granted, &setop_spilled);
+  EXPECT_GT(setop_granted, kInitGrant);
+  EXPECT_LE(setop_granted, budget.SoftLimit());
+  EXPECT_NE(setop_granted & (setop_granted - 1), 0U);
+  EXPECT_EQ(setop_spilled, 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb
