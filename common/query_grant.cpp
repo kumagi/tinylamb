@@ -480,7 +480,10 @@ QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,
           }
           const auto rctx = ProcessMemoryBudget::CurrentReclaimContext();
           if (rctx.phase == ProcessMemoryBudget::ReclaimPhase::kTrimUnused) {
-            return st->TrimUnused(target_bytes, size_t{64} << 10,
+            // A lent OLTP floor is revoked down to 0: idle 64 KiB stubs of
+            // many grants must not keep it (Phase 1 skips unused grants).
+            return st->TrimUnused(target_bytes,
+                                  rctx.revoke_lent_floor ? 0 : size_t{64} << 10,
                                   /*record_telemetry=*/false);
           }
           st->Request(rctx.epoch, target_bytes, rctx.from_pressure,
@@ -642,10 +645,9 @@ bool QueryMemoryGrant::IsBudgetUnderPressure() const noexcept {
 }
 
 size_t QueryMemoryGrant::GrowCeilingBytes() const noexcept {
-  const size_t pool_max =
-      (budget_ == nullptr || budget_->Unlimited())
-          ? std::numeric_limits<size_t>::max()
-          : budget_->EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  const size_t pool_max = (budget_ == nullptr || budget_->Unlimited())
+                              ? std::numeric_limits<size_t>::max()
+                              : budget_->GrantPoolMaxBytes();
   // Elastic solo cap: the only grant of its coordinator, with nobody
   // waiting, may use the whole query pool. A second query lowers it back to
   // the acquire-time max grant (and full reclaim trims unused credit, MB-1).
@@ -669,7 +671,7 @@ bool QueryMemoryGrant::TryGrow(size_t bytes) noexcept {
   }
   // Idle headroom first; then table caches only (MB-3): never kCodegen or
   // kSpillableQuery, so growing one query cannot spill another.
-  if (!budget_->TryReserveReclaimingColumnar(MemoryPoolKind::kQuery, bytes)) {
+  if (!budget_->TryReserveGrantBytes(bytes, /*reclaim_columnar=*/true)) {
     return false;
   }
   std::shared_lock<std::shared_mutex> lk(reclaim_state_->mu);
@@ -825,10 +827,9 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
     return QueryMemoryGrant(budget_, 0, false, 0);
   }
   const size_t target_max = std::max(preferred_bytes, min_bytes);
-  const size_t pool_ceiling =
-      budget_ != nullptr
-          ? budget_->EffectivePoolMaxBytes(MemoryPoolKind::kQuery)
-          : std::numeric_limits<size_t>::max();
+  const size_t pool_ceiling = budget_ != nullptr
+                                  ? budget_->GrantPoolMaxBytes()
+                                  : std::numeric_limits<size_t>::max();
   if (budget_ != nullptr && !budget_->Unlimited()) {
     if (min_bytes > pool_ceiling) {
       return StatusError(
@@ -898,8 +899,8 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
     }
     // Evict table caches before settling for less than the request: they
     // are the cheapest memory to give up and never spill another query.
-    if (budget_->TryReserveReclaimingColumnar(MemoryPoolKind::kQuery,
-                                              capped_max)) {
+    if (budget_->TryReserveGrantBytes(capped_max,
+                                      /*reclaim_columnar=*/true)) {
       *granted_out = capped_max;
       return true;
     }
@@ -907,10 +908,9 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
     auto probe_no_reclaim = [&]() -> bool {
       // Take a partial headroom (e.g. what kColumnar reclaim freed) whole
       // before halving, which could discard up to half of it.
-      const size_t room = std::min(
-          capped_max, budget_->ReserveHeadroom(MemoryPoolKind::kQuery));
+      const size_t room = std::min(capped_max, budget_->GrantReserveHeadroom());
       if (room < capped_max && room >= std::max<size_t>(1, probe_floor) &&
-          budget_->TryReserveNoFault(MemoryPoolKind::kQuery, room, true)) {
+          budget_->TryReserveGrantBytes(room, /*reclaim_columnar=*/false)) {
         *granted_out = room;
         return true;
       }
@@ -919,7 +919,7 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
                               ? std::max(probe_floor, capped_max / 2)
                               : capped_max;
            ; probe = std::max(probe_floor, probe / 2)) {
-        if (budget_->TryReserveNoFault(MemoryPoolKind::kQuery, probe, true)) {
+        if (budget_->TryReserveGrantBytes(probe, /*reclaim_columnar=*/false)) {
           *granted_out = probe;
           return true;
         }
@@ -932,8 +932,7 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
       return true;
     }
     // Single reclaim attempt per round (MB-2) instead of one per halving probe.
-    if (budget_->TryReserveWithReclaim(MemoryPoolKind::kQuery, capped_max,
-                                       err_out)) {
+    if (budget_->TryReserveGrantBytesWithReclaim(capped_max, err_out)) {
       *granted_out = capped_max;
       return true;
     }

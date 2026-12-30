@@ -2087,4 +2087,262 @@ TEST(MemoryBudgetTest, ReserveHeadroomMatchesSoftLimitReservations) {
             std::numeric_limits<size_t>::max());
 }
 
+TEST(MemoryBudgetTest, FloorReclaimTrimsUnusedQueryCreditBeforeAnyCache) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/1000, 0, 0, false);  // soft limit 800
+  b.SetPoolFloorsForTest(200, 0, 0, 50);
+  b.SetColumnarHighPriorityReserveForTest(64);
+  b.ReserveForced(MemoryPoolKind::kQuery, 736);  // grant credit, 36 idle
+  StageRecorder rec;
+  size_t idle = 36;
+  std::vector<ProcessMemoryBudget::ReclaimPhase> phases;
+  bool revoking = false;
+  rec.reclaimer = [&](ReclaimStage stage, size_t need) -> size_t {
+    if (stage != ReclaimStage::kSpillableQuery) {
+      return 0;
+    }
+    const auto ctx = ProcessMemoryBudget::CurrentReclaimContext();
+    phases.push_back(ctx.phase);
+    revoking = ctx.revoke_lent_floor;
+    if (ctx.phase != ProcessMemoryBudget::ReclaimPhase::kTrimUnused) {
+      return 0;
+    }
+    const size_t freed = std::min(need, idle);
+    idle -= freed;
+    b.Release(MemoryPoolKind::kQuery, freed);
+    return freed;
+  };
+
+  // TryReserve never runs a reclaim hook, even within the floor.
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kStorage, 10));
+  EXPECT_TRUE(rec.order.empty());
+  EXPECT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, 10));
+
+  // Only the trim phase ran, for exactly the 10-byte deficit: the unused tx
+  // floor is not charged a second time against the storage floor.
+  EXPECT_EQ(rec.order, Stages{ReclaimStage::kSpillableQuery});
+  EXPECT_EQ(phases, std::vector<ProcessMemoryBudget::ReclaimPhase>{
+                        ProcessMemoryBudget::ReclaimPhase::kTrimUnused});
+  EXPECT_TRUE(revoking);
+  EXPECT_EQ(b.QueryUsed(), 726U);
+  EXPECT_FALSE(ProcessMemoryBudget::CurrentReclaimContext().revoke_lent_floor);
+  // Past its floor the regular stages run, caches first.
+  rec.order.clear();
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, 200));
+  ASSERT_FALSE(rec.order.empty());
+  EXPECT_EQ(rec.order.front(), ReclaimStage::kColumnar);
+  rec.reclaimer = nullptr;
+  b.Release(MemoryPoolKind::kStorage, 10);
+  b.Release(MemoryPoolKind::kQuery, b.QueryUsed());
+  EXPECT_EQ(b.TotalUsed(), 0U);
+}
+
+TEST(MemoryBudgetTest, HighReserveClaimIgnoresLentFloorsButNotUnlentOnes) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/10000, 0, 0, false);  // soft limit 8000
+  b.SetPoolFloorsForTest(2000, 0, 0, 500);
+  b.SetColumnarHighPriorityReserveForTest(400);
+  // Used credit covers the soft limit but the kHigh reserve: the OLTP floors
+  // are lent and nothing is trimmable.
+  b.ReserveForced(MemoryPoolKind::kQuery, 7600);
+  StageRecorder rec;
+
+  EXPECT_TRUE(b.TryReserveNoFault(MemoryPoolKind::kColumnar, 400, true, kHigh));
+  EXPECT_FALSE(b.CanReserve(MemoryPoolKind::kColumnar, 1, kHigh));
+  b.Release(MemoryPoolKind::kColumnar, 400, kHigh);
+  EXPECT_TRUE(b.CanReserve(MemoryPoolKind::kColumnar, 400, kHigh));
+  EXPECT_EQ(b.ReserveHeadroom(MemoryPoolKind::kColumnar, kHigh), 400U);
+  EXPECT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 400, kHigh));
+  EXPECT_TRUE(rec.order.empty());
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1, true, kHigh));
+  b.Release(MemoryPoolKind::kColumnar, 400, kHigh);
+  b.Release(MemoryPoolKind::kQuery, 7600);
+  // Unlent floors still bind kHigh past its reserve: of 2900 free bytes the
+  // storage and tx floors keep 2500, so 400 + 1 must fail.
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 5100));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 401, true, kHigh));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 300, true, kHigh));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 300, true, kHigh));
+  b.Release(MemoryPoolKind::kColumnar, 300, kHigh);
+  b.Release(MemoryPoolKind::kQuery, 5100);
+  EXPECT_EQ(b.TotalUsed(), 0U);
+}
+
+TEST(MemoryBudgetTest, ConcurrentHighReserveClaimsCannotTakeUnlentFloors) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/10000, 0, 0, false);  // soft limit 8000
+  b.SetPoolFloorsForTest(2000, 0, 0, 0);
+  b.SetColumnarHighPriorityReserveForTest(400);
+  // 2400 free: the storage floor plus the kHigh reserve.
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 5600));
+  constexpr int kIters = 500;
+  int both = 0;
+
+  for (int i = 0; i < kIters; ++i) {
+    std::atomic<int> ready{0};
+    std::atomic<int> ok{0};
+    auto claim = [&] {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (ready.load(std::memory_order_acquire) < 2) {
+      }
+      if (b.TryReserve(MemoryPoolKind::kColumnar, 300, true, kHigh)) {
+        ok.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+    std::thread t1(claim);
+    std::thread t2(claim);
+    t1.join();
+    t2.join();
+    both += ok.load() == 2 ? 1 : 0;
+    EXPECT_EQ(ok.load(), 1);
+    EXPECT_GE(b.SoftLimit() - b.TotalUsed(), 2000U);
+    b.Release(MemoryPoolKind::kColumnar, static_cast<size_t>(ok.load()) * 300,
+              kHigh);
+  }
+
+  EXPECT_EQ(both, 0);
+  b.Release(MemoryPoolKind::kQuery, 5600);
+  EXPECT_EQ(b.TotalUsed(), 0U);
+}
+
+TEST(MemoryBudgetTest, ColumnarFloorShareExcludesUnusedHighReserve) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  for (const auto& [col_floor, query] : {std::pair<size_t, size_t>{350, 450},
+                                         std::pair<size_t, size_t>{100, 700}}) {
+    b.ResetForTest(/*limit_bytes=*/1250, 0, 0, false);  // soft limit 1000
+    b.SetPoolFloorsForTest(200, col_floor, 0, 0);
+    b.SetColumnarHighPriorityReserveForTest(100);
+    ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, query));
+    // kNormal owns only the columnar floor above the unused kHigh reserve,
+    // whether or not kHigh bytes already use the reserve.
+    const size_t normal_share = col_floor - 100;
+    ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 100, true, kHigh));
+    EXPECT_EQ(b.ReserveHeadroom(MemoryPoolKind::kColumnar), normal_share)
+        << col_floor;
+    b.Release(MemoryPoolKind::kColumnar, 100, kHigh);
+
+    EXPECT_EQ(b.ReserveHeadroom(MemoryPoolKind::kColumnar), normal_share)
+        << col_floor;
+    EXPECT_FALSE(b.CanReserve(MemoryPoolKind::kColumnar, normal_share + 1));
+    EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, normal_share + 1));
+    if (normal_share > 0) {
+      ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, normal_share));
+    }
+    // The storage floor and the kHigh reserve are both still whole.
+    EXPECT_TRUE(b.TryReserve(MemoryPoolKind::kStorage, 200)) << col_floor;
+    EXPECT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 100, true, kHigh))
+        << col_floor;
+    EXPECT_EQ(b.TotalUsed(), b.SoftLimit());
+  }
+}
+
+TEST(MemoryBudgetTest, ConcurrentHighAndNormalColumnarShareTheColumnarFloor) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  struct Case {
+    size_t high_reserve;
+    size_t high_bytes;
+    size_t normal_bytes;
+    bool normal_fits;
+  };
+  // Either request alone fits (but for the oversized kNormal one); together
+  // they would eat the storage floor. kHigh within its reserve must never
+  // let kNormal past the floor above the reserve.
+  for (const Case& c : {Case{100, 150, 250, true}, Case{0, 350, 200, true},
+                        Case{100, 100, 300, false}}) {
+    b.ResetForTest(/*limit_bytes=*/1250, 0, 0, false);  // soft limit 1000
+    b.SetPoolFloorsForTest(200, 350, 0, 0);
+    b.SetColumnarHighPriorityReserveForTest(c.high_reserve);
+    ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, 450));
+    int both = 0;
+    int none = 0;
+    int normal_wins = 0;
+
+    for (int i = 0; i < 500; ++i) {
+      std::atomic<int> ready{0};
+      bool high_ok = false;
+      bool normal_ok = false;
+      auto run = [&](bool high) {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (ready.load(std::memory_order_acquire) < 2) {
+        }
+        if (high) {
+          high_ok = b.TryReserve(MemoryPoolKind::kColumnar, c.high_bytes, true,
+                                 kHigh);
+        } else {
+          normal_ok = b.TryReserve(MemoryPoolKind::kColumnar, c.normal_bytes);
+        }
+      };
+      std::thread t1(run, true);
+      std::thread t2(run, false);
+      t1.join();
+      t2.join();
+      both += (high_ok && normal_ok) ? 1 : 0;
+      none += (!high_ok && !normal_ok) ? 1 : 0;
+      normal_wins += normal_ok ? 1 : 0;
+      EXPECT_GE(b.SoftLimit() - b.TotalUsed(), 200U) << c.high_reserve;
+      if (high_ok) {
+        b.Release(MemoryPoolKind::kColumnar, c.high_bytes, kHigh);
+      }
+      if (normal_ok) {
+        b.Release(MemoryPoolKind::kColumnar, c.normal_bytes);
+      }
+    }
+
+    EXPECT_EQ(both, 0) << c.high_reserve;
+    EXPECT_EQ(none, 0) << c.high_reserve;
+    if (!c.normal_fits) {
+      EXPECT_EQ(normal_wins, 0);
+    }
+    EXPECT_EQ(b.TotalUsed(), 450U);
+  }
+}
+
+TEST(MemoryBudgetTest, ImpossibleRequestsNeverBlockOwnShareClaims) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/1250, 0, 0, false);  // soft limit 1000
+  b.SetPoolFloorsForTest(200, 0, 0, 150);
+  b.SetColumnarHighPriorityReserveForTest(100);
+  // Lent credit: storage fits only as a claim within its own floor.
+  b.ReserveForced(MemoryPoolKind::kQuery, 800);
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  for (size_t huge : {kMax, kMax - 299, b.SoftLimit() + 1}) {
+    EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kStorage, huge));
+    EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, huge, true, kHigh));
+  }
+  std::atomic<bool> stop{false};
+  std::thread hammer([&] {
+    while (!stop.load(std::memory_order_acquire)) {
+      (void)b.TryReserve(MemoryPoolKind::kStorage, kMax - 299);
+      (void)b.TryReserve(MemoryPoolKind::kStorage, b.SoftLimit() + 1);
+      (void)b.TryReserve(MemoryPoolKind::kColumnar, kMax, true, kHigh);
+    }
+  });
+  int failures = 0;
+
+  for (int i = 0; i < 2000; ++i) {
+    if (b.TryReserve(MemoryPoolKind::kStorage, 100)) {
+      b.Release(MemoryPoolKind::kStorage, 100);
+    } else {
+      ++failures;
+    }
+    if (b.TryReserve(MemoryPoolKind::kColumnar, 100, true, kHigh)) {
+      b.Release(MemoryPoolKind::kColumnar, 100, kHigh);
+    } else {
+      ++failures;
+    }
+  }
+  stop.store(true, std::memory_order_release);
+  hammer.join();
+
+  EXPECT_EQ(failures, 0);
+  EXPECT_EQ(b.TotalUsed(), 800U);
+  b.Release(MemoryPoolKind::kQuery, 800);
+}
+
 }  // namespace tinylamb

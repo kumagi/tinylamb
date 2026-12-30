@@ -1050,4 +1050,145 @@ TEST(QueryGrantTest, GrantOutlivingCoordinatorReleasesSharedCountOnce) {
   EXPECT_EQ(b.QueryUsed(), 0U);
 }
 
+TEST(QueryGrantTest, GrantsBorrowUnusedOltpFloorsAndGiveThemBack) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/10 * kMiB, 0, 0, false);  // soft 8 MiB
+  b.SetPoolFloorsForTest(2 * kMiB, 0, 2 * kMiB, kMiB / 2);
+  b.SetColumnarHighPriorityReserveForTest(kMiB / 2);
+  const size_t pool_max = b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  ASSERT_EQ(pool_max, 5 * kMiB);
+  // Callers other than grants never borrow a floor.
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kQuery, pool_max + 1));
+  EXPECT_FALSE(
+      b.TryReserveReclaimingColumnar(MemoryPoolKind::kQuery, pool_max + 1));
+  QueryMemoryCoordinator coord(&b);
+  std::atomic<int> cache_hits{0};
+  auto count = [&](size_t) {
+    cache_hits.fetch_add(1, std::memory_order_relaxed);
+    return size_t{0};
+  };
+  const ScopedReclaimHook columnar(ReclaimStage::kColumnar, count);
+  const ScopedReclaimHook metadata(ReclaimStage::kQueryMetadataCache, count);
+  const ScopedReclaimHook codegen(ReclaimStage::kCodegen, count);
+  constexpr auto kHigh = MemoryReservePriority::kHigh;
+
+  // The unused storage and tx floors are lent; the kHigh reserve is not.
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(15 * kMiB / 2, 15 * kMiB / 2, 0));
+
+  EXPECT_EQ(grant.GrantedBytes(), 15 * kMiB / 2);
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kQuery, 1));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1));
+  // JIT code claims its whole reserve at once: lent floors do not count.
+  ASSERT_TRUE(
+      b.TryReserveNoFault(MemoryPoolKind::kColumnar, kMiB / 2, true, kHigh));
+  b.Release(MemoryPoolKind::kColumnar, kMiB / 2, kHigh);
+  EXPECT_EQ(grant.GrantedBytes(), 15 * kMiB / 2);
+  // A plain storage reservation never runs a reclaim hook (lock order).
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kStorage, kMiB));
+  EXPECT_EQ(grant.GrantedBytes(), 15 * kMiB / 2);
+  // Reclaim takes the floor back from idle credit first (MB-1 trim): exactly
+  // the deficit, without charging the unused tx floor, no spill request and
+  // no cache or code eviction.
+  EXPECT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, kMiB));
+  EXPECT_EQ(grant.GrantedBytes(), 13 * kMiB / 2);
+  EXPECT_FALSE(grant.SpillRequested());
+  EXPECT_EQ(cache_hits.load(), 0);
+  // With the lent credit in use (nothing trimmable), kHigh still gets its
+  // reserve: no trim, no kCodegen, no spill request.
+  ASSERT_TRUE(grant.TryConsume(13 * kMiB / 2));
+  ASSERT_TRUE(
+      b.TryReserveNoFault(MemoryPoolKind::kColumnar, kMiB / 2, true, kHigh));
+  b.Release(MemoryPoolKind::kColumnar, kMiB / 2, kHigh);
+  ASSERT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kMiB / 2,
+                                      kHigh, nullptr));
+  b.Release(MemoryPoolKind::kColumnar, kMiB / 2, kHigh);
+  EXPECT_EQ(grant.GrantedBytes(), 13 * kMiB / 2);
+  EXPECT_FALSE(grant.SpillRequested());
+  EXPECT_EQ(cache_hits.load(), 0);
+  // Storage within its floor fails plainly; reclaim asks the query to spill,
+  // and once it does the floor is back.
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kStorage, kMiB));
+  Status st;
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, kMiB, &st));
+  EXPECT_TRUE(grant.SpillRequested());
+  grant.ReleaseConsumed(13 * kMiB / 2);
+  EXPECT_EQ(grant.ReleaseUnusedGrantForReclaim(0), kMiB);
+  EXPECT_TRUE(b.TryReserve(MemoryPoolKind::kStorage, kMiB));
+  b.Release(MemoryPoolKind::kStorage, 2 * kMiB);
+  grant.ReleaseGrant();
+}
+
+TEST(QueryGrantTest, FloorRevocationTrimsIdleGrantsToZeroWithoutSpill) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/kMiB, 0, 0, false);
+  b.SetPoolFloorsForTest(128 << 10, 0, 0, 64 << 10);
+  QueryMemoryCoordinator coord(&b);
+  std::atomic<int> cache_hits{0};
+  const ScopedReclaimHook columnar(ReclaimStage::kColumnar, [&](size_t) {
+    cache_hits.fetch_add(1, std::memory_order_relaxed);
+    return size_t{0};
+  });
+  // Idle 64 KiB grants (the normal MB-1 retain size) fill the lent floors.
+  std::vector<QueryMemoryGrant> idle;
+  while (b.TotalUsed() + (64 << 10) <= b.SoftLimit()) {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(64 << 10, 64 << 10, 0));
+    idle.push_back(std::move(g));
+  }
+  ASSERT_GE(idle.size(), 2U);
+  const size_t before = b.QueryUsed();
+  // More than one idle grant's worth: some grant must go below 64 KiB.
+  const size_t need = b.TotalUsed() + (128 << 10) - b.SoftLimit();
+  ASSERT_GT(need, size_t{64} << 10);
+  ASSERT_FALSE(b.TryReserve(MemoryPoolKind::kStorage, 128 << 10));
+
+  EXPECT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, 128 << 10));
+
+  EXPECT_EQ(cache_hits.load(), 0);
+  EXPECT_EQ(b.QueryUsed(), before - need);
+  EXPECT_EQ(b.TotalUsed(), b.SoftLimit());
+  EXPECT_EQ(idle.front().GrantedBytes(), 0U);
+  for (const QueryMemoryGrant& g : idle) {
+    EXPECT_FALSE(g.SpillRequested());
+  }
+  EXPECT_EQ(idle.front().OperatorBudgetBytes(), 1U);
+  b.Release(MemoryPoolKind::kStorage, 128 << 10);
+}
+
+TEST(QueryGrantTest, FloorRevocationSkipsGrantsWhenRssBlocks) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  (void)platform::ReleaseFreeHeapToOs();
+  const uint64_t rss0 = platform::CurrentProcessRssBytes();
+  if (rss0 < 16 * kMiB) {
+    GTEST_SKIP() << "RSS reporting unavailable: " << rss0;
+  }
+  // RssWarnLimit() sits ~64 MiB above the current RSS.
+  const size_t limit = ((static_cast<size_t>(rss0) + 64 * kMiB) / 7 + 1) * 8;
+  b.ResetForTest(limit, 0, 0, /*check_rss_pressure=*/true);
+  b.SetPoolFloorsForTest(8 * kMiB, 0, 0, 0);
+  QueryMemoryCoordinator coord(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(64 << 10, 64 << 10, 0));
+  b.ReserveForced(MemoryPoolKind::kQuery, b.SoftLimit() - b.TotalUsed());
+  std::vector<char> ballast(128 * kMiB, 1);
+  if (platform::CurrentProcessRssBytes() <= b.RssWarnLimit() + kMiB) {
+    b.Release(MemoryPoolKind::kQuery, b.QueryUsed() - (64 << 10));
+    GTEST_SKIP() << "RSS did not cross the warn line";
+  }
+  (void)b.SampledRssBytes(/*force_refresh=*/true);
+
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, kMiB));
+
+  // Without the RSS gate the floor revocation would trim it to 0; the
+  // regular MB-1 trim keeps its 64 KiB.
+  EXPECT_EQ(grant.GrantedBytes(), size_t{64} << 10);
+  volatile char keep = ballast[kMiB];
+  EXPECT_EQ(keep, 1);
+  b.Release(MemoryPoolKind::kQuery, b.QueryUsed() - (64 << 10));
+}
+
 }  // namespace tinylamb
