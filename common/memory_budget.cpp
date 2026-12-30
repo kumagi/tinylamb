@@ -1173,7 +1173,8 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
   auto rss_deficit = [&](uint64_t rss) -> size_t {
     const auto r = static_cast<size_t>(
         std::min<uint64_t>(rss, std::numeric_limits<size_t>::max()));
-    return SatAdd(r, bytes) > rss_warn ? SatAdd(SatSub(r, rss_warn), bytes) : 0;
+    return r >= rss_warn ? SatAdd(r - rss_warn, bytes)
+                         : SatSub(bytes, rss_warn - r);
   };
   const bool from_rss =
       rss_checked && rss_deficit(SampledRssBytes(/*force_refresh=*/true)) > 0;
@@ -1192,14 +1193,15 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
   // re-sample RSS before retrying. Purge the retained heap only when the
   // stage freed something: ReleaseFreeHeapToOs() is rate limited, and an
   // empty purge would starve the stage that actually frees heap.
-  auto run_stage = [&](ReclaimStage stage, size_t target) {
+  auto run_stage = [&](ReclaimStage stage, size_t target, bool stage_from_rss) {
     bool hooks_ran = false;
     const size_t before_total = total_used_.load(kAcq);
-    const uint64_t rss_before = (from_rss && stage == ReclaimStage::kColumnar)
-                                    ? SampledRssBytes(/*force_refresh=*/true)
-                                    : 0;
+    const uint64_t rss_before =
+        (stage_from_rss && stage == ReclaimStage::kColumnar)
+            ? SampledRssBytes(/*force_refresh=*/true)
+            : 0;
     const size_t freed = InvokeReclaimStage(stage, target, &hooks_ran);
-    if (!from_rss || !hooks_ran) {
+    if (!stage_from_rss || !hooks_ran) {
       return reserve();
     }
     const uint64_t rss_after = SampledRssBytes(/*force_refresh=*/true);
@@ -1244,8 +1246,10 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
       }
     }
     for (size_t i = 0; i < n && p_need > 0; ++i) {
+      const bool stage_from_rss = from_rss && rss_deficit(CachedRssBytes()) > 0;
+      tl_reclaim_ctx.from_rss_pressure = stage_from_rss;
       tl_reclaim_ctx.request_bytes = p_need;
-      if (run_stage(stages[i], p_need)) {
+      if (run_stage(stages[i], p_need, stage_from_rss)) {
         return true;
       }
       p_need = pool_need();
@@ -1259,22 +1263,18 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
   const size_t prot = SatAdd(SumOtherPoolFloors(pool, true),
                              HeldBackHighReserve(pool, priority));
   const bool soft_exceeded = soft > 0 && ExceedsBudget(u, bytes, soft, prot);
-  size_t target = bytes;
-  if (soft > 0) {
-    target = std::max(
-        target,
-        SatAdd(SatAdd(SatSub(u, soft), SatSub(prot, SatSub(soft, u))), bytes));
-  }
-  // Untracked RSS (rss - TotalUsed) enters the target only on RSS pressure,
-  // so kColumnar hooks shed the whole overshoot (resident mmaps included).
-  if (from_rss) {
-    target = std::max(target, rss_deficit(CachedRssBytes()));
-  }
+  // Keep tracked soft-limit deficit separate from live RSS deficit so a
+  // zero-byte RSS drop does not leave a stale RSS overshoot in later stages.
+  const size_t tracked_target =
+      soft_exceeded
+          ? SatAdd(SatAdd(SatSub(u, soft), SatSub(prot, SatSub(soft, u))),
+                   bytes)
+          : 0;
   // kNormal kColumnar (table caches) never evicts compiled code or spills
   // queries. Others drain every cache before kCodegen, and kCodegen before
-  // kSpillableQuery. Non-columnar pools skip kSpillableQuery on pure RSS
-  // failures because trimming unused kQuery credit cannot reduce process
-  // RSS; kHigh kColumnar requests still ask grants to spill on RSS pressure.
+  // kSpillableQuery. Pure RSS failures skip kSpillableQuery for all pools
+  // (including kHigh kColumnar) because trimming unused kQuery credit cannot
+  // reduce process RSS.
   std::array<ReclaimStage, 5> stages{};
   size_t n = 0;
   stages[n++] = ReclaimStage::kColumnar;
@@ -1282,21 +1282,24 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
   stages[n++] = ReclaimStage::kCleanStorage;
   if (!normal_columnar) {
     stages[n++] = ReclaimStage::kCodegen;
-    if (high ? (soft_exceeded || from_rss)
-             : (soft_exceeded || !check_rss_pressure_.load(kAcq))) {
+    if (soft_exceeded || !check_rss_pressure_.load(kAcq)) {
       stages[n++] = ReclaimStage::kSpillableQuery;
     }
   }
-  tl_reclaim_ctx.request_bytes = target;
   for (size_t i = 0; i < n; ++i) {
-    size_t stage_target = SatSub(target, SatSub(u, total_used_.load(kAcq)));
-    if (from_rss) {
-      stage_target = std::max(stage_target, rss_deficit(CachedRssBytes()));
-    }
+    const size_t live_tracked_need =
+        soft_exceeded
+            ? SatSub(tracked_target, SatSub(u, total_used_.load(kAcq)))
+            : 0;
+    const size_t live_rss_need = from_rss ? rss_deficit(CachedRssBytes()) : 0;
+    const size_t stage_target = std::max(live_tracked_need, live_rss_need);
     if (stage_target == 0) {
       break;
     }
-    if (run_stage(stages[i], stage_target)) {
+    const bool stage_from_rss = live_rss_need > 0;
+    tl_reclaim_ctx.from_rss_pressure = stage_from_rss;
+    tl_reclaim_ctx.request_bytes = stage_target;
+    if (run_stage(stages[i], stage_target, stage_from_rss)) {
       return true;
     }
   }
@@ -1410,6 +1413,14 @@ void ProcessMemoryBudget::SetColumnarHighPriorityReserveForTest(
                                     kRel);
 }
 
+void ProcessMemoryBudget::
+    ResetColumnarHighPriorityReserveToAutoForTest() noexcept {
+  const size_t reserve =
+      AutoHighPriorityReserve(pool_cap_[0].load(kAcq), pool_cap_[1].load(kAcq));
+  columnar_high_prio_reserve_.store(reserve, kRel);
+  columnar_high_prio_reserve_explicit_.store(false, kRel);
+}
+
 void ProcessMemoryBudget::ResetForTest(size_t limit_bytes,
                                        size_t storage_limit_bytes,
                                        size_t columnar_limit_bytes,
@@ -1473,6 +1484,13 @@ void ProcessMemoryBudget::SetPoolCapForTest(size_t idx, size_t bytes) noexcept {
   const size_t cap =
       bytes == 0 ? DefaultPoolCap(idx, limit_.load(kAcq)) : bytes;
   if (columnar_high_prio_reserve_explicit_.load(kAcq)) {
+    if (idx == 1 && cap > 0) {
+      const size_t cur = columnar_high_prio_reserve_.load(kAcq);
+      const size_t clamped = std::min(cur, cap);
+      if (clamped < cur) {
+        columnar_high_prio_reserve_.store(clamped, kRel);
+      }
+    }
     pool_cap_[idx].store(cap, kRel);
     return;
   }

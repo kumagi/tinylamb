@@ -1431,7 +1431,8 @@ TEST(MemoryBudgetTest, PureRssOvershootTargetsOvershootAndResamplesRss) {
   EXPECT_GE(rss_at_metadata, rss_at_columnar + kBallast / 2)
       << "RSS was not re-sampled after the kColumnar stage";
   EXPECT_EQ(b.ColumnarReleaseEpoch(), epoch);
-  // Trimming query credit cannot lower RSS: no spill for a kQuery request.
+  // Trimming query credit cannot lower RSS: no spill on pure RSS pressure,
+  // including for kHigh kColumnar requests.
   EXPECT_EQ(rec.order,
             (Stages{ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
                     ReclaimStage::kCleanStorage, ReclaimStage::kCodegen}));
@@ -1442,10 +1443,168 @@ TEST(MemoryBudgetTest, PureRssOvershootTargetsOvershootAndResamplesRss) {
   rec.order.clear();
   EXPECT_FALSE(
       b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kBytes, kHigh));
-  EXPECT_EQ(rec.order, kAllReclaimStages);
+  EXPECT_EQ(rec.order,
+            (Stages{ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
+                    ReclaimStage::kCleanStorage, ReclaimStage::kCodegen}));
   rec.order.clear();
   EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kBytes));
   EXPECT_EQ(rec.order, kTableCacheStages);
+  // Soft-limit overshoot still spills for kHigh kColumnar requests even when
+  // RSS pressure checking is enabled.
+  b.ResetForTest(static_cast<size_t>(rss0 * 4), 0, 0,
+                 /*check_rss_pressure=*/true);
+  ASSERT_LT(rss0 + kBytes, b.RssWarnLimit());
+  b.ReserveForced(MemoryPoolKind::kQuery, b.SoftLimit());
+  rec.order.clear();
+  EXPECT_FALSE(
+      b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kBytes, kHigh));
+  EXPECT_EQ(rec.order, kAllReclaimStages);
+  b.Release(MemoryPoolKind::kQuery, b.SoftLimit());
+}
+
+TEST(MemoryBudgetTest, RssDeficitSeparatesTrackedTargetAndClearsPressure) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  (void)platform::ReleaseFreeHeapToOs();
+  const uint64_t rss0 = platform::CurrentProcessRssBytes();
+  if (rss0 < (size_t{16} << 20)) {
+    GTEST_SKIP() << "RSS reporting unavailable: " << rss0;
+  }
+
+  // Exact rss_deficit when r < rss_warn < r + bytes is bytes - (rss_warn - r),
+  // strictly smaller than bytes.
+  constexpr size_t kGap = size_t{16} << 20;
+  constexpr size_t kRequest = size_t{32} << 20;
+  const size_t limit_above_rss =
+      ((static_cast<size_t>(rss0) + kGap) / 7U + 1U) * 8U;
+  b.ResetForTest(limit_above_rss, 0, 0, /*check_rss_pressure=*/true);
+  ASSERT_GT(b.RssWarnLimit(), rss0);
+  ASSERT_LT(b.RssWarnLimit(), rss0 + kRequest);
+  ASSERT_LT(kRequest, b.SoftLimit());
+  {
+    size_t col_target = 0;
+    uint64_t rss_at_col = 0;
+    const ScopedReclaimHook hook(ReclaimStage::kColumnar, [&](size_t target) {
+      col_target = target;
+      rss_at_col = b.CachedRssBytes();
+      return size_t{0};
+    });
+    EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, kRequest));
+    ASSERT_LT(rss_at_col, b.RssWarnLimit());
+    ASSERT_GT(rss_at_col + kRequest, b.RssWarnLimit());
+    EXPECT_LT(col_target, kRequest - (kGap / 2));
+    EXPECT_GT(col_target, kGap / 2);
+  }
+
+  // Compound soft_exceeded && from_rss: when kColumnar clears untracked RSS
+  // (returning 0 tracked bytes), downstream stages see only the remaining
+  // tracked deficit and from_rss_pressure == false.
+  constexpr size_t kDropBytes = size_t{128} << 20;
+  std::vector<char> drop_buf(kDropBytes, 1);
+  const uint64_t rss_high = platform::CurrentProcessRssBytes();
+  if (rss_high < rss0 + (kDropBytes / 2)) {
+    GTEST_SKIP() << "RSS did not rise enough: base=" << rss0
+                 << " high=" << rss_high;
+  }
+  const size_t tight_limit = static_cast<size_t>(rss_high);
+  b.ResetForTest(tight_limit, 0, 0, /*check_rss_pressure=*/true);
+  ASSERT_GT(rss_high, b.RssWarnLimit());
+  constexpr size_t kSmallReq = 4096;
+  const size_t soft = b.SoftLimit();
+  ASSERT_GT(soft, kSmallReq);
+  b.ReserveForced(MemoryPoolKind::kQuery, soft - 1024);
+  {
+    StageRecorder rec;
+    bool col_from_rss = false;
+    bool meta_from_rss = true;
+    size_t col_target = 0;
+    size_t meta_target = 0;
+    uint64_t rss_at_col = 0;
+    uint64_t rss_at_meta = 0;
+    rec.reclaimer = [&](ReclaimStage stage, size_t target) -> size_t {
+      const auto ctx = ProcessMemoryBudget::CurrentReclaimContext();
+      if (stage == ReclaimStage::kColumnar) {
+        col_from_rss = ctx.from_rss_pressure;
+        col_target = target;
+        rss_at_col = b.CachedRssBytes();
+        drop_buf.clear();
+        drop_buf.shrink_to_fit();
+      } else if (stage == ReclaimStage::kQueryMetadataCache) {
+        meta_from_rss = ctx.from_rss_pressure;
+        meta_target = target;
+        rss_at_meta = b.CachedRssBytes();
+      }
+      return 0;
+    };
+    EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, kSmallReq));
+    b.Release(MemoryPoolKind::kQuery, soft - 1024);
+    EXPECT_TRUE(col_from_rss);
+    EXPECT_GE(col_target, rss_at_col - b.RssWarnLimit() + kSmallReq);
+    if (rss_at_meta >= b.RssWarnLimit() - kSmallReq) {
+      GTEST_SKIP() << "Allocator kept freed buffer resident: at_col="
+                   << rss_at_col << " at_meta=" << rss_at_meta
+                   << " warn=" << b.RssWarnLimit();
+    }
+    EXPECT_FALSE(meta_from_rss);
+    EXPECT_EQ(meta_target, kSmallReq);
+  }
+
+  // Partial RSS drop: when kColumnar drops part of the untracked RSS
+  // (returning 0 tracked bytes), downstream stages receive only the live
+  // remaining RSS deficit instead of the stale initial overshoot.
+  constexpr size_t kHalfBytes = size_t{64} << 20;
+  std::vector<char> half_a(kHalfBytes, 1);
+  std::vector<char> half_b(kHalfBytes, 1);
+  volatile char keep_a = half_a[kHalfBytes / 2];
+  volatile char keep_b = half_b[kHalfBytes / 2];
+  EXPECT_EQ(keep_a, 1);
+  EXPECT_EQ(keep_b, 1);
+  const uint64_t rss_two = platform::CurrentProcessRssBytes();
+  if (rss_two < rss0 + kHalfBytes + (kHalfBytes / 2)) {
+    GTEST_SKIP() << "RSS did not rise enough for partial drop: base=" << rss0
+                 << " two=" << rss_two;
+  }
+  const size_t partial_warn = static_cast<size_t>(rss_two - (size_t{96} << 20));
+  const size_t partial_limit = (partial_warn / 7U) * 8U;
+  b.ResetForTest(partial_limit, 0, 0, /*check_rss_pressure=*/true);
+  ASSERT_GT(rss_two, b.RssWarnLimit());
+  {
+    StageRecorder rec;
+    bool col_from_rss = false;
+    bool meta_from_rss = false;
+    size_t col_target = 0;
+    size_t meta_target = 0;
+    uint64_t rss_at_col = 0;
+    uint64_t rss_at_meta = 0;
+    rec.reclaimer = [&](ReclaimStage stage, size_t target) -> size_t {
+      const auto ctx = ProcessMemoryBudget::CurrentReclaimContext();
+      if (stage == ReclaimStage::kColumnar) {
+        col_from_rss = ctx.from_rss_pressure;
+        col_target = target;
+        rss_at_col = b.CachedRssBytes();
+        half_a.clear();
+        half_a.shrink_to_fit();
+      } else if (stage == ReclaimStage::kQueryMetadataCache) {
+        meta_from_rss = ctx.from_rss_pressure;
+        meta_target = target;
+        rss_at_meta = b.CachedRssBytes();
+      }
+      return 0;
+    };
+    EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, kSmallReq));
+    volatile char still_live = half_b[kHalfBytes / 2];
+    EXPECT_EQ(still_live, 1);
+    EXPECT_TRUE(col_from_rss);
+    if (rss_at_meta >= rss_at_col || rss_at_meta <= b.RssWarnLimit()) {
+      GTEST_SKIP() << "Partial RSS drop did not land inside overshoot band: "
+                   << "at_col=" << rss_at_col << " at_meta=" << rss_at_meta
+                   << " warn=" << b.RssWarnLimit();
+    }
+    EXPECT_TRUE(meta_from_rss);
+    EXPECT_LT(meta_target, col_target);
+    EXPECT_EQ(meta_target,
+              static_cast<size_t>(rss_at_meta) - b.RssWarnLimit() + kSmallReq);
+  }
 }
 
 TEST(MemoryBudgetTest, ColumnarRssPressureEpochBumpsOnlyWhenRssDrops) {
@@ -1660,6 +1819,32 @@ TEST(MemoryBudgetTest, DerivedHighPriorityReserveFollowsTestPoolCap) {
   b.ResetForTest(size_t{16} << 30, 0, size_t{8} << 30, false);
   b.SetColumnarPoolLimitForTest(size_t{4} << 30);
   EXPECT_EQ(b.ColumnarHighPriorityReserve(), 0U);
+}
+
+TEST(MemoryBudgetTest,
+     ExplicitHighPriorityReserveClampsOnPoolShrinkAndResetsToAuto) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(size_t{16} << 30, size_t{4} << 30, size_t{8} << 30, false);
+  EXPECT_TRUE(b.IsColumnarHighPriorityReserveExplicitForTest());
+
+  b.SetColumnarHighPriorityReserveForTest(size_t{64} << 20);
+  EXPECT_TRUE(b.IsColumnarHighPriorityReserveExplicitForTest());
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{64} << 20);
+
+  b.SetColumnarPoolLimitForTest(size_t{32} << 20);
+  EXPECT_TRUE(b.IsColumnarHighPriorityReserveExplicitForTest());
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{32} << 20);
+
+  b.SetColumnarPoolLimitForTest(size_t{8} << 30);
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{32} << 20);
+
+  b.ResetColumnarHighPriorityReserveToAutoForTest();
+  EXPECT_FALSE(b.IsColumnarHighPriorityReserveExplicitForTest());
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{64} << 20);
+
+  b.SetColumnarPoolLimitForTest(size_t{32} << 20);
+  EXPECT_EQ(b.ColumnarHighPriorityReserve(), size_t{8} << 20);
 }
 
 TEST(MemoryBudgetTest, ConcurrentNormalAndHighColumnarReservationsBalance) {

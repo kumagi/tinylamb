@@ -422,6 +422,11 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void SetPoolFloorsForTest(size_t storage_floor, size_t columnar_floor,
                             size_t query_floor, size_t tx_floor) noexcept;
   void SetColumnarHighPriorityReserveForTest(size_t bytes) noexcept;
+  [[nodiscard]] bool IsColumnarHighPriorityReserveExplicitForTest()
+      const noexcept {
+    return columnar_high_prio_reserve_explicit_.load(std::memory_order_acquire);
+  }
+  void ResetColumnarHighPriorityReserveToAutoForTest() noexcept;
   [[nodiscard]] bool UnderMemoryPressure() const noexcept;
   [[nodiscard]] uint64_t SampledRssBytes(
       bool force_refresh = false) const noexcept;

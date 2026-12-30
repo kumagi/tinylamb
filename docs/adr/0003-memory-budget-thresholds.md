@@ -79,17 +79,22 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
   **`kCodegen` および `kSpillableQuery` は絶対に回収しない。**
 - `(kColumnar, kHigh)`: プール上限不足時は `{kColumnar, kQueryMetadataCache, kCodegen}`、
   ソフト上限/RSS 超過時は `{kColumnar, kQueryMetadataCache, kCleanStorage, kCodegen}`、
-  さらに `soft_exceeded || from_rss` のとき `kSpillableQuery` を追加する。
+  さらに `soft_exceeded || !check_rss_pressure_` のとき `kSpillableQuery` を追加する
+  （MB-2 により純 RSS 超過では `kSpillableQuery` をスキップする）。
 - `kQuery` / `kStorage` / `kTx`: プール上限不足時は当該プールを解放できるステージ
   （`kStorage` は `kCleanStorage` のみ）、ソフト上限/RSS 超過時は全 5 ステージ
-  （ただし MB-2 により非 `kColumnar` プールは純 RSS 超過で `kSpillableQuery` をスキップする:
+  （ただし MB-2 により純 RSS 超過では `kSpillableQuery` をスキップする:
   `soft_exceeded || !check_rss_pressure_`）。
 
 純 RSS 超過時の回収と `resident_mmap_` 返却:
 
 - `check_rss_pressure_` が有効で `rss_now + bytes > RssWarnLimit()` のとき、
-  `ReclaimCallContext::from_rss_pressure = true` を設定し、
-  回収目標を `target = max(target, SatAdd(SatSub(rss_now, RssWarnLimit()), bytes))` に広げる。
+  `ReclaimCallContext::from_rss_pressure = true` を設定する。
+  追跡量のソフト上限不足（`tracked_target`）とライブの RSS 超過量
+  （`rss_deficit(r) = r >= rss_warn ? SatAdd(r - rss_warn, bytes) : SatSub(bytes, rss_warn - r)`）を分離して保持し、
+  各ステージの目標を `stage_target = max(live_tracked_need, live_rss_need)`、
+  `stage_from_rss = live_rss_need > 0` として再計算・`tl_reclaim_ctx` 更新する
+  （RSS が警戒線を下回った後の後続ステージは余計な RSS 再サンプリングや `ReleaseFreeHeapToOs()` を行わない）。
 - `from_rss && hooks_ran` の各ステージ直後は、まず `SampledRssBytes(true)` を実行して予約を再試行する。
   `platform::ReleaseFreeHeapToOs()`（および 2 回目の `SampledRssBytes(true)`）は
   `freed > 0 || total_used` が低下したときのみ呼び、20 ms の purge クールダウンを温存する。
