@@ -99,6 +99,10 @@ class ExternalSorter {
     //   run buffer instead of emitting single-row runs.
     size_t merge_budget_bytes{0};
     size_t min_worker_budget_bytes{0};
+    // When true and a limited grant is attached (with no global op override),
+    // follow grant->OperatorBudgetBytes() dynamically instead of clamping to
+    // the initial memory_budget_bytes snapshot.
+    bool follow_grant_budget{false};
   };
 
   explicit ExternalSorter(Options options);

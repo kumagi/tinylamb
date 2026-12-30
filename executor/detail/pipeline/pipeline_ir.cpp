@@ -309,15 +309,31 @@ PipelineContext::PipelineContext(TransactionContext* txn_in,
       permitted_dop(std::max<size_t>(1, dop_in)),
       grant(std::move(grant_in)) {}
 
+size_t PipelineContext::LiveWaveShare() const noexcept {
+  if (wave_dop_budget_ > 0) {
+    return wave_share_;
+  }
+  if (wave_stage_count_ == 0) {
+    return 0;
+  }
+  if (!grant.Unlimited()) {
+    const size_t granted = grant.GrantedBytes();
+    const size_t cap =
+        granted > wave_start_used_ ? (granted - wave_start_used_) : 0;
+    return std::max<size_t>(1, cap / wave_stage_count_);
+  }
+  return wave_share_;
+}
+
 size_t PipelineContext::OperatorBudgetBytes(size_t b_min) const noexcept {
   const size_t override_bytes =
       ProcessMemoryBudget::Global().OpMemoryOverrideBytes();
   if (override_bytes > 0) {
     return b_min > 0 ? std::max(override_bytes, b_min) : override_bytes;
   }
+  const size_t ws = LiveWaveShare();
   auto share = [&](size_t budget) {
-    return wave_share_ ? std::max(b_min, std::min(wave_share_, budget))
-                       : budget;
+    return ws ? std::max(b_min, std::min(ws, budget)) : budget;
   };
   if (!grant.Unlimited()) {
     return share(grant.OperatorBudgetBytes(b_min));
@@ -331,6 +347,50 @@ size_t PipelineContext::OperatorBudgetBytes(size_t b_min) const noexcept {
     return share(std::max<size_t>(b_min, pool_max / (4 * active)));
   }
   return share(std::max<size_t>(b_min, size_t{64} << 20));
+}
+
+bool PipelineContext::TryGrowOperatorBudget(size_t needed_op_budget,
+                                            size_t min_delta) noexcept {
+  if (ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() != 0 ||
+      grant.Unlimited() || !grant.AllowAutoGrow() || grant.SpillRequested() ||
+      wave_dop_budget_ > 0) {
+    return false;
+  }
+  const size_t live_op = OperatorBudgetBytes();
+  if (needed_op_budget > 0 && live_op >= needed_op_budget && min_delta == 0) {
+    return true;
+  }
+  auto sat_add = [](size_t a, size_t b) noexcept {
+    return a > std::numeric_limits<size_t>::max() - b
+               ? std::numeric_limits<size_t>::max()
+               : a + b;
+  };
+  auto sat_mul = [](size_t a, size_t b) noexcept {
+    return (b > 0 && a > std::numeric_limits<size_t>::max() / b)
+               ? std::numeric_limits<size_t>::max()
+               : a * b;
+  };
+  const size_t cur_granted = grant.GrantedBytes();
+  const size_t fixed = grant.FixedResidentBytes();
+  const size_t growing = std::max<size_t>(1, grant.GrowingConsumerCount());
+  const size_t mult = std::max(growing, wave_stage_count_);
+  const size_t base_used =
+      wave_stage_count_ > 0 ? std::max(fixed, wave_start_used_) : fixed;
+  const size_t needed_granted =
+      sat_add(base_used, sat_mul(needed_op_budget, mult));
+  const size_t exact_delta = std::max(
+      needed_granted > cur_granted ? (needed_granted - cur_granted) : size_t{0},
+      min_delta);
+  if (exact_delta == 0) {
+    return false;
+  }
+  const size_t chunk =
+      std::max(exact_delta, std::min<size_t>(cur_granted, size_t{64} << 20));
+  if (grant.TryGrow(chunk)) {
+    return true;
+  }
+  return chunk > exact_delta && grant.TryGrow(exact_delta);
 }
 
 size_t PipelineContext::DopBudgetBytes() const noexcept {
@@ -1669,7 +1729,9 @@ void PipelineContext::BeginWave(
     std::span<const PipelineStageState> stages) noexcept {
   single_stage_ = stages.size() == 1 ? &stages.front() : nullptr;
   wave_share_ = wave_floor_ = wave_dop_budget_ = 0;
+  wave_stage_count_ = wave_start_used_ = 0;
   if (stages.empty()) return;
+  wave_stage_count_ = stages.size();
   for (const auto& stage : stages) {
     if (stage.sink) wave_floor_ += stage.sink->MinWorkerBudgetBytes();
   }
@@ -1678,7 +1740,8 @@ void PipelineContext::BeginWave(
   const size_t granted = grant.GrantedBytes();
   size_t cap = 0;
   if (granted) {
-    cap = granted - std::min(grant.UsedBytes(), granted);
+    wave_start_used_ = std::min(grant.UsedBytes(), granted);
+    cap = granted - wave_start_used_;
     wave_share_ = std::max<size_t>(1, cap / stages.size());
   } else if (stages.size() > 1 && grant.Unlimited()) {
     cap = OperatorBudgetBytes();
@@ -1724,7 +1787,6 @@ Status PipelineContext::Reclaim(PipelineSink& sink,
   const size_t minimum = sink.MinWorkerBudgetBytes();
   if (cause == ReclaimCause::kFailedPull && grant.AllowAutoGrow() &&
       !grant.Unlimited() && !grant.SpillRequested() &&
-      !grant.IsBudgetUnderPressure() &&
       !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
       ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
     // MB-3: grow an underestimated grant from idle pool headroom before
@@ -2921,7 +2983,6 @@ struct StageFrame {
     const bool can_grow =
         !task.grow_retried && !task.retry_pull && ctx->grant.AllowAutoGrow() &&
         !ctx->grant.Unlimited() && !ctx->grant.SpillRequested() &&
-        !ctx->grant.IsBudgetUnderPressure() &&
         !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
         ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0;
     if (can_grow) {
@@ -3784,8 +3845,40 @@ void HashPartitionKeyTile(const TileView& tile,
   }
 }
 
-[[nodiscard]] bool ShouldRunPartitionChain(
-    const PipelinePartitionChain& chain, const PipelineContext& ctx) noexcept {
+[[nodiscard]] size_t EffectiveBudgetWithReclaimableColumnar(
+    const PipelineContext& ctx) noexcept {
+  const size_t op_budget = ctx.OperatorBudgetBytes();
+  if (!ctx.grant.AllowAutoGrow() || ctx.grant.Unlimited() ||
+      ctx.grant.SpillRequested() || ctx.HasWaveMemoryOverride() ||
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() != 0) {
+    return op_budget;
+  }
+  const size_t reclaimable =
+      ProcessMemoryBudget::Global().ReclaimableColumnarBytesEstimate();
+  if (reclaimable == 0) {
+    return op_budget;
+  }
+  const size_t granted = ctx.grant.GrantedBytes();
+  const size_t env_max = QueryMemoryCoordinator::Global().MaxGrantFromEnv();
+  const size_t pool_max = ProcessMemoryBudget::Global().EffectivePoolMaxBytes(
+      MemoryPoolKind::kQuery);
+  const size_t grow_ceiling =
+      env_max == 0 ? pool_max : std::min(env_max, pool_max);
+  const size_t grow_headroom =
+      grow_ceiling > granted ? (grow_ceiling - granted) : 0;
+  const size_t div = std::max<size_t>(
+      1, std::max(ctx.grant.GrowingConsumerCount(), ctx.WaveStageCount()));
+  const size_t borrowable = std::min(reclaimable, grow_headroom) / div;
+  return op_budget > std::numeric_limits<size_t>::max() - borrowable
+             ? std::numeric_limits<size_t>::max()
+             : op_budget + borrowable;
+}
+
+}  // namespace
+
+bool ShouldRunPartitionChain(const PipelinePartitionChain& chain,
+                             const PipelineContext& ctx) noexcept {
   if (!chain.only_when_constrained || chain.force_spill ||
       chain.partition_budget_bytes > 0) {
     return true;
@@ -3794,10 +3887,12 @@ void HashPartitionKeyTile(const TileView& tile,
       ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
     return true;
   }
-  const size_t budget = ctx.OperatorBudgetBytes();
+  const size_t budget = EffectiveBudgetWithReclaimableColumnar(ctx);
   return !ctx.grant.Unlimited() && budget > 0 &&
          chain.estimated_working_set_bytes > budget;
 }
+
+namespace {
 
 [[nodiscard]] bool IsInActivePartitionChain(
     std::span<const std::shared_ptr<const PipelinePartitionChain>> chains,
@@ -6303,7 +6398,7 @@ Status PipelineRunner::AutoWirePartitionChains(
         ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
       return true;
     }
-    const size_t op_budget = ctx_->OperatorBudgetBytes();
+    const size_t op_budget = EffectiveBudgetWithReclaimableColumnar(*ctx_);
     return !ctx_->grant.Unlimited() && op_budget > 0 && est_ws > op_budget;
   };
   auto count_source_uses = [&](const PipelineSource* target) -> size_t {

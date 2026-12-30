@@ -12324,6 +12324,46 @@ TEST(HighProgramTest, WaveBudgetsAccountForResidentStateBeforeWorkersStart) {
   }
 }
 
+TEST(HighProgramTest, WaveBudgetsScaleWithGrantGrowthAndRespectL1aOverride) {
+  auto& budget = ProcessMemoryBudget::Global();
+  if (budget.OpMemoryOverrideBytes() != 0) GTEST_SKIP();
+  const ScopeExit restore([&] {
+    budget.ResetTestKnobs();
+    budget.ResetForTest(ProcessMemoryBudget::kDefaultLimitBytes);
+  });
+  budget.ResetForTest(size_t{64} << 20, size_t{16} << 20, size_t{32} << 20,
+                      /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator qmc(&budget);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        qmc.AcquireGrant(size_t{4} << 20, size_t{1} << 20));
+  grant.EnableAutoGrow(true);
+  PipelineContext ctx(nullptr, std::move(grant));
+  std::array<PipelineStageState, 2> two_stages{};
+
+  ctx.BeginWave(two_stages);
+  ASSERT_EQ(ctx.OperatorBudgetBytes(), size_t{2} << 20);
+  ASSERT_TRUE(ctx.grant.TryGrow(size_t{4} << 20));
+  EXPECT_EQ(ctx.OperatorBudgetBytes(), size_t{4} << 20);
+  EXPECT_TRUE(ctx.TryGrowOperatorBudget(size_t{5} << 20));
+  EXPECT_GE(ctx.OperatorBudgetBytes(), size_t{5} << 20);
+
+  auto pv = std::make_shared<ExecutionPlanVersion>();
+  L1aStageOverride ov;
+  ov.stage_ordinal = 0;
+  ov.memory_budget_bytes = size_t{2} << 20;
+  pv->overrides.push_back(ov);
+  ctx.plan_version = pv;
+  std::array<PipelineStageState, 1> one_stage{};
+  one_stage[0].ordinal = 0;
+  ctx.BeginWave(one_stage);
+  ASSERT_TRUE(ctx.HasWaveMemoryOverride());
+  EXPECT_EQ(ctx.OperatorBudgetBytes(), size_t{2} << 20);
+  EXPECT_NE(ctx.DopBudgetBytes(), ctx.OperatorBudgetBytes());
+  EXPECT_FALSE(ctx.TryGrowOperatorBudget(size_t{6} << 20));
+  ASSERT_TRUE(ctx.grant.TryGrow(size_t{1} << 20));
+  EXPECT_EQ(ctx.OperatorBudgetBytes(), size_t{2} << 20);
+}
+
 TEST(HighProgramTest, RootStateExpiresAtEndOfStreamAndExplainSurvives) {
   struct Source final : PipelineSource {
     StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,

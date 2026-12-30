@@ -177,7 +177,6 @@ class OocSortSink final : public PipelineSink {
   size_t input_rows_{0};
   size_t output_rows_{0};
   size_t worker_count_{1};
-  size_t op_budget_{0};
   std::shared_ptr<std::atomic<size_t>> shared_tuple_bytes_;
   bool spilled_{false};
   bool combined_{false};
@@ -302,7 +301,7 @@ class OocDistinctSink final : public PipelineSink {
   std::vector<Expression> distinct_on_exprs_;
   bool preserve_input_order_{false};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  size_t budget_bytes_{0};
+  std::atomic<size_t> budget_bytes_{0};
   size_t worker_count_{1};
   std::atomic<size_t> shared_mem_bytes_{0};
   bool combined_{false};

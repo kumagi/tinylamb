@@ -18467,8 +18467,11 @@ TEST(PipelineP3bTest, OocWindowSkewFailureFailsClosedOnPullRetry) {
     const std::vector<NamedExpression> outputs{{"c3", call}};
 
     DataChunk dc(in_schema, 15);
+    // 13 x 20 KiB exceeds the 256 KiB operator budget (no longer relying on an
+    // artificial budget/2 split) so the sink genuinely spills into
+    // SkewCallStream.
     for (int64_t i = 0; i < 13; ++i) {
-      std::string pad(10240, static_cast<char>('a' + (i % 26)));
+      std::string pad(20480, static_cast<char>('a' + (i % 26)));
       dc.Append(Row({Value(i), Value(int64_t{0}), Value(std::move(pad))}));
     }
     for (int64_t i = 0; i < 2; ++i) {

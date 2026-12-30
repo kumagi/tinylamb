@@ -565,7 +565,73 @@ void ExternalSorter::SharedOpBudgetCache::ReleaseAll() noexcept {
 
 ExternalSorter::~ExternalSorter() { Reset(); }
 
+namespace {
+bool TryGrowGrantForExternalSorter(const ExternalSorter::Options& options,
+                                   size_t budget, size_t run_bytes,
+                                   size_t row_bytes, bool op_denied,
+                                   bool grant_denied) noexcept {
+  if (options.force_spill ||
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      options.grant == nullptr || options.grant->SpillRequested() ||
+      !options.grant->AllowAutoGrow() || options.grant->Unlimited() ||
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() != 0) {
+    return false;
+  }
+  const size_t grant_op = options.grant->OperatorBudgetBytes();
+  const bool grant_is_binding = options.follow_grant_budget ||
+                                options.memory_budget_bytes == 0 ||
+                                grant_op < options.memory_budget_bytes;
+  if (!grant_is_binding || budget != grant_op) {
+    return false;
+  }
+  size_t deficit = 0;
+  if (budget > 0 && (row_bytes > budget || run_bytes > budget - row_bytes)) {
+    const size_t total =
+        row_bytes > std::numeric_limits<size_t>::max() - run_bytes
+            ? std::numeric_limits<size_t>::max()
+            : row_bytes + run_bytes;
+    deficit = total > budget ? (total - budget) : 0;
+  }
+  if (deficit == 0 && (op_denied || grant_denied)) {
+    deficit = std::max<size_t>(row_bytes, size_t{64} << 10);
+  }
+  if (deficit == 0) {
+    return false;
+  }
+  auto sat_add = [](size_t a, size_t b) noexcept {
+    return a > std::numeric_limits<size_t>::max() - b
+               ? std::numeric_limits<size_t>::max()
+               : a + b;
+  };
+  auto sat_mul = [](size_t a, size_t b) noexcept {
+    return (b > 0 && a > std::numeric_limits<size_t>::max() / b)
+               ? std::numeric_limits<size_t>::max()
+               : a * b;
+  };
+  const size_t growing =
+      std::max<size_t>(1, options.grant->GrowingConsumerCount());
+  const size_t fixed = options.grant->FixedResidentBytes();
+  const size_t needed_granted =
+      sat_add(fixed, sat_mul(sat_add(budget, deficit), growing));
+  const size_t cur_granted = options.grant->GrantedBytes();
+  const size_t exact_delta = std::max(
+      needed_granted > cur_granted ? (needed_granted - cur_granted) : size_t{0},
+      deficit);
+  const size_t chunk =
+      std::max(exact_delta, std::min<size_t>(cur_granted, size_t{64} << 20));
+  if (options.grant->TryGrow(chunk)) {
+    return true;
+  }
+  return chunk > exact_delta && options.grant->TryGrow(exact_delta);
+}
+}  // namespace
+
 size_t ExternalSorter::EffectiveBudgetBytes() const noexcept {
+  if (options_.follow_grant_budget && options_.grant != nullptr &&
+      !options_.grant->Unlimited() &&
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
+    return options_.grant->OperatorBudgetBytes();
+  }
   size_t b = options_.memory_budget_bytes;
   if (options_.grant != nullptr) {
     const size_t grant_op = options_.grant->OperatorBudgetBytes();
@@ -2233,7 +2299,7 @@ Status ExternalSorter::AddRow(Row&& row) {
   }
 
   const size_t row_bytes = EstimateRowMemoryBytes(row);
-  const size_t budget = EffectiveBudgetBytes();
+  size_t budget = EffectiveBudgetBytes();
   const bool always_spill = options_.force_spill ||
                             ProcessMemoryBudget::Global().AlwaysSpillEnabled();
 
@@ -2301,16 +2367,44 @@ Status ExternalSorter::AddRow(Row&& row) {
       options_.min_worker_budget_bytes > 0 &&
       row_bytes <= options_.min_worker_budget_bytes &&
       run_bytes_ <= options_.min_worker_budget_bytes - row_bytes;
-  const bool op_denied =
+  bool op_denied =
       op_budget_cache_.Active(budget) &&
       !(row_op_reserved = op_budget_cache_.Reserve(row_bytes, budget)) &&
       !below_worker_floor;
-  const bool need_flush =
+  bool need_flush =
       (always_spill && !run_rows_.empty() && run_bytes_ >= 16384) ||
       (budget > 0 && (row_bytes > budget || run_bytes_ > budget - row_bytes)) ||
       op_denied ||
       (grant_cache_.has_value() &&
        !(row_grant_reserved = grant_cache_->Reserve(row_bytes)));
+
+  if (need_flush && !always_spill && options_.spill_store != nullptr &&
+      TryGrowGrantForExternalSorter(
+          options_, budget, run_bytes_, row_bytes, op_denied,
+          grant_cache_.has_value() && !row_grant_reserved)) {
+    budget = EffectiveBudgetBytes();
+    if (!row_op_reserved && op_budget_cache_.Active(budget)) {
+      row_op_reserved = op_budget_cache_.Reserve(row_bytes, budget);
+    }
+    const bool post_below_floor =
+        options_.min_worker_budget_bytes > 0 &&
+        row_bytes <= options_.min_worker_budget_bytes &&
+        run_bytes_ <= options_.min_worker_budget_bytes - row_bytes;
+    op_denied = op_budget_cache_.Active(budget) && !row_op_reserved &&
+                !post_below_floor;
+    const bool fits_budget = budget == 0 || (row_bytes <= budget &&
+                                             run_bytes_ <= budget - row_bytes);
+    if (fits_budget && !op_denied && grant_cache_.has_value() &&
+        !row_grant_reserved) {
+      row_grant_reserved = grant_cache_->Reserve(row_bytes);
+    }
+    need_flush = !fits_budget || op_denied ||
+                 (grant_cache_.has_value() && !row_grant_reserved);
+    if (need_flush && row_grant_reserved && grant_cache_.has_value()) {
+      grant_cache_->Release(row_bytes);
+      row_grant_reserved = false;
+    }
+  }
 
   if (need_flush) {
     if (row_op_reserved) {

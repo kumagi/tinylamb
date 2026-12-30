@@ -2966,6 +2966,9 @@ class SkewCallStream {
       deque_grant_cache_.emplace(grant_,
                                  ComputeOocGrantRefillBytes(budget_bytes_));
     }
+    // `deque_tracker_` and `slice_tracker_` (or `minmax_`) are held
+    // simultaneously inside SkewCallStream, so keep each capped at half of
+    // `budget_bytes_` (even on unlimited grants with `OpMemoryOverrideBytes`).
     const size_t half_cap =
         std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
     QueryMemoryGrant::LocalBatchCache* cache_ptr =
@@ -5329,12 +5332,13 @@ std::unique_ptr<SpillableStore> MakeWindowSpillStore(PipelineContext* ctx,
 StatusOr<std::unique_ptr<ExternalSorter>> MakeWindowGroupSorter(
     PipelineContext* ctx, const Schema& input_schema, size_t base_cols,
     const OocWindowSink::SpecGroup& group, size_t budget_bytes,
-    bool force_spill) {
+    bool force_spill, bool follow_grant_budget = false) {
   ASSIGN_OR_RETURN(std::vector<OocSortKey>, keys,
                    MakeSorterKeysForGroup(input_schema, base_cols, group));
   ExternalSorter::Options opts = MakeOocSorterOptions(
       &ctx->spill_store, budget_bytes, &ctx->grant, std::move(keys));
   opts.force_spill = force_spill;
+  opts.follow_grant_budget = follow_grant_budget;
   return std::make_unique<ExternalSorter>(std::move(opts));
 }
 
@@ -8650,9 +8654,9 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
                         ? std::min(budget_bytes_, plan_memory_budget_bytes_)
                         : plan_memory_budget_bytes_;
   }
-  in_mem_budget_ = budget_bytes_ > 0 ? std::max<size_t>(budget_bytes_ / 2,
-                                                        kMinWindowMemBudget)
-                                     : 0;
+  in_mem_budget_ = budget_bytes_ > 0
+                       ? std::max<size_t>(budget_bytes_, kMinWindowMemBudget)
+                       : 0;
   grant_cache_.emplace(&ctx->grant, ComputeOocGrantRefillBytes(budget_bytes_));
   RETURN_IF_FAIL(BuildGroups());
   bool all_share_partition =
@@ -8985,10 +8989,16 @@ Status OocWindowSink::StartSorterFromBufferedRows(
     std::vector<Row>* rows, size_t* bytes_counter,
     std::unique_ptr<ExternalSorter>* sorter_out) {
   const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
+  const bool follow_grant =
+      !force_spill && plan_memory_budget_bytes_ == 0 &&
+      !ctx->grant.Unlimited() &&
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
+      !ctx->HasWaveMemoryOverride() && ctx->WaveStageCount() <= 1 &&
+      ctx->OperatorBudgetBytes() == ctx->grant.OperatorBudgetBytes();
   ASSIGN_OR_RETURN(
       std::unique_ptr<ExternalSorter>, local_sorter,
       MakeWindowGroupSorter(ctx, input_schema_, base_cols, groups_[0],
-                            budget_bytes, force_spill));
+                            budget_bytes, force_spill, follow_grant));
   uint64_t seq = next_seq_;
   size_t spill_iter = 0;
   for (Row& prev : *rows) {
@@ -13765,6 +13775,56 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     return ConsumeRankingTopK(ctx, input, always_spill);
   }
 
+  auto live_budget = [&]() noexcept -> size_t {
+    size_t b = ctx->OperatorBudgetBytes();
+    if (plan_memory_budget_bytes_ > 0) {
+      b = b > 0 ? std::min(b, plan_memory_budget_bytes_)
+                : plan_memory_budget_bytes_;
+    }
+    return b;
+  };
+  auto refresh_budget = [&]() noexcept {
+    budget_bytes_ = live_budget();
+    in_mem_budget_ = budget_bytes_ > 0
+                         ? std::max<size_t>(budget_bytes_, kMinWindowMemBudget)
+                         : 0;
+  };
+  auto try_grow_for = [&](size_t current, size_t add,
+                          bool check_grant_cache) -> bool {
+    if (always_spill) {
+      return false;
+    }
+    refresh_budget();
+    const size_t sat_need = current > std::numeric_limits<size_t>::max() - add
+                                ? std::numeric_limits<size_t>::max()
+                                : current + add;
+    if (WillAddExceed(current, add, in_mem_budget_) &&
+        (plan_memory_budget_bytes_ == 0 ||
+         ctx->OperatorBudgetBytes() < plan_memory_budget_bytes_)) {
+      const size_t target_op =
+          plan_memory_budget_bytes_ > 0
+              ? std::min(sat_need, plan_memory_budget_bytes_)
+              : sat_need;
+      (void)ctx->TryGrowOperatorBudget(target_op, 0);
+      refresh_budget();
+    }
+    if (WillAddExceed(current, add, in_mem_budget_)) {
+      return false;
+    }
+    if (!check_grant_cache || !grant_cache_.has_value()) {
+      return true;
+    }
+    if (grant_cache_->Reserve(add)) {
+      return true;
+    }
+    if (!ctx->TryGrowOperatorBudget(0, add)) {
+      return false;
+    }
+    refresh_budget();
+    return !WillAddExceed(current, add, in_mem_budget_) &&
+           grant_cache_->Reserve(add);
+  };
+
   if (partition_stream_mode_) {
     if (stream_flush_failure_ != Status::kSuccess) {
       return stream_flush_failure_;
@@ -13805,8 +13865,7 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       }
       const size_t rb = EstimateRowMemoryBytes(row);
       if (cur_part_sorter_ == nullptr &&
-          (always_spill || WillAddExceed(cur_part_bytes_, rb, in_mem_budget_) ||
-           (grant_cache_.has_value() && !grant_cache_->Reserve(rb)))) {
+          (always_spill || !try_grow_for(cur_part_bytes_, rb, true))) {
         RETURN_IF_FAIL(StartSorterFromBufferedRows(
             ctx, budget_bytes_, always_spill, &cur_part_rows_, &cur_part_bytes_,
             &cur_part_sorter_));
@@ -13827,9 +13886,7 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
 
   if (!ooc_mode_ && in_mem_tuples_.has_value()) {
     const size_t est_bytes = input.Size() * in_mem_tuples_->Layout().RowWidth();
-    if (always_spill ||
-        WillAddExceed(buffered_bytes_, est_bytes, in_mem_budget_) ||
-        (grant_cache_.has_value() && !grant_cache_->Reserve(est_bytes))) {
+    if (always_spill || !try_grow_for(buffered_bytes_, est_bytes, true)) {
       RETURN_IF_FAIL(TransitionToOoc(ctx));
     } else {
       const size_t before_bytes = in_mem_tuples_->MemoryBytes();
@@ -13840,7 +13897,10 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                 : 0;
         if (grant_cache_.has_value()) {
           if (actual_delta > est_bytes) {
-            if (!grant_cache_->Reserve(actual_delta - est_bytes)) {
+            const size_t extra = actual_delta - est_bytes;
+            if (!grant_cache_->Reserve(extra) &&
+                !(ctx->TryGrowOperatorBudget(0, extra) &&
+                  (refresh_budget(), grant_cache_->Reserve(extra)))) {
               buffered_bytes_ += est_bytes;
               RETURN_IF_FAIL(TransitionToOoc(ctx));
               return Status::kSuccess;
@@ -13850,7 +13910,9 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
           }
         }
         buffered_bytes_ += actual_delta;
-        if (buffered_bytes_ > in_mem_budget_) {
+        refresh_budget();
+        if (buffered_bytes_ > in_mem_budget_ &&
+            !try_grow_for(buffered_bytes_, 0, false)) {
           RETURN_IF_FAIL(TransitionToOoc(ctx));
         }
         return Status::kSuccess;
@@ -13904,9 +13966,7 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     return total;
   }();
   if (!ooc_mode_ &&
-      (always_spill ||
-       WillAddExceed(buffered_bytes_, chunk_bytes, in_mem_budget_) ||
-       (grant_cache_.has_value() && !grant_cache_->Reserve(chunk_bytes)))) {
+      (always_spill || !try_grow_for(buffered_bytes_, chunk_bytes, true))) {
     RETURN_IF_FAIL(TransitionToOoc(ctx));
   }
 

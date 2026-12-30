@@ -10506,5 +10506,362 @@ TEST(PipelineP3bTest, GracePayloadSeparationFaultsAndEarlyStopCleanUp) {
   EXPECT_EQ(starved.live_segments_after, 0U);
 }
 
+TEST(PipelineP3bTest, OocSinksGrowFromReclaimedColumnarInsteadOfSpilling) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&] {
+    budget.ResetTestKnobs();
+    budget.ResetForTest(ProcessMemoryBudget::kDefaultLimitBytes);
+  });
+
+  // Helper that fills kColumnar near the soft limit with a reclaimable cache
+  // while keeping a kHigh reserve untouched, then runs `run_fn`.
+  auto with_reclaimable_columnar = [&](bool always_spill, auto&& run_fn) {
+    budget.ResetTestKnobs();
+    budget.ResetForTest(size_t{32} << 20, size_t{8} << 20, size_t{32} << 20,
+                        /*check_rss_pressure=*/false);
+    budget.SetPoolFloorsForTest(0, 0, 0, 0);
+    budget.SetTestAlwaysSpill(always_spill);
+    const size_t high_bytes = size_t{1} << 20;
+    ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, high_bytes, true,
+                                  MemoryReservePriority::kHigh));
+    const ScopeExit rel_high([&] {
+      budget.Release(MemoryPoolKind::kColumnar, high_bytes,
+                     MemoryReservePriority::kHigh);
+    });
+    const size_t init_grant = size_t{128} << 10;
+    const size_t col_room = budget.ReserveHeadroom(
+        MemoryPoolKind::kColumnar, MemoryReservePriority::kNormal);
+    const size_t col_fill = col_room > (init_grant + (size_t{64} << 10))
+                                ? (col_room - init_grant - (size_t{64} << 10))
+                                : 0;
+    ASSERT_GT(col_fill, size_t{4} << 20);
+    auto col_held = std::make_shared<std::atomic<size_t>>(col_fill);
+    ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, col_fill, true,
+                                  MemoryReservePriority::kNormal));
+    const ScopeExit rel_col([&] {
+      const size_t rem = col_held->exchange(0, std::memory_order_acq_rel);
+      if (rem > 0) {
+        budget.Release(MemoryPoolKind::kColumnar, rem,
+                       MemoryReservePriority::kNormal);
+      }
+    });
+    std::atomic<size_t> reclaim_hits{0};
+    const ScopedReclaimHook col_hook(
+        ReclaimStage::kColumnar,
+        [&](size_t target) -> size_t {
+          reclaim_hits.fetch_add(1, std::memory_order_relaxed);
+          const size_t cur = col_held->load(std::memory_order_acquire);
+          const size_t drop = std::min(cur, target);
+          if (drop > 0) {
+            col_held->fetch_sub(drop, std::memory_order_acq_rel);
+            budget.Release(MemoryPoolKind::kColumnar, drop,
+                           MemoryReservePriority::kNormal);
+          }
+          return drop;
+        },
+        {}, col_held);
+    QueryMemoryCoordinator qmc(&budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(init_grant, init_grant));
+    grant.EnableAutoGrow(true);
+    PipelineContext ctx(nullptr, std::move(grant), 1, {});
+    run_fn(&ctx, init_grant, &reclaim_hits, high_bytes);
+    EXPECT_EQ(budget.ColumnarHighPriorityUsed(), high_bytes);
+  };
+
+  const Schema s(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  const std::string pad(512, 'X');
+  DataChunk chunk(s, 512);
+  for (int64_t i = 0; i < 512; ++i) {
+    chunk.Append(Row({Value(512 - i), Value(std::string(pad))}));
+  }
+
+  // 1. OocSortSink grows from reclaimed kColumnar instead of spilling.
+  with_reclaimable_columnar(
+      /*always_spill=*/false, [&](PipelineContext* ctx, size_t init_grant,
+                                  std::atomic<size_t>* reclaim_hits, size_t) {
+        auto sink = std::make_shared<OocSortSink>(
+            std::vector<OocSortSink::KeySpec>{
+                {.expression = ColumnValueExp("k"), .column_slot = 0}},
+            s);
+        ASSERT_SUCCESS(sink->Init(ctx, 1));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, ctx, 0, chunk));
+        ASSERT_SUCCESS(sink->Combine(ctx));
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                              sink->Finalize(ctx));
+        ASSERT_SUCCESS(src->Open(ctx));
+        size_t total = 0;
+        DataChunk out;
+        while (true) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                TestNextChunk(*src, ctx, &out, 128));
+          if (!more) break;
+          total += out.Size();
+        }
+        EXPECT_EQ(total, 512U);
+        EXPECT_GT(ctx->grant.GrantedBytes(), init_grant);
+        EXPECT_GT(reclaim_hits->load(std::memory_order_relaxed), 0U);
+        EXPECT_EQ(ctx->spill_store.Stats().bytes_written, 0U);
+      });
+
+  // 2. OocSortSink still spills when AlwaysSpill is enabled.
+  with_reclaimable_columnar(
+      /*always_spill=*/true, [&](PipelineContext* ctx, size_t init_grant,
+                                 std::atomic<size_t>*, size_t) {
+        auto sink = std::make_shared<OocSortSink>(
+            std::vector<OocSortSink::KeySpec>{
+                {.expression = ColumnValueExp("k"), .column_slot = 0}},
+            s);
+        ASSERT_SUCCESS(sink->Init(ctx, 1));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, ctx, 0, chunk));
+        ASSERT_SUCCESS(sink->Combine(ctx));
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                              sink->Finalize(ctx));
+        ASSERT_SUCCESS(src->Open(ctx));
+        size_t total = 0;
+        DataChunk out;
+        while (true) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                TestNextChunk(*src, ctx, &out, 128));
+          if (!more) break;
+          total += out.Size();
+        }
+        EXPECT_EQ(total, 512U);
+        EXPECT_EQ(ctx->grant.GrantedBytes(), init_grant);
+        EXPECT_GT(ctx->spill_store.Stats().bytes_written, 0U);
+      });
+
+  // 3. OocDistinctSink (native path via preserve_input_order=true).
+  with_reclaimable_columnar(
+      /*always_spill=*/false, [&](PipelineContext* ctx, size_t init_grant,
+                                  std::atomic<size_t>* reclaim_hits, size_t) {
+        auto sink = std::make_shared<OocDistinctSink>(
+            s, std::vector<slot_t>{0}, "Distinct", std::vector<Expression>{},
+            /*preserve_input_order=*/true);
+        ASSERT_SUCCESS(sink->Init(ctx, 1));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, ctx, 0, chunk));
+        ASSERT_SUCCESS(sink->Combine(ctx));
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                              sink->Finalize(ctx));
+        ASSERT_SUCCESS(src->Open(ctx));
+        size_t total = 0;
+        DataChunk out;
+        while (true) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                TestNextChunk(*src, ctx, &out, 128));
+          if (!more) break;
+          total += out.Size();
+        }
+        EXPECT_EQ(total, 512U);
+        EXPECT_GT(ctx->grant.GrantedBytes(), init_grant);
+        EXPECT_GT(reclaim_hits->load(std::memory_order_relaxed), 0U);
+        EXPECT_EQ(ctx->spill_store.Stats().bytes_written, 0U);
+      });
+
+  // 4. OocWindowSink grows from reclaimed kColumnar instead of spilling.
+  with_reclaimable_columnar(
+      /*always_spill=*/false, [&](PipelineContext* ctx, size_t init_grant,
+                                  std::atomic<size_t>* reclaim_hits, size_t) {
+        auto wf = std::make_shared<WindowFunctionCallExpression>();
+        wf->function = "ROW_NUMBER";
+        wf->order_by = {WindowOrderTerm{.expression = ColumnValueExp("k"),
+                                        .ascending = true,
+                                        .nulls_first = std::nullopt}};
+        std::vector<NamedExpression> outs;
+        outs.emplace_back("rn", wf);
+        Schema ws = s + Schema("wo", {Column("rn", ValueType::kInt64)});
+        auto sink = std::make_shared<OocWindowSink>(s, ws, std::move(outs),
+                                                    false, true);
+        ASSERT_SUCCESS(sink->Init(ctx, 1));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, ctx, 0, chunk));
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                              sink->Finalize(ctx));
+        ASSERT_SUCCESS(src->Open(ctx));
+        size_t total = 0;
+        DataChunk out;
+        while (true) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                TestNextChunk(*src, ctx, &out, 128));
+          if (!more) break;
+          total += out.Size();
+        }
+        EXPECT_EQ(total, 512U);
+        EXPECT_FALSE(sink->Spilled());
+        EXPECT_GT(ctx->grant.GrantedBytes(), init_grant);
+        EXPECT_GT(reclaim_hits->load(std::memory_order_relaxed), 0U);
+        EXPECT_EQ(ctx->spill_store.Stats().bytes_written, 0U);
+      });
+
+  // 5. OocSetOpCoordinator grows from reclaimed kColumnar instead of spilling.
+  with_reclaimable_columnar(
+      /*always_spill=*/false, [&](PipelineContext* ctx, size_t init_grant,
+                                  std::atomic<size_t>* reclaim_hits, size_t) {
+        auto consume_setop = [&](OocSetOpCoordinator& c, size_t src_idx,
+                                 const DataChunk& ch) -> Status {
+          TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+          TileView tile;
+          RETURN_IF_FAIL(TileViewFromDataChunk(ch, arena, &tile));
+          return c.ConsumeFromSource(ctx, src_idx, tile);
+        };
+        auto coord = std::make_shared<OocSetOpCoordinator>(
+            SetOperationKind::kUnion, s, std::vector<Schema>{s, s});
+        ASSERT_SUCCESS(consume_setop(*coord, 0, chunk));
+        ASSERT_SUCCESS(consume_setop(*coord, 1, chunk));
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                              coord->Finalize(ctx));
+        ASSERT_SUCCESS(src->Open(ctx));
+        size_t total = 0;
+        DataChunk out;
+        while (true) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                TestNextChunk(*src, ctx, &out, 128));
+          if (!more) break;
+          total += out.Size();
+        }
+        EXPECT_EQ(total, 512U);
+        EXPECT_GT(ctx->grant.GrantedBytes(), init_grant);
+        EXPECT_GT(reclaim_hits->load(std::memory_order_relaxed), 0U);
+        EXPECT_EQ(ctx->spill_store.Stats().bytes_written, 0U);
+      });
+
+  // 6. ExternalSorter grows when follow_grant_budget=true, spills when false.
+  with_reclaimable_columnar(
+      /*always_spill=*/false, [&](PipelineContext* ctx, size_t init_grant,
+                                  std::atomic<size_t>* reclaim_hits, size_t) {
+        ExternalSorter::Options opts;
+        opts.spill_store = &ctx->spill_store;
+        opts.memory_budget_bytes = size_t{64} << 10;
+        opts.grant = &ctx->grant;
+        opts.keys = {{.column_index = 0}};
+        opts.follow_grant_budget = true;
+        ExternalSorter sorter(std::move(opts));
+        for (int64_t i = 0; i < 512; ++i) {
+          ASSERT_SUCCESS(
+              sorter.AddRow(Row({Value(512 - i), Value(std::string(pad))})));
+        }
+        ASSERT_SUCCESS(sorter.Finish());
+        EXPECT_FALSE(sorter.Spilled());
+        EXPECT_GT(ctx->grant.GrantedBytes(), init_grant);
+        EXPECT_GT(reclaim_hits->load(std::memory_order_relaxed), 0U);
+      });
+  with_reclaimable_columnar(
+      /*always_spill=*/false, [&](PipelineContext* ctx, size_t init_grant,
+                                  std::atomic<size_t>* reclaim_hits, size_t) {
+        ExternalSorter::Options opts;
+        opts.spill_store = &ctx->spill_store;
+        opts.memory_budget_bytes = size_t{64} << 10;
+        opts.grant = &ctx->grant;
+        opts.keys = {{.column_index = 0}};
+        opts.follow_grant_budget = false;
+        ExternalSorter sorter(std::move(opts));
+        for (int64_t i = 0; i < 512; ++i) {
+          ASSERT_SUCCESS(
+              sorter.AddRow(Row({Value(512 - i), Value(std::string(pad))})));
+        }
+        ASSERT_SUCCESS(sorter.Finish());
+        EXPECT_TRUE(sorter.Spilled());
+        EXPECT_EQ(ctx->grant.GrantedBytes(), init_grant);
+        EXPECT_EQ(reclaim_hits->load(std::memory_order_relaxed), 0U);
+      });
+
+  // 7. L1a memory_budget_bytes override caps OocSortSink / ExternalSorter
+  // (follow_grant_budget must stay false even when the grant is larger).
+  with_reclaimable_columnar(
+      /*always_spill=*/false,
+      [&](PipelineContext* ctx, size_t, std::atomic<size_t>*, size_t) {
+        ASSERT_TRUE(ctx->grant.TryGrow(size_t{2} << 20));
+        const size_t grown_grant = ctx->grant.GrantedBytes();
+        auto sink = std::make_shared<OocSortSink>(
+            std::vector<OocSortSink::KeySpec>{
+                {.expression = ColumnValueExp("k"), .column_slot = 0}},
+            s);
+        auto pv = std::make_shared<ExecutionPlanVersion>();
+        L1aStageOverride ov;
+        ov.stage_ordinal = 0;
+        ov.memory_budget_bytes = size_t{256} << 10;
+        pv->overrides.push_back(ov);
+        ctx->plan_version = pv;
+        std::array<PipelineStageState, 1> one_stage{};
+        one_stage[0].ordinal = 0;
+        one_stage[0].sink = sink;
+        ctx->BeginWave(one_stage);
+        ASSERT_TRUE(ctx->HasWaveMemoryOverride());
+        ASSERT_EQ(ctx->OperatorBudgetBytes(), size_t{256} << 10);
+        ASSERT_SUCCESS(sink->Init(ctx, 1));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, ctx, 0, chunk));
+        ASSERT_SUCCESS(sink->Combine(ctx));
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                              sink->Finalize(ctx));
+        ASSERT_SUCCESS(src->Open(ctx));
+        size_t total = 0;
+        DataChunk out;
+        while (true) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                TestNextChunk(*src, ctx, &out, 128));
+          if (!more) break;
+          total += out.Size();
+        }
+        EXPECT_EQ(total, 512U);
+        EXPECT_EQ(ctx->grant.GrantedBytes(), grown_grant);
+        EXPECT_GT(ctx->spill_store.Stats().bytes_written, 0U);
+      });
+}
+
+TEST(PipelineP3bTest,
+     PartitionChainSkipsPreWiringWhenReclaimableColumnarCoversWorkingSet) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&] {
+    budget.ResetTestKnobs();
+    budget.ResetForTest(ProcessMemoryBudget::kDefaultLimitBytes);
+  });
+  budget.ResetForTest(size_t{32} << 20, size_t{8} << 20, size_t{16} << 20,
+                      /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator qmc(&budget);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        qmc.AcquireGrant(size_t{256} << 10, size_t{256} << 10));
+  grant.EnableAutoGrow(true);
+  PipelineContext ctx(nullptr, std::move(grant), 1, {});
+  PipelinePartitionChain chain;
+  chain.only_when_constrained = true;
+  chain.estimated_working_set_bytes = size_t{2} << 20;
+
+  // No reclaimable kColumnar hint (e.g. pinned): still wires partition chain.
+  EXPECT_TRUE(ShouldRunPartitionChain(chain, ctx));
+
+  // Reclaimable kColumnar hint covers est_ws: skips pre-wiring.
+  const size_t hint_bytes = size_t{4} << 20;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, hint_bytes, true,
+                                MemoryReservePriority::kNormal));
+  const ScopeExit rel_col([&] {
+    budget.Release(MemoryPoolKind::kColumnar, hint_bytes,
+                   MemoryReservePriority::kNormal);
+  });
+  auto col_hint = std::make_shared<std::atomic<size_t>>(hint_bytes);
+  const ScopedReclaimHook col_hook(
+      ReclaimStage::kColumnar, [](size_t) { return size_t{0}; }, {}, col_hint);
+  EXPECT_FALSE(ShouldRunPartitionChain(chain, ctx));
+
+  // AlwaysSpill forces partition chain even when kColumnar is reclaimable.
+  budget.SetTestAlwaysSpill(true);
+  EXPECT_TRUE(ShouldRunPartitionChain(chain, ctx));
+  budget.SetTestAlwaysSpill(false);
+
+  // When other pool floors consume SoftLimit(), EffectivePoolMaxBytes(kQuery)
+  // is 0 (zero capacity, not uncapped) so partition chain stays pre-wired even
+  // with reclaimable kColumnar and auto-grow enabled.
+  const size_t soft = budget.SoftLimit();
+  budget.SetPoolFloorsForTest(0, 0, 0, soft);
+  ASSERT_EQ(budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), 0U);
+  EXPECT_TRUE(ShouldRunPartitionChain(chain, ctx));
+  budget.SetPoolFloorsForTest(0, 0, 0, 0);
+  ASSERT_GT(budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), 0U);
+  EXPECT_FALSE(ShouldRunPartitionChain(chain, ctx));
+
+  // Disabled auto-grow still wires partition chain.
+  ctx.grant.EnableAutoGrow(false);
+  EXPECT_TRUE(ShouldRunPartitionChain(chain, ctx));
+}
+
 }  // namespace
 }  // namespace tinylamb
