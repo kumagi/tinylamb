@@ -195,6 +195,13 @@ TinylambSliceEq(const StringSlice* lhs, const StringSlice* rhs) noexcept {
              : 0ULL;
 }
 
+// Tier-D / no-`.bc` fallback of `TinylambBcHashSlice` (P3-1b `kTupleSlice`):
+// `HashBytes64` over the slice bytes, bit-identical to `ooc::HashTupleKeys`.
+extern "C" TINYLAMB_JIT_HELPER_CC uint64_t
+TinylambHashSlice(const StringSlice* s, uint64_t seed) noexcept {
+  return HashBytes64(s->View(), seed);
+}
+
 extern "C" TINYLAMB_JIT_HELPER_CC int32_t
 TinylambSliceCmp(const StringSlice* lhs, const StringSlice* rhs) noexcept {
   const uint32_t llen = lhs->length;
@@ -1431,6 +1438,7 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("memset", &std::memset);
   add("TinylambMemcmp", &TinylambMemcmp);
   add("TinylambSliceEq", &TinylambSliceEq);
+  add("TinylambHashSlice", &TinylambHashSlice);
   add("TinylambSliceCmp", &TinylambSliceCmp);
   add("TinylambSliceAsciiEqCi", &TinylambSliceAsciiEqCi);
   add("TinylambProbeInInt64", &TinylambProbeInInt64);

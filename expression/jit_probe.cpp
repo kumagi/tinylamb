@@ -308,9 +308,21 @@ struct HtTupleCompositeDesc {
   uint64_t* scratch{nullptr};  // `kTupleScratchBytes`, 64 B aligned
 };
 
+// P3-1b: `kTupleSlice` (INT64 + binary VARCHAR keys over P3-1a slab words).
+struct HtTupleSliceDesc {
+  HtTupleHotCommon c{};
+  uint64_t num_keys{0};
+  const JitHtProbeStage::SliceKeyCol* key_cols{nullptr};
+  uint64_t* scratch{nullptr};  // `kTupleScratchBytes`, 64 B aligned
+};
+
 static_assert(offsetof(HtTupleU128Desc, c) == 0 &&
               offsetof(HtTupleMultiInt64Desc, c) == 0 &&
-              offsetof(HtTupleCompositeDesc, c) == 0);
+              offsetof(HtTupleCompositeDesc, c) == 0 &&
+              offsetof(HtTupleSliceDesc, c) == 0);
+static_assert(sizeof(JitHtProbeStage::SliceKeyCol) == 24 &&
+              offsetof(JitHtProbeStage::SliceKeyCol, word) == 16 &&
+              offsetof(JitHtProbeStage::SliceKeyCol, is_slice) == 20);
 static_assert(std::is_standard_layout_v<HtTupleU128Desc> &&
               offsetof(HtTupleU128Desc, scratch) ==
                   sizeof(HtTupleHotCommon) + 4 * sizeof(uint64_t) &&
@@ -1583,13 +1595,23 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
   const bool is_u128 = kernel == K::kTupleU128;
   const bool is_multi = kernel == K::kTupleMultiInt64;
   const bool is_comp = kernel == K::kTupleComposite;
-  if (!is_u128 && !is_multi && !is_comp) return std::nullopt;
+  const bool is_slice = kernel == K::kTupleSlice;
+  if (!is_u128 && !is_multi && !is_comp && !is_slice) return std::nullopt;
   const size_t desc_bytes = is_u128    ? sizeof(HtTupleU128Desc)
                             : is_multi ? sizeof(HtTupleMultiInt64Desc)
+                            : is_slice ? sizeof(HtTupleSliceDesc)
                                        : sizeof(HtTupleCompositeDesc);
   const uint32_t scr_off = is_u128    ? offsetof(HtTupleU128Desc, scratch)
                            : is_multi ? offsetof(HtTupleMultiInt64Desc, scratch)
+                           : is_slice ? offsetof(HtTupleSliceDesc, scratch)
                                       : offsetof(HtTupleCompositeDesc, scratch);
+  const uint32_t nk_off = is_multi   ? offsetof(HtTupleMultiInt64Desc, num_keys)
+                          : is_slice ? offsetof(HtTupleSliceDesc, num_keys)
+                                     : offsetof(HtTupleCompositeDesc, num_keys);
+  const uint32_t cols_off = is_multi ? offsetof(HtTupleMultiInt64Desc, cols)
+                            : is_slice
+                                ? offsetof(HtTupleSliceDesc, key_cols)
+                                : offsetof(HtTupleCompositeDesc, key_cols);
 
   LambSsaBuilder b(std::string(fn_name), SsaType::I64(), "tinylamb.ht_probe");
   const uint8_t a_desc = b.AddAliasDomain("desc", /*readonly=*/true);
@@ -1627,6 +1649,58 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
           ? b.AddParam(SsaParam{.name = "spec_flags", .type = SsaType::I64()})
           : kInvalidSsaValue;
   const uint32_t h_cont = AddTupleContSlowHelper(b);
+  // P3-1b: embedded `.bc` `StringSlice` hash / equality (inlined; the
+  // `> 12 B` tail compare keeps only the cold `preserve_most`
+  // `TinylambMemcmp` call).
+  uint32_t sp_hash_slice = 0;
+  uint32_t sp_hash_slice_cold = 0;
+  uint32_t sp_slice_eq = 0;
+  if (is_slice) {
+    sp_hash_slice = b.AddCallSpec(SsaExternalCallSpec{
+        .name = "TinylambBcHashSlice",
+        .fallback_name = "TinylambHashSlice",
+        .ret_type = SsaType::I64(),
+        .arg_types = {SsaType::Ptr(), SsaType::I64()},
+        .is_bc = true,
+        .preserve_most = true,
+        .readonly = true,
+        .no_sync_no_free = true,
+        .readonly_args = {0},
+        .nonnull_args = {0},
+        .mem_mode = 2U,
+        .nocapture_args = {0},
+    });
+    // `len > 12` hashes stay out of line (cold `preserve_most`), so only the
+    // loop-free `len <= 12` path of the `.bc` helper is inlined.
+    // `mem_mode = 2` (`memory(read)`): `len > 12` reads `tail.ptr` bytes,
+    // which are not argument memory.
+    sp_hash_slice_cold = b.AddCallSpec(SsaExternalCallSpec{
+        .name = "TinylambHashSlice",
+        .ret_type = SsaType::I64(),
+        .arg_types = {SsaType::Ptr(), SsaType::I64()},
+        .preserve_most = true,
+        .readonly = true,
+        .no_sync_no_free = true,
+        .readonly_args = {0},
+        .nonnull_args = {0},
+        .mem_mode = 2U,
+        .nocapture_args = {0},
+    });
+    sp_slice_eq = b.AddCallSpec(SsaExternalCallSpec{
+        .name = "TinylambBcSliceEq",
+        .fallback_name = "TinylambSliceEq",
+        .ret_type = SsaType::I64(),
+        .arg_types = {SsaType::Ptr(), SsaType::Ptr()},
+        .is_bc = true,
+        .preserve_most = true,
+        .readonly = true,
+        .no_sync_no_free = true,
+        .readonly_args = {0, 1},
+        .nonnull_args = {0, 1},
+        .mem_mode = 2U,
+        .nocapture_args = {0, 1},
+    });
+  }
 
   auto ld_u64 = [&](uint32_t off) {
     return b.DescLoad(desc, off, SsaType::I64());
@@ -1867,21 +1941,17 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
 
   // Pass A (`kTupleMultiInt64` / `kTupleComposite`): NULL / dictionary-miss
   // status and hash per row.
-  {
+  if (!is_slice) {
     auto al = b.BeginLoop(SsaRegionKind::kLoopVec, "htc.r", c_zero, tile_len,
                           {}, 1, 0, 0, true, true);
     const TupleMbuf m = EmitTupleMbuf(b, pc.scr());
     const SsaValueId r = b.Add(pc.begin(), al.iv);
     const SsaValueId sel = ld_ptr(offsetof(CDesc, sel), a_sel);
-    const SsaValueId nk =
-        is_multi ? ld_u64(offsetof(HtTupleMultiInt64Desc, num_keys))
-                 : ld_u64(offsetof(HtTupleCompositeDesc, num_keys));
+    const SsaValueId nk = ld_u64(nk_off);
     const SsaValueId nulls_arr =
         is_multi ? ld_ptr(offsetof(HtTupleMultiInt64Desc, nulls), a_in)
                  : kInvalidSsaValue;
-    const SsaValueId cols_arr =
-        is_multi ? ld_ptr(offsetof(HtTupleMultiInt64Desc, cols), a_in)
-                 : ld_ptr(offsetof(HtTupleCompositeDesc, key_cols), a_in);
+    const SsaValueId cols_arr = ld_ptr(cols_off, a_in);
     const SsaValueId has_sel = b.IsNotNullPtr(sel);
     auto ih_sel = b.BeginIf("htc.sel", has_sel, std::array{SsaType::I64()});
     const SsaValueId sr =
@@ -2037,6 +2107,96 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
     b.StoreAt(m.st, al.iv, b.Select(skip, c_nil32, c_zero32), 4);
     (void)b.EndLoop(al, {});
   }
+  if (is_slice) {
+    using SCol = JitHtProbeStage::SliceKeyCol;
+    // Pass A0 (`kTupleSlice`): probe row and selection-NULL status.
+    {
+      auto al = b.BeginLoop(SsaRegionKind::kLoopVec, "hts.r", c_zero, tile_len,
+                            {}, 1, 0, 0, true, true);
+      const TupleMbuf m = EmitTupleMbuf(b, pc.scr());
+      const SsaValueId r = b.Add(pc.begin(), al.iv);
+      const SsaValueId sel = ld_ptr(offsetof(CDesc, sel), a_sel);
+      const SsaValueId has_sel = b.IsNotNullPtr(sel);
+      auto ih_sel = b.BeginIf("htc.sel", has_sel, std::array{SsaType::I64()});
+      const SsaValueId sr =
+          b.ZExt(b.LoadAt(sel, r, SsaType::U32(), 4), SsaType::I64());
+      b.BeginElse(ih_sel, std::array{sr});
+      const SsaValueId pr = b.EndIf(ih_sel, std::array{r})[0];
+      const SsaValueId is_nr =
+          b.And(has_sel, b.ICmp(SsaCmpPred::kEq, pr, c_null_row));
+      b.StoreAt(m.pr, al.iv,
+                b.Select(is_nr, c_nil32, b.Trunc(pr, SsaType::U32())), 4);
+      // Defined hash for skipped rows (pass B prefetches `dir[h & mask]`).
+      b.StoreAt(m.h, al.iv, c_zero, 8);
+      b.StoreAt(m.st, al.iv, b.Select(is_nr, c_nil32, c_zero32), 4);
+      (void)b.EndLoop(al, {});
+    }
+    // Pass A1: key-major NULL check and hash fold (`HashInt64` / `.bc`
+    // `HashBytes64`, `HashCombine64` in key order, as `ooc::HashTupleKeys`),
+    // keeping only one key's column state live per row loop. Branching
+    // around an empty tile keeps LLVM from versioning an empty key loop.
+    auto ih_ne = b.BeginIf("hts.ne", b.ICmp(SsaCmpPred::kNe, tile_len, c_zero));
+    {
+      auto kl = b.BeginLoop(SsaRegionKind::kLoopVec, "hts.kk", c_zero,
+                            ld_u64(nk_off), {}, 1, 0, 0, true, true);
+      const SsaValueId kcol_p =
+          b.Gep(ld_ptr(cols_off, a_in), kl.iv, sizeof(SCol));
+      const SsaValueId knbm =
+          b.Load(b.Gep(kcol_p, b.ConstI64(offsetof(SCol, null_bm)), 1),
+                 SsaType::Ptr(a_in), 8);
+      const SsaValueId kdata =
+          b.Load(b.Gep(kcol_p, b.ConstI64(offsetof(SCol, data)), 1),
+                 SsaType::Ptr(a_in), 8);
+      const SsaValueId k_is_slice =
+          b.ICmp(SsaCmpPred::kNe,
+                 b.Load(b.Gep(kcol_p, b.ConstI64(offsetof(SCol, is_slice)), 1),
+                        SsaType::U32(), 4),
+                 c_zero32);
+      const SsaValueId k_first = b.ICmp(SsaCmpPred::kEq, kl.iv, c_zero);
+      auto rl = b.BeginLoop(SsaRegionKind::kLoopVec, "hts.kr", c_zero, tile_len,
+                            {}, 1, 0, 0, true, true);
+      const TupleMbuf m = EmitTupleMbuf(b, pc.scr());
+      auto ih_live = b.BeginIf(
+          "hts.kl", b.ICmp(SsaCmpPred::kNe,
+                           b.LoadAt(m.st, rl.iv, SsaType::U32(), 4), c_nil32));
+      const SsaValueId pr =
+          b.ZExt(b.LoadAt(m.pr, rl.iv, SsaType::U32(), 4), SsaType::I64());
+      auto ih_n =
+          b.BeginIf("hts.kn", b.LoadBit(knbm, pr, 1, /*maybe_absent=*/true), {},
+                    SsaBranchHint::kUnlikely);
+      b.StoreAt(m.st, rl.iv, c_nil32, 4);
+      b.StoreAt(m.pr, rl.iv, c_nil32, 4);
+      b.BeginElse(ih_n);
+      auto ih_ks = b.BeginIf("hts.ks", k_is_slice, std::array{SsaType::I64()});
+      {
+        const SsaValueId sp = b.Gep(kdata, pr, sizeof(StringSlice));
+        const SsaValueId slen = b.Load(sp, SsaType::U32(), 4);
+        auto ih_sl = b.BeginIf(
+            "hts.hl",
+            b.ICmp(SsaCmpPred::kUGt, slen,
+                   b.ConstI(SsaType::U32(), StringSlice::kInlineLimit)),
+            std::array{SsaType::I64()}, SsaBranchHint::kUnlikely);
+        b.BeginElse(ih_sl, std::array{b.CallCold(sp_hash_slice_cold,
+                                                 std::array{sp, c_zero})});
+        const SsaValueId hs = b.EndIf(
+            ih_sl,
+            std::array{b.CallBc(sp_hash_slice, std::array{sp, c_zero})})[0];
+        b.BeginElse(ih_ks, std::array{hs});
+      }
+      const SsaValueId hk = b.EndIf(
+          ih_ks,
+          std::array{b.HashInt64(b.LoadAt(kdata, pr, SsaType::I64(), 8))})[0];
+      const SsaValueId nh = b.Select(
+          k_first, hk,
+          b.HashCombine64(b.LoadAt(m.h, rl.iv, SsaType::I64(), 8), hk));
+      b.StoreAt(m.h, rl.iv, nh, 8);
+      b.EndIf(ih_n);
+      b.EndIf(ih_live);
+      (void)b.EndLoop(rl, {});
+      (void)b.EndLoop(kl, {});
+    }
+    b.EndIf(ih_ne);
+  }
 
   auto pr_null_of = [&](const TupleMbuf& m, SsaValueId idx) {
     const SsaValueId pr32 = b.LoadAt(m.pr, idx, SsaType::U32(), 4);
@@ -2051,10 +2211,8 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
   SsaValueId c_nk = kInvalidSsaValue;
   SsaValueId c_cols = kInvalidSsaValue;
   pc.prelude = [&]() {
-    c_nk = is_multi ? ld_u64(offsetof(HtTupleMultiInt64Desc, num_keys))
-                    : ld_u64(offsetof(HtTupleCompositeDesc, num_keys));
-    c_cols = is_multi ? ld_ptr(offsetof(HtTupleMultiInt64Desc, cols), a_in)
-                      : ld_ptr(offsetof(HtTupleCompositeDesc, key_cols), a_in);
+    c_nk = ld_u64(nk_off);
+    c_cols = ld_ptr(cols_off, a_in);
   };
   EmitTuplePassC(
       pc, tile_len,
@@ -2074,6 +2232,50 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
           const SsaValueId gv = b.LoadAt(rkeys, el.iv, SsaType::I64(), 8);
           b.BreakIf(b.ICmp(SsaCmpPred::kNe, pv, gv),
                     std::array{b.ConstBool(false)});
+          const auto eq_ok = b.EndLoop(el, std::array{b.ConstBool(true)});
+          b.BreakIf(eq_ok[0], std::array{cur32, cur32, nxt32});
+          return;
+        }
+        if (is_slice) {
+          // P3-1b: INT64 keys compare record word `word`; zero-padded probe
+          // slices compare the record slice at `word, word + 1`
+          // (`StringSlice::Equals`).
+          using SCol = JitHtProbeStage::SliceKeyCol;
+          const SsaValueId kcols = c_cols;
+          auto el =
+              b.BeginLoop(SsaRegionKind::kLoopVec, "hts.eh", c_zero, nk,
+                          std::array{b.ConstBool(true)}, 1, 0, 0, true, true);
+          const SsaValueId cp = b.Gep(kcols, el.iv, sizeof(SCol));
+          const SsaValueId kdata =
+              b.Load(b.Gep(cp, b.ConstI64(offsetof(SCol, data)), 1),
+                     SsaType::Ptr(a_in), 8);
+          const SsaValueId wi =
+              b.ZExt(b.Load(b.Gep(cp, b.ConstI64(offsetof(SCol, word)), 1),
+                            SsaType::U32(), 4),
+                     SsaType::I64());
+          const SsaValueId k_is_slice =
+              b.ICmp(SsaCmpPred::kNe,
+                     b.Load(b.Gep(cp, b.ConstI64(offsetof(SCol, is_slice)), 1),
+                            SsaType::U32(), 4),
+                     c_zero32);
+          const SsaValueId bw = b.Gep(rkeys, wi, 8);
+          auto ih_es =
+              b.BeginIf("hts.es", k_is_slice, std::array{SsaType::Bool()});
+          {
+            // Inlined `.bc` `SliceEq`: length + 4 B prefix word first, the
+            // second zero-padded word for `len <= 12`, else the cold
+            // `TinylambMemcmp` tail compare.
+            const SsaValueId sp = b.Gep(kdata, pr, sizeof(StringSlice));
+            const SsaValueId seq =
+                b.ICmp(SsaCmpPred::kNe,
+                       b.CallBc(sp_slice_eq, std::array{bw, sp}), c_zero);
+            b.BeginElse(ih_es, std::array{seq});
+          }
+          const SsaValueId ieq =
+              b.ICmp(SsaCmpPred::kEq, b.LoadAt(kdata, pr, SsaType::I64(), 8),
+                     b.Load(bw, SsaType::I64(), 8));
+          const SsaValueId keq = b.EndIf(ih_es, std::array{ieq})[0];
+          b.BreakIf(b.Not(keq), std::array{b.ConstBool(false)});
           const auto eq_ok = b.EndLoop(el, std::array{b.ConstBool(true)});
           b.BreakIf(eq_ok[0], std::array{cur32, cur32, nxt32});
           return;
@@ -2727,6 +2929,7 @@ constexpr const char* kHtProbeStarSingletonSym =
 constexpr const char* kHtProbeTupleU128Sym = "tinylamb_ht_probe_u128";
 constexpr const char* kHtProbeTupleMultiI64Sym = "tinylamb_ht_probe_multi_i64";
 constexpr const char* kHtProbeTupleCompositeSym = "tinylamb_ht_probe_composite";
+constexpr const char* kHtProbeTupleSliceSym = "tinylamb_ht_probe_slice";
 
 struct HtKernelSpec {
   StageProgram::HtLayout layout;
@@ -2766,6 +2969,8 @@ constexpr array<HtKernelSpec, JitHtProbeStage::kKernelCount> kHtKernelSpecs{{
      false, kHtProbeTupleMultiI64Sym},
     {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
      false, kHtProbeTupleCompositeSym},
+    {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
+     false, kHtProbeTupleSliceSym},
 }};
 
 CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel, JitCompileTier tier) {
@@ -2783,7 +2988,8 @@ CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel, JitCompileTier tier) {
   std::optional<LambSsaProgram> prog;
   if (k == JitHtProbeStage::Kernel::kTupleU128 ||
       k == JitHtProbeStage::Kernel::kTupleMultiInt64 ||
-      k == JitHtProbeStage::Kernel::kTupleComposite) {
+      k == JitHtProbeStage::Kernel::kTupleComposite ||
+      k == JitHtProbeStage::Kernel::kTupleSlice) {
     prog = BuildHtProbeCompositeSsa(k, spec.sym, simd_w);
   } else if (spec.is_insert_build) {
     prog = BuildHtInsertBuildSsa(StageProgram::BuildHtInsertBuild(spec.layout),
@@ -2806,6 +3012,9 @@ CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel, JitCompileTier tier) {
   opt.target_vec_lanes_64 = simd_w;
   opt.enable_micro_buffer = (k == JitHtProbeStage::Kernel::kFlatPairs);
   opt.allow_stack_scratch = false;
+  // P3-1b: `kTupleSlice` keeps one copy of each pass (no `has_sel` loop
+  // versioning) to stay inside the G5 `ht_probe` compile / `%rsp` budget.
+  if (k == JitHtProbeStage::Kernel::kTupleSlice) opt.enable_unswitch = false;
   return CompileLambSsaProgram(*prog, tier, spec.sym, opt);
 }
 
@@ -3204,6 +3413,39 @@ uint64_t TupleRecKey(const uint8_t* rec, uint32_t k) noexcept {
   uint64_t v = 0;
   std::memcpy(&v, rec + JitHtProbeStage::kTupleRecKeyOff + 8U * k, sizeof(v));
   return v;
+}
+
+// P3-1b: a `ProbeTupleSlice` table/key set is well-formed iff every record
+// word is named by exactly one key: INT64 keys the `key_words` leading words,
+// slices one aligned word pair of the trailing `slice_words`.
+bool TupleSliceTableMatches(const JitHtProbeStage::TupleTable& t,
+                            const JitHtProbeStage::SliceKeyCol* cols,
+                            uint32_t num_keys) noexcept {
+  const uint64_t kw = t.key_words;
+  const uint64_t sw = t.slice_words;
+  if (t.dir == nullptr || kw > JitHtProbeStage::kMaxSliceKeys ||
+      sw > 2U * JitHtProbeStage::kMaxSliceKeys || (sw & 1U) != 0U ||
+      t.stride !=
+          JitHtProbeStage::TupleRecordStride(static_cast<uint32_t>(kw + sw))) {
+    return false;
+  }
+  uint64_t used = 0;
+  uint64_t words = 0;
+  bool any_slice = false;
+  for (uint32_t k = 0; k < num_keys; ++k) {
+    const auto& col = cols[k];
+    if (col.data == nullptr || col.is_slice > 1U) return false;
+    const uint64_t w = col.word;
+    const uint64_t n = col.is_slice != 0U ? 2U : 1U;
+    const bool in_range = col.is_slice != 0U ? (w >= kw && w + 1U < kw + sw &&
+                                                ((w - kw) & 1U) == 0U)
+                                             : w < kw;
+    if (!in_range || ((used >> w) & 1U) != 0U) return false;
+    used |= (n == 2U ? uint64_t{3} : uint64_t{1}) << w;
+    words += n;
+    any_slice = any_slice || col.is_slice != 0U;
+  }
+  return any_slice && words == kw + sw;
 }
 
 template <typename ExtractFn, typename EqFn>
@@ -3843,6 +4085,88 @@ size_t JitHtProbeStage::ProbeTupleComposite(
           const uint64_t bv = col.code_bytes == 8 ? TupleRecKey(rec, in_slot++)
                                                   : col.build_codes[e];
           if (bv != scratch[k]) return false;
+        }
+        return true;
+      });
+}
+
+size_t JitHtProbeStage::ProbeTupleSlice(
+    CompositeMode mode, const TupleTable& table, const SliceKeyCol* key_cols,
+    uint32_t num_keys, const uint32_t* sel, size_t begin, size_t count,
+    uint32_t* out_probe, uint32_t* out_build, uint32_t* out_cont_probe,
+    uint32_t* out_cont_next, size_t* out_cont_count) const noexcept {
+  SetOpt(out_cont_count, size_t{0});
+  if (count == 0 || num_keys == 0 || num_keys > kMaxSliceKeys ||
+      key_cols == nullptr) {
+    return 0;
+  }
+  if (!TupleSliceTableMatches(table, key_cols, num_keys)) return SIZE_MAX;
+  uint64_t ccnt = 0;
+  const auto [c, cold] =
+      MakeTupleDescPair(mode, table, sel, begin, count, out_probe, out_build,
+                        out_cont_probe, out_cont_next, &ccnt);
+#ifdef TINYLAMB_HAS_LLVM
+  if (fn_ != nullptr && kernel_ == Kernel::kTupleSlice) {
+    auto* f = reinterpret_cast<TupleDescRetFn>(fn_);
+    const size_t n = RunTupleTiles(
+        c, cold,
+        [&](const HtTupleHotCommon& tile_c, const HtTupleColdCtx& tile_cold,
+            uint64_t* tile_scratch, size_t chunk) noexcept {
+          pin_->RecordExecution(chunk);
+          const HtTupleSliceDesc desc{tile_c, num_keys, key_cols, tile_scratch};
+          return CallJit(f, &desc, &tile_cold);
+        });
+    SetOpt(out_cont_count, static_cast<size_t>(ccnt));
+    return n;
+  }
+#endif
+  // Tier C0 reference: same hash fold and (`SliceEq`) slice equality as the
+  // kernel.
+  array<StringSlice, kMaxSliceKeys> pslices{};
+  array<uint64_t, kMaxSliceKeys> pints{};
+  return RunCompositeProbeTierC0(
+      c, cold, mode, out_cont_count,
+      [&](uint32_t pr, uint64_t* h) noexcept {
+        for (uint32_t k = 0; k < num_keys; ++k) {
+          const SliceKeyCol& col = key_cols[k];
+          if (BitmapBit(col.null_bm, pr)) return CompositeKeyStatus::kNull;
+          uint64_t hk = 0;
+          if (col.is_slice != 0U) {
+            pslices[k] = static_cast<const StringSlice*>(col.data)[pr];
+            hk = HashBytes64(pslices[k].View());
+          } else {
+            const int64_t v = static_cast<const int64_t*>(col.data)[pr];
+            pints[k] = U64(v);
+            hk = HashInt64(v);
+          }
+          *h = k == 0 ? hk : HashCombine64(*h, hk);
+        }
+        return CompositeKeyStatus::kOk;
+      },
+      [&](uint32_t, const uint8_t* rec) noexcept {
+        for (uint32_t k = 0; k < num_keys; ++k) {
+          const SliceKeyCol& col = key_cols[k];
+          if (col.is_slice == 0U) {
+            if (TupleRecKey(rec, col.word) != pints[k]) return false;
+            continue;
+          }
+          const StringSlice& ps = pslices[k];
+          const uint8_t* bw = rec + kTupleRecKeyOff + 8U * col.word;
+          array<uint64_t, 2> bwords{};
+          array<uint64_t, 2> pwords{};
+          std::memcpy(bwords.data(), bw, sizeof(bwords));
+          std::memcpy(pwords.data(), &ps, sizeof(pwords));
+          if (bwords[0] != pwords[0]) return false;
+          if (ps.IsInlined()) {
+            if (bwords[1] != pwords[1]) return false;
+            continue;
+          }
+          StringSlice bs;
+          std::memcpy(&bs, bw, sizeof(bs));
+          if (std::memcmp(bs.tail.ptr + 4, ps.tail.ptr + 4, ps.length - 4U) !=
+              0) {
+            return false;
+          }
         }
         return true;
       });

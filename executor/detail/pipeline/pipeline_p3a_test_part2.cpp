@@ -13003,5 +13003,96 @@ TEST(PipelineP3aTest, P31InlineSliceRejectsCaseInsensitiveCollations) {
   }
 }
 
+// P3-1b: the `kTupleSlice` LambSSA kernel serves binary VARCHAR / mixed
+// INT64 + VARCHAR tuple probes (`TINYLAMB_JIT_SYNC=1`) with results identical
+// to the C++ inline-slab probe (`TINYLAMB_DISABLE_STAGE_JIT=1`), and never
+// fires for runtime `und:ci` probe text.
+TEST(PipelineP3aTest, P31SliceKernelFiresAndMatchesDisabledStageJit) {
+  const std::vector<std::string> vocab = P31Vocabulary();
+  const std::vector<std::vector<ValueType>> shapes{
+      {ValueType::kVarChar},
+      {ValueType::kInt64, ValueType::kVarChar},
+      {ValueType::kVarChar, ValueType::kInt64}};
+  for (const auto& keys : shapes) {
+    const size_t nk = keys.size();
+    std::vector<Column> cols;
+    for (size_t k = 0; k < nk; ++k) {
+      cols.emplace_back("k" + std::to_string(k), keys[k]);
+    }
+    cols.emplace_back("v", ValueType::kInt64);
+    const Schema sc("t", cols);
+    auto key_value = [&](size_t k, size_t id, size_t div) -> Value {
+      if (keys[k] == ValueType::kVarChar) {
+        return Value(std::string(vocab[(id + k) % vocab.size()]));
+      }
+      return Value(static_cast<int64_t>((id / div) % 3));
+    };
+    std::vector<Row> build;
+    std::vector<Row> probe;
+    for (size_t id = 0; id < 3 * vocab.size(); ++id) {
+      if (id % 5 == 4) continue;
+      std::vector<Value> vals;
+      for (size_t k = 0; k < nk; ++k) vals.push_back(key_value(k, id, 3));
+      vals.emplace_back(static_cast<int64_t>(id));
+      build.emplace_back(vals);
+    }
+    for (size_t id = 0; id < 4 * vocab.size(); ++id) {
+      std::vector<Value> vals;
+      for (size_t k = 0; k < nk; ++k) {
+        vals.push_back(id % 17 == k ? Value() : key_value(k, id, 2));
+      }
+      vals.emplace_back(static_cast<int64_t>(10000 + id));
+      probe.emplace_back(vals);
+    }
+    std::vector<JoinKind> kinds{JoinKind::kInner, JoinKind::kLeftOuter,
+                                JoinKind::kSemi, JoinKind::kAnti};
+    if (nk == 1) kinds.push_back(JoinKind::kNullAwareAnti);
+    for (const JoinKind kind : kinds) {
+      SCOPED_TRACE(testing::Message()
+                   << "nk=" << nk << " kind=" << static_cast<int>(kind));
+      P31JoinRun on;
+      {
+        const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+        const ScopedEnvVar enable("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
+        on = RunP31TupleJoin(kind, false, sc, nk, build, probe, false);
+      }
+      P31JoinRun off;
+      {
+        const ScopedEnvVar disable("TINYLAMB_DISABLE_STAGE_JIT", "1");
+        off = RunP31TupleJoin(kind, false, sc, nk, build, probe, false);
+      }
+
+      EXPECT_EQ(on.rows, P31Expected(kind, nk, build, probe));
+      EXPECT_EQ(on.rows, off.rows);
+      EXPECT_EQ(off.ht_probe_llvm_rows, 0U);
+      if (JitInt64Kernels::Available()) {
+        EXPECT_GT(on.ht_probe_llvm_rows, 0U);
+      }
+      EXPECT_EQ(on.used_after, 0U);
+      EXPECT_EQ(off.used_after, 0U);
+    }
+  }
+
+  // Runtime `und:ci` probe text keeps the row compare (no slice kernel).
+  const Schema sc(
+      "t", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  std::vector<Row> build;
+  std::vector<Row> probe;
+  for (size_t i = 0; i < vocab.size(); ++i) {
+    build.push_back(
+        Row({Value(std::string(vocab[i])), Value(static_cast<int64_t>(i))}));
+    probe.push_back(Row(
+        {Value(std::string(vocab[i]))
+             .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive)),
+         Value(static_cast<int64_t>(1000 + i))}));
+  }
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  const P31JoinRun ci =
+      RunP31TupleJoin(JoinKind::kInner, false, sc, 1, build, probe, false);
+  EXPECT_EQ(ci.rows, P31Expected(JoinKind::kInner, 1, build, probe));
+  EXPECT_EQ(ci.ht_probe_llvm_rows, 0U);
+  EXPECT_EQ(ci.used_after, 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

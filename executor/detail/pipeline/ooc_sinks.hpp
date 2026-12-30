@@ -2234,6 +2234,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   bool probe_eof_{false};
   bool drain_unmatched_build_{false};
   bool parallel_drain_unmatched_{false};
+  // P3-1b: `JitHtProbeStage::kTupleSlice` tuple probes enabled, read once per
+  // `Open()` / `OpenParallel()` (never per probe batch).
+  bool tuple_slice_jit_{false};
   bool emit_surrogate_ids_{false};
   bool emit_build_row_ids_{false};
   std::atomic<size_t> parallel_remaining_probe_workers_{0};

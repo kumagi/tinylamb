@@ -522,10 +522,14 @@ class JitHtProbeStage {
     kTupleU128 = 12,
     kTupleMultiInt64 = 13,
     kTupleComposite = 14,
-    kCount = 15,
+    kTupleSlice = 15,
+    kCount = 16,
   };
   static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
   static constexpr size_t kMaxCompositeKeys = 16;
+  // `ProbeTupleSlice` key cap (keeps pass C's unrolled-free key loop and the
+  // G5 `ht_probe` compile budget bounded).
+  static constexpr size_t kMaxSliceKeys = 8;
 
   enum class CompositeMode : uint8_t {
     kInner = 0,
@@ -545,6 +549,17 @@ class JitHtProbeStage {
     uint32_t dict_size{0};
     const uint64_t* dict_hashes{nullptr};
     const uint32_t* build_codes{nullptr};
+  };
+  // P3-1b `ProbeTupleSlice` key: `is_slice == 0` reads `const int64_t*`
+  // INT64/DATE/TIME values compared with record word `word`; `is_slice == 1`
+  // reads 16 B zero-padded (`StringSlice::Equals` form) binary-collation
+  // `const StringSlice*` values compared with the zero-padded slice at record
+  // words `word, word + 1`.
+  struct SliceKeyCol {
+    const void* data{nullptr};
+    const uint64_t* null_bm{nullptr};
+    uint32_t word{0};
+    uint32_t is_slice{0};
   };
 
   // K18a `ColocatedSaltedBlockTable` for composite-key tuple joins: a tagged
@@ -732,6 +747,15 @@ class JitHtProbeStage {
       size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
       uint32_t* out_cont_probe, uint32_t* out_cont_next,
       size_t* out_cont_count) const noexcept;
+  //  - `ProbeTupleSlice` (P3-1b): 1..kMaxSliceKeys INT64/DATE/TIME and binary
+  //    VARCHAR keys over a P3-1a table whose keys are all inline (every INT64
+  //    word and slice word named exactly once). Hashes match
+  //    `ooc::HashTupleKeys` (`HashInt64` / `HashBytes64`, `HashCombine64`).
+  [[nodiscard]] size_t ProbeTupleSlice(
+      CompositeMode mode, const TupleTable& table, const SliceKeyCol* key_cols,
+      uint32_t num_keys, const uint32_t* sel, size_t begin, size_t count,
+      uint32_t* out_probe, uint32_t* out_build, uint32_t* out_cont_probe,
+      uint32_t* out_cont_next, size_t* out_cont_count) const noexcept;
 
   // 1-GPR descriptor ABI of the probe/build stages (zero stack args).
   using DescRetFn = uint64_t (*)(const void*);

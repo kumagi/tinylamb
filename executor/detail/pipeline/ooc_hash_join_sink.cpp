@@ -2899,7 +2899,7 @@ Status ProbeTupleBatch(
     const JoinOutputLayout* layout, PipelineWeights* weights,
     std::vector<uint32_t>* bsel_out, const BuildIdEmitter& id_emitter,
     std::vector<uint64_t>* cached_hashes, std::vector<uint8_t>* cached_has_null,
-    bool* hashes_valid) {
+    bool* hashes_valid, bool allow_slice_jit) {
   if (!jc.tuple_index_ready || *rcur >= probe_chunk.Size() ||
       out->Size() >= max_rows) {
     return Status::kSuccess;
@@ -3013,6 +3013,14 @@ Status ProbeTupleBatch(
   }
   if (all_int && tt.SliceWords() != 0U) all_int = false;
   const bool inline_cmp = CanCompareTupleInline(jc, probe_chunk);
+  // P3-1b: binary VARCHAR / mixed INT64 + VARCHAR keys over the P3-1a slab
+  // (every key inline, untagged binary probe text). `allow_slice_jit` is the
+  // probe source's `Open()`-time stage-JIT gate.
+  const bool use_slice = allow_slice_jit && comp_mode_ok && !all_int &&
+                         !use_comp_dict && inline_cmp &&
+                         tt.SliceWords() != 0U &&
+                         num_keys <= JitHtProbeStage::kMaxSliceKeys;
+  using SliceKind = TupleHashTable::KeyKind;
   // Build entry `e` matches logical probe row `lr` under SQL `=`.
   auto keys_equal = [&](uint32_t e, uint32_t lr) noexcept {
     if (inline_cmp) {
@@ -3023,12 +3031,13 @@ Status ProbeTupleBatch(
                                   jc.tuple_build_keys, jc.tuple_probe_keys);
   };
   bool jit_done = false;
-  if (all_int || use_comp_dict) {
+  if (all_int || use_comp_dict || use_slice) {
     static_assert(kPaxDictCodeMiss == std::numeric_limits<uint32_t>::max());
     const auto kernel =
         all_int ? (num_keys == 2 ? JitHtProbeStage::Kernel::kTupleU128
                                  : JitHtProbeStage::Kernel::kTupleMultiInt64)
-                : JitHtProbeStage::Kernel::kTupleComposite;
+        : use_slice ? JitHtProbeStage::Kernel::kTupleSlice
+                    : JitHtProbeStage::Kernel::kTupleComposite;
     const auto ht_jit = JitHtProbeStage::Acquire(kernel);
     if (ht_jit) {
       using CM = JitHtProbeStage::CompositeMode;
@@ -3089,8 +3098,15 @@ Status ProbeTupleBatch(
           if (use_comp_dict && jc.composite_dict_index->cols[k].is_dict) {
             continue;
           }
+          const bool slice_key =
+              use_slice && tt.key_kind[k] == SliceKind::kSlice;
+          const PhysTypeKind want_kind =
+              slice_key ? PhysTypeKind::kSlice16 : PhysTypeKind::kI64;
+          // `kTupleSlice` compares zero-padded slices; unproven padding is
+          // normalized by the decode path below.
           if (pc.encoding != TileEncoding::kFlat ||
-              pc.phys_type.kind != PhysTypeKind::kI64 || pc.data == nullptr) {
+              pc.phys_type.kind != want_kind || pc.data == nullptr ||
+              (slice_key && !pc.repr.slice_zero_padded)) {
             zero_copy = false;
           }
         }
@@ -3102,22 +3118,29 @@ Status ProbeTupleBatch(
         const size_t dec_win = std::min<size_t>({cap, n - r, kCompWin});
         std::vector<int64_t> dec_vals;
         std::vector<uint32_t> dec_codes;
+        std::vector<StringSlice> dec_slices;
         std::array<size_t, JitHtProbeStage::kMaxCompositeKeys> dec_off{};
         bool dec_ok = true;
         if (!zero_copy) {
           size_t int_dec_cols = 0;
           size_t dict_dec_cols = 0;
+          size_t slice_dec_cols = 0;
           for (size_t k = 0; k < num_keys; ++k) {
             if (use_comp_dict && jc.composite_dict_index->cols[k].is_dict) {
               dec_off[k] = dict_dec_cols * dec_win;
               ++dict_dec_cols;
+            } else if (use_slice && tt.key_kind[k] == SliceKind::kSlice) {
+              dec_off[k] = slice_dec_cols * dec_win;
+              ++slice_dec_cols;
             } else {
               dec_off[k] = int_dec_cols * dec_win;
               ++int_dec_cols;
             }
           }
-          const size_t dec_bytes = int_dec_cols * dec_win * sizeof(int64_t) +
-                                   dict_dec_cols * dec_win * sizeof(uint32_t);
+          const size_t dec_bytes =
+              int_dec_cols * dec_win * sizeof(int64_t) +
+              dict_dec_cols * dec_win * sizeof(uint32_t) +
+              slice_dec_cols * dec_win * sizeof(StringSlice);
           if (ctx != nullptr) {
             if (!use_comp_dict) {
               remap_cache = BatchCache(&ctx->grant, 0);
@@ -3132,6 +3155,9 @@ Status ProbeTupleBatch(
                   }
                   if (dict_dec_cols > 0) {
                     dec_codes.resize(dict_dec_cols * dec_win);
+                  }
+                  if (slice_dec_cols > 0) {
+                    dec_slices.resize(slice_dec_cols * dec_win);
                   }
                 },
                 "composite probe decode scratch failed");
@@ -3149,6 +3175,16 @@ Status ProbeTupleBatch(
           std::array<JitHtProbeStage::CompositeKeyCol,
                      JitHtProbeStage::kMaxCompositeKeys>
               comp_cols{};
+          std::array<JitHtProbeStage::SliceKeyCol,
+                     JitHtProbeStage::kMaxSliceKeys>
+              slice_cols{};
+          // P3-1b key `k` reading `data` (record word from the P3-1a layout).
+          auto set_slice_col = [&](size_t k, const void* data,
+                                   const uint64_t* nbm) {
+            if (!use_slice) return;
+            const bool is_s = tt.key_kind[k] == SliceKind::kSlice;
+            slice_cols[k] = {data, nbm, tt.key_word[k], is_s ? 1U : 0U};
+          };
           std::array<uint32_t, kCompWin> fh_p;
           std::array<uint32_t, kCompWin> fh_b;
           std::array<uint32_t, kCompWin> cp;
@@ -3175,6 +3211,7 @@ Status ProbeTupleBatch(
                 null_ptrs[k] = pc.HasNulls() ? pc.null_bm : nullptr;
                 comp_cols[k] = {8, int_ptrs[k], null_ptrs[k], nullptr,
                                 0, nullptr,     nullptr};
+                set_slice_col(k, pc.data, null_ptrs[k]);
               }
             }
           }
@@ -3194,10 +3231,14 @@ Status ProbeTupleBatch(
                 bool any_n = false;
                 const bool is_d =
                     use_comp_dict && jc.composite_dict_index->cols[k].is_dict;
+                const bool is_s =
+                    use_slice && tt.key_kind[k] == SliceKind::kSlice;
                 int64_t* dst_vals =
-                    is_d ? nullptr : (dec_vals.data() + dec_off[k]);
+                    (is_d || is_s) ? nullptr : (dec_vals.data() + dec_off[k]);
                 uint32_t* dst_codes =
                     is_d ? (dec_codes.data() + dec_off[k]) : nullptr;
+                StringSlice* dst_slices =
+                    is_s ? (dec_slices.data() + dec_off[k]) : nullptr;
                 for (size_t i = 0; i < win; ++i) {
                   const uint32_t pr =
                       probe_chunk.MapRow(static_cast<uint32_t>(r + i));
@@ -3207,7 +3248,13 @@ Status ProbeTupleBatch(
                     any_n = true;
                     continue;
                   }
-                  if (is_d) {
+                  if (is_s) {
+                    const StringSlice& sl =
+                        tile_detail::ReadSlicePhysical(pc, pr);
+                    dst_slices[i] = sl.IsInlined()
+                                        ? StringSlice::MakeInline(sl.View())
+                                        : sl;
+                  } else if (is_d) {
                     const uint8_t cb = pc.meta.dict.code_bytes;
                     dst_codes[i] = cb == 1
                                        ? pc.As<uint8_t>()[pr]
@@ -3228,11 +3275,14 @@ Status ProbeTupleBatch(
                                   pc.meta.dict.dict_size,
                                   dc.entry_hashes.data(),
                                   dc.build_codes.data()};
+                } else if (is_s) {
+                  set_slice_col(k, dst_slices, nbm);
                 } else {
                   int_ptrs[k] = dst_vals;
                   null_ptrs[k] = nbm;
                   comp_cols[k] = {8, int_ptrs[k], nbm,    nullptr,
                                   0, nullptr,     nullptr};
+                  set_slice_col(k, dst_vals, nbm);
                 }
               }
             }
@@ -3254,6 +3304,11 @@ Status ProbeTupleBatch(
               fh_n = ht_jit->ProbeTupleMultiInt64(
                   cmode, tview, static_cast<uint32_t>(num_keys),
                   int_ptrs.data(), null_ptrs.data(), call_sel, call_begin, win,
+                  fh_p.data(), out_b, out_cp, out_cn, out_cc);
+            } else if (kernel == JitHtProbeStage::Kernel::kTupleSlice) {
+              fh_n = ht_jit->ProbeTupleSlice(
+                  cmode, tview, slice_cols.data(),
+                  static_cast<uint32_t>(num_keys), call_sel, call_begin, win,
                   fh_p.data(), out_b, out_cp, out_cn, out_cc);
             } else {
               fh_n = ht_jit->ProbeTupleComposite(
@@ -16777,9 +16832,18 @@ bool OocAdaptiveHashProbeSource::Published() const noexcept {
          join_ctx_->published_ready == required_ready_;
 }
 
+namespace {
+// P3-1b `JitHtProbeStage::kTupleSlice` gate (`ProbeTupleBatch`).
+bool TupleSliceJitEnabled() noexcept {
+  return JitInt64Kernels::Available() && StageEvalEnabled() &&
+         !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+}
+}  // namespace
+
 Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   if (!Published()) return Status::kInvalidArgument;
   auto& jc = *join_ctx_;
+  tuple_slice_jit_ = TupleSliceJitEnabled();
   if (jc.spilled && ctx == nullptr) {
     return StatusError(Sc::kInvalidArgument, kErrNoCtx);
   }
@@ -16994,6 +17058,7 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
     return Open(ctx);
   }
   auto& jc = *join_ctx_;
+  tuple_slice_jit_ = TupleSliceJitEnabled();
   if (jc.spilled) {
     RETURN_IF_FAIL(Open(ctx));
   } else {
@@ -17561,7 +17626,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
                 : nullptr,
             weights, id_emitter.Active() ? &pw.build_match_indices : nullptr,
             id_emitter, &pw.tuple_probe_hashes, &pw.tuple_probe_has_null,
-            &pw.tuple_probe_hashes_valid));
+            &pw.tuple_probe_hashes_valid, tuple_slice_jit_));
         if (((jc.tuple_residual || !join_ctx_->output_layout.slots.empty()) &&
              !out_b.Empty()) ||
             out_b.Size() >= row_cap) {
@@ -18125,7 +18190,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
                 : nullptr,
             weights, id_emitter.Active() ? &build_match_indices_ : nullptr,
             id_emitter, &tuple_probe_hashes_, &tuple_probe_has_null_,
-            &tuple_probe_hashes_valid_));
+            &tuple_probe_hashes_valid_, tuple_slice_jit_));
         if (((jc.tuple_residual || !join_ctx_->output_layout.slots.empty()) &&
              !out_b.Empty()) ||
             out_b.Size() >= row_cap) {

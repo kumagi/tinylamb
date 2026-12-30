@@ -82,7 +82,9 @@ after clearing null-supplying columns via `Column::Projected`.
     ungrouped reduce, and fused star-join/grouped-agg stages.
   - `jit_agg.cpp` — LambSSA grouped-aggregate SoA/record lowerers and dispatch.
   - `jit_probe.cpp` — `JitHtProbeStage` LambSSA probe/build lowerers across all
-    15 hash-join layouts and composite/star-join probe dispatch.
+    16 hash-join layouts (including the P3-1b `kTupleSlice` binary VARCHAR /
+    mixed INT64 + VARCHAR tuple probe over P3-1a inline `StringSlice` slab
+    words) and composite/star-join probe dispatch.
   - `jit_encoded.cpp` — `JitEncodedStage` and `JitEncodedCodecStage` LambSSA
     lowerers (FastLanes/Dict/ForBp/Rle codecs, `LookupOrCompileEncodedStage`).
   - `jit_window_sort.cpp` — `JitWindowStage` LambSSA lowerers (17 window

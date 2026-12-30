@@ -25761,6 +25761,266 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   }
 }
 
+// P3-1b: `kTupleSlice` over a P3-1a slab (leading INT64 words, trailing
+// zero-padded `StringSlice` word pairs) matches its Tier C0 reference
+// bit-for-bit and SQL `=` (NULLs, empty, embedded NUL, 12/13/40/5000 B)
+// across every composite mode.
+TEST(JitTest, P31TupleSliceKernelMatchesTierC0AndBruteForce) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitHtProbeStage::Kernel;
+  using M = JitHtProbeStage::CompositeMode;
+  using SCol = JitHtProbeStage::SliceKeyCol;
+  using J = JitHtProbeStage;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  const std::vector<std::string> vocab = {"",
+                                          "a",
+                                          "A",
+                                          std::string("\0", 1),
+                                          std::string("a\0b", 3),
+                                          "abcd",
+                                          "abcde",
+                                          "abcdefghijkl",
+                                          "abcdefghijkL",
+                                          "abcdefghijklm",
+                                          std::string(39, 'q') + "1",
+                                          std::string(39, 'q') + "2",
+                                          "zzzz" + std::string(36, 'q'),
+                                          std::string(4999, 'x') + "1",
+                                          std::string(4999, 'x') + "2"};
+  auto make_slice = [](const std::string& s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+  // Key `k` of a shape is a slice (`true`) or an INT64 (`false`).
+  const std::vector<std::vector<bool>> shapes{
+      {true}, {false, true}, {true, false}, {true, false, true}};
+  for (const char* tier : {"A", "B", "D"}) {
+    const ScopedEnvVar te("TINYLAMB_JIT_TIER", tier);
+    const auto ks = J::Acquire(K::kTupleSlice);
+    const auto kc0 = J::Acquire(K::kTupleComposite);  // Tier C0 reference
+    ASSERT_TRUE(ks && kc0) << tier;
+    for (const auto& shape : shapes) {
+      const uint32_t nk = static_cast<uint32_t>(shape.size());
+      uint32_t ni = 0;
+      uint32_t nsl = 0;
+      std::vector<uint32_t> word(nk);
+      for (uint32_t k = 0; k < nk; ++k) {
+        if (!shape[k]) word[k] = ni++;
+      }
+      for (uint32_t k = 0; k < nk; ++k) {
+        if (shape[k]) word[k] = ni + 2U * nsl++;
+      }
+      const uint32_t stride = J::TupleRecordStride(ni + 2U * nsl);
+      struct BRow {
+        std::vector<size_t> s;  // vocab index per slice key
+        std::vector<int64_t> v;
+      };
+      std::vector<BRow> brows;
+      for (size_t i = 0; i < vocab.size() * 2; ++i) {
+        if (i % 7 == 6) continue;
+        BRow r;
+        for (uint32_t k = 0; k < nk; ++k) {
+          r.s.push_back((i + k) % vocab.size());
+          r.v.push_back(static_cast<int64_t>((i / 3) % 3) - 1);
+        }
+        brows.push_back(r);
+        if (i % 4 == 0) brows.push_back(r);  // 1:N
+      }
+      auto row_hash = [&](const std::vector<size_t>& s,
+                          const std::vector<int64_t>& v) {
+        uint64_t h = 0;
+        for (uint32_t k = 0; k < nk; ++k) {
+          const uint64_t hk =
+              shape[k] ? HashBytes64(vocab[s[k]]) : HashInt64(v[k]);
+          h = k == 0 ? hk : HashCombine64(h, hk);
+        }
+        return h;
+      };
+      for (const size_t mask : {size_t{3}, size_t{4095}}) {
+        std::vector<uint64_t> dir(mask + 1, J::kTupleDirEmpty);
+        std::vector<uint64_t> slab(brows.size() * stride / 8 + 1, 0);
+        auto* base = reinterpret_cast<uint8_t*>(slab.data());
+        for (uint32_t i = 0; i < brows.size(); ++i) {
+          uint8_t* rec = base + size_t{i} * stride;
+          const uint64_t h = row_hash(brows[i].s, brows[i].v);
+          const uint16_t salt = HashSpec::Salt16(h);
+          std::memcpy(rec + J::kTupleRecSaltOff, &salt, sizeof(salt));
+          for (uint32_t k = 0; k < nk; ++k) {
+            uint8_t* w = rec + J::kTupleRecKeyOff + 8U * word[k];
+            if (shape[k]) {
+              const StringSlice sl = make_slice(vocab[brows[i].s[k]]);
+              std::memcpy(w, &sl, sizeof(sl));
+            } else {
+              std::memcpy(w, &brows[i].v[k], 8);
+            }
+          }
+          J::TupleDirLink(&dir[HashSpec::Bucket(h, mask)], rec, salt, i);
+        }
+        const J::TupleTable table{dir.data(), base, mask, stride, ni, 2U * nsl};
+        // Probe rows: every vocab entry with matching / missing INT64 keys
+        // and NULL keys (zero-padded slices, the `SliceKeyCol` contract).
+        constexpr size_t kP = 40;
+        std::vector<std::vector<StringSlice>> pslices(
+            nk, std::vector<StringSlice>(kP));
+        std::vector<std::vector<int64_t>> pints(nk, std::vector<int64_t>(kP));
+        std::vector<std::array<uint64_t, 1>> pnulls(nk, {0});
+        std::vector<std::vector<size_t>> pidx(kP, std::vector<size_t>(nk));
+        for (size_t r = 0; r < kP; ++r) {
+          for (uint32_t k = 0; k < nk; ++k) {
+            pidx[r][k] = (r + k) % vocab.size();
+            pslices[k][r] = make_slice(vocab[pidx[r][k]]);
+            pints[k][r] = static_cast<int64_t>((r / 3) % 4) - 1;
+            if (r % 13 == 5 + k) pnulls[k][0] |= uint64_t{1} << r;
+          }
+        }
+        std::vector<SCol> cols(nk);
+        for (uint32_t k = 0; k < nk; ++k) {
+          cols[k] = {shape[k] ? static_cast<const void*>(pslices[k].data())
+                              : static_cast<const void*>(pints[k].data()),
+                     pnulls[k][0] != 0 ? pnulls[k].data() : nullptr, word[k],
+                     shape[k] ? 1U : 0U};
+        }
+        auto probe_null = [&](size_t r) {
+          for (uint32_t k = 0; k < nk; ++k) {
+            if ((pnulls[k][0] >> r) & 1U) return true;
+          }
+          return false;
+        };
+        auto matches = [&](size_t r, uint32_t b) {
+          for (uint32_t k = 0; k < nk; ++k) {
+            if (shape[k] ? vocab[pidx[r][k]] != vocab[brows[b].s[k]]
+                         : pints[k][r] != brows[b].v[k]) {
+              return false;
+            }
+          }
+          return true;
+        };
+        std::vector<uint32_t> sel(kP);
+        for (size_t r = 0; r < kP; ++r) sel[r] = static_cast<uint32_t>(r);
+        sel[7] = kNullRowIndex;
+        for (const bool with_sel : {false, true}) {
+          for (const M mode : {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti,
+                               M::kProbeOuter}) {
+            SCOPED_TRACE(testing::Message()
+                         << tier << " nk=" << nk << " mask=" << mask << " sel="
+                         << with_sel << " mode=" << static_cast<int>(mode));
+            const bool pair = mode == M::kInner || mode == M::kProbeOuter;
+            std::vector<uint32_t> jp(kP), jb(kP), jcp(kP), jcn(kP), rp(kP),
+                rb(kP), rcp(kP), rcn(kP);
+            size_t jcc = 0;
+            size_t rcc = 0;
+            const uint32_t* s = with_sel ? sel.data() : nullptr;
+
+            const size_t jn = ks->ProbeTupleSlice(
+                mode, table, cols.data(), nk, s, 0, kP, jp.data(),
+                pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
+                pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
+            const size_t rn = kc0->ProbeTupleSlice(
+                mode, table, cols.data(), nk, s, 0, kP, rp.data(),
+                pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
+                pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
+
+            ASSERT_NE(jn, SIZE_MAX);
+            ASSERT_EQ(jn, rn);
+            EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
+                      std::vector(rp.begin(), rp.begin() + rn));
+            if (pair) {
+              EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
+                        std::vector(rb.begin(), rb.begin() + rn));
+              ASSERT_EQ(jcc, rcc);
+              EXPECT_EQ(std::vector(jcp.begin(), jcp.begin() + jcc),
+                        std::vector(rcp.begin(), rcp.begin() + rcc));
+              EXPECT_EQ(std::vector(jcn.begin(), jcn.begin() + jcc),
+                        std::vector(rcn.begin(), rcn.begin() + rcc));
+            }
+            std::vector<uint32_t> want;
+            for (uint32_t r = 0; r < kP; ++r) {
+              const bool nr = with_sel && sel[r] == kNullRowIndex;
+              const bool is_null = nr || probe_null(r);
+              bool found = false;
+              for (uint32_t b = 0; !is_null && b < brows.size(); ++b) {
+                found = found || matches(r, b);
+              }
+              const bool keep =
+                  is_null
+                      ? (mode == M::kProbeOuter || mode == M::kAnti)
+                      : (found ? (pair || mode == M::kSemi)
+                               : (mode == M::kProbeOuter || mode == M::kAnti ||
+                                  mode == M::kNullAwareAnti));
+              if (keep) want.push_back(r);
+            }
+            EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn), want);
+            for (size_t i = 0; pair && i < jn; ++i) {
+              if (jb[i] != J::kTupleNil) {
+                EXPECT_TRUE(matches(jp[i], jb[i])) << "row " << jp[i];
+              }
+            }
+          }
+        }
+        // Malformed word maps are rejected.
+        std::vector<SCol> bad = cols;
+        bad[0].word = bad[0].is_slice != 0U ? ni + 2U * nsl : ni;
+        uint32_t op = 0;
+        EXPECT_EQ(
+            ks->ProbeTupleSlice(M::kSemi, table, bad.data(), nk, nullptr, 0, 1,
+                                &op, nullptr, nullptr, nullptr, nullptr),
+            SIZE_MAX);
+      }
+    }
+  }
+
+  // Tier A IR: one kernel (+ the cold continuation helper), inlined `.bc`
+  // slice helpers (zero residual `@TinylambBc*` calls), alias scopes and
+  // prefetches.
+  {
+    const ScopedEnvVar te("TINYLAMB_JIT_TIER", "A");
+    IrDumpCapture dump;
+    const auto ks = J::Acquire(K::kTupleSlice);
+    ASSERT_TRUE(ks.has_value());
+    const auto irs = dump.ReadMatching("tinylamb_ht_probe_slice-", ".ll");
+    ASSERT_FALSE(irs.empty());
+    const std::string& ir = irs.back();
+    std::istringstream iss(ir);
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (line.find("call ") != std::string::npos) {
+        EXPECT_EQ(line.find("@TinylambBc"), std::string::npos) << line;
+      }
+    }
+    EXPECT_NE(ir.find("!alias.scope"), std::string::npos);
+    EXPECT_NE(ir.find("@llvm.prefetch"), std::string::npos);
+    EXPECT_EQ(ir.find(" sdiv "), std::string::npos);
+    EXPECT_EQ(ir.find(" udiv "), std::string::npos);
+    // The cold `> 12 B` hash reads `tail.ptr` bytes: `memory(read, ...)`,
+    // never `memory(argmem: read)`.
+    std::string decl_line;
+    {
+      std::istringstream dss(ir);
+      std::string l;
+      while (std::getline(dss, l)) {
+        if (l.rfind("declare ", 0) == 0 &&
+            l.find("@TinylambHashSlice(") != std::string::npos) {
+          decl_line = l;
+        }
+      }
+    }
+    ASSERT_FALSE(decl_line.empty());
+    const size_t hash_pos = decl_line.rfind(" #");
+    ASSERT_NE(hash_pos, std::string::npos) << decl_line;
+    const std::string group = decl_line.substr(hash_pos + 1);
+    const size_t attrs = ir.find("attributes " + group + " = ");
+    ASSERT_NE(attrs, std::string::npos) << group;
+    const std::string attr_line =
+        ir.substr(attrs, ir.find('\n', attrs) - attrs);
+    EXPECT_NE(attr_line.find("memory(read"), std::string::npos) << attr_line;
+    EXPECT_EQ(attr_line.find("memory(argmem: read"), std::string::npos)
+        << attr_line;
+  }
+}
+
 TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using K = JitHtProbeStage::Kernel;
