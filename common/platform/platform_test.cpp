@@ -1279,6 +1279,108 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
   std::filesystem::remove(data_path, ec);
 }
 
+TEST(PlatformFileIoExtraTest, MemoryMapAdviseDontNeedPreservesBytesAndBounds) {
+  constexpr size_t kFileSize = 16U * 1024U * 1024U;
+  constexpr size_t kChunkSize = 64U * 1024U;
+  constexpr size_t kPageStride = 4096U;
+  const auto expected_byte = [](size_t index) -> uint8_t {
+    return static_cast<uint8_t>((index * 131U + (index >> 12U) * 17U + 37U) &
+                                0xFFU);
+  };
+  const std::string tag = std::to_string(GetPid()) + "_" + RandomString(8);
+  const std::filesystem::path data_path =
+      std::filesystem::temp_directory_path() / ("tl_mmap_dontneed_" + tag);
+  const std::filesystem::path empty_path =
+      std::filesystem::temp_directory_path() /
+      ("tl_mmap_dontneed_empty_" + tag);
+  struct Cleanup {
+    std::array<std::filesystem::path, 2> paths;
+    Cleanup(std::filesystem::path p0, std::filesystem::path p1)
+        : paths{std::move(p0), std::move(p1)} {}
+    Cleanup(const Cleanup&) = delete;
+    Cleanup& operator=(const Cleanup&) = delete;
+    Cleanup(Cleanup&&) = delete;
+    Cleanup& operator=(Cleanup&&) = delete;
+    ~Cleanup() {
+      std::error_code clean_ec;
+      for (const auto& p : paths) {
+        std::filesystem::remove(p, clean_ec);
+        clean_ec.clear();
+      }
+    }
+  } cleanup{data_path, empty_path};
+
+  const int fd = OpenFile(
+      data_path,
+      {.mode = OpenMode::kReadWrite, .create = true, .truncate = true}, 0644);
+  ASSERT_GE(fd, 0);
+  std::vector<uint8_t> buf(kChunkSize);
+  for (size_t offset = 0; offset < kFileSize; offset += kChunkSize) {
+    for (size_t i = 0; i < kChunkSize; ++i) {
+      buf[i] = expected_byte(offset + i);
+    }
+    ASSERT_EQ(WriteAll(fd, buf.data(), buf.size()), 0);
+  }
+  ASSERT_EQ(CloseFile(fd), 0);
+
+  const int empty_fd = OpenFile(
+      empty_path,
+      {.mode = OpenMode::kReadWrite, .create = true, .truncate = true}, 0644);
+  ASSERT_GE(empty_fd, 0);
+  ASSERT_EQ(CloseFile(empty_fd), 0);
+
+  MemoryMap unmapped;
+  unmapped.AdviseDontNeed(0, 4096);
+  unmapped.AdviseDontNeed(0, 0);
+  unmapped.AdviseDontNeed(16, std::numeric_limits<size_t>::max());
+
+  MemoryMap empty_map;
+  ASSERT_EQ(empty_map.Open(empty_path), 0);
+  empty_map.AdviseDontNeed(0, 0);
+  empty_map.AdviseDontNeed(0, 4096);
+  empty_map.AdviseDontNeed(std::numeric_limits<size_t>::max(), 1);
+
+  MemoryMap mapped;
+  ASSERT_EQ(mapped.Open(data_path), 0);
+  ASSERT_EQ(mapped.Size(), kFileSize);
+  ASSERT_NE(mapped.Data(), nullptr);
+
+#ifdef __linux__
+  const uint64_t rss_before_fault = CurrentProcessRssBytes();
+#endif
+  volatile uint64_t checksum = 0;
+  for (size_t offset = 0; offset < mapped.Size(); offset += kPageStride) {
+    checksum += mapped.Data()[offset];
+  }
+  EXPECT_GT(checksum, 0U);
+#ifdef __linux__
+  const uint64_t rss_after_fault = CurrentProcessRssBytes();
+#endif
+
+  mapped.AdviseDontNeed(0, 0);
+  mapped.AdviseDontNeed(mapped.Size(), 4096);
+  mapped.AdviseDontNeed(mapped.Size() + 4096, 4096);
+  mapped.AdviseDontNeed(8192, std::numeric_limits<size_t>::max());
+  mapped.AdviseDontNeed(123, 17);
+  mapped.AdviseDontNeed(0, mapped.Size());
+
+#ifdef __linux__
+  const uint64_t rss_after_advise = CurrentProcessRssBytes();
+  constexpr uint64_t kMinFaultRise = 12U * 1024U * 1024U;
+  constexpr uint64_t kMinDrop = 8U * 1024U * 1024U;
+  if (rss_before_fault > 0 && rss_after_fault > rss_before_fault &&
+      (rss_after_fault - rss_before_fault) >= kMinFaultRise) {
+    EXPECT_LT(rss_after_advise, rss_after_fault);
+    EXPECT_GE(rss_after_fault - rss_after_advise, kMinDrop);
+  }
+#endif
+
+  const uint8_t* data = mapped.Data();
+  for (size_t i = 0; i < mapped.Size(); ++i) {
+    ASSERT_EQ(data[i], expected_byte(i)) << "mismatch at offset " << i;
+  }
+}
+
 TEST(PlatformEnvTest, GetEnvPointerSurvivesConcurrentSetEnv) {
   constexpr const char* kVar = "TINYLAMB_GETENV_THREAD_SAFE_TEST";
   ASSERT_EQ(SetEnv(kVar, "initial_value_for_thread_safety_check", 1), 0);

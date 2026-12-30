@@ -682,6 +682,8 @@ void MemoryMap::AdviseWillNeed(size_t /*offset*/,
                                size_t /*length*/) const noexcept {}
 void MemoryMap::AdviseRandom(size_t /*offset*/,
                              size_t /*length*/) const noexcept {}
+void MemoryMap::AdviseDontNeed(size_t /*offset*/,
+                               size_t /*length*/) const noexcept {}
 #else
 void MemoryMap::AdviseSequential(size_t offset, size_t length) const noexcept {
   AdviseMemoryRange(data_, size_, offset, length, MADV_SEQUENTIAL);
@@ -691,6 +693,9 @@ void MemoryMap::AdviseWillNeed(size_t offset, size_t length) const noexcept {
 }
 void MemoryMap::AdviseRandom(size_t offset, size_t length) const noexcept {
   AdviseMemoryRange(data_, size_, offset, length, MADV_RANDOM);
+}
+void MemoryMap::AdviseDontNeed(size_t offset, size_t length) const noexcept {
+  AdviseMemoryRange(data_, size_, offset, length, MADV_DONTNEED);
 }
 #endif
 
