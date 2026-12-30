@@ -26216,6 +26216,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 SaturatingAddBytes(retained_worker_bytes, target_held),
                 static_cast<uint64_t>(std::min<platform::UInt128>(
                     out_est, std::numeric_limits<uint64_t>::max())));
+            // `out_states` own every arena their groups reference.
+            retained_key_arenas.clear();
             workers_.clear();
             combined_worker_leaves_.clear();
             compact_.reset();
@@ -26508,38 +26510,51 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               const auto b = reinterpret_cast<uintptr_t>(ra->data.data());
               retained_ranges.emplace_back(b, b + ra->data.size());
             }
+            // From here on only the output tiles pin the arenas, so a spilled
+            // publication frees each one with its last tile.
+            retained_key_arenas.clear();
             std::ranges::sort(retained_ranges);
+            auto owned_bytes = [&](size_t begin, size_t end) noexcept {
+              size_t bytes = 0;
+              for (size_t i = begin; i < end; ++i) {
+                const size_t est = EstimateTileMemoryBytes(all_chunks[i]);
+                const size_t borrowed =
+                    retained_ranges.empty()
+                        ? 0
+                        : BorrowedSliceBytes(all_chunks[i], retained_ranges);
+                bytes =
+                    SaturatingAddBytes(bytes, est - std::min(est, borrowed));
+              }
+              return bytes;
+            };
             // Summing the owned bytes walks every out-of-line slice, so it
             // runs one task per block of chunks.
             constexpr size_t kChunksPerTask = 16;
             const size_t size_tasks =
                 (all_chunks.size() + kChunksPerTask - 1) / kChunksPerTask;
-            std::vector<size_t> task_bytes;
-            RETURN_IF_FAIL(RunAllocSafe(
-                [&]() -> Status {
-                  task_bytes.assign(size_tasks, 0);
-                  return Status::kSuccess;
-                },
-                "compact output size out of memory", SC::kMemoryLimitExceeded));
-            RETURN_IF_FAIL(
-                RunParallelScoped(ctx, size_tasks, [&](size_t t) -> Status {
-                  RETURN_IF_FAIL(CheckOocCancel(ctx));
-                  const size_t end =
-                      std::min(all_chunks.size(), (t + 1) * kChunksPerTask);
-                  size_t bytes = 0;
-                  for (size_t i = t * kChunksPerTask; i < end; ++i) {
-                    const size_t est = EstimateTileMemoryBytes(all_chunks[i]);
-                    bytes = SaturatingAddBytes(
-                        bytes, est - std::min(est, BorrowedSliceBytes(
-                                                       all_chunks[i],
-                                                       retained_ranges)));
-                  }
-                  task_bytes[t] = bytes;
-                  return Status::kSuccess;
-                }));
             size_t actual = 0;
-            for (const size_t bytes : task_bytes) {
-              actual = SaturatingAddBytes(actual, bytes);
+            if (size_tasks <= 1) {
+              actual = owned_bytes(0, all_chunks.size());
+            } else {
+              std::vector<size_t> task_bytes;
+              RETURN_IF_FAIL(RunAllocSafe(
+                  [&]() -> Status {
+                    task_bytes.assign(size_tasks, 0);
+                    return Status::kSuccess;
+                  },
+                  "compact output size out of memory",
+                  SC::kMemoryLimitExceeded));
+              RETURN_IF_FAIL(
+                  RunParallelScoped(ctx, size_tasks, [&](size_t t) -> Status {
+                    RETURN_IF_FAIL(CheckOocCancel(ctx));
+                    task_bytes[t] = owned_bytes(
+                        t * kChunksPerTask,
+                        std::min(all_chunks.size(), (t + 1) * kChunksPerTask));
+                    return Status::kSuccess;
+                  }));
+              for (const size_t bytes : task_bytes) {
+                actual = SaturatingAddBytes(actual, bytes);
+              }
             }
             // The retained arenas stay resident behind the output tiles.
             if (!ctx->grant.SpillRequested() &&
@@ -26643,6 +26658,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
 
         decltype(buckets){}.swap(buckets);
         scratch.ReleaseAll();
+        // The tables own their frozen arenas: an arena now dies (and returns
+        // its charge) with the last table referencing it, as each donor is
+        // released or the destination table spills.
+        retained_key_arenas.clear();
         adopt_worker(active_indices[largest_pos], /*is_compact=*/true);
         size_t pending_bytes = total_partial_bytes - mem_bytes_;
         for (size_t ai = 0; ai < active_indices.size(); ++ai) {

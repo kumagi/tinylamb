@@ -28540,6 +28540,9 @@ struct RetainedKeyAggRun {
   // out-of-line bytes of their VARCHAR key columns, which zero-copy tiles
   // borrow.
   size_t owned_output_bytes{0};
+  // EXPLAIN ANALYZE after Finalize: an admitted radix merge reports
+  // `compact_merge_width`, the serial fallback does not.
+  std::string explain;
 };
 
 struct RetainedKeyAggOptions {
@@ -28582,6 +28585,9 @@ RetainedKeyAggRun RunRetainedKeyAgg(
     EXPECT_SUCCESS(sink.Combine(&ctx));
     auto src_or = sink.Finalize(&ctx);
     EXPECT_TRUE(src_or.HasValue()) << src_or.GetStatus();
+    std::ostringstream explain;
+    sink.DumpExplain(explain, 0);
+    run.explain = explain.str();
     run.retained_key_arenas = sink.RetainedKeyArenas();
     if (src_or.HasValue()) {
       std::shared_ptr<PipelineSource> src = src_or.MoveValue();
@@ -29222,6 +29228,80 @@ TEST(PipelineP3bTest, CompactRadixMergeChargesRetainedArenasToOperatorBudget) {
     EXPECT_EQ(run.used_after_release, 0U);
   }
   EXPECT_GT(retained_runs, 0U);
+}
+
+// The serial fallback merges frozen worker tables under a grant that cannot
+// afford the radix merge. A retired donor whose groups all folded into the
+// destination leaves its frozen arena unreferenced; that arena must return
+// its charge right away, or the next donor's new groups overflow the grant
+// and spill.
+TEST(PipelineP3bTest, CompactRadixMergeSerialFallbackReleasesRetiredArenas) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  // Worker 0 (the largest, adopted first) holds 1000 400-byte keys plus 14001
+  // short long keys, workers 1 and 2 repeat the 400-byte keys, and worker 3
+  // brings 12000 new short long keys.
+  constexpr size_t kWorkers = 4;
+  constexpr size_t kChunksPerWorker = 4;
+  std::vector<std::vector<Row>> worker_rows(kWorkers);
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  auto add = [&](size_t w, std::string key, int64_t v) {
+    auto& [c, sm] = expected[key];
+    ++c;
+    sm += v;
+    worker_rows[w].push_back(Row({Value(std::move(key)), Value(v)}));
+  };
+  for (int64_t id = 0; id < 1000; ++id) {
+    for (size_t w = 0; w < 3; ++w) {
+      add(w, "a-" + PaddedKey(id, 400), id + static_cast<int64_t>(w));
+    }
+  }
+  for (int64_t id = 0; id < 14001; ++id) add(0, "c-" + PaddedKey(id, 14), id);
+  for (int64_t id = 0; id < 12000; ++id) add(3, "b-" + PaddedKey(id, 14), id);
+  std::vector<DataChunk> chunks;
+  for (size_t c = 0; c < kChunksPerWorker; ++c) {
+    for (size_t w = 0; w < kWorkers; ++w) {
+      const size_t per =
+          (worker_rows[w].size() + kChunksPerWorker - 1) / kChunksPerWorker;
+      const size_t end = std::min(worker_rows[w].size(), (c + 1) * per);
+      DataChunk chunk(in_schema, per);
+      for (size_t r = c * per; r < end; ++r) chunk.Append(worker_rows[w][r]);
+      chunks.push_back(std::move(chunk));
+    }
+  }
+  const RetainedKeyAggOptions opt{.workers = kWorkers,
+                                  .op_budget = size_t{64} << 20};
+  const RetainedKeyAggRun base =
+      RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks, opt);
+  ASSERT_EQ(base.rows.size(), expected.size());
+  ASSERT_NE(base.explain.find("compact_merge_width"), std::string::npos)
+      << base.explain;
+  RetainedKeyAggOptions tight = opt;
+  tight.grant_bytes = base.used_after_consume + (size_t{64} << 10);
+
+  const RetainedKeyAggRun run =
+      RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks, tight);
+
+  ASSERT_EQ(run.rows.size(), expected.size());
+  for (const Row& r : run.rows) {
+    const std::string k(r[0].value.varchar_value);
+    ASSERT_TRUE(expected.contains(k)) << k;
+    EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+    EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+  }
+  EXPECT_GT(run.retained_key_arenas, 0U);
+  EXPECT_EQ(run.explain.find("compact_merge_width"), std::string::npos)
+      << run.explain;
+  EXPECT_EQ(run.spill_bytes, 0U);
+  EXPECT_EQ(run.used_after_release, 0U);
 }
 
 TEST(PipelineP3bTest, CompactKeyCacheParityAcrossPrefetchMissSplitAndSpill) {
