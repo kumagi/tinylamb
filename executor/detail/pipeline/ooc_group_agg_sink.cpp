@@ -15160,6 +15160,7 @@ Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
         RETURN_IF_FAIL(worker->OnSpillRequested(ctx));
       }
     }
+    ReleaseCompactKeyCache();
     if (grant_cache_.has_value()) {
       grant_cache_->FlushUnusedCache();
     }
@@ -15167,6 +15168,7 @@ Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
   }
   if (all_combinable_) {
     if (child_batch_) child_batch_->Release();
+    ReleaseCompactKeyCache();
     if (group_join_active_) {
       RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
     }
@@ -21566,8 +21568,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   uint32_t key_cache_cur_gen = 0;
   CompactKeyCache* key_cache_ptr = nullptr;
   bool key_cache_ready_fast = false;
-  // Return the cache promptly on tile exit under memory pressure without
-  // mutating worker-owned buffers from a concurrent `OnSpillRequested`.
+  // `OnSpillRequested` releases the cache cooperatively between tiles; keep
+  // this tile-exit guard as defense-in-depth if `SpillRequested()` flips
+  // mid-tile.
   const ScopeExit release_key_cache_on_spill([&]() noexcept {
     if (ctx != nullptr && ctx->grant.SpillRequested()) {
       ReleaseCompactKeyCache();

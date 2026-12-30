@@ -28706,9 +28706,8 @@ TEST(PipelineP3bTest, CompactKeyCacheReuseGrowthDemoteAndFallback) {
     }
   }
 
-  // `num_str_keys` growth 1 -> 2 across tiles (under AlwaysSpill) and
   // `DemoteCompactToAggTable` release (when slot 1 latches VARCHAR after
-  // groups already exist).
+  // groups already exist in `compact_`).
   {
     const Schema in_schema("t", {Column("s1", ValueType::kVarChar),
                                  Column("s2", ValueType::kVarChar),
@@ -28780,6 +28779,135 @@ TEST(PipelineP3bTest, CompactKeyCacheReuseGrowthDemoteAndFallback) {
     }
   }
 
+  // `num_str_keys` growth 1 -> 2 across tiles without demotion: a large
+  // ANY_VALUE on the last row of t1 (a new group) flushes `compact_` to empty
+  // via `SyncCompactSumStorage()` while keeping `compact_key_cache_` alive
+  // (44 KiB, `str_slots == 1024`), so t2 enters with `compact_->Empty()` and
+  // grows `str_slots` from 1024 to 2048 (+16 KiB).
+  {
+    constexpr size_t kKeyCache1Bytes = (1024U * 2U * sizeof(int64_t)) +
+                                       (1024U * 1U * sizeof(std::string_view)) +
+                                       (1024U * 12U);
+    constexpr size_t kStrSlotsGrowthBytes = 1024U * sizeof(std::string_view);
+    auto any = std::make_shared<AggregateExpression>(
+        AggregationType::kAnyValue, ColumnValueExp("a"), false);
+    const std::vector<const AggregateExpression*> aggs_with_any = {
+        cnt.get(), sum.get(), any.get()};
+    const Schema in_schema(
+        "t",
+        {Column("s1", ValueType::kVarChar), Column("s2", ValueType::kVarChar),
+         Column("a", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+    const Schema null_s2_schema(
+        "t",
+        {Column("s1", ValueType::kVarChar), Column("s2", ValueType::kNull),
+         Column("a", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+    const Schema out_schema(
+        "o",
+        {Column("s1", ValueType::kVarChar), Column("s2", ValueType::kVarChar),
+         Column("cnt", ValueType::kInt64), Column("sm", ValueType::kInt64),
+         Column("av", ValueType::kVarChar)});
+    DataChunk t1(null_s2_schema, 1024);
+    DataChunk t2(in_schema, 1024);
+    std::map<std::string, std::pair<int64_t, int64_t>> expected;
+    const std::string big_a1(80000, 'a');
+    const std::string big_a2(80000, 'b');
+    for (int64_t i = 0; i < 1024; ++i) {
+      const bool last = (i == 1023);
+      Value s1(PaddedKey(last ? 250 : (i % 250), (i % 2 == 0) ? 5 : 16));
+      Value a1(last ? std::string(big_a1) : std::string("x"));
+      auto& [c1, sm1] =
+          expected[CanonicalKeyCell(s1) + CanonicalKeyCell(Value())];
+      ++c1;
+      sm1 += i;
+      t1.Append(Row({std::move(s1), Value(), std::move(a1), Value(i)}));
+
+      Value s1b(PaddedKey(last ? 256 : (i % 256), (i % 2 == 0) ? 5 : 16));
+      Value s2b(PaddedKey(last ? 64 : (i % 64), (i % 3 == 0) ? 6 : 15));
+      Value a2(last ? std::string(big_a2) : std::string("x"));
+      auto& [c2, sm2] = expected[CanonicalKeyCell(s1b) + CanonicalKeyCell(s2b)];
+      ++c2;
+      sm2 += 10000 + i;
+      t2.Append(Row(
+          {std::move(s1b), std::move(s2b), std::move(a2), Value(10000 + i)}));
+    }
+
+    // Drain `kMissSplitBackoffTiles` (16) set by `t1`'s all-miss Phase 1 so
+    // `t2` re-enters the two-phase miss-split loop and calls `key_cache_store`
+    // while `compact_` is empty and `str_slots == 1024`.
+    DataChunk t_tick(null_s2_schema, 1);
+    {
+      Value s1(PaddedKey(0, 5));
+      auto& [c, sm] =
+          expected[CanonicalKeyCell(s1) + CanonicalKeyCell(Value())];
+      c += 15;
+      sm += 15;
+      t_tick.Append(Row({std::move(s1), Value(), Value(std::string("x")),
+                         Value(int64_t{1})}));
+    }
+    DataChunk t_flush(null_s2_schema, 2);
+    {
+      Value s1a(PaddedKey(0, 5));
+      auto& [ca, sma] =
+          expected[CanonicalKeyCell(s1a) + CanonicalKeyCell(Value())];
+      ++ca;
+      sma += 1;
+      t_flush.Append(Row({std::move(s1a), Value(), Value(std::string("x")),
+                          Value(int64_t{1})}));
+      Value s1b(PaddedKey(1, 16));
+      auto& [cb, smb] =
+          expected[CanonicalKeyCell(s1b) + CanonicalKeyCell(Value())];
+      ++cb;
+      smb += 2;
+      t_flush.Append(Row({std::move(s1b), Value(), Value(std::string(big_a1)),
+                          Value(int64_t{2})}));
+    }
+
+    const TestKnobsGuard knobs(size_t{256} << 10, /*always_spill=*/true);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(size_t{16} << 20, 0));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    std::vector<Row> got;
+    {
+      OocGroupAggSink sink(in_schema,
+                           {ColumnValueExp("s1"), ColumnValueExp("s2")},
+                           aggs_with_any, out_schema);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      ASSERT_TRUE(sink.CompactCapableForTest());
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, t1));
+      for (int k = 0; k < 15; ++k) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, t_tick));
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, t_flush));
+      EXPECT_FALSE(ctx.grant.SpillRequested());
+      const size_t used_after_t1 = ctx.grant.UsedBytes();
+      EXPECT_GE(used_after_t1, kKeyCache1Bytes);
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, t2));
+      EXPECT_FALSE(ctx.grant.SpillRequested());
+      const size_t used_after_t2 = ctx.grant.UsedBytes();
+      EXPECT_EQ(used_after_t2, used_after_t1 + kStrSlotsGrowthBytes);
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 256));
+        if (!more) break;
+        for (size_t r = 0; r < out.Size(); ++r) got.push_back(out.RowAt(r));
+      }
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    ASSERT_EQ(got.size(), expected.size());
+    for (const Row& r : got) {
+      const std::string k = CanonicalKeyOf(r, 2);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[3].AsInt64(), expected.at(k).second) << k;
+    }
+  }
+
   // Tight grant where CompactKeyCache::grant->Reserve(60 KiB) fails: must
   // fall back cleanly to uncached load_key with exact parity and zero leak.
   {
@@ -28835,6 +28963,106 @@ TEST(PipelineP3bTest, CompactKeyCacheReuseGrowthDemoteAndFallback) {
       ASSERT_TRUE(expected.contains(k)) << k;
       EXPECT_EQ(r[2].AsInt64(), expected.at(k).first) << k;
       EXPECT_EQ(r[3].AsInt64(), expected.at(k).second) << k;
+    }
+  }
+}
+
+TEST(PipelineP3bTest, CompactKeyCacheReleasedOnSpillRequested) {
+  constexpr size_t kKeyCache1Bytes = (1024U * 2U * sizeof(int64_t)) +
+                                     (1024U * 1U * sizeof(std::string_view)) +
+                                     (1024U * 12U);
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  auto any = std::make_shared<AggregateExpression>(AggregationType::kAnyValue,
+                                                   ColumnValueExp("a"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get(),
+                                                        any.get()};
+  const Schema in_schema(
+      "t",
+      {Column("s1", ValueType::kVarChar), Column("s2", ValueType::kVarChar),
+       Column("a", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema null_s2_schema(
+      "t", {Column("s1", ValueType::kVarChar), Column("s2", ValueType::kNull),
+            Column("a", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o",
+      {Column("s1", ValueType::kVarChar), Column("s2", ValueType::kVarChar),
+       Column("cnt", ValueType::kInt64), Column("sm", ValueType::kInt64),
+       Column("av", ValueType::kVarChar)});
+
+  DataChunk t1(null_s2_schema, 1024);
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  const std::string big_a(160000, 'a');
+  for (int64_t i = 0; i < 1024; ++i) {
+    const bool last = (i == 1023);
+    Value s1(PaddedKey(last ? 250 : (i % 250), (i % 2 == 0) ? 5 : 16));
+    Value a(last ? std::string(big_a) : std::string("x"));
+    auto& [c, sm] = expected[CanonicalKeyCell(s1) + CanonicalKeyCell(Value())];
+    ++c;
+    sm += i;
+    t1.Append(Row({std::move(s1), Value(), std::move(a), Value(i)}));
+  }
+
+  // Single-worker path (`workers_.empty()`): after t1 flushes `compact_` to
+  // empty while `SpillRequested()` is false, OnSpillRequested(&ctx, 0) must
+  // drop `compact_key_cache_` and return all bytes before EnsurePartitioner.
+  // Multi-worker path (`!workers_.empty()`): root OnSpillRequested(&ctx) must
+  // release every worker's cache.
+  for (size_t workers : {size_t{1}, size_t{2}}) {
+    SCOPED_TRACE(testing::Message() << "workers=" << workers);
+    const TestKnobsGuard knobs(size_t{256} << 10, /*always_spill=*/true);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(size_t{16} << 20, 0));
+    PipelineContext ctx(nullptr, std::move(grant), workers);
+    std::vector<Row> got;
+    {
+      OocGroupAggSink sink(in_schema,
+                           {ColumnValueExp("s1"), ColumnValueExp("s2")}, aggs,
+                           out_schema);
+      ASSERT_SUCCESS(sink.Init(&ctx, workers));
+      ASSERT_TRUE(sink.CompactCapableForTest());
+      for (size_t w = 0; w < workers; ++w) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, w, t1));
+      }
+      ASSERT_FALSE(ctx.grant.SpillRequested());
+      const size_t used_before = ctx.grant.UsedBytes();
+      ASSERT_GE(used_before, workers * kKeyCache1Bytes);
+      if (workers == 1) {
+        ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+      } else {
+        ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+      }
+      const size_t used_after = ctx.grant.UsedBytes();
+      // `t1` already flushed via `partitioner_`, whose spill buffers remain
+      // open; OnSpillRequested must return the exact cache allocation.
+      EXPECT_EQ(used_before - used_after, workers * kKeyCache1Bytes);
+
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 256));
+        if (!more) break;
+        for (size_t r = 0; r < out.Size(); ++r) got.push_back(out.RowAt(r));
+      }
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    ASSERT_EQ(got.size(), expected.size());
+    for (const Row& r : got) {
+      const std::string k = CanonicalKeyOf(r, 2);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_EQ(r[2].AsInt64(),
+                static_cast<int64_t>(workers) * expected.at(k).first)
+          << k;
+      EXPECT_EQ(r[3].AsInt64(),
+                static_cast<int64_t>(workers) * expected.at(k).second)
+          << k;
     }
   }
 }
