@@ -185,6 +185,10 @@ class TableIncarnation {
     quiescent_.notify_all();
   }
 
+  [[nodiscard]] static uint64_t NextRecencyTick() noexcept {
+    static std::atomic<uint64_t> global_clock{1};
+    return global_clock.fetch_add(1, std::memory_order_relaxed);
+  }
   [[nodiscard]] uint64_t LayoutGeneration() const noexcept {
     return layout_gen_.load(std::memory_order_acquire);
   }
@@ -777,8 +781,7 @@ class TableIncarnation {
   }
 
   void TouchCache() const noexcept {
-    static std::atomic<uint64_t> global_clock{1};
-    const uint64_t tick = global_clock.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t tick = NextRecencyTick();
     cache_->clock = tick;
     cache_->recency->store(tick, std::memory_order_relaxed);
   }

@@ -380,6 +380,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] std::shared_ptr<const LSTableStore> ResidentStore()
       const noexcept {
     std::shared_lock lk(resident_mu_);
+    if (resident_store_ != nullptr) {
+      TouchCacheRecency();
+    }
     return resident_store_;
   }
   [[nodiscard]] bool HasSerializedColumnStats() const noexcept {
@@ -832,7 +835,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     TlcsFile* self{nullptr};
   };
   std::shared_ptr<CacheReclaimBridge> cache_reclaim_bridge_;
+  mutable ReclaimRecency cache_recency_{
+      std::make_shared<std::atomic<uint64_t>>(0)};
   ScopedReclaimHook cache_reclaim_hook_;
+  void TouchCacheRecency() const noexcept;
   size_t EvictDecodedCacheForReclaim(size_t target_bytes) const noexcept;
 
   mutable std::shared_mutex dir_cache_mu_;
