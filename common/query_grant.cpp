@@ -269,10 +269,59 @@ void QueryMemoryGrant::ActiveConsumerGuard::Reset() {
   if (grant_ == nullptr) {
     return;
   }
-  WithLiveAnchor(alive_,
-                 [&] { SubSaturatingAtomic(grant_->active_consumers_, 1); });
+  WithLiveAnchor(alive_, [&] {
+    if (resident_) {
+      // Count before bytes (the reverse of MarkResident), both before the
+      // active count: a racing OperatorBudgetBytes() errs on the small side.
+      SubSaturatingAtomic(grant_->resident_consumers_, 1);
+      SubSaturatingAtomic(grant_->fixed_resident_bytes_, resident_bytes_);
+    }
+    SubSaturatingAtomic(grant_->active_consumers_, 1);
+  });
   grant_ = nullptr;
   alive_.reset();
+  resident_bytes_ = 0;
+  resident_ = false;
+}
+
+void QueryMemoryGrant::ActiveConsumerGuard::MarkResident(size_t bytes) {
+  if (grant_ == nullptr) {
+    return;
+  }
+  if (resident_) {
+    UpdateResidentBytes(bytes);
+    return;
+  }
+  WithLiveAnchor(alive_, [&] {
+    // Bytes before the count: a racing OperatorBudgetBytes() then sees the
+    // smaller (conservative) budget, never a growing share it cannot use.
+    AddSaturatingAtomic(grant_->fixed_resident_bytes_, bytes);
+    grant_->resident_consumers_.fetch_add(1, kAcqRel);
+    resident_bytes_ = bytes;
+    resident_ = true;
+  });
+}
+
+void QueryMemoryGrant::ActiveConsumerGuard::UpdateResidentBytes(size_t bytes) {
+  if (grant_ == nullptr || !resident_) {
+    return;
+  }
+  WithLiveAnchor(alive_, [&] {
+    if (bytes > resident_bytes_) {
+      AddSaturatingAtomic(grant_->fixed_resident_bytes_,
+                          bytes - resident_bytes_);
+    } else {
+      SubSaturatingAtomic(grant_->fixed_resident_bytes_,
+                          resident_bytes_ - bytes);
+    }
+    resident_bytes_ = bytes;
+  });
+}
+
+size_t QueryMemoryGrant::GrowingConsumerCount() const noexcept {
+  const size_t resident = resident_consumers_.load(kAcq);
+  const size_t active = active_consumers_.load(kAcq);
+  return active > resident ? active - resident : 0;
 }
 
 QueryMemoryGrant::LocalBatchCache::LocalBatchCache(QueryMemoryGrant* grant,
@@ -345,14 +394,7 @@ bool QueryMemoryGrant::LocalBatchCache::Reserve(size_t bytes) {
       // MB-3: on real grant exhaustion against an idle pool, grow the grant
       // dynamically before returning false / forcing a spill.
       const size_t cur = grant_->GrantedBytes();
-      const size_t pool_max =
-          (grant_->budget_ == nullptr || grant_->budget_->Unlimited())
-              ? kMaxBytes
-              : grant_->budget_->EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
-      const size_t max_grant =
-          grant_->max_grant_bytes_ > 0
-              ? std::min(grant_->max_grant_bytes_, pool_max)
-              : pool_max;
+      const size_t max_grant = grant_->GrowCeilingBytes();
       size_t grow = std::max(deficit, std::min<size_t>(cur, size_t{64} << 20));
       if (max_grant > cur && grow > max_grant - cur) {
         grow = max_grant - cur;
@@ -466,7 +508,13 @@ void QueryMemoryGrant::MoveFrom(QueryMemoryGrant& other) noexcept {
   reported_peak_bytes_.store(other.reported_peak_bytes_.exchange(0, kRlx),
                              kRlx);
   active_consumers_.store(other.active_consumers_.exchange(0, kAcqRel), kRel);
+  resident_consumers_.store(other.resident_consumers_.exchange(0, kAcqRel),
+                            kRel);
+  fixed_resident_bytes_.store(other.fixed_resident_bytes_.exchange(0, kAcqRel),
+                              kRel);
   reclaim_state_ = std::move(other.reclaim_state_);
+  active_grants_ = std::move(other.active_grants_);
+  elastic_solo_ = std::exchange(other.elastic_solo_, false);
   reclaim_hook_id_ = std::exchange(other.reclaim_hook_id_, 0);
   limited_ = std::exchange(other.limited_, false);
   allow_auto_grow_ = std::exchange(other.allow_auto_grow_, false);
@@ -503,10 +551,15 @@ size_t QueryMemoryGrant::OperatorBudgetBytes(size_t b_min) const noexcept {
   }
   const size_t grant = GrantedBytes();
   if (grant != 0) {
-    return grant / std::max<size_t>(1, active_consumers_.load(kAcq));
+    // Resident consumers keep their fixed bytes; only growing ones share the
+    // rest. Never 0, which callers read as "no budget". The counts load
+    // before the bytes (MarkResident publishes them in the other order).
+    const size_t growing = std::max<size_t>(1, GrowingConsumerCount());
+    const size_t fixed = fixed_resident_bytes_.load(kAcq);
+    return std::max<size_t>(1, (grant > fixed ? grant - fixed : 0) / growing);
   }
   if (limited_) {
-    return b_min;
+    return std::max<size_t>(1, b_min);
   }
   size_t ceil = QueryMemoryCoordinator::Global().MaxGrantFromEnv();
   if (ceil == 0) {
@@ -588,24 +641,35 @@ bool QueryMemoryGrant::IsBudgetUnderPressure() const noexcept {
   return budget_ != nullptr && budget_->UnderMemoryPressure();
 }
 
+size_t QueryMemoryGrant::GrowCeilingBytes() const noexcept {
+  const size_t pool_max =
+      (budget_ == nullptr || budget_->Unlimited())
+          ? std::numeric_limits<size_t>::max()
+          : budget_->EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  // Elastic solo cap: the only grant of its coordinator, with nobody
+  // waiting, may use the whole query pool. A second query lowers it back to
+  // the acquire-time max grant (and full reclaim trims unused credit, MB-1).
+  const bool solo = elastic_solo_ && active_grants_ != nullptr &&
+                    active_grants_->load(kAcq) <= 1 && budget_ != nullptr &&
+                    budget_->ActiveReleaseWaiters() == 0;
+  return (solo || max_grant_bytes_ == 0) ? pool_max
+                                         : std::min(max_grant_bytes_, pool_max);
+}
+
 bool QueryMemoryGrant::TryGrow(size_t bytes) noexcept {
   if (!limited_ || budget_ == nullptr || reclaim_state_ == nullptr ||
-      bytes == 0 || budget_->UnderMemoryPressure() || SpillRequested() ||
+      bytes == 0 || SpillRequested() ||
       budget_->ConsumeInjectedMemoryFailure()) {
     return false;
   }
-  const size_t pool_max =
-      budget_->Unlimited()
-          ? std::numeric_limits<size_t>::max()
-          : budget_->EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
-  const size_t max_grant =
-      max_grant_bytes_ > 0 ? std::min(max_grant_bytes_, pool_max) : pool_max;
+  const size_t max_grant = GrowCeilingBytes();
   const size_t cur_granted = reclaim_state_->granted_bytes.load(kAcq);
   if (cur_granted > max_grant || bytes > max_grant - cur_granted) {
     return false;
   }
-  // No reclaim fan-out (MB-3): grow only from idle headroom.
-  if (!budget_->TryReserveNoFault(MemoryPoolKind::kQuery, bytes, true)) {
+  // Idle headroom first; then table caches only (MB-3): never kCodegen or
+  // kSpillableQuery, so growing one query cannot spill another.
+  if (!budget_->TryReserveReclaimingColumnar(MemoryPoolKind::kQuery, bytes)) {
     return false;
   }
   std::shared_lock<std::shared_mutex> lk(reclaim_state_->mu);
@@ -678,6 +742,9 @@ size_t QueryMemoryGrant::ReleaseUnusedGrantForReclaim(
 }
 
 void QueryMemoryGrant::ReleaseGrant() noexcept {
+  if (auto count = std::exchange(active_grants_, nullptr); count != nullptr) {
+    SubSaturatingAtomic(*count, 1);
+  }
   if (budget_ != nullptr && reclaim_hook_id_ != 0) {
     budget_->UnregisterReclaimHook(std::exchange(reclaim_hook_id_, 0));
   }
@@ -806,6 +873,19 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
   const size_t preferred_floor = std::max(min_bytes, capped_max / 4);
   const uint64_t preferred_wait_ms =
       timeout == 0 ? 0 : std::min<uint64_t>(timeout / 2, 50);
+  // An explicit TINYLAMB_QUERY_MEMORY_BYTES is a hard per-query cap; only the
+  // derived default (half the pool) is elastic for a solo query.
+  const char* const max_env_raw =
+      platform::GetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
+  const bool elastic_solo = max_env_raw == nullptr || max_env_raw[0] == '\0';
+  auto make_grant = [&](size_t granted_bytes) {
+    QueryMemoryGrant grant(budget_, granted_bytes, true, elapsed_ns(),
+                           max_grant);
+    active_grants_->fetch_add(1, kAcqRel);
+    grant.active_grants_ = active_grants_;
+    grant.elastic_solo_ = elastic_solo;
+    return grant;
+  };
 
   auto try_once = [&](size_t floor_bytes, size_t* granted_out,
                       Status* err_out) -> bool {
@@ -816,10 +896,29 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
     if (budget_->ConsumeInjectedMemoryFailure()) {
       return false;
     }
+    // Evict table caches before settling for less than the request: they
+    // are the cheapest memory to give up and never spill another query.
+    if (budget_->TryReserveReclaimingColumnar(MemoryPoolKind::kQuery,
+                                              capped_max)) {
+      *granted_out = capped_max;
+      return true;
+    }
     const size_t probe_floor = std::min(capped_max, floor_bytes);
     auto probe_no_reclaim = [&]() -> bool {
-      for (size_t probe = capped_max;;
-           probe = std::max(probe_floor, probe / 2)) {
+      // Take a partial headroom (e.g. what kColumnar reclaim freed) whole
+      // before halving, which could discard up to half of it.
+      const size_t room = std::min(
+          capped_max, budget_->ReserveHeadroom(MemoryPoolKind::kQuery));
+      if (room < capped_max && room >= std::max<size_t>(1, probe_floor) &&
+          budget_->TryReserveNoFault(MemoryPoolKind::kQuery, room, true)) {
+        *granted_out = room;
+        return true;
+      }
+      // capped_max itself was just refused; start at its half.
+      for (size_t probe = capped_max > std::max<size_t>(probe_floor, 1)
+                              ? std::max(probe_floor, capped_max / 2)
+                              : capped_max;
+           ; probe = std::max(probe_floor, probe / 2)) {
         if (budget_->TryReserveNoFault(MemoryPoolKind::kQuery, probe, true)) {
           *granted_out = probe;
           return true;
@@ -844,12 +943,12 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
   size_t granted = 0;
   Status last_err;
   if (try_once(preferred_floor, &granted, &last_err)) {
-    return QueryMemoryGrant(budget_, granted, true, elapsed_ns(), max_grant);
+    return make_grant(granted);
   }
   if (timeout == 0) {
     if (preferred_floor > min_bytes &&
         try_once(min_bytes, &granted, &last_err)) {
-      return QueryMemoryGrant(budget_, granted, true, elapsed_ns(), max_grant);
+      return make_grant(granted);
     }
     return timeout_err();
   }
@@ -862,7 +961,7 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
     const size_t floor_now =
         elapsed_ms < preferred_wait_ms ? preferred_floor : min_bytes;
     if (try_once(floor_now, &granted, &last_err)) {
-      return QueryMemoryGrant(budget_, granted, true, elapsed_ns(), max_grant);
+      return make_grant(granted);
     }
     if (elapsed_ms >= timeout) {
       return timeout_err();

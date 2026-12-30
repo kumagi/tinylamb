@@ -36,22 +36,37 @@ class QueryMemoryGrant {
     ActiveConsumerGuard& operator=(const ActiveConsumerGuard&) = delete;
     ActiveConsumerGuard(ActiveConsumerGuard&& other) noexcept
         : grant_(std::exchange(other.grant_, nullptr)),
-          alive_(std::move(other.alive_)) {}
+          alive_(std::move(other.alive_)),
+          resident_bytes_(std::exchange(other.resident_bytes_, 0)),
+          resident_(std::exchange(other.resident_, false)) {}
     ActiveConsumerGuard& operator=(ActiveConsumerGuard&& other) noexcept {
       if (this != &other) {
         Reset();
         grant_ = std::exchange(other.grant_, nullptr);
         alive_ = std::move(other.alive_);
+        resident_bytes_ = std::exchange(other.resident_bytes_, 0);
+        resident_ = std::exchange(other.resident_, false);
       }
       return *this;
     }
     ~ActiveConsumerGuard() { Reset(); }
 
     void Reset();
+    // The consumer finished building fixed-size state of `bytes` (e.g. a
+    // resident hash table): it stays an active consumer but stops sharing
+    // OperatorBudgetBytes() with the growing ones, which instead lose its
+    // bytes. Calling it again only updates the bytes. No-op once the grant is
+    // gone or for a default-constructed guard.
+    void MarkResident(size_t bytes);
+    // Updates the fixed bytes of a resident consumer; no-op otherwise.
+    void UpdateResidentBytes(size_t bytes);
+    [[nodiscard]] bool IsResident() const noexcept { return resident_; }
 
    private:
     QueryMemoryGrant* grant_{nullptr};
     std::weak_ptr<const LifetimeAnchor> alive_;
+    size_t resident_bytes_{0};
+    bool resident_{false};
   };
 
   // Worker-local chunk cache to avoid per-row atomic grant traffic.
@@ -101,13 +116,26 @@ class QueryMemoryGrant {
   [[nodiscard]] size_t ActiveConsumerCount() const noexcept {
     return active_consumers_.load(std::memory_order_acquire);
   }
+  // Active consumers not marked resident (a racy snapshot).
+  [[nodiscard]] size_t GrowingConsumerCount() const noexcept;
+  [[nodiscard]] size_t FixedResidentBytes() const noexcept {
+    return fixed_resident_bytes_.load(std::memory_order_acquire);
+  }
 
+  // A limited grant: (granted - fixed resident bytes) split across the
+  // growing consumers, at least 1 byte. Unlimited: the query pool ceiling.
   [[nodiscard]] size_t OperatorBudgetBytes(size_t b_min = 0) const noexcept;
   [[nodiscard]] static size_t ComputeEffectiveDop(size_t requested_dop,
                                                   size_t b_op_bytes,
                                                   size_t b_min_bytes) noexcept;
 
   [[nodiscard]] bool TryConsume(size_t bytes) noexcept;
+  // Grows the grant by `bytes` from idle kQuery headroom, evicting only
+  // ReclaimStage::kColumnar table caches when needed (never kCodegen or
+  // kSpillableQuery, so callers may hold grant and sink locks). Fails when a
+  // spill is requested or past the growth ceiling: the query pool ceiling
+  // while this is its coordinator's only grant, no grant waits and
+  // TINYLAMB_QUERY_MEMORY_BYTES is unset, else the acquire-time max grant.
   [[nodiscard]] bool TryGrow(size_t bytes) noexcept;
   [[nodiscard]] bool IsBudgetUnderPressure() const noexcept;
   [[nodiscard]] bool AllowAutoGrow() const noexcept { return allow_auto_grow_; }
@@ -141,6 +169,7 @@ class QueryMemoryGrant {
   void InvalidateAliveToken() noexcept;
   void ResetSpillRequestedIfSubsided() const noexcept;
   void RecordPeak(size_t used) noexcept;
+  [[nodiscard]] size_t GrowCeilingBytes() const noexcept;
 
   std::shared_ptr<LifetimeAnchor> alive_token_{MakeFreshAliveToken()};
   mutable std::atomic<bool> token_issued_{false};
@@ -149,7 +178,13 @@ class QueryMemoryGrant {
   std::atomic<size_t> used_bytes_{0};
   std::atomic<size_t> reported_peak_bytes_{0};
   std::atomic<size_t> active_consumers_{0};
+  std::atomic<size_t> resident_consumers_{0};
+  std::atomic<size_t> fixed_resident_bytes_{0};
   std::shared_ptr<ReclaimState> reclaim_state_;
+  // The coordinator's live grant count, shared so a grant outliving its
+  // coordinator still decrements it; non-null while this grant is counted.
+  std::shared_ptr<std::atomic<size_t>> active_grants_;
+  bool elastic_solo_{false};
   uint64_t reclaim_hook_id_{0};
   bool limited_{false};
   bool allow_auto_grow_{false};
@@ -185,15 +220,26 @@ class QueryMemoryCoordinator {
   [[nodiscard]] size_t MaxGrantFromEnv() const noexcept;
   [[nodiscard]] static uint64_t WaitTimeoutMsFromEnv() noexcept;
 
+  // Before shrinking below the request, AcquireGrant evicts kColumnar table
+  // caches, then probes the headroom left, then halves, and only then runs
+  // the full reclaim (TryReserveWithReclaim) once per round.
   [[nodiscard]] StatusOr<QueryMemoryGrant> AcquireGrant(
       size_t preferred_bytes, size_t min_bytes = 0,
       std::optional<uint64_t> wait_timeout_ms = std::nullopt);
+
+  // Live grants acquired from this coordinator and not yet released. A
+  // runtime value: plans and the plan cache must use MaxGrantFromEnv().
+  [[nodiscard]] size_t ActiveGrantCount() const noexcept {
+    return active_grants_->load(std::memory_order_acquire);
+  }
 
   void NotifyReleased();
 
  private:
   ProcessMemoryBudget* budget_;
   std::shared_ptr<ReleaseSignal> signal_{std::make_shared<ReleaseSignal>()};
+  std::shared_ptr<std::atomic<size_t>> active_grants_{
+      std::make_shared<std::atomic<size_t>>(0)};
   uint64_t release_listener_id_{0};
 };
 
