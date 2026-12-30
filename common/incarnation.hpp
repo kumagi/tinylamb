@@ -55,9 +55,12 @@ class TableIncarnation {
           auto st = weak.lock();
           return st ? ReclaimFromState(*st, target, true) : size_t{0};
         },
-        cache_->recency);
+        cache_->recency, cache_->reclaimable_bytes);
   }
-  ~TableIncarnation() { reclaim_hook_.Reset(); }
+  ~TableIncarnation() {
+    cache_->reclaimable_bytes->store(0, std::memory_order_release);
+    reclaim_hook_.Reset();
+  }
   TableIncarnation(const TableIncarnation&) = delete;
   TableIncarnation& operator=(const TableIncarnation&) = delete;
   TableIncarnation(TableIncarnation&&) = delete;
@@ -156,6 +159,8 @@ class TableIncarnation {
         push(*p);
       }
       cache_->layout_gen = 0;
+      cache_->lstable_bytes = 0;
+      cache_->proj_lstable_bytes = 0;
       for (auto& v : cache_->views) {
         push(v.store);
       }
@@ -164,6 +169,7 @@ class TableIncarnation {
                             [](auto& s) -> RawPtr& { return s.entry; });
       cache_->rej_cols.clear();
       cache_->rej_gen = 0;
+      UpdateReclaimableBytesLocked(*cache_);
     }
     {
       std::scoped_lock lock(vec_mu_);
@@ -398,8 +404,14 @@ class TableIncarnation {
     }
     return cache_->lstable;
   }
-  void SetLSTableStoreRaw(RawPtr store) {
-    SwapSlot(cache_->lstable, std::move(store), true);
+  void SetLSTableStoreRaw(RawPtr store, size_t bytes = 0) {
+    RawPtr old;
+    std::scoped_lock lock(cache_->mu);
+    old = std::move(cache_->lstable);
+    cache_->lstable = std::move(store);
+    cache_->lstable_bytes = cache_->lstable ? bytes : 0;
+    TouchCache();
+    UpdateReclaimableBytesLocked(*cache_);
   }
   [[nodiscard]] RawPtr GetProjectedLSTableStoreRaw() const {
     std::scoped_lock lock(cache_->mu);
@@ -418,7 +430,7 @@ class TableIncarnation {
     }
     return best != nullptr ? best->store : nullptr;
   }
-  void SetProjectedLSTableStoreRaw(RawPtr store) {
+  void SetProjectedLSTableStoreRaw(RawPtr store, size_t bytes = 0) {
     std::vector<RawPtr> dropped;
     std::scoped_lock lock(cache_->mu);
     if (cache_->proj_lstable) {
@@ -426,7 +438,9 @@ class TableIncarnation {
     }
     PruneViewsLocked(*cache_, dropped, [](const auto&) { return true; });
     cache_->proj_lstable = std::move(store);
+    cache_->proj_lstable_bytes = cache_->proj_lstable ? bytes : 0;
     TouchCache();
+    UpdateReclaimableBytesLocked(*cache_);
   }
   [[nodiscard]] RawPtr GetCachedColumnRaw(uint32_t col, uint64_t gen) const {
     std::scoped_lock lock(cache_->mu);
@@ -448,6 +462,7 @@ class TableIncarnation {
     if (!entry) {
       EraseMapSlotLocked(cache_->cols, col, old,
                          [](auto& s) -> RawPtr& { return s.entry; });
+      UpdateReclaimableBytesLocked(*cache_);
       return;
     }
     auto& slot = cache_->cols[col];
@@ -458,6 +473,7 @@ class TableIncarnation {
             .entry = std::move(entry),
             .dyn_bytes = dynamic_bytes != nullptr ? std::move(dynamic_bytes)
                                                   : std::move(slot.dyn_bytes)};
+    UpdateReclaimableBytesLocked(*cache_);
   }
   [[nodiscard]] RawPtr GetCachedViewRaw(
       uint64_t gen, const std::vector<uint32_t>& projection) const {
@@ -473,17 +489,19 @@ class TableIncarnation {
     return nullptr;
   }
   void PutCachedViewRaw(uint64_t gen, std::vector<uint32_t> projection,
-                        RawPtr store) {
+                        RawPtr store, size_t bytes = 0) {
     static constexpr size_t kMaxCachedViews = 16;
     std::vector<RawPtr> dropped;
     std::scoped_lock lock(cache_->mu);
     if (cache_->proj_lstable) {
       dropped.push_back(std::move(cache_->proj_lstable));
+      cache_->proj_lstable_bytes = 0;
     }
     PruneViewsLocked(*cache_, dropped, [&](const auto& v) {
       return v.gen != gen || v.proj == projection || !v.store;
     });
     if (!store) {
+      UpdateReclaimableBytesLocked(*cache_);
       return;
     }
     TouchCache();
@@ -501,7 +519,8 @@ class TableIncarnation {
       cache_->views.pop_back();
     }
     cache_->views.push_back(
-        {gen, tick, std::move(projection), std::move(store)});
+        {gen, tick, std::move(projection), std::move(store), bytes});
+    UpdateReclaimableBytesLocked(*cache_);
   }
   [[nodiscard]] RawPtr GetBlockLayoutRaw(uint64_t gen) const {
     std::scoped_lock lock(cache_->mu);
@@ -697,12 +716,17 @@ class TableIncarnation {
       uint64_t last_used{0};
       std::vector<uint32_t> proj;
       RawPtr store;
+      size_t bytes{0};
     };
     ReclaimRecency recency{std::make_shared<std::atomic<uint64_t>>(0)};
+    std::shared_ptr<std::atomic<size_t>> reclaimable_bytes{
+        std::make_shared<std::atomic<size_t>>(0)};
     uint64_t clock{1};
     mutable std::mutex mu;
     RawPtr lstable;
+    size_t lstable_bytes{0};
     RawPtr proj_lstable;
+    size_t proj_lstable_bytes{0};
     uint64_t layout_gen{0};
     RawPtr layout;
     std::unordered_map<uint32_t, ColSlot> cols;
@@ -710,6 +734,25 @@ class TableIncarnation {
     uint64_t rej_gen{0};
     std::unordered_set<uint32_t> rej_cols;
   };
+
+  static void UpdateReclaimableBytesLocked(const Cache& st) noexcept {
+    auto sat_add = [](size_t a, size_t b) noexcept -> size_t {
+      return a > std::numeric_limits<size_t>::max() - b
+                 ? std::numeric_limits<size_t>::max()
+                 : a + b;
+    };
+    size_t total = sat_add(st.lstable_bytes, st.proj_lstable_bytes);
+    for (const auto& v : st.views) {
+      total = sat_add(total, v.bytes);
+    }
+    for (const auto& [col, s] : st.cols) {
+      total = sat_add(total, s.bytes);
+      if (s.dyn_bytes != nullptr) {
+        total = sat_add(total, s.dyn_bytes->load(std::memory_order_relaxed));
+      }
+    }
+    st.reclaimable_bytes->store(total, std::memory_order_release);
+  }
 
   template <typename Map, typename GetPtr>
   static void ClearMapEntriesLocked(Map& m, std::vector<RawPtr>& dropped,
@@ -834,14 +877,18 @@ class TableIncarnation {
       if (!lk.owns_lock()) {
         return 0;
       }
-      for (RawPtr* p : {&st.lstable, &st.proj_lstable}) {
-        if (*p && p->use_count() == 1) {
-          dropped.push_back(std::move(*p));
-        }
+      if (st.lstable && st.lstable.use_count() == 1) {
+        dropped.push_back(std::move(st.lstable));
+        st.lstable_bytes = 0;
+      }
+      if (st.proj_lstable && st.proj_lstable.use_count() == 1) {
+        dropped.push_back(std::move(st.proj_lstable));
+        st.proj_lstable_bytes = 0;
       }
       PruneViewsLocked(st, dropped, [](const auto& v) {
         return !v.store || v.store.use_count() == 1;
       });
+      UpdateReclaimableBytesLocked(st);
     }
     size_t planned = Budget::ThreadColumnarReleasedBytes() - before;
     while (planned < target) {
@@ -897,6 +944,7 @@ class TableIncarnation {
         }
       }
       DropIdleLayoutLocked(st, dropped);
+      UpdateReclaimableBytesLocked(st);
       if (dropped.empty()) {
         break;
       }

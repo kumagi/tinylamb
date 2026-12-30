@@ -2653,7 +2653,10 @@ void Table::SetLSTableStore(std::shared_ptr<const LSTableStore> store) {
 void Table::RefillLSTableStore(
     std::shared_ptr<const LSTableStore> store) const {
   if (incarnation_state_ != nullptr) {
-    incarnation_state_->SetLSTableStoreRaw(std::move(store));
+    const size_t bytes = (store != nullptr && store->memory_charge != nullptr)
+                             ? store->memory_charge->Bytes()
+                             : 0;
+    incarnation_state_->SetLSTableStoreRaw(std::move(store), bytes);
   }
 }
 
@@ -2665,7 +2668,10 @@ void Table::SetProjectedLSTableStore(
 void Table::RefillProjectedLSTableStore(
     std::shared_ptr<const LSTableStore> store) const {
   if (incarnation_state_ != nullptr) {
-    incarnation_state_->SetProjectedLSTableStoreRaw(std::move(store));
+    const size_t bytes = (store != nullptr && store->memory_charge != nullptr)
+                             ? store->memory_charge->Bytes()
+                             : 0;
+    incarnation_state_->SetProjectedLSTableStoreRaw(std::move(store), bytes);
   }
 }
 
@@ -2712,8 +2718,11 @@ void Table::RefillCachedLSTableView(
     uint64_t generation, std::vector<uint32_t> projection,
     std::shared_ptr<const LSTableStore> store) const {
   if (incarnation_state_ != nullptr) {
+    const size_t bytes = (store != nullptr && store->memory_charge != nullptr)
+                             ? store->memory_charge->Bytes()
+                             : 0;
     incarnation_state_->PutCachedViewRaw(generation, std::move(projection),
-                                         std::move(store));
+                                         std::move(store), bytes);
   }
 }
 
@@ -2768,7 +2777,10 @@ void Table::RefillBackingTLCSStore(
   incarnation_state_->SetLSTableStoreRaw(nullptr);
   incarnation_state_->SetBackingTLCSStoreRaw(std::move(store));
   if (res != nullptr) {
-    incarnation_state_->SetLSTableStoreRaw(std::move(res));
+    // TlcsFile already accounts for `resident_store_` on its own kColumnar
+    // reclaim hint; pass 0 here so the shared LSTableStore is not
+    // double-counted across both hooks.
+    incarnation_state_->SetLSTableStoreRaw(std::move(res), 0);
   }
 }
 
