@@ -760,10 +760,13 @@ class OocGroupAggSink final : public PipelineSink {
   bool SyncCompactSumStorage() noexcept;
   [[nodiscard]] bool HasPendingGroups() const noexcept;
   void ReleaseCompactMissBuf() noexcept;
+  void ReleaseCompactKeyCache() noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
   struct ChildBatch;
   std::unique_ptr<ChildBatch> child_batch_;
+  struct CompactKeyCache;
+  std::unique_ptr<CompactKeyCache> compact_key_cache_;
   struct AffineGuardCache;
   std::unique_ptr<AffineGuardCache> affine_guard_cache_;
   [[nodiscard]] Status ConsumeGroupJoinBatch(PipelineContext* ctx,

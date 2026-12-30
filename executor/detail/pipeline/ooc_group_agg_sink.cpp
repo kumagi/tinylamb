@@ -7583,6 +7583,7 @@ struct OocGroupAggSink::CompactState {
     num_groups = 0;
     ResetDense();
     has_varchar_key = false;
+    has_long_str_key = false;
     has_varchar_agg = false;
     agg_str_arena_bytes = 0;
     charged_agg_str_arena_bytes = 0;
@@ -8174,6 +8175,7 @@ struct OocGroupAggSink::CompactState {
           str_keys[base + ord] =
               CompactStringKey::MakeInline(UnpackInlineString(kvals[i], &buf));
         } else {
+          has_long_str_key = true;
           str_keys[base + ord] = InternKeyString(strs[i]);
         }
       }
@@ -11370,6 +11372,7 @@ struct OocGroupAggSink::CompactState {
   size_t num_groups{0};
   bool dense_active{false};
   bool has_varchar_key{false};
+  bool has_long_str_key{false};
   bool has_varchar_agg{false};
   size_t agg_str_arena_bytes{0};
   size_t charged_agg_str_arena_bytes{0};
@@ -12896,6 +12899,68 @@ OocGroupAggSink::DescribePartitionChainParticipant(
   return part;
 }
 
+// Worker-owned reusable decoded-key cache for `TryConsumeCompactChunk`.
+// Allocated once per worker for up to `kDefaultVectorSize` rows and billed to
+// a dedicated `LocalBatchCache` (separate from `grant_cache_` so
+// `FlushCompactInto` never releases it mid-tile). Entries are keyed by a
+// monotonic `gen` counter so switching tiles needs no memset, malloc/free, or
+// grant atomics.
+struct OocGroupAggSink::CompactKeyCache {
+  struct Meta {
+    uint32_t gen{0};
+    uint32_t extra_str_bytes{0};
+    uint16_t null_mask{0};
+    uint8_t long_str{0};
+    uint8_t pad{0};
+  };
+  static_assert(sizeof(Meta) == 12);
+  static_assert(std::is_trivially_copyable_v<Meta>);
+  static_assert(CompactState::kMaxCompactKeys <= 16);
+  static_assert(CompactState::kMaxCompactKeys * CompactState::kMaxArenaStrLen <=
+                std::numeric_limits<uint32_t>::max());
+
+  // `grant` is declared before the buffers so buffers are destroyed before
+  // `~LocalBatchCache()` calls `ReleaseAll()`.
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant;
+  const QueryMemoryGrant* grant_ptr{nullptr};
+  std::weak_ptr<const QueryMemoryGrant::LifetimeAnchor> grant_token;
+  std::unique_ptr<int64_t[]> vals;
+  std::unique_ptr<std::string_view[]> strs;
+  std::unique_ptr<Meta[]> meta;
+  size_t rows_cap{0};
+  size_t val_slots{0};
+  size_t str_slots{0};
+  size_t charged_bytes{0};
+  uint32_t gen{0};
+
+  [[nodiscard]] bool SameGrant(const QueryMemoryGrant& g) const noexcept {
+    return grant_ptr == &g && !grant_token.expired();
+  }
+
+  void Release() noexcept {
+    vals.reset();
+    strs.reset();
+    meta.reset();
+    rows_cap = 0;
+    val_slots = 0;
+    str_slots = 0;
+    charged_bytes = 0;
+    gen = 0;
+    if (grant.has_value()) {
+      grant->ReleaseAll();
+      grant.reset();
+    }
+    grant_ptr = nullptr;
+    grant_token.reset();
+  }
+
+  ~CompactKeyCache() { Release(); }
+};
+
+void OocGroupAggSink::ReleaseCompactKeyCache() noexcept {
+  compact_key_cache_.reset();
+}
+
 void OocGroupAggSink::ReleaseCompactMissBuf() noexcept {
   if (compact_miss_buf_charged_bytes_ > 0 && grant_cache_.has_value()) {
     grant_cache_->Release(compact_miss_buf_charged_bytes_);
@@ -12907,6 +12972,7 @@ void OocGroupAggSink::ReleaseCompactMissBuf() noexcept {
 OocGroupAggSink::~OocGroupAggSink() {
   workers_.clear();
   child_batch_.reset();
+  ReleaseCompactKeyCache();
   partitioner_.reset();
   compact_.reset();
   agg_table_.reset();
@@ -14700,6 +14766,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
                                          size_t budget_bytes,
                                          bool register_consumer_guard) {
   child_batch_.reset();
+  ReleaseCompactKeyCache();
   if (register_consumer_guard) {
     consumer_guard_.emplace(&ctx->grant);
   }
@@ -15138,6 +15205,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
   if (combined_) return Status::kSuccess;
   combined_ = true;
   if (child_batch_) child_batch_->Release();
+  ReleaseCompactKeyCache();
   bool any_spilled = false;
   bool any_worker_grew = false;
   size_t total_worker_mem = 0;
@@ -15152,6 +15220,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     total_worker_mem =
         SaturatingAddBytes(total_worker_mem, workers_[wi]->mem_bytes_);
     if (workers_[wi]->child_batch_) workers_[wi]->child_batch_->Release();
+    workers_[wi]->ReleaseCompactKeyCache();
     key_jit_batches_ += workers_[wi]->key_jit_batches_;
     child_jit_batches_ += workers_[wi]->child_jit_batches_;
     group_agg_jit_batches_ += workers_[wi]->group_agg_jit_batches_;
@@ -15263,6 +15332,7 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
   // Surrogate slots map into CompactState group IDs; drop them before
   // switching to agg_table_ (whose IDs and int64 index are separate).
   ReleaseSurrogateState();
+  ReleaseCompactKeyCache();
   if (compact_ == nullptr || compact_->Empty()) {
     if (compact_ != nullptr && compact_->dense_active) {
       const size_t dense_bytes =
@@ -21475,81 +21545,187 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       key_ptrs[0] != nullptr && key_dbl_ptrs[0] == nullptr &&
       !group_limit_stop && !always_spill && !partition_.Partitioned() &&
       active_rows <= kDefaultVectorSize;
-  // Per-tile decoded-key cache: the pre-hash pass, the L11 probe, the miss
+  // Worker-owned decoded-key cache: the pre-hash pass, the L11 probe, the miss
   // insert, and the single-pass probe would otherwise decode a row's keys up
   // to three times. Entries depend only on the tile: string views point into
   // tile slices, dictionaries, or the tile's evaluated key columns, and
   // compact VARCHAR keys are never collated, so no view refers to a folded
-  // temporary. They therefore stay valid across mid-tile flushes. The buffer
-  // spans at most one tile, is allocated on first use, and is billed to the
-  // query grant through a local batch cache that sink flushes do not touch.
-  struct KeyCacheMeta {
-    size_t extra_str_bytes{0};
-    uint16_t null_mask{0};
-    bool long_str{false};
-    bool filled{false};
-  };
-  bool key_cache_ok = ng > 0 && (use_varchar_keys || ng > 1) &&
-                      active_rows <= kDefaultVectorSize;
-  std::optional<QueryMemoryGrant::LocalBatchCache> key_cache_grant;
-  std::unique_ptr<int64_t[]> key_cache_vals;
-  std::unique_ptr<std::string_view[]> key_cache_strs;
-  std::unique_ptr<KeyCacheMeta[]> key_cache_meta;
-  auto key_cache_ready = [&]() -> bool {
-    if (key_cache_meta != nullptr) return true;
+  // temporary. They therefore stay valid across mid-tile flushes. Buffers are
+  // allocated once per worker for up to kDefaultVectorSize rows under
+  // RunAllocSafe, billed to a dedicated LocalBatchCache (separate from
+  // grant_cache_ so FlushCompactInto never releases them mid-tile), and
+  // invalidated across tiles via a monotonic generation counter (zero per-tile
+  // memset, malloc/free, or grant atomics).
+  const size_t key_cache_nsk = compact_->num_str_keys;
+  const auto key_cache_ord = compact_->str_key_ord;
+  const bool key_cache_eligible = ng > 0 && (use_varchar_keys || ng > 1) &&
+                                  active_rows <= kDefaultVectorSize;
+  const bool spill_requested_now =
+      ctx != nullptr && ctx->grant.SpillRequested();
+  bool key_cache_ok = key_cache_eligible && !spill_requested_now;
+  uint32_t key_cache_cur_gen = 0;
+  CompactKeyCache* key_cache_ptr = nullptr;
+  bool key_cache_ready_fast = false;
+  // Return the cache promptly on tile exit under memory pressure without
+  // mutating worker-owned buffers from a concurrent `OnSpillRequested`.
+  const ScopeExit release_key_cache_on_spill([&]() noexcept {
+    if (ctx != nullptr && ctx->grant.SpillRequested()) {
+      ReleaseCompactKeyCache();
+    }
+  });
+  if (compact_key_cache_ != nullptr) {
+    if (spill_requested_now ||
+        (ctx == nullptr ? compact_key_cache_->grant.has_value()
+                        : !compact_key_cache_->SameGrant(ctx->grant))) {
+      ReleaseCompactKeyCache();
+    } else if (key_cache_eligible && compact_key_cache_->meta != nullptr) {
+      CompactKeyCache* cache = compact_key_cache_.get();
+      if (++cache->gen == 0) {
+        std::fill_n(cache->meta.get(), cache->rows_cap,
+                    CompactKeyCache::Meta{});
+        cache->gen = 1;
+      }
+      key_cache_cur_gen = cache->gen;
+      if (cache->rows_cap >= kDefaultVectorSize &&
+          cache->val_slots >= kDefaultVectorSize * ng &&
+          cache->str_slots >= kDefaultVectorSize * key_cache_nsk) {
+        key_cache_ptr = cache;
+        key_cache_ready_fast = true;
+      }
+    }
+  }
+  auto key_cache_init = [&]() -> bool {
     if (!key_cache_ok) return false;
     key_cache_ok = false;
-    const size_t str_slots = use_varchar_keys ? active_rows * ng : 0;
-    const size_t bytes = (active_rows * ng * sizeof(int64_t)) +
-                         (str_slots * sizeof(std::string_view)) +
-                         (active_rows * sizeof(KeyCacheMeta));
+    const size_t need_rows = kDefaultVectorSize;
+    const size_t need_vals = need_rows * ng;
+    const size_t need_strs = key_cache_nsk > 0 ? need_rows * key_cache_nsk : 0;
+    if (compact_key_cache_ == nullptr) {
+      const Status mk_st = RunAllocSafe(
+          [&]() -> Status {
+            compact_key_cache_ = std::make_unique<CompactKeyCache>();
+            return Status::kSuccess;
+          },
+          "compact key cache out of memory", SC::kMemoryLimitExceeded);
+      if (!mk_st.ok()) return false;
+    }
+    CompactKeyCache* cache = compact_key_cache_.get();
+    const bool first_alloc = cache->meta == nullptr;
+    assert(first_alloc ||
+           (cache->rows_cap >= need_rows && cache->val_slots >= need_vals));
+    const size_t need_bytes = (need_vals * sizeof(int64_t)) +
+                              (need_strs * sizeof(std::string_view)) +
+                              (need_rows * sizeof(CompactKeyCache::Meta));
+    const size_t old_bytes = cache->charged_bytes;
+    const size_t add_bytes =
+        first_alloc
+            ? need_bytes
+            : (need_strs > cache->str_slots
+                   ? (need_strs - cache->str_slots) * sizeof(std::string_view)
+                   : 0);
     if (ctx != nullptr) {
-      key_cache_grant.emplace(&ctx->grant, 0);
-      if (!key_cache_grant->Reserve(bytes)) return false;
+      if (!cache->grant.has_value()) {
+        cache->grant.emplace(&ctx->grant, 0);
+        cache->grant_ptr = &ctx->grant;
+        cache->grant_token = ctx->grant.LifetimeToken();
+      }
+      if (add_bytes > 0 && !cache->grant->Reserve(add_bytes)) {
+        key_cache_ptr = nullptr;
+        key_cache_ready_fast = false;
+        key_cache_cur_gen = 0;
+        ReleaseCompactKeyCache();
+        return false;
+      }
     }
     const Status st = RunAllocSafe(
         [&]() -> Status {
-          key_cache_vals =
-              std::make_unique_for_overwrite<int64_t[]>(active_rows * ng);
-          if (str_slots > 0) {
-            key_cache_strs =
-                std::make_unique_for_overwrite<std::string_view[]>(str_slots);
+          if (first_alloc) {
+            cache->vals = std::make_unique_for_overwrite<int64_t[]>(need_vals);
+            if (need_strs > 0) {
+              cache->strs =
+                  std::make_unique_for_overwrite<std::string_view[]>(need_strs);
+            }
+            cache->meta = std::make_unique<CompactKeyCache::Meta[]>(need_rows);
+            cache->rows_cap = need_rows;
+            cache->val_slots = need_vals;
+            cache->str_slots = need_strs;
+            cache->charged_bytes = need_bytes;
+            cache->gen = 1;
+          } else if (need_strs > cache->str_slots) {
+            cache->strs.reset();
+            cache->strs =
+                std::make_unique_for_overwrite<std::string_view[]>(need_strs);
+            cache->str_slots = need_strs;
+            cache->charged_bytes = old_bytes + add_bytes;
           }
-          key_cache_meta = std::make_unique<KeyCacheMeta[]>(active_rows);
           return Status::kSuccess;
         },
         "compact key cache out of memory", SC::kMemoryLimitExceeded);
     if (!st.ok()) {
-      key_cache_vals.reset();
-      key_cache_strs.reset();
-      key_cache_meta.reset();
-      if (key_cache_grant.has_value()) key_cache_grant->ReleaseAll();
+      key_cache_ptr = nullptr;
+      key_cache_ready_fast = false;
+      key_cache_cur_gen = 0;
+      ReleaseCompactKeyCache();
       return false;
     }
+    key_cache_cur_gen = cache->gen;
+    key_cache_ptr = cache;
+    key_cache_ready_fast = true;
     key_cache_ok = true;
     return true;
+  };
+  auto key_cache_ready = [&]() -> bool {
+    return key_cache_ready_fast || key_cache_init();
   };
   // Records the keys `load_key` just decoded for logical row `idx`.
   auto key_cache_store = [&](size_t idx, uint16_t null_mask,
                              size_t extra_str_bytes) {
-    if (!key_cache_ready() || key_cache_meta[idx].filled) return;
-    std::copy_n(kvals.data(), ng, &key_cache_vals[idx * ng]);
-    if (key_cache_strs != nullptr) {
-      std::copy_n(kstrs.data(), ng, &key_cache_strs[idx * ng]);
+    if (!key_cache_ready()) return;
+    CompactKeyCache* cache = key_cache_ptr;
+    if (cache->meta[idx].gen == key_cache_cur_gen) return;
+    std::copy_n(kvals.data(), ng, &cache->vals[idx * ng]);
+    if (cache->strs != nullptr && key_cache_nsk > 0) {
+      std::string_view* dst = &cache->strs[idx * key_cache_nsk];
+      if (key_cache_nsk == ng) {
+        std::copy_n(kstrs.data(), ng, dst);
+      } else {
+        for (size_t k = 0; k < ng; ++k) {
+          const uint8_t ord = key_cache_ord[k];
+          if (ord != CompactState::kNoStrKeyOrd) {
+            dst[ord] = kstrs[k];
+          }
+        }
+      }
     }
-    key_cache_meta[idx] = KeyCacheMeta{extra_str_bytes, null_mask,
-                                       key_has_long_str, /*filled=*/true};
+    cache->meta[idx] = CompactKeyCache::Meta{
+        .gen = key_cache_cur_gen,
+        .extra_str_bytes = static_cast<uint32_t>(extra_str_bytes),
+        .null_mask = null_mask,
+        .long_str = key_has_long_str ? uint8_t{1} : uint8_t{0},
+        .pad = 0,
+    };
   };
   // `load_key(rows[idx], ...)`, served from the cache when present.
   auto load_key_at = [&](size_t idx, uint16_t* null_mask_out,
                          size_t* extra_str_bytes_out) {
-    if (key_cache_meta != nullptr && key_cache_meta[idx].filled) {
-      const KeyCacheMeta& m = key_cache_meta[idx];
-      std::copy_n(&key_cache_vals[idx * ng], ng, kvals.data());
-      if (key_cache_strs != nullptr) {
-        std::copy_n(&key_cache_strs[idx * ng], ng, kstrs.data());
+    if (key_cache_ptr != nullptr &&
+        key_cache_ptr->meta[idx].gen == key_cache_cur_gen) {
+      const CompactKeyCache::Meta& m = key_cache_ptr->meta[idx];
+      std::copy_n(&key_cache_ptr->vals[idx * ng], ng, kvals.data());
+      if (key_cache_ptr->strs != nullptr && key_cache_nsk > 0) {
+        const std::string_view* src = &key_cache_ptr->strs[idx * key_cache_nsk];
+        if (key_cache_nsk == ng) {
+          std::copy_n(src, ng, kstrs.data());
+        } else {
+          for (size_t k = 0; k < ng; ++k) {
+            const uint8_t ord = key_cache_ord[k];
+            if (ord != CompactState::kNoStrKeyOrd) {
+              kstrs[k] = src[ord];
+            }
+          }
+        }
       }
-      key_has_long_str = m.long_str;
+      key_has_long_str = m.long_str != 0;
       *null_mask_out = m.null_mask;
       *extra_str_bytes_out = m.extra_str_bytes;
       return;
@@ -21615,14 +21791,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         const size_t g = pgid;
         __builtin_prefetch(&cs.key_nulls[g], 0, 1);
         __builtin_prefetch(&cs.keys[g * ng], 0, 1);
-        if (cs.num_str_keys > 0) {
+        if (use_varchar_keys && cs.has_long_str_key && cs.num_str_keys > 0) {
           __builtin_prefetch(&cs.str_keys[g * cs.num_str_keys], 0, 1);
         }
         __builtin_prefetch(cs.GroupPtr(g), 0, 1);
       }
     }
-    if (use_varchar_keys && cs.num_str_keys > 0 && !cs.str_arena.empty() &&
-        cur_i + 2 < limit_i) {
+    if (use_varchar_keys && cs.has_long_str_key && cs.num_str_keys > 0 &&
+        !cs.str_arena.empty() && cur_i + 2 < limit_i) {
       if (const uint32_t pgid = home_gid(cur_i + 2);
           pgid != CompactState::kEmptyBucket) {
         const CompactState::CompactStringKey* sk =
@@ -23766,8 +23942,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   l16_fused_topn_groups_ = 0;
   r16_pruned_groups_ = 0;
   child_batch_.reset();
+  ReleaseCompactKeyCache();
   for (auto& worker : workers_) {
-    if (worker) worker->child_batch_.reset();
+    if (worker) {
+      worker->child_batch_.reset();
+      worker->ReleaseCompactKeyCache();
+    }
   }
   // Merge scalar workers through the accumulator contract. No group keys
   // exist for a hash merge. Empty input also needs the default result row.
