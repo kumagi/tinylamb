@@ -738,6 +738,44 @@ bool ProcessMemoryBudget::CanReserve(
   return !check_rss_pressure_.load(kAcq) || bytes <= RssHeadroom(true);
 }
 
+size_t ProcessMemoryBudget::ReserveHeadroom(
+    MemoryPoolKind pool, MemoryReservePriority priority) const noexcept {
+  const size_t held_back = HeldBackHighReserve(pool, priority);
+  size_t headroom = std::numeric_limits<size_t>::max();
+  if (const size_t cap = PoolLimitFor(pool); cap > 0) {
+    headroom = SatSub(SatSub(cap, held_back), PoolUsed(pool));
+  }
+  if (limit_.load(kAcq) == 0) {
+    return headroom;
+  }
+  const size_t prot = SatAdd(SumOtherPoolFloors(pool, true), held_back);
+  headroom = std::min(
+      headroom, SatSub(SoftLimit(), SatAdd(total_used_.load(kAcq), prot)));
+  return check_rss_pressure_.load(kAcq) ? std::min(headroom, RssHeadroom(true))
+                                        : headroom;
+}
+
+size_t ProcessMemoryBudget::ReclaimableColumnarBytesEstimate() const noexcept {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+  const ReclaimViewPtr view = reclaim_view_.load(kAcq);
+#else
+  const ReclaimViewPtr view = std::atomic_load_explicit(&reclaim_view_, kAcq);
+#endif
+  if (!view) {
+    return 0;
+  }
+  size_t hinted = 0;
+  for (const ReclaimHookEntry& e : *view) {
+    if (e.stage == ReclaimStage::kColumnar && e.used_bytes != nullptr) {
+      hinted = SatAdd(hinted, e.used_bytes->load(kRlx));
+    }
+  }
+  // kHigh bytes are JIT code/metadata, never freed by kColumnar hooks.
+  return std::min(hinted,
+                  SatSub(ColumnarUsed(), columnar_high_prio_used_.load(kAcq)));
+}
+
 bool ProcessMemoryBudget::IsQueryRequestTight(size_t bytes) const noexcept {
   if (bytes == 0 || limit_.load(kAcq) == 0) {
     return false;
@@ -1156,15 +1194,29 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
     }
     return false;
   };
-  auto reserve = [&] { return TryReserveNoFault(pool, bytes, true, priority); };
   if (bytes > 0 && ConsumeInjectedMemoryFailure()) {
     return fail();
   }
+  return ReserveReclaiming(pool, bytes, priority, /*columnar_only=*/false) ||
+         fail();
+}
+
+bool ProcessMemoryBudget::TryReserveReclaimingColumnar(
+    MemoryPoolKind pool, size_t bytes,
+    MemoryReservePriority priority) noexcept {
+  return ReserveReclaiming(pool, bytes, priority, /*columnar_only=*/true);
+}
+
+bool ProcessMemoryBudget::ReserveReclaiming(MemoryPoolKind pool, size_t bytes,
+                                            MemoryReservePriority priority,
+                                            bool columnar_only) noexcept {
+  const bool high = IsHighColumnar(pool, priority);
+  auto reserve = [&] { return TryReserveNoFault(pool, bytes, true, priority); };
   if (reserve()) {
     return true;
   }
   if (tl_in_reclaim_hook) {
-    return fail();
+    return false;
   }
   const bool normal_columnar = pool == MemoryPoolKind::kColumnar && !high;
   const bool rss_checked = Limit() > 0 && check_rss_pressure_.load(kAcq);
@@ -1232,17 +1284,23 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
                         : SatSub(bytes, eff_cap - pu);
   };
   // Pool-cap deficit: only stages whose hooks can return bytes of this pool.
-  // kCodegen is the last resort of kHigh kColumnar requests alone.
+  // kCodegen is the last resort of kHigh kColumnar requests alone. A
+  // columnar-only caller stops after kColumnar, and never evicts table
+  // caches for another pool's cap, which they cannot raise.
   if (size_t p_need = pool_need(); p_need > 0) {
     std::array<ReclaimStage, 3> stages{};
     size_t n = 0;
     if (pool == MemoryPoolKind::kStorage) {
-      stages[n++] = ReclaimStage::kCleanStorage;
+      if (!columnar_only) {
+        stages[n++] = ReclaimStage::kCleanStorage;
+      }
     } else if (pool == MemoryPoolKind::kColumnar) {
       stages[n++] = ReclaimStage::kColumnar;
-      stages[n++] = ReclaimStage::kQueryMetadataCache;
-      if (high) {
-        stages[n++] = ReclaimStage::kCodegen;
+      if (!columnar_only) {
+        stages[n++] = ReclaimStage::kQueryMetadataCache;
+        if (high) {
+          stages[n++] = ReclaimStage::kCodegen;
+        }
       }
     }
     for (size_t i = 0; i < n && p_need > 0; ++i) {
@@ -1255,7 +1313,7 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
       p_need = pool_need();
     }
     if (p_need > 0) {
-      return fail();
+      return false;
     }
   }
   const size_t soft = SoftLimit();
@@ -1274,13 +1332,15 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
   // queries. Others drain every cache before kCodegen, and kCodegen before
   // kSpillableQuery. Pure RSS failures skip kSpillableQuery for all pools
   // (including kHigh kColumnar) because trimming unused kQuery credit cannot
-  // reduce process RSS.
+  // reduce process RSS. A columnar-only caller runs kColumnar alone.
   std::array<ReclaimStage, 5> stages{};
   size_t n = 0;
   stages[n++] = ReclaimStage::kColumnar;
-  stages[n++] = ReclaimStage::kQueryMetadataCache;
-  stages[n++] = ReclaimStage::kCleanStorage;
-  if (!normal_columnar) {
+  if (!columnar_only) {
+    stages[n++] = ReclaimStage::kQueryMetadataCache;
+    stages[n++] = ReclaimStage::kCleanStorage;
+  }
+  if (!normal_columnar && !columnar_only) {
     stages[n++] = ReclaimStage::kCodegen;
     if (soft_exceeded || !check_rss_pressure_.load(kAcq)) {
       stages[n++] = ReclaimStage::kSpillableQuery;
@@ -1306,10 +1366,15 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
   if (reserve()) {
     return true;
   }
+  // A columnar-only caller (e.g. QueryMemoryGrant::TryGrow) may retry often;
+  // run_stage already purged the heap when its stage freed something.
+  if (columnar_only) {
+    return false;
+  }
   if (check_rss_pressure_.load(kAcq) && platform::ReleaseFreeHeapToOs()) {
     (void)SampledRssBytes(true);
   }
-  return reserve() || fail();
+  return reserve();
 }
 
 bool ProcessMemoryBudget::ReserveEmergency(MemoryPoolKind pool,
@@ -1634,10 +1699,11 @@ size_t ProcessMemoryCharge::TransferTo(ProcessMemoryCharge& dst,
   return xfer;
 }
 
-ScopedReclaimHook::ScopedReclaimHook(ReclaimStage stage, ReclaimCallback cb,
-                                     ReclaimRecency recency)
+ScopedReclaimHook::ScopedReclaimHook(
+    ReclaimStage stage, ReclaimCallback cb, ReclaimRecency recency,
+    std::shared_ptr<const std::atomic<size_t>> used_bytes)
     : id_(ProcessMemoryBudget::Global().RegisterReclaimHook(
-          stage, std::move(cb), std::move(recency))) {}
+          stage, std::move(cb), std::move(recency), std::move(used_bytes))) {}
 
 ScopedReclaimHook& ScopedReclaimHook::operator=(
     ScopedReclaimHook&& other) noexcept {

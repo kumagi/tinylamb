@@ -322,6 +322,30 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
                                            Status* status_out = nullptr) {
     return TryReserveWithReclaim(pool, bytes, status_out, priority);
   }
+  // TryReserveNoFault(pool, bytes, true, priority), then, on failure and
+  // outside a reclaim hook, the ReclaimStage::kColumnar table caches alone
+  // (never kQueryMetadataCache, kCleanStorage, kCodegen or kSpillableQuery),
+  // sized like TryReserveWithReclaim (live tracked and RSS deficits). Does not
+  // consume injected faults. A cap deficit of a pool other than kColumnar
+  // fails at once: evicting table caches cannot raise it. Safe for callers
+  // holding query-grant locks, since kColumnar hooks only try_lock.
+  [[nodiscard]] bool TryReserveReclaimingColumnar(
+      MemoryPoolKind pool, size_t bytes,
+      MemoryReservePriority priority = MemoryReservePriority::kNormal) noexcept;
+  // The largest soft-limit reservation of `pool` that CanReserve() accepts
+  // right now (cached RSS sample): pool cap, soft limit less the unused
+  // floors of the other pools and the held-back kHigh reserve, RSS warn line.
+  [[nodiscard]] size_t ReserveHeadroom(
+      MemoryPoolKind pool, MemoryReservePriority priority =
+                               MemoryReservePriority::kNormal) const noexcept;
+  // Tracked kNormal kColumnar bytes that kColumnar reclaim hooks declare
+  // they could free: the sum of their `used_bytes` hints (see
+  // RegisterReclaimHook), clamped to ColumnarUsed() -
+  // ColumnarHighPriorityUsed(). A hook without a hint, and any pinned
+  // allocation outside a hooked cache, counts 0, so this is a lower bound and 0
+  // when no kColumnar hook carries a hint. Untracked resident pages (mmap) are
+  // never counted.
+  [[nodiscard]] size_t ReclaimableColumnarBytesEstimate() const noexcept;
   // The kColumnar bytes held back from kNormal reservations (and from other
   // pools' soft-limit headroom) for kHigh ones, clamped to the pool cap.
   [[nodiscard]] size_t ColumnarHighPriorityReserve() const noexcept {
@@ -359,6 +383,9 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   };
   [[nodiscard]] static ReclaimCallContext CurrentReclaimContext() noexcept;
 
+  // `used_bytes` optionally publishes the bytes the hook holds: it weights
+  // kSpillableQuery Phase 1 shares and, for kColumnar hooks, feeds
+  // ReclaimableColumnarBytesEstimate().
   uint64_t RegisterReclaimHook(
       ReclaimStage stage, ReclaimCallback cb, ReclaimRecency recency = {},
       std::shared_ptr<const std::atomic<size_t>> used_bytes = {});
@@ -535,6 +562,11 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   [[nodiscard]] size_t SumOtherPoolFloors(MemoryPoolKind pool,
                                           bool only_unused) const noexcept;
   [[nodiscard]] size_t RssHeadroom(bool respect_soft) const noexcept;
+  // Body of TryReserveWithReclaim (without fault injection or status) and of
+  // TryReserveReclaimingColumnar (columnar_only: the kColumnar stage alone).
+  [[nodiscard]] bool ReserveReclaiming(MemoryPoolKind pool, size_t bytes,
+                                       MemoryReservePriority priority,
+                                       bool columnar_only) noexcept;
   size_t InvokeReclaimStageUnlocked(ReclaimStage stage, size_t target_bytes,
                                     bool* hooks_ran = nullptr) noexcept;
   size_t InvokeReclaimStage(ReclaimStage stage, size_t target_bytes,
@@ -620,7 +652,8 @@ class ScopedReclaimHook {
  public:
   ScopedReclaimHook() = default;
   ScopedReclaimHook(ReclaimStage stage, ReclaimCallback cb,
-                    ReclaimRecency recency = {});
+                    ReclaimRecency recency = {},
+                    std::shared_ptr<const std::atomic<size_t>> used_bytes = {});
   ScopedReclaimHook(const ScopedReclaimHook&) = delete;
   ScopedReclaimHook& operator=(const ScopedReclaimHook&) = delete;
   ScopedReclaimHook(ScopedReclaimHook&& other) noexcept : id_(other.id_) {
