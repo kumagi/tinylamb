@@ -1430,7 +1430,7 @@ TEST(MemoryBudgetTest, PureRssOvershootTargetsOvershootAndResamplesRss) {
   EXPECT_GE(columnar_target, rss_at_columnar - b.RssWarnLimit() + kBytes);
   EXPECT_GE(rss_at_metadata, rss_at_columnar + kBallast / 2)
       << "RSS was not re-sampled after the kColumnar stage";
-  EXPECT_GT(b.ColumnarReleaseEpoch(), epoch);
+  EXPECT_EQ(b.ColumnarReleaseEpoch(), epoch);
   // Trimming query credit cannot lower RSS: no spill for a kQuery request.
   EXPECT_EQ(rec.order,
             (Stages{ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
@@ -1446,6 +1446,74 @@ TEST(MemoryBudgetTest, PureRssOvershootTargetsOvershootAndResamplesRss) {
   rec.order.clear();
   EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kBytes));
   EXPECT_EQ(rec.order, kTableCacheStages);
+}
+
+TEST(MemoryBudgetTest, ColumnarRssPressureEpochBumpsOnlyWhenRssDrops) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  (void)platform::ReleaseFreeHeapToOs();
+  const uint64_t rss_base = platform::CurrentProcessRssBytes();
+  if (rss_base < (size_t{16} << 20)) {
+    GTEST_SKIP() << "RSS reporting unavailable: " << rss_base;
+  }
+
+  // Un-reclaimable RSS pressure: a no-op kColumnar hook returning 0 must not
+  // advance ColumnarReleaseEpoch().
+  b.ResetForTest(static_cast<size_t>(rss_base / 2), 0, 0,
+                 /*check_rss_pressure=*/true);
+  bool saw_noop_rss_pressure = false;
+  const uint64_t noop_epoch = b.ColumnarReleaseEpoch();
+  {
+    const ScopedReclaimHook noop_hook(ReclaimStage::kColumnar, [&](size_t) {
+      saw_noop_rss_pressure =
+          ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure;
+      return size_t{0};
+    });
+    Status st;
+    EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, 4096, &st));
+  }
+  EXPECT_TRUE(saw_noop_rss_pressure);
+  EXPECT_EQ(b.ColumnarReleaseEpoch(), noop_epoch);
+
+  // Reclaimable untracked RSS: a kColumnar hook returning 0 that drops RSS
+  // must advance ColumnarReleaseEpoch().
+  constexpr size_t kDropBytes = size_t{128} << 20;
+  std::vector<char> drop_buf(kDropBytes, 1);
+  const uint64_t rss_high = platform::CurrentProcessRssBytes();
+  if (rss_high < rss_base + (kDropBytes / 2)) {
+    GTEST_SKIP() << "RSS did not rise enough to verify drop: base=" << rss_base
+                 << " high=" << rss_high;
+  }
+  b.ResetForTest(static_cast<size_t>(rss_base / 2), 0, 0,
+                 /*check_rss_pressure=*/true);
+  bool saw_drop_rss_pressure = false;
+  uint64_t rss_before = 0;
+  uint64_t rss_after = 0;
+  const uint64_t drop_epoch = b.ColumnarReleaseEpoch();
+  {
+    StageRecorder rec;
+    rec.reclaimer = [&](ReclaimStage stage, size_t) -> size_t {
+      if (stage == ReclaimStage::kColumnar) {
+        saw_drop_rss_pressure =
+            ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure;
+        rss_before = b.CachedRssBytes();
+        drop_buf.clear();
+        drop_buf.shrink_to_fit();
+      } else if (stage == ReclaimStage::kQueryMetadataCache) {
+        rss_after = b.CachedRssBytes();
+      }
+      return 0;
+    };
+    Status st;
+    EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, 4096, &st));
+  }
+
+  EXPECT_TRUE(saw_drop_rss_pressure);
+  if (rss_after >= rss_before) {
+    GTEST_SKIP() << "Allocator kept freed buffer resident: before="
+                 << rss_before << " after=" << rss_after;
+  }
+  EXPECT_GT(b.ColumnarReleaseEpoch(), drop_epoch);
 }
 
 TEST(MemoryBudgetTest, ColumnarReleaseEpochAdvancesOnColumnarReleaseOnly) {

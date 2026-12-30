@@ -1014,11 +1014,10 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
           SatAdd(reclaimed_stage,
                  invoke_cb((*view)[idx].cb, target_bytes - reclaimed_stage));
     }
-    // Cache stages that may have returned kColumnar bytes (an RSS-pressure
-    // kColumnar pass can shed untracked resident pages while reporting 0).
-    if (stage != ReclaimStage::kCleanStorage &&
-        (reclaimed_stage > 0 || (stage == ReclaimStage::kColumnar &&
-                                 tl_reclaim_ctx.from_rss_pressure))) {
+    // Cache stages that returned kColumnar bytes. Under RSS pressure,
+    // TryReserveWithReclaim bumps the epoch when untracked resident pages
+    // actually drop even if hooks report 0.
+    if (stage != ReclaimStage::kCleanStorage && reclaimed_stage > 0) {
       columnar_reclaim_or_release_epoch_.fetch_add(1, kRel);
     }
     return reclaimed_stage;
@@ -1196,11 +1195,20 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(
   auto run_stage = [&](ReclaimStage stage, size_t target) {
     bool hooks_ran = false;
     const size_t before_total = total_used_.load(kAcq);
+    const uint64_t rss_before = (from_rss && stage == ReclaimStage::kColumnar)
+                                    ? SampledRssBytes(/*force_refresh=*/true)
+                                    : 0;
     const size_t freed = InvokeReclaimStage(stage, target, &hooks_ran);
     if (!from_rss || !hooks_ran) {
       return reserve();
     }
-    (void)SampledRssBytes(/*force_refresh=*/true);
+    const uint64_t rss_after = SampledRssBytes(/*force_refresh=*/true);
+    // Avoid thrashing kColumnar retry epochs under un-reclaimable RSS
+    // pressure: bump on a zero-byte pass only when RSS actually fell.
+    if (stage == ReclaimStage::kColumnar && freed == 0 &&
+        rss_after < rss_before) {
+      columnar_reclaim_or_release_epoch_.fetch_add(1, kRel);
+    }
     if (reserve()) {
       return true;
     }
