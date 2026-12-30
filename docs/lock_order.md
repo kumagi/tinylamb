@@ -404,3 +404,30 @@ and `lock-order` jobs.
     `varchar_bounds_mu_`, `parachute_mu_` — executor pool, and JIT reclaim hooks skip
     immediately on a failed `std::try_to_lock`). Reclaim hooks must never
     re-enter `TryReserveWithReclaim`.
+- **Columnar-only reclaim, non-reclaiming reservations, `RevokeLentFloor`, and
+  `used_bytes` hints (ADR 0003 / ADR 0004)**:
+  - `ProcessMemoryBudget::TryReserveReclaimingColumnar` invokes
+    `ReclaimStage::kColumnar` exclusively (never `kQueryMetadataCache`,
+    `kCleanStorage`, `kCodegen`, or `kSpillableQuery`). Because `kColumnar`
+    hooks only acquire `TlcsFile` / `TableIncarnation` leaf locks via
+    `std::try_to_lock`, callers may invoke `TryReserveReclaimingColumnar` (and
+    `QueryMemoryGrant::TryGrow`) while holding
+    `QueryMemoryGrant::LifetimeAnchor::mu` or sink locks such as
+    `OocHashBuildSink::budget_grow_mu_` — still never while holding storage
+    latches (`PageRef`, `BlockShard::mu`) or `TlcsFile` / `TableIncarnation`
+    locks.
+  - `TryReserve` and `TryReserveNoFault` remain strictly non-reclaiming: they
+    never run reclaim hooks or `RevokeLentFloor`.
+  - `RevokeLentFloor` runs strictly inside `ReserveReclaiming` when
+    `!columnar_only`, before any reclaim stage, and invokes only
+    `ReclaimStage::kSpillableQuery` Phase 0 (`kTrimUnused`) with
+    `ReclaimCallContext::revoke_lent_floor = true` (non-blocking
+    `std::try_to_lock` on `ReclaimState::mu`, retaining `0` unused bytes instead
+    of `64 KiB`).
+  - `ReclaimableColumnarBytesEstimate()` reads each `kColumnar` hook's
+    `std::shared_ptr<const std::atomic<size_t>> used_bytes` hint from the
+    lock-free `reclaim_view_` snapshot (returning `0` if `!view` without touching
+    `hooks_mu_`; only `InvokeReclaimStageUnlocked` has a `std::try_to_lock`
+    fallback). Because the `shared_ptr` is owned by `ReclaimHookEntry`, the
+    atomic outlives concurrent `TlcsFile` / `TableIncarnation` teardown and
+    never acquires any table or cache mutex.

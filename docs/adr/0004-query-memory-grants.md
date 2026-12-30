@@ -25,11 +25,48 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1/P3 実装済み: `common/qu
 4. `TINYLAMB_QUERY_MEMORY_BYTES` は legacy 経路だけでなく Pipeline/OOC 経路の `G_q` にも上限として効く
    （`PipelineGrantRequestBytes` が `QueryMemoryCoordinator::Global().MaxGrantFromEnv()` で要求を天井し、
    さらに `query` プールの上限でクランプされる。`0` は上限なしセンチネル）。
+   - **付与取得時の事前 `kColumnar` 回収（`AcquireGrant`）**: 要求を `capped_max / 4` まで縮める前に、
+     (a) friend の `TryReserveGrantBytes(capped_max, true)` でテーブルキャッシュのみを回収し、
+     (b) 残る `GrantReserveHeadroom()` が `floor` 以上ならそのまま採用し、
+     (c) `capped_max / 2` から半減プローブを行い、
+     (d) それでも足りない場合のみ 1 ラウンドにつき 1 回 `TryReserveGrantBytesWithReclaim` の全段回収を行う。
+   - **実行中成長（`TryGrow`）**: `UnderMemoryPressure()` による一律打ち切りを廃止し、
+     `SpillRequested()` と注入故障チェックを維持したまま `TryReserveReclaimingColumnar` で `kColumnar` のみ回収して成長する
+     （`kCodegen` / `kSpillableQuery` は呼ばない）。
+     あわせて `spillable_store.cpp`、`pipeline_ir.cpp`（`PipelineContext::Reclaim`、並列 pull リトライ）、
+     および join/agg 自動成長の `IsBudgetUnderPressure()` 事前ガードを外し、
+     `kColumnar` 回収で回避可能なスピルを減らす。
+   - **単独クエリ弾性上限（`GrowCeilingBytes`）**:
+     `ActiveGrantCount() <= 1 && ActiveReleaseWaiters() == 0` かつ `TINYLAMB_QUERY_MEMORY_BYTES` 未設定のときに限り、
+     `TryGrow` の上限を `GrantPoolMaxBytes()`（貸出可能な未使用 OLTP 下限を含む `kQuery` 天井）まで緩和する。
+     2 件目のクエリ到着時・待機発生時・環境変数設定時は取得時の `max_grant_bytes_` に戻る。
+     プランキャッシュの安全性のため `MaxGrantFromEnv()` は動的カウントに依存させない。
 
 ### クエリ内の配分
 
 5. `G_q` は、その時点で入力を溜めているシンクだけで分ける。ビルドが終わったシンクの
    未使用分は次のパイプラインへ回す。
+   - **常駐消費者と成長消費者の分離（`ActiveConsumerGuard::MarkResident` / `UpdateResidentBytes`）**:
+     ビルド完了後のハッシュ表など固定サイズ状態へ移行した消費者は、
+     `resident_consumers_` と `fixed_resident_bytes_` に計上され、`OperatorBudgetBytes()` の頭割り対象から外れる。
+     計算式は `max(1, (granted - fixed_resident_bytes) / max(1, growing_consumers))`
+     （`GrowingConsumerCount()` を `fixed_resident_bytes_` より先にロードし、競合時も小さめ側へ安全に倒す）。
+     これにより、小さな常駐ハッシュ表が複数あっても成長時の `op_deficit * active` 増幅を起こさない。
+   - **動的 `BeginWave` スケーリング**: `PipelineContext::BeginWave` は `wave_stage_count_` と `wave_start_used_` を保持し、
+     L1a の `memory_budget_bytes` 上書き（`wave_dop_budget_ > 0`）が無い限り、
+     ウェーブ中に付与が成長（または縮小）すると `LiveWaveShare()` が `max(1, (granted - wave_start_used_) / wave_stage_count_)` に追従する。
+     L1a 上書き有効時は `wave_share_` を固定し、`DopBudgetBytes()` と分離する。
+   - **OOC シンクの `TryGrow` 配線と固定 `budget / 2` の撤去**:
+     `PipelineContext::TryGrowOperatorBudget` を共通ヘルパとして `FixedResidentBytes()` と `GrowingConsumerCount()`（および `wave_stage_count_`）で必要付与量を算出し、
+     `chunk`（倍増／上限 64 MiB）失敗時は `exact_delta` にフォールバックする。
+     `ExternalSorter`（`follow_grant_budget`）、`OocSortSink`（`op_budget_` atomic 化）、`OocDistinctSink`（`budget_bytes_` atomic 化）、
+     `OocWindowSink`（`plan_memory_budget_bytes_` 上限と `SkewCallStream` 内の `deque_tracker_`/`slice_tracker_`/`minmax_` の `budget / 2` 分割は維持しつつ `in_mem_budget_` の `/2` を撤去）、
+     `OocSetOpCoordinator`、`IncrementalSortSource` がスピル前に `TryGrow` を試みる。
+   - **L12 パーティションチェーンの事前判定（`ShouldRunPartitionChain` / `AutoWirePartitionChains`）**:
+     `AllowAutoGrow() && !AlwaysSpillEnabled() && !SpillRequested() && !HasWaveMemoryOverride()` かつ
+     `OpMemoryOverrideBytes() == 0` のとき、`EffectiveBudgetWithReclaimableColumnar` は
+     `OperatorBudgetBytes()` に `min(ReclaimableColumnarBytesEstimate(), grow_headroom) / max(1, growing_consumers, wave_stage_count)` を加算して `est_ws` と比較する
+     （`kColumnar` がピン留め済み・推定値 `0`・`AlwaysSpill`・自動成長無効のときは従来どおり事前配線する）。
 6. シンクは「回収可能」として登録し、調停側からのスピル要求にチャンク境界で応じる。
 7. シンクの種類ごとに最小予算 `B_min` を定数として持つ
    （目安は「出力 1 チャンク ＋（分割数 ＋ 1）× スピルのブロックサイズ」）。
