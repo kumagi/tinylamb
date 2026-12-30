@@ -25,11 +25,14 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1/P3 実装済み: `common/qu
 4. `TINYLAMB_QUERY_MEMORY_BYTES` は legacy 経路だけでなく Pipeline/OOC 経路の `G_q` にも上限として効く
    （`PipelineGrantRequestBytes` が `QueryMemoryCoordinator::Global().MaxGrantFromEnv()` で要求を天井し、
    さらに `query` プールの上限でクランプされる。`0` は上限なしセンチネル）。
-   - **付与取得時の事前 `kColumnar` 回収（`AcquireGrant`）**: 要求を `capped_max / 4` まで縮める前に、
-     (a) friend の `TryReserveGrantBytes(capped_max, true)` でテーブルキャッシュのみを回収し、
-     (b) 残る `GrantReserveHeadroom()` が `floor` 以上ならそのまま採用し、
-     (c) `capped_max / 2` から半減プローブを行い、
-     (d) それでも足りない場合のみ 1 ラウンドにつき 1 回 `TryReserveGrantBytesWithReclaim` の全段回収を行う。
+   - **付与取得時の事前 `kColumnar` 回収（`AcquireGrant`）**:
+     (a) まず回収なしで `TryReserveGrantBytes(capped_max, false)` を試し、
+     (b) 残る `GrantReserveHeadroom()` が `max(probe_floor, capped_max / 2)` 以上なら
+     `kColumnar` キャッシュを追い出さずにそのまま採用する。
+     (c) 空きが `max(probe_floor, capped_max / 2)` 未満の逼迫時のみ
+     `TryReserveGrantBytes(capped_max, true)` でテーブルキャッシュのみを回収し、
+     残る `GrantReserveHeadroom() >= probe_floor` を丸ごと採用、次に半減プローブ、
+     それでも足りない場合のみ 1 ラウンドにつき 1 回 `TryReserveGrantBytesWithReclaim` の全段回収を行う。
    - **実行中成長（`TryGrow`）**: `UnderMemoryPressure()` による一律打ち切りを廃止し、
      `SpillRequested()` と注入故障チェックを維持したまま `TryReserveReclaimingColumnar` で `kColumnar` のみ回収して成長する
      （`kCodegen` / `kSpillableQuery` は呼ばない）。
@@ -66,7 +69,8 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1/P3 実装済み: `common/qu
      `AllowAutoGrow() && !AlwaysSpillEnabled() && !SpillRequested() && !HasWaveMemoryOverride()` かつ
      `OpMemoryOverrideBytes() == 0` のとき、`EffectiveBudgetWithReclaimableColumnar` は
      `OperatorBudgetBytes()` に `min(ReclaimableColumnarBytesEstimate(), grow_headroom) / max(1, growing_consumers, wave_stage_count)` を加算して `est_ws` と比較する
-     （`kColumnar` がピン留め済み・推定値 `0`・`AlwaysSpill`・自動成長無効のときは従来どおり事前配線する）。
+     （`grow_headroom` は `ctx.grant.GrowCeilingBytes() - granted` を使い、単独クエリの弾性上限および貸出可能な OLTP 下限と一致させる。
+     `kColumnar` がピン留め済み・推定値 `0`・`AlwaysSpill`・自動成長無効のときは従来どおり事前配線する）。
 6. シンクは「回収可能」として登録し、調停側からのスピル要求にチャンク境界で応じる。
 7. シンクの種類ごとに最小予算 `B_min` を定数として持つ
    （目安は「出力 1 チャンク ＋（分割数 ＋ 1）× スピルのブロックサイズ」）。

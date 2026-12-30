@@ -10847,16 +10847,58 @@ TEST(PipelineP3bTest,
   EXPECT_TRUE(ShouldRunPartitionChain(chain, ctx));
   budget.SetTestAlwaysSpill(false);
 
-  // When other pool floors consume SoftLimit(), EffectivePoolMaxBytes(kQuery)
-  // is 0 (zero capacity, not uncapped) so partition chain stays pre-wired even
-  // with reclaimable kColumnar and auto-grow enabled.
+  // When an unlendable pool floor (kColumnar) consumes SoftLimit(),
+  // GrowCeilingBytes() is 0 (zero capacity, not uncapped) so partition chain
+  // stays pre-wired even with reclaimable kColumnar and auto-grow enabled.
   const size_t soft = budget.SoftLimit();
-  budget.SetPoolFloorsForTest(0, 0, 0, soft);
+  budget.SetColumnarPoolLimitForTest(soft);
+  budget.SetPoolFloorsForTest(0, soft, 0, 0);
   ASSERT_EQ(budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), 0U);
+  ASSERT_EQ(ctx.grant.GrowCeilingBytes(), 0U);
   EXPECT_TRUE(ShouldRunPartitionChain(chain, ctx));
   budget.SetPoolFloorsForTest(0, 0, 0, 0);
+  budget.SetColumnarPoolLimitForTest(size_t{16} << 20);
   ASSERT_GT(budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), 0U);
   EXPECT_FALSE(ShouldRunPartitionChain(chain, ctx));
+
+  // A solo query granted the full MaxGrantFromEnv() uses elastic solo headroom
+  // to skip pre-wiring when reclaimable kColumnar covers est_ws, and re-enables
+  // pre-wiring once a second concurrent grant arrives.
+  {
+    const auto saved_env =
+        platform::GetEnvString("TINYLAMB_QUERY_MEMORY_BYTES");
+    const ScopeExit restore_env([&] {
+      if (saved_env.has_value()) {
+        (void)platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES",
+                               saved_env->c_str(), 1);
+      } else {
+        (void)platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
+      }
+    });
+    ASSERT_EQ(platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES"), 0);
+    QueryMemoryCoordinator solo_qmc(&budget);
+    const size_t max_env = solo_qmc.MaxGrantFromEnv();
+    ASSERT_GT(max_env, 0U);
+    ASSERT_LT(max_env, budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery));
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, solo_grant,
+                          solo_qmc.AcquireGrant(max_env, max_env));
+    ASSERT_EQ(solo_grant.GrantedBytes(), max_env);
+    solo_grant.EnableAutoGrow(true);
+    PipelineContext solo_ctx(nullptr, std::move(solo_grant), 1, {});
+    PipelinePartitionChain solo_chain;
+    solo_chain.only_when_constrained = true;
+    solo_chain.estimated_working_set_bytes = max_env + (size_t{2} << 20);
+    ASSERT_GT(solo_ctx.grant.GrowCeilingBytes(), max_env);
+    EXPECT_FALSE(ShouldRunPartitionChain(solo_chain, solo_ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, peer_grant,
+        solo_qmc.AcquireGrant(size_t{256} << 10, size_t{256} << 10));
+    ASSERT_EQ(solo_qmc.ActiveGrantCount(), 2U);
+    ASSERT_EQ(solo_ctx.grant.GrowCeilingBytes(), max_env);
+    EXPECT_TRUE(ShouldRunPartitionChain(solo_chain, solo_ctx));
+    peer_grant.ReleaseGrant();
+  }
 
   // Disabled auto-grow still wires partition chain.
   ctx.grant.EnableAutoGrow(false);

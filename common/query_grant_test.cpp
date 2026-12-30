@@ -841,6 +841,50 @@ TEST(QueryGrantTest, AcquireGrantEvictsTableCachesBeforeShrinking) {
   partial.ReleaseGrant();
 }
 
+TEST(QueryGrantTest,
+     AcquireGrantPreservesColumnarCacheWhenHalfHeadroomAvailable) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/8 * kMiB, 0, 0, false);  // soft = 6.4 MiB
+  QueryMemoryCoordinator coord(&b);
+  std::atomic<int> columnar_hits{0};
+  const ScopedReclaimHook cache(ReclaimStage::kColumnar, [&](size_t need) {
+    columnar_hits.fetch_add(1, std::memory_order_relaxed);
+    const size_t freed = std::min(need, b.ColumnarUsed());
+    b.Release(MemoryPoolKind::kColumnar, freed);
+    return freed;
+  });
+  const ForbiddenStageCounter forbidden;
+
+  // 4 MiB in kColumnar leaves 2.4 MiB idle (>= 4 MiB / 2): take 2.4 MiB with
+  // zero kColumnar eviction.
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 4 * kMiB));
+  const size_t expected_room = b.SoftLimit() - 4 * kMiB;
+  ASSERT_GE(expected_room, 2 * kMiB);
+  ASSERT_LT(expected_room, 4 * kMiB);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, kept,
+                        coord.AcquireGrant(4 * kMiB, 64 << 10, 0));
+
+  EXPECT_EQ(kept.GrantedBytes(), expected_room);
+  EXPECT_EQ(b.ColumnarUsed(), 4 * kMiB);
+  EXPECT_EQ(columnar_hits.load(), 0);
+  EXPECT_EQ(forbidden.Hits(), 0);
+  kept.ReleaseGrant();
+
+  // 4.5 MiB in kColumnar leaves 1.9 MiB idle (< 4 MiB / 2): reclaim kColumnar
+  // to obtain the full 4 MiB without hitting kCodegen or kSpillableQuery.
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, kMiB / 2));
+  ASSERT_LT(b.SoftLimit() - b.ColumnarUsed(), 2 * kMiB);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, reclaimed,
+                        coord.AcquireGrant(4 * kMiB, 64 << 10, 0));
+
+  EXPECT_EQ(reclaimed.GrantedBytes(), 4 * kMiB);
+  EXPECT_GE(columnar_hits.load(), 1);
+  EXPECT_LT(b.ColumnarUsed(), 4 * kMiB + kMiB / 2);
+  EXPECT_EQ(forbidden.Hits(), 0);
+  reclaimed.ReleaseGrant();
+}
+
 TEST(QueryGrantTest, TryGrowEvictsTableCachesUnderSoftPressureOnly) {
   const ScopedQueryMemoryEnv env(nullptr);
   auto& b = ProcessMemoryBudget::Global();

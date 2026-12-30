@@ -897,14 +897,33 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
     if (budget_->ConsumeInjectedMemoryFailure()) {
       return false;
     }
-    // Evict table caches before settling for less than the request: they
-    // are the cheapest memory to give up and never spill another query.
+    // Step 1: take the full request from idle headroom without evicting any
+    // table cache.
+    if (budget_->TryReserveGrantBytes(capped_max,
+                                      /*reclaim_columnar=*/false)) {
+      *granted_out = capped_max;
+      return true;
+    }
+    const size_t probe_floor = std::min(capped_max, floor_bytes);
+    // Step 2: if at least half of the request (and floor) is already free,
+    // settle for that headroom instead of evicting warm kColumnar caches.
+    const size_t no_reclaim_floor = std::max(probe_floor, capped_max / 2);
+    {
+      const size_t room = std::min(capped_max, budget_->GrantReserveHeadroom());
+      if (room >= std::max<size_t>(1, no_reclaim_floor) &&
+          budget_->TryReserveGrantBytes(room, /*reclaim_columnar=*/false)) {
+        *granted_out = room;
+        return true;
+      }
+    }
+    // Step 3: free headroom is genuinely starved (< no_reclaim_floor); evict
+    // table caches before settling for less than the request, since they are
+    // the cheapest memory to give up and never spill another query.
     if (budget_->TryReserveGrantBytes(capped_max,
                                       /*reclaim_columnar=*/true)) {
       *granted_out = capped_max;
       return true;
     }
-    const size_t probe_floor = std::min(capped_max, floor_bytes);
     auto probe_no_reclaim = [&]() -> bool {
       // Take a partial headroom (e.g. what kColumnar reclaim freed) whole
       // before halving, which could discard up to half of it.

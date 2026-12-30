@@ -3860,11 +3860,7 @@ void HashPartitionKeyTile(const TileView& tile,
     return op_budget;
   }
   const size_t granted = ctx.grant.GrantedBytes();
-  const size_t env_max = QueryMemoryCoordinator::Global().MaxGrantFromEnv();
-  const size_t pool_max = ProcessMemoryBudget::Global().EffectivePoolMaxBytes(
-      MemoryPoolKind::kQuery);
-  const size_t grow_ceiling =
-      env_max == 0 ? pool_max : std::min(env_max, pool_max);
+  const size_t grow_ceiling = ctx.grant.GrowCeilingBytes();
   const size_t grow_headroom =
       grow_ceiling > granted ? (grow_ceiling - granted) : 0;
   const size_t div = std::max<size_t>(

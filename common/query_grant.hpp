@@ -136,6 +136,10 @@ class QueryMemoryGrant {
   // spill is requested or past the growth ceiling: the query pool ceiling
   // while this is its coordinator's only grant, no grant waits and
   // TINYLAMB_QUERY_MEMORY_BYTES is unset, else the acquire-time max grant.
+  // Growth ceiling for TryGrow() and L12 pre-wiring: the query pool ceiling
+  // while this is its coordinator's only grant, no grant waits and
+  // TINYLAMB_QUERY_MEMORY_BYTES is unset, else the acquire-time max grant.
+  [[nodiscard]] size_t GrowCeilingBytes() const noexcept;
   [[nodiscard]] bool TryGrow(size_t bytes) noexcept;
   [[nodiscard]] bool IsBudgetUnderPressure() const noexcept;
   [[nodiscard]] bool AllowAutoGrow() const noexcept { return allow_auto_grow_; }
@@ -169,7 +173,6 @@ class QueryMemoryGrant {
   void InvalidateAliveToken() noexcept;
   void ResetSpillRequestedIfSubsided() const noexcept;
   void RecordPeak(size_t used) noexcept;
-  [[nodiscard]] size_t GrowCeilingBytes() const noexcept;
 
   std::shared_ptr<LifetimeAnchor> alive_token_{MakeFreshAliveToken()};
   mutable std::atomic<bool> token_issued_{false};
@@ -220,9 +223,12 @@ class QueryMemoryCoordinator {
   [[nodiscard]] size_t MaxGrantFromEnv() const noexcept;
   [[nodiscard]] static uint64_t WaitTimeoutMsFromEnv() noexcept;
 
-  // Before shrinking below the request, AcquireGrant evicts kColumnar table
-  // caches, then probes the headroom left, then halves, and only then runs
-  // the full reclaim (TryReserveWithReclaim) once per round.
+  // Before shrinking below half the request, AcquireGrant tries the full
+  // request without reclaim, then accepts free headroom >= max(floor,
+  // capped_max / 2) without evicting kColumnar. Only when headroom is below
+  // that threshold does it evict kColumnar table caches, take any remaining
+  // headroom >= floor whole, halve, and finally run the full reclaim
+  // (TryReserveWithReclaim) once per round.
   [[nodiscard]] StatusOr<QueryMemoryGrant> AcquireGrant(
       size_t preferred_bytes, size_t min_bytes = 0,
       std::optional<uint64_t> wait_timeout_ms = std::nullopt);
