@@ -190,17 +190,25 @@ waiting on an outer one.
      `Int64KernelsCache().AddEntryBytes`.
    - `SharedOrcJitEngine::link_mu_` (short critical section for
      `createResourceTracker`, `addObjectFile`, `lookup`, and `RemoveTracker`):
-     LLVM O3 optimization, MC object emission, and
-     `ProcessMemoryBudget::Global().TryReserveWithReclaim(kColumnar, ...)` all
-     run **outside** `link_mu_` (error paths inside `CompileModule` only call
-     non-blocking `Release(kColumnar, ...)`). Never acquires storage, page,
+     LLVM O3 optimization, MC object emission, and both
+     `SharedOrcJitEngine::CompileModule` `TryReserveWithReclaim(kColumnar, ...,
+     kHigh)` sites (`expression/jit_core.cpp`) execute strictly **outside**
+     `SingleflightJitCache::mu_`, `link_mu_`, `SlabJitLinkMemoryManager::mu_`,
+     `JitCacheRegistry::mu_`, and `StageVersionBudget::mu_` (callers such as
+     `EnsureVariant` may hold the outer `variant_mu_` or per-stage
+     `EnsureCompiledSlot` mutex, which reclaim hooks never acquire). All 5
+     `JitInt64Kernels::Impl::output_charge.TryAddWithReclaim` sites
+     (`expression/jit.cpp`) additionally execute strictly **outside**
+     `variant_mu_`; error paths inside `CompileModule` only call non-blocking
+     `Release(kColumnar, ..., kHigh)`. Never acquires storage, page,
      transaction, or catalog locks.
-   - `SlabJitLinkMemoryManager::mu_` (`expression/jit.cpp`): leaf lock strictly
-     below `SharedOrcJitEngine::link_mu_`, guarding the `<2 GiB` slab's
+   - `SlabJitLinkMemoryManager::mu_` (`expression/jit_core.cpp`): leaf lock
+     strictly below `SharedOrcJitEngine::link_mu_`, guarding the `<2 GiB` slab's
      coalescing free-list, live-span table, and active `LinkBudgetScope`
      pointer. Never calls `TryReserveWithReclaim`, `mprotect`, `madvise`,
-     `LLJIT`, or any other lock while held (`allocate()` under `link_mu_` uses
-     only non-reclaiming `TryReserve(kColumnar, ...)` outside `mu_`; budget
+     `LLJIT`, or any other lock while held
+     (`SlabJitLinkMemoryManager::TryChargeBudget` under `link_mu_` remains
+     non-reclaiming `TryReserve(kColumnar, ..., kHigh)` outside `mu_`; budget
      reclaim and 1-shot retry run strictly outside `link_mu_`).
    - `StageVersionBudget::mu_` (`expression/jit.cpp`): leaf lock guarding the
      fixed-size 512-bucket per-stage specialization cap (C14/M8, `<= 8`
@@ -365,12 +373,19 @@ and `lock-order` jobs.
   `SharedOrcJitEngine::link_mu_`). Inside a block-table
   lock or a `PageRef` latch, use non-reclaiming `TryReserve` (or
   `ReserveEmergency` for unavoidable small metadata).
-- Reclaim callbacks registered on `ProcessMemoryBudget` (`ReclaimStage::kColumnar`
-  on the `TlcsFile` decoded-block cache, `TableIncarnation`'s columnar cache,
-  and bounded JIT/parse/plan caches; `ReclaimStage::kCleanStorage` on
-  `PageManager`'s resident clean row pages and `LsmBlockCache`; and
+- Reclaim callbacks registered on `ProcessMemoryBudget` run across 5 stages
+  (`ReclaimStage::kColumnar` on `TlcsFile` and `TableIncarnation`;
+  `ReclaimStage::kQueryMetadataCache` on `ParseCacheState`, `PreparedPlanCache`,
+  `TemplateCacheState`, and `ScanFilterCache`; `ReclaimStage::kCleanStorage` on
+  `PageManager`'s resident clean row pages and `LsmBlockCache`;
+  `ReclaimStage::kCodegen` on `JitCacheRegistry`; and
   `ReclaimStage::kSpillableQuery` registered by `QueryMemoryGrant` in
-  `common/query_grant.cpp`) **must never block**:
+  `common/query_grant.cpp`) and **must never block**:
+  - `TlcsFile::EvictDecodedCacheForReclaim` acquires `resident_mu_` with
+    `std::try_to_lock`, snapshots `resident_mmap_` (moving it out only when
+    `freed < target_bytes && resident_mmap_.use_count() == 1`), and releases
+    `resident_mu_` **before** calling `MemoryMap::AdviseDontNeed` or
+    `old_mmap.reset()`.
   - `ProcessMemoryBudget::hooks_mu_` snapshots hooks before invoking callbacks
     outside the lock, and `QueryMemoryCoordinator::ReleaseSignal::mu`
     coordinates grant waits without holding page, version, or pipeline source
@@ -389,3 +404,30 @@ and `lock-order` jobs.
     `varchar_bounds_mu_`, `parachute_mu_` — executor pool, and JIT reclaim hooks skip
     immediately on a failed `std::try_to_lock`). Reclaim hooks must never
     re-enter `TryReserveWithReclaim`.
+- **Columnar-only reclaim, non-reclaiming reservations, `RevokeLentFloor`, and
+  `used_bytes` hints (ADR 0003 / ADR 0004)**:
+  - `ProcessMemoryBudget::TryReserveReclaimingColumnar` invokes
+    `ReclaimStage::kColumnar` exclusively (never `kQueryMetadataCache`,
+    `kCleanStorage`, `kCodegen`, or `kSpillableQuery`). Because `kColumnar`
+    hooks only acquire `TlcsFile` / `TableIncarnation` leaf locks via
+    `std::try_to_lock`, callers may invoke `TryReserveReclaimingColumnar` (and
+    `QueryMemoryGrant::TryGrow`) while holding
+    `QueryMemoryGrant::LifetimeAnchor::mu` or sink locks such as
+    `OocHashBuildSink::budget_grow_mu_` — still never while holding storage
+    latches (`PageRef`, `BlockShard::mu`) or `TlcsFile` / `TableIncarnation`
+    locks.
+  - `TryReserve` and `TryReserveNoFault` remain strictly non-reclaiming: they
+    never run reclaim hooks or `RevokeLentFloor`.
+  - `RevokeLentFloor` runs strictly inside `ReserveReclaiming` when
+    `!columnar_only`, before any reclaim stage, and invokes only
+    `ReclaimStage::kSpillableQuery` Phase 0 (`kTrimUnused`) with
+    `ReclaimCallContext::revoke_lent_floor = true` (non-blocking
+    `std::try_to_lock` on `ReclaimState::mu`, retaining `0` unused bytes instead
+    of `64 KiB`).
+  - `ReclaimableColumnarBytesEstimate()` reads each `kColumnar` hook's
+    `std::shared_ptr<const std::atomic<size_t>> used_bytes` hint from the
+    lock-free `reclaim_view_` snapshot (returning `0` if `!view` without touching
+    `hooks_mu_`; only `InvokeReclaimStageUnlocked` has a `std::try_to_lock`
+    fallback). Because the `shared_ptr` is owned by `ReclaimHookEntry`, the
+    atomic outlives concurrent `TlcsFile` / `TableIncarnation` teardown and
+    never acquires any table or cache mutex.

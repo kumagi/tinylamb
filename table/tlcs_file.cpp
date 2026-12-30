@@ -3018,6 +3018,7 @@ struct TlcsFile::Helper {
       return Status::kSuccess;
     }
     f->eager_dir_reserved_bytes_ = est;
+    f->AddReclaimableBytes(est);
     std::vector<DirGrpPtr> loaded;
     loaded.reserve(gc);
     uint64_t dir_rows = 0;
@@ -3025,6 +3026,7 @@ struct TlcsFile::Helper {
       auto dg = f->LoadDirGroupFromFd(g);
       if (!dg.HasValue()) {
         Budget::Global().Release(MemoryPoolKind::kColumnar, est);
+        f->SubReclaimableBytes(est);
         f->eager_dir_reserved_bytes_ = 0;
         return dg.GetStatus();
       }
@@ -3035,6 +3037,7 @@ struct TlcsFile::Helper {
     }
     if (dir_rows != f->total_rows_) {
       Budget::Global().Release(MemoryPoolKind::kColumnar, est);
+      f->SubReclaimableBytes(est);
       f->eager_dir_reserved_bytes_ = 0;
       return Corrupt("tlcs header/directory row count mismatch");
     }
@@ -3098,9 +3101,11 @@ struct TlcsFile::Helper {
     AdviseHugePages(const_cast<uint8_t*>(mp->Data()), mp->Size());
     std::unique_lock lk(f->resident_mu_);
     if (f->resident_mmap_ != nullptr && f->resident_mmap_->IsValid()) {
+      f->TouchCacheRecency();
       return f->resident_mmap_;
     }
     f->resident_mmap_ = std::move(mp);
+    f->TouchCacheRecency();
     return f->resident_mmap_;
   }
 
@@ -3230,6 +3235,7 @@ struct TlcsFile::Helper {
     std::scoped_lock lk(sh.mu);
     if (const auto it = sh.map.find(k); it != sh.map.end()) {
       sh.lru.splice(sh.lru.begin(), sh.lru, it->second.lru_it);
+      f->TouchCacheRecency();
       return it->second.chunk;
     }
     return nullptr;
@@ -3290,6 +3296,7 @@ struct TlcsFile::Helper {
             [&](StreamCacheEntry& e) {
               f->stream_cache_bytes_.fetch_sub(e.bytes,
                                                std::memory_order_relaxed);
+              f->SubReclaimableBytes(e.bytes);
               evicted.push_back(std::move(e));
             });
       };
@@ -3309,7 +3316,7 @@ struct TlcsFile::Helper {
     }
     if (f->stream_cache_bytes_.load(std::memory_order_relaxed) + cb >
             cache_cap ||
-        !Budget::Global().TryReserve(MemoryPoolKind::kColumnar, cb, false)) {
+        !Budget::Global().TryReserve(MemoryPoolKind::kColumnar, cb, true)) {
       return nullptr;
     }
     owner->charged_bytes = cb;
@@ -3326,6 +3333,8 @@ struct TlcsFile::Helper {
                    .chunk = chunk_ptr, .bytes = cb, .lru_it = sh.lru.begin()});
         sh.bytes += cb;
         f->stream_cache_bytes_.fetch_add(cb, std::memory_order_relaxed);
+        f->AddReclaimableBytes(cb);
+        f->TouchCacheRecency();
         out = std::move(chunk_ptr);
       }
     }
@@ -3400,6 +3409,7 @@ struct TlcsFile::Helper {
       f->meta_reserved_bytes_ = meta_est;
       f->meta_emergency_ = true;
     }
+    f->TouchCacheRecency();
     f->cache_reclaim_bridge_ = std::make_shared<CacheReclaimBridge>();
     f->cache_reclaim_bridge_->self = f.get();
     std::weak_ptr<CacheReclaimBridge> weak = f->cache_reclaim_bridge_;
@@ -3414,8 +3424,7 @@ struct TlcsFile::Helper {
           }
           return 0;
         },
-        std::make_shared<std::atomic<uint64_t>>(
-            std::numeric_limits<uint64_t>::max() - 1));
+        f->cache_recency_, f->reclaimable_bytes_hint_);
     const bool always_spill = Budget::Global().AlwaysSpillEnabled();
     const auto env_mmap = ParseU64Env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", false);
     const uint64_t col_max = EffectiveColPoolMax();
@@ -3440,7 +3449,12 @@ struct TlcsFile::Helper {
         std::unique_lock lk(f->resident_mu_);
         f->resident_mmap_ = std::move(mp);
         if (res_store != nullptr) {
+          const size_t res_bytes = res_store->memory_charge != nullptr
+                                       ? res_store->memory_charge->Bytes()
+                                       : 0;
           f->resident_store_ = std::move(res_store);
+          f->resident_store_bytes_ = res_bytes;
+          f->AddReclaimableBytes(res_bytes);
         }
       }
     }
@@ -3477,6 +3491,7 @@ TlcsFile::~TlcsFile() {
     std::scoped_lock lk(cache_reclaim_bridge_->mu);
     cache_reclaim_bridge_->self = nullptr;
   }
+  reclaimable_bytes_hint_->store(0, std::memory_order_release);
   cache_reclaim_hook_.Reset();
   if (meta_reserved_bytes_ > 0) {
     if (meta_emergency_) {
@@ -3573,8 +3588,26 @@ size_t TlcsFile::EstimateDecodedChunkBytes(
          (c.varchar_ends.capacity() * sizeof(uint32_t));
 }
 
+void TlcsFile::SubReclaimableBytes(size_t bytes) const noexcept {
+  if (bytes == 0) {
+    return;
+  }
+  size_t cur = reclaimable_bytes_hint_->load(std::memory_order_relaxed);
+  while (cur > 0 && !reclaimable_bytes_hint_->compare_exchange_weak(
+                        cur, cur > bytes ? cur - bytes : 0,
+                        std::memory_order_relaxed, std::memory_order_relaxed)) {
+  }
+}
+
+void TlcsFile::TouchCacheRecency() const noexcept {
+  TableIncarnation::TouchRecency(*cache_recency_);
+}
+
 MmapPtr TlcsFile::SnapshotResidentMmap() const noexcept {
   std::shared_lock lk(resident_mu_);
+  if (resident_mmap_ != nullptr) {
+    TouchCacheRecency();
+  }
   return resident_mmap_;
 }
 
@@ -3611,6 +3644,7 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
         (void)cf;
       }
       if (cf > 0) {
+        SubReclaimableBytes(cf);
         Budget::Global().Release(MemoryPoolKind::kColumnar, cf);
         freed += cf;
       }
@@ -3674,6 +3708,7 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     dropped_flat.clear();
     dropped_map.clear();
     if (dir_freed > 0) {
+      SubReclaimableBytes(dir_freed);
       Budget::Global().Release(MemoryPoolKind::kColumnar, dir_freed);
       freed += dir_freed;
     }
@@ -3699,6 +3734,7 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
               [&](StreamCacheEntry& e) {
                 stream_cache_bytes_.fetch_sub(e.bytes,
                                               std::memory_order_relaxed);
+                SubReclaimableBytes(e.bytes);
                 try {
                   dropped.push_back(std::move(e.chunk));
                 } catch (const std::bad_alloc&) {
@@ -3715,21 +3751,21 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     }
     freed += actual_sf;
   }
+  const bool from_rss_pressure =
+      Budget::CurrentReclaimContext().from_rss_pressure;
   if (freed < target_bytes) {
     std::shared_ptr<const LSTableStore> old_res;
-    MmapPtr old_mmap;
     {
       std::unique_lock lk(resident_mu_, std::try_to_lock);
-      if (lk.owns_lock() &&
-          (resident_store_ != nullptr || resident_mmap_ != nullptr)) {
+      if (lk.owns_lock() && resident_store_ != nullptr) {
         old_res = std::move(resident_store_);
-        old_mmap = std::move(resident_mmap_);
+        SubReclaimableBytes(resident_store_bytes_);
+        resident_store_bytes_ = 0;
       }
     }
-    if (old_res != nullptr || old_mmap != nullptr) {
+    if (old_res != nullptr) {
       const size_t before = Budget::Global().ColumnarUsed();
       old_res.reset();
-      old_mmap.reset();
       const size_t after = Budget::Global().ColumnarUsed();
       if (before > after) {
         freed += (before - after);
@@ -3751,6 +3787,7 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     }
     dropped_vb.clear();
     if (vbf > 0) {
+      SubReclaimableBytes(vbf);
       Budget::Global().Release(MemoryPoolKind::kColumnar, vbf);
       freed += vbf;
     }
@@ -3765,10 +3802,35 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
         dropped_p = std::move(cached_parachute_);
         pf = cached_parachute_bytes_;
         cached_parachute_bytes_ = 0;
+        SubReclaimableBytes(pf);
       }
     }
     dropped_p.reset();
     freed += pf;
+  }
+  if (freed < target_bytes || from_rss_pressure) {
+    MmapPtr old_mmap;
+    MmapPtr snap;
+    {
+      std::unique_lock lk(resident_mu_, std::try_to_lock);
+      if (lk.owns_lock() && resident_mmap_ != nullptr) {
+        // Only drop an unpinned mapping (preserves repeat AdviseDontNeed and
+        // avoids duplicate mmaps while readers hold a pin). Skip advising a
+        // pinned mapping when reclaim is purely tracked-budget pressure.
+        if (freed < target_bytes && resident_mmap_.use_count() == 1) {
+          old_mmap = std::move(resident_mmap_);
+        } else if (from_rss_pressure) {
+          snap = resident_mmap_;
+        }
+      }
+    }
+    // Release resident_mu_ before unmapping or advising; never add Size() to
+    // tracked `freed`.
+    if (old_mmap != nullptr) {
+      old_mmap.reset();
+    } else if (snap != nullptr) {
+      snap->AdviseDontNeed(0, snap->Size());
+    }
   }
   return freed;
 }
@@ -3840,18 +3902,22 @@ StatusOr<DirGrpPtr> TlcsFile::GetDirGroup(uint32_t g) const {
 #if defined(__cpp_lib_atomic_shared_ptr) && \
     __cpp_lib_atomic_shared_ptr >= 201711L
     if (auto p = eager_dir_groups_[g].group.load(std::memory_order_acquire)) {
+      TouchCacheRecency();
       return p;
     }
 #else
     std::shared_lock lk(eager_dir_mu_);
-    if (g < eager_dir_groups_.size() && eager_dir_groups_[g])
+    if (g < eager_dir_groups_.size() && eager_dir_groups_[g]) {
+      TouchCacheRecency();
       return eager_dir_groups_[g];
+    }
 #endif
   }
   {
     std::shared_lock lk(dir_cache_mu_);
     if (auto it = dir_cache_map_.find(g); it != dir_cache_map_.end()) {
       it->second.referenced.store(true, std::memory_order_relaxed);
+      TouchCacheRecency();
       return it->second.group;
     }
   }
@@ -3894,15 +3960,20 @@ StatusOr<DirGrpPtr> TlcsFile::GetDirGroup(uint32_t g) const {
   if (est <= cap &&
       Budget::Global().TryReserve(MemoryPoolKind::kColumnar, est, true)) {
     size_t evicted = 0;
+    size_t dir_evicted = 0;
     {
       std::unique_lock lk(dir_cache_mu_);
       if (!dir_cache_map_.contains(g)) {
         DrainLru(
-            dir_cache_lru_, dir_cache_map_, dir_cache_bytes_, evicted,
+            dir_cache_lru_, dir_cache_map_, dir_cache_bytes_, dir_evicted,
             [&] { return dir_cache_bytes_ + est <= cap; }, [](auto&) {});
+        evicted += dir_evicted;
         dir_cache_lru_.push_front(g);
         dir_cache_map_.try_emplace(g, dg, est, dir_cache_lru_.begin());
         dir_cache_bytes_ += est;
+        SubReclaimableBytes(dir_evicted);
+        AddReclaimableBytes(est);
+        TouchCacheRecency();
       } else {
         evicted += est;
       }
@@ -4749,7 +4820,11 @@ std::shared_ptr<const std::vector<TlcsFile::VarcharBlockBound>>
 TlcsFile::GetCachedVarcharBlockBounds(slot_t col) const noexcept {
   std::scoped_lock lk(varchar_bounds_mu_);
   const auto it = varchar_bounds_cache_.find(col);
-  return it != varchar_bounds_cache_.end() ? it->second : nullptr;
+  if (it != varchar_bounds_cache_.end()) {
+    TouchCacheRecency();
+    return it->second;
+  }
+  return nullptr;
 }
 
 StatusOr<std::shared_ptr<const std::vector<TlcsFile::VarcharBlockBound>>>
@@ -4851,8 +4926,10 @@ TlcsFile::GetOrComputeVarcharBlockBounds(slot_t col,
   }
   std::scoped_lock lk(varchar_bounds_mu_);
   auto [it, ins] = varchar_bounds_cache_.emplace(col, bounds);
+  TouchCacheRecency();
   if (ins) {
     varchar_bounds_bytes_ += est;
+    AddReclaimableBytes(est);
     return bounds;
   }
   Budget::Global().Release(MemoryPoolKind::kColumnar, est);
@@ -4929,6 +5006,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
   if (misses.empty()) {
     return Status::kSuccess;
   }
+  TouchCacheRecency();
 
   if (g_tlcs_telemetry_enabled.load(std::memory_order_relaxed)) {
     g_tlcs_decode_calls.fetch_add(1, std::memory_order_relaxed);
@@ -5020,11 +5098,13 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
 
 struct PointCacheOps {
   template <typename ValT, typename LruA, typename MapA, typename LruB,
-            typename MapB, typename BuildFn, typename MakeEntry>
+            typename MapB, typename BuildFn, typename MakeEntry,
+            typename TouchFn>
   static StatusOr<std::shared_ptr<const ValT>> GetOrPut(
       uint32_t block_idx, uint32_t block_count, std::mutex& mu, LruA& lru_a,
       MapA& map_a, size_t& bytes_a, LruB& lru_b, MapB& map_b, size_t& bytes_b,
-      size_t cap, BuildFn&& build_fn, MakeEntry&& make_entry) {
+      size_t cap, BuildFn&& build_fn, MakeEntry&& make_entry,
+      TouchFn&& touch_fn, auto&& on_delta) {
     if (block_idx >= block_count) {
       return BadArg("tlcs cache block range");
     }
@@ -5039,6 +5119,7 @@ struct PointCacheOps {
       std::scoped_lock lk(mu);
       if (const auto it = map_a.find(block_idx); it != map_a.end()) {
         lru_a.splice(lru_a.begin(), lru_a, it->second.lru_it);
+        touch_fn();
         return entry_val(it->second);
       }
     }
@@ -5047,12 +5128,14 @@ struct PointCacheOps {
     if (est <= cap &&
         Budget::Global().TryReserve(MemoryPoolKind::kColumnar, est, true)) {
       size_t evicted_b = 0;
+      size_t map_evicted_b = 0;
       std::vector<std::shared_ptr<const void>> dead;
       auto evict_from = [&](auto& lru, auto& map, size_t& tracked) {
         const uint32_t k = lru.back();
         lru.pop_back();
         if (const auto eit = map.find(k); eit != map.end()) {
           evicted_b += eit->second.bytes;
+          map_evicted_b += eit->second.bytes;
           tracked -= eit->second.bytes;
           dead.push_back(entry_val(eit->second));
           map.erase(eit);
@@ -5075,7 +5158,9 @@ struct PointCacheOps {
           lru_a.push_front(block_idx);
           map_a.emplace(block_idx, make_entry(val, est, lru_a.begin()));
           bytes_a += est;
+          on_delta(map_evicted_b, est);
         }
+        touch_fn();
       }
       if (evicted_b > 0) {
         Budget::Global().Release(MemoryPoolKind::kColumnar, evicted_b);
@@ -5109,6 +5194,11 @@ TlcsFile::GetOrLoadCachedFullBlock(uint32_t block_idx,
       [](const std::shared_ptr<const DecodedBlock>& v, size_t b,
          std::list<uint32_t>::iterator it) {
         return CachedBlock{.block = v, .bytes = b, .lru_it = it};
+      },
+      [this] { TouchCacheRecency(); },
+      [this](size_t sub, size_t add) {
+        SubReclaimableBytes(sub);
+        AddReclaimableBytes(add);
       });
 }
 
@@ -5139,6 +5229,11 @@ TlcsFile::GetOrLoadCachedEncodedRows(uint32_t block_idx,
       [](const std::shared_ptr<const std::vector<std::string>>& v, size_t b,
          std::list<uint32_t>::iterator it) {
         return CachedEncodedBlock{.rows = v, .bytes = b, .lru_it = it};
+      },
+      [this] { TouchCacheRecency(); },
+      [this](size_t sub, size_t add) {
+        SubReclaimableBytes(sub);
+        AddReclaimableBytes(add);
       });
 }
 
@@ -6665,6 +6760,7 @@ StatusOr<std::shared_ptr<const ParachuteIndex>> TlcsFile::GetOrDecodeParachute()
       return cached_parachute_ != nullptr || !parachute_loading_;
     });
     if (cached_parachute_ != nullptr) {
+      TouchCacheRecency();
       return cached_parachute_;
     }
     parachute_loading_ = true;
@@ -6748,10 +6844,13 @@ StatusOr<std::shared_ptr<const ParachuteIndex>> TlcsFile::GetOrDecodeParachute()
   {
     std::scoped_lock lk(parachute_mu_);
     if (cached_parachute_ != nullptr) {
+      TouchCacheRecency();
       return cached_parachute_;
     }
     cached_parachute_ = sp;
     cached_parachute_bytes_ = charged;
+    AddReclaimableBytes(charged);
+    TouchCacheRecency();
   }
   return sp;
 }

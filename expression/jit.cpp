@@ -2783,7 +2783,8 @@ OptK JitInt64Kernels::Impl::Compile(
             impl->aliases.capacity() * sizeof(LambScalar::Dominance::Alias) +
             impl->same_frame_aliases.capacity() * sizeof(SameFrameAlias) +
             impl->output_bindings.capacity() * sizeof(LambScalar::Bindings);
-        if (init_meta > 0 && !impl->output_charge.TryAdd(init_meta)) {
+        if (init_meta > 0 &&
+            !impl->output_charge.TryAddWithReclaim(init_meta)) {
           return nullptr;
         }
         // All roots of a shared DAG consume the first descriptor's frame.
@@ -2810,7 +2811,8 @@ OptK JitInt64Kernels::Impl::Compile(
             diag_bytes += impl->diag_frames.back().input_elem_bytes.capacity();
           }
           diag_bytes += impl->diag_frames.capacity() * sizeof(StageDiagFrame);
-          if (diag_bytes > 0 && !impl->output_charge.TryAdd(diag_bytes))
+          if (diag_bytes > 0 &&
+              !impl->output_charge.TryAddWithReclaim(diag_bytes))
             return nullptr;
         }
         const bool uses_lazy = layouts.empty() && !is_any_agg;
@@ -3009,7 +3011,8 @@ OptK JitInt64Kernels::Impl::Compile(
               impl->shape_refs.capacity() * sizeof(ShapeRef) +
               impl->decimal_outputs.capacity() *
                   sizeof(LambScalar::DecimalInput);
-          if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
+          if (!impl->output_charge.TryAddWithReclaim(meta_bytes))
+            return nullptr;
           impl->recipe = std::move(rec);
           impl->all_outputs_nonnull_hot =
               use_opt_facts && !programs.empty() &&
@@ -3056,7 +3059,8 @@ OptK JitInt64Kernels::Impl::Compile(
               rec->EstimateBytes() + impl->cache_key.capacity() +
               impl->reduce_aggs.capacity() * sizeof(StageAggBinding) +
               impl->input_slots.capacity() * sizeof(StageInputSlot);
-          if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
+          if (!impl->output_charge.TryAddWithReclaim(meta_bytes))
+            return nullptr;
           impl->recipe = std::move(rec);
         } else if (is_fused_grouped) {
           impl->is_fused_grouped = true;
@@ -3094,7 +3098,8 @@ OptK JitInt64Kernels::Impl::Compile(
               impl->reduce_aggs.capacity() * sizeof(StageAggBinding) +
               impl->fused_group_keys.capacity() * sizeof(StageGroupKeyBinding) +
               impl->fused_star_steps.capacity() * sizeof(StarProbeStepSpec);
-          if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
+          if (!impl->output_charge.TryAddWithReclaim(meta_bytes))
+            return nullptr;
           impl->recipe = std::move(rec);
         } else {
           const auto sym = "tinylamb_scalar_stage";

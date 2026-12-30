@@ -99,6 +99,15 @@ class ExternalSorter {
     //   run buffer instead of emitting single-row runs.
     size_t merge_budget_bytes{0};
     size_t min_worker_budget_bytes{0};
+    // When true and a limited grant is attached (with no global op override),
+    // follow min(wave_share, grant->OperatorBudgetBytes()) dynamically instead
+    // of clamping to the initial memory_budget_bytes snapshot.
+    bool follow_grant_budget{false};
+    // Wave snapshot from PipelineContext (used when follow_grant_budget is true
+    // and wave_stage_count > 0) so EffectiveBudgetBytes and grant growth match
+    // PipelineContext::LiveWaveShare() / TryGrowOperatorBudget().
+    size_t wave_stage_count{0};
+    size_t wave_start_used{0};
   };
 
   explicit ExternalSorter(Options options);

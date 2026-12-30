@@ -6597,7 +6597,7 @@ class TemplateCacheState {
     return total;
   }
   TemplateCacheState()
-      : reclaim_hook_(ReclaimStage::kColumnar,
+      : reclaim_hook_(ReclaimStage::kQueryMetadataCache,
                       [this](size_t target_bytes) -> size_t {
                         return Reclaim(target_bytes);
                       }) {

@@ -4081,8 +4081,9 @@ std::string DriftReport(const PoolUsage& before) {
     return a.storage == b.storage && a.query == b.query && a.tx == b.tx &&
            a.emergency == b.emergency;
   };
-  // Process-global ReclaimStage::kColumnar caches (parse cache, prepared plan
-  // cache, JIT/expression cache, shared dense payloads) may shrink under OOC
+  // Process-global reclaimable caches (ReclaimStage::kColumnar shared dense
+  // payloads, kQueryMetadataCache parse/prepared plan caches, and kCodegen
+  // JIT/expression caches) may shrink under OOC
   // pressure or grow with reclaimable entries across a session. Only invoke
   // reclaim when columnar usage grew above `before` so warm caches stay hot
   // across repeated minimizer replays, while un-reclaimable columnar leaks and

@@ -917,7 +917,8 @@ struct SetOpGroupTable {
   // Grant denial leaves the row intact for the spill transition.
   StatusOr<bool> AddRow(Row&& row, size_t src_idx, size_t budget,
                         OptCache& opt_cache, size_t* charged,
-                        std::optional<Probe> probed = std::nullopt) {
+                        std::optional<Probe> probed = std::nullopt,
+                        size_t* needed_add = nullptr) {
     Probe probe = probed ? *probed : Probe{hasher.GroupKey(row)};
     const uint64_t hash = probe.hash;
     if (!probed && Accumulate(probe, src_idx, [&](const Row& stored) {
@@ -937,8 +938,12 @@ struct SetOpGroupTable {
                        EstimateRowMemoryBytes(row);
     BatchCache* cache = opt_cache.has_value() ? &*opt_cache : nullptr;
     if (WillAddExceed(*charged, add, budget) ||
-        (cache != nullptr && !cache->Reserve(add)))
+        (cache != nullptr && !cache->Reserve(add))) {
+      if (needed_add != nullptr) {
+        *needed_add = add;
+      }
       return false;
+    }
     auto release = [&]() {
       if (cache != nullptr && add > 0) {
         cache->Release(add);
@@ -3172,6 +3177,7 @@ Status OocSetOpCoordinator::TransitionToSpill(PipelineContext* ctx) {
   if (spilled_) {
     return Status::kSuccess;
   }
+  budget_bytes_ = ctx->OperatorBudgetBytes();
   auto candidate = MakeSetOpPartitioner(
       ctx, budget_bytes_, width_.value_or(output_schema_.ColumnCount()));
   size_t iter = 0;
@@ -3438,10 +3444,14 @@ Status OocSetOpCoordinator::ConsumeNativeLocked(PipelineContext* ctx,
     consumer_guard_.emplace(&ctx->grant);
     budget_bytes_ = ctx->OperatorBudgetBytes();
     in_mem_budget_ =
-        budget_bytes_ > 0 ? std::max<size_t>(budget_bytes_ / 2, kMinBudget) : 0;
+        budget_bytes_ > 0 ? std::max<size_t>(budget_bytes_, kMinBudget) : 0;
     grant_cache_.emplace(&ctx->grant,
                          ComputeOocGrantRefillBytes(budget_bytes_));
     type_widened_after_spill_ = false;
+  } else if (!spilled_) {
+    budget_bytes_ = ctx->OperatorBudgetBytes();
+    in_mem_budget_ =
+        budget_bytes_ > 0 ? std::max<size_t>(budget_bytes_, kMinBudget) : 0;
   }
   const size_t cols = input.ColumnCount();
   if (!width_.has_value()) {
@@ -3527,10 +3537,30 @@ Status OocSetOpCoordinator::ConsumeNativeLocked(PipelineContext* ctx,
               [&] { groups_ = std::make_unique<ResidentGroups>(cols, slots); },
               "set operation group initialization failed"));
         }
+        size_t overflow_add = 0;
         ASSIGN_OR_RETURN(
             bool, accepted,
             groups_->AddRow(std::move(row), source_idx, in_mem_budget_,
-                            grant_cache_, &mem_bytes_, probed));
+                            grant_cache_, &mem_bytes_, probed, &overflow_add));
+        if (!accepted && !ctx->grant.SpillRequested()) {
+          const size_t grow_need = std::max(
+              overflow_add, EstimateRowMemoryBytes(row) + size_t{65536});
+          const size_t target_op =
+              mem_bytes_ > std::numeric_limits<size_t>::max() - grow_need
+                  ? std::numeric_limits<size_t>::max()
+                  : mem_bytes_ + grow_need;
+          if (ctx->TryGrowOperatorBudget(target_op, grow_need)) {
+            budget_bytes_ = ctx->OperatorBudgetBytes();
+            in_mem_budget_ = budget_bytes_ > 0
+                                 ? std::max<size_t>(budget_bytes_, kMinBudget)
+                                 : 0;
+            ASSIGN_OR_RETURN(
+                bool, retry_accepted,
+                groups_->AddRow(std::move(row), source_idx, in_mem_budget_,
+                                grant_cache_, &mem_bytes_, probed));
+            accepted = retry_accepted;
+          }
+        }
         if (accepted) continue;
       }
       RETURN_IF_FAIL(TransitionToSpill(ctx));
@@ -3560,7 +3590,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
     return std::make_shared<OocSetOpAggFilterSource>(
         operation_, std::move(agg_src), w, slots, agg_exprs_, explain_sources_);
   }
-  if (!initialized_) {
+  if (!initialized_ || !spilled_) {
     budget_bytes_ = ctx->OperatorBudgetBytes();
   }
   const size_t w = width_.value_or(output_schema_.ColumnCount());
@@ -3873,11 +3903,12 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     }
     // Sort small/medium groups in memory (`OOC-16`); escalate on overflow.
     const bool force_spill = AlwaysSpill();
-    const size_t cap =
-        force_spill ? 0
-                    : (budget_bytes_ > 0
-                           ? std::max<size_t>(kMinBudget, budget_bytes_ / 2)
-                           : size_t{4} << 20);
+    budget_bytes_ = ctx->OperatorBudgetBytes();
+    size_t cap =
+        force_spill
+            ? 0
+            : (budget_bytes_ > 0 ? std::max<size_t>(kMinBudget, budget_bytes_)
+                                 : size_t{4} << 20);
     SorterPtr sorter;
     size_t mem = 0;
     auto push_row = [&](Row&& r) -> Status {
@@ -3886,10 +3917,30 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
       }
       const size_t add =
           EstimateRowMemoryBytes(r) + VecGrowthBytes(in_mem_group_rows_) + 8;
-      if (force_spill || WillAddExceedRaw(mem, add, cap) ||
-          (group_cache_.has_value() && !group_cache_->Reserve(add))) {
-        sorter = std::make_unique<ExternalSorter>(MakeOocSorterOptions(
-            &ctx->spill_store, budget_bytes_, &ctx->grant, sort_keys));
+      bool fits = !force_spill && !WillAddExceedRaw(mem, add, cap) &&
+                  (!group_cache_.has_value() || group_cache_->Reserve(add));
+      if (!fits && !force_spill && !ctx->grant.SpillRequested()) {
+        const size_t need_op = mem > std::numeric_limits<size_t>::max() - add
+                                   ? std::numeric_limits<size_t>::max()
+                                   : mem + add;
+        if (ctx->TryGrowOperatorBudget(need_op, add)) {
+          budget_bytes_ = ctx->OperatorBudgetBytes();
+          cap = budget_bytes_ > 0 ? std::max<size_t>(kMinBudget, budget_bytes_)
+                                  : size_t{4} << 20;
+          fits = !WillAddExceedRaw(mem, add, cap) &&
+                 (!group_cache_.has_value() || group_cache_->Reserve(add));
+        }
+      }
+      if (!fits) {
+        ExternalSorter::Options sopts = MakeOocSorterOptions(
+            &ctx->spill_store, budget_bytes_, &ctx->grant, sort_keys);
+        sopts.wave_stage_count = ctx->WaveStageCount();
+        sopts.wave_start_used = ctx->WaveStartUsedBytes();
+        sopts.follow_grant_budget =
+            !force_spill && !ctx->grant.Unlimited() &&
+            ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
+            !ctx->HasWaveMemoryOverride();
+        sorter = std::make_unique<ExternalSorter>(std::move(sopts));
         for (Row& prev : in_mem_group_rows_) {
           RETURN_IF_FAIL(sorter->AddRow(std::move(prev)));
         }

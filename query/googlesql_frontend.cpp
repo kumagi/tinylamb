@@ -383,7 +383,7 @@ class ParseCacheState {
 
  private:
   ParseCacheState()
-      : reclaim_hook_(ReclaimStage::kColumnar,
+      : reclaim_hook_(ReclaimStage::kQueryMetadataCache,
                       [this](size_t n) { return Reclaim(n); }) {}
   ~ParseCacheState() {
     reclaim_hook_.Reset();

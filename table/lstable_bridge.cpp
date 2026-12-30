@@ -1483,6 +1483,11 @@ void AnalyzeByteStringColumn(LSTableStore* store, slot_t c, bool any_null,
   BuildWideStringDictionary(store, c, summary_budget);
 }
 
+// Encoding workers charge kColumnar bytes in slabs of this size, not once
+// or twice per block: per-block reservations from every worker contend on
+// the global ProcessMemoryBudget counters.
+constexpr size_t kPaxEncodeChargeSlabBytes = size_t{256} << 10;
+
 void PopulatePaxNativeBlocks(LSTableStore* store, slot_t col_count) {
   if (platform::EnvTruthy("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING") ||
       store->blocks.empty()) {
@@ -1522,6 +1527,32 @@ void PopulatePaxNativeBlocks(LSTableStore* store, slot_t col_count) {
       std::vector<uint8_t> tmp_bytes;
       std::vector<uint32_t> tmp_ends;
       PaxColumnSchemeHint pax_hint;
+      // Bytes reserved in col_charge but not backing a block yet: capped at
+      // kPaxEncodeChargeSlabBytes after each block, then released after the
+      // last block. `ahead` extrapolates from the current block's
+      // `est_bytes * left`, capped at kPaxEncodeChargeSlabBytes, and never runs
+      // reclaim hooks; only the exact shortfall does.
+      size_t credit = 0;
+      auto charge = [&](size_t bytes, size_t ahead) {
+        if (bytes <= credit) {
+          credit -= bytes;
+          return true;
+        }
+        const size_t need = bytes - credit;
+        const size_t slab =
+            need > kPaxEncodeChargeSlabBytes
+                ? need
+                : std::min(kPaxEncodeChargeSlabBytes, need + ahead);
+        if (slab > need && col_charge.TryAdd(slab)) {
+          credit = slab - need;
+          return true;
+        }
+        if (col_charge.TryAddWithReclaim(need)) {
+          credit = 0;
+          return true;
+        }
+        return false;
+      };
       for (size_t bi = 0; bi < num_blocks; ++bi) {
         if (aborted.load(std::memory_order_relaxed)) {
           abort_col(nullptr);
@@ -1547,7 +1578,11 @@ void PopulatePaxNativeBlocks(LSTableStore* store, slot_t col_count) {
                        (static_cast<size_t>(n) * sizeof(uint32_t)))
                     : (static_cast<size_t>(n) * sizeof(int64_t))) +
             nulls.size() + sizeof(PaxNativeBlock);
-        if (!col_charge.TryAddWithReclaim(est_bytes)) {
+        const size_t left = num_blocks - bi - 1;
+        const size_t ahead = left >= kPaxEncodeChargeSlabBytes / est_bytes
+                                 ? kPaxEncodeChargeSlabBytes
+                                 : est_bytes * left;
+        if (!charge(est_bytes, ahead)) {
           abort_col(nullptr);
           return;
         }
@@ -1575,17 +1610,21 @@ void PopulatePaxNativeBlocks(LSTableStore* store, slot_t col_count) {
               col.type, col.is_unsigned, col.int_cells, nulls, &pax_hint);
         }
         const size_t actual_bytes = pax_blk.EncodedBytes();
-        if (actual_bytes > est_bytes &&
-            !col_charge.TryAddWithReclaim(actual_bytes - est_bytes)) {
+        if (actual_bytes > est_bytes && !charge(actual_bytes - est_bytes, 0)) {
           abort_col(nullptr);
           return;
         }
         if (est_bytes > actual_bytes) {
-          col_charge.Release(est_bytes - actual_bytes);
+          credit += est_bytes - actual_bytes;
+          if (credit > kPaxEncodeChargeSlabBytes) {
+            col_charge.Release(credit - kPaxEncodeChargeSlabBytes);
+            credit = kPaxEncodeChargeSlabBytes;
+          }
         }
         col_blocks[bi] =
             std::make_shared<const PaxNativeBlock>(std::move(pax_blk));
       }
+      col_charge.Release(credit);
     } catch (const std::exception& e) {
       abort_col(e.what());
     } catch (...) {

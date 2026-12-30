@@ -386,6 +386,21 @@ class PipelineContext {
 
   [[nodiscard]] size_t OperatorBudgetBytes(size_t b_min = 0) const noexcept;
   [[nodiscard]] size_t DopBudgetBytes() const noexcept;
+  [[nodiscard]] size_t WaveStageCount() const noexcept {
+    return wave_stage_count_;
+  }
+  [[nodiscard]] size_t WaveStartUsedBytes() const noexcept {
+    return wave_start_used_;
+  }
+  [[nodiscard]] bool HasWaveMemoryOverride() const noexcept {
+    return wave_dop_budget_ > 0;
+  }
+  // Attempts to grow the grant so this operator's share covers
+  // `needed_op_budget` (or expands by at least `min_delta`), using
+  // FixedResidentBytes() and GrowingConsumerCount() to avoid amplifying
+  // across fixed resident builds.
+  [[nodiscard]] bool TryGrowOperatorBudget(size_t needed_op_budget,
+                                           size_t min_delta = 0) noexcept;
   // Divide a stage's authorized share once. The minimum covers staging
   // buffers only, actual reservations still go through the query grant.
   [[nodiscard]] static size_t WorkerBudgetBytes(size_t stage_budget,
@@ -478,9 +493,12 @@ class PipelineContext {
   QueryMemoryGrant grant;
 
  private:
+  [[nodiscard]] size_t LiveWaveShare() const noexcept;
   size_t wave_share_{0};
   size_t wave_floor_{0};
   size_t wave_dop_budget_{0};
+  size_t wave_stage_count_{0};
+  size_t wave_start_used_{0};
   const PipelineStageState* single_stage_{nullptr};
 
  public:
@@ -489,6 +507,10 @@ class PipelineContext {
   std::shared_ptr<const ExecutionPlanVersion> plan_version;
   [[nodiscard]] size_t StageDopLimit(const PipelineStageState& stage) const;
 };
+
+struct PipelinePartitionChain;
+[[nodiscard]] bool ShouldRunPartitionChain(const PipelinePartitionChain& chain,
+                                           const PipelineContext& ctx) noexcept;
 
 // Optional physical encoding for one pull. The frame owns the storage
 // through publication, including when another worker resumes the source.

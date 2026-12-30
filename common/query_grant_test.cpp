@@ -3,9 +3,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -342,6 +344,9 @@ TEST(QueryGrantTest,
   EXPECT_EQ(grant.GrantedBytes(), 0U);
   EXPECT_FALSE(grant.Unlimited());
   EXPECT_FALSE(grant.TryConsume(1));
+  // A limited grant trimmed to 0 never reports 0 ("no budget").
+  EXPECT_EQ(grant.OperatorBudgetBytes(), 1U);
+  EXPECT_EQ(grant.OperatorBudgetBytes(4096), 4096U);
 
   grant.ReleaseGrant();
   EXPECT_FALSE(grant.TryConsume(8192));
@@ -573,7 +578,8 @@ TEST(QueryGrantTest, TryGrowExtendsGrantFromIdleHeadroomWithoutReclaim) {
   EXPECT_EQ(b.QueryUsed(), size_t{2} << 20);
   EXPECT_EQ(reclaim_hits.load(), 0U);
 
-  // Exceeding remaining soft-limit headroom fails without triggering reclaim.
+  // Exceeding the growth ceiling (the whole query pool while solo) fails
+  // before any reclaim.
   EXPECT_FALSE(grant.TryGrow(size_t{8} << 20));
   EXPECT_EQ(reclaim_hits.load(), 0U);
   ASSERT_TRUE(grant.TryConsume(size_t{2} << 20));
@@ -585,6 +591,9 @@ TEST(QueryGrantTest, TryGrowExtendsGrantFromIdleHeadroomWithoutReclaim) {
   ASSERT_TRUE(filler_or.HasValue());
   QueryMemoryGrant filler = filler_or.MoveValue();
   ASSERT_TRUE(filler.TryConsume(size_t{4} << 20));
+  // Within the ceiling but past idle headroom: only the kColumnar stage runs.
+  EXPECT_FALSE(grant.TryGrow(size_t{1} << 20));
+  EXPECT_GE(reclaim_hits.load(), 1U);
   std::thread releaser([&] {
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     filler.ReleaseConsumed(size_t{4} << 20);
@@ -729,6 +738,501 @@ TEST(QueryGrantTest,
 
   grant.ReleaseConsumed(query_bytes);
   grant.ReleaseGrant();
+}
+
+namespace {
+
+// Counts the reclaim stages that growing a grant must never reach.
+class ForbiddenStageCounter {
+ public:
+  ForbiddenStageCounter() {
+    for (ReclaimStage stage :
+         {ReclaimStage::kQueryMetadataCache, ReclaimStage::kCleanStorage,
+          ReclaimStage::kCodegen, ReclaimStage::kSpillableQuery}) {
+      hooks_.emplace_back(stage, [this](size_t) {
+        hits_.fetch_add(1, std::memory_order_relaxed);
+        return size_t{0};
+      });
+    }
+  }
+  ForbiddenStageCounter(const ForbiddenStageCounter&) = delete;
+  ForbiddenStageCounter& operator=(const ForbiddenStageCounter&) = delete;
+  ForbiddenStageCounter(ForbiddenStageCounter&&) = delete;
+  ForbiddenStageCounter& operator=(ForbiddenStageCounter&&) = delete;
+  ~ForbiddenStageCounter() = default;
+
+  [[nodiscard]] int Hits() const {
+    return hits_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<int> hits_{0};
+  std::vector<ScopedReclaimHook> hooks_;
+};
+
+// Pins TINYLAMB_QUERY_MEMORY_BYTES (nullptr unsets it) and restores both the
+// variable and the uncapped global budget on scope exit.
+class ScopedQueryMemoryEnv {
+ public:
+  explicit ScopedQueryMemoryEnv(const char* value)
+      : saved_(platform::GetEnvString("TINYLAMB_QUERY_MEMORY_BYTES")) {
+    Set(value);
+  }
+  ScopedQueryMemoryEnv(const ScopedQueryMemoryEnv&) = delete;
+  ScopedQueryMemoryEnv& operator=(const ScopedQueryMemoryEnv&) = delete;
+  ScopedQueryMemoryEnv(ScopedQueryMemoryEnv&&) = delete;
+  ScopedQueryMemoryEnv& operator=(ScopedQueryMemoryEnv&&) = delete;
+  ~ScopedQueryMemoryEnv() {
+    Set(saved_.has_value() ? saved_->c_str() : nullptr);
+    ProcessMemoryBudget::Global().ResetForTest(0);
+  }
+
+  static void Set(const char* value) {
+    if (value != nullptr) {
+      (void)platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES", value, 1);
+    } else {
+      (void)platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
+    }
+  }
+
+ private:
+  std::optional<std::string> saved_;
+};
+
+constexpr size_t kMiB = size_t{1} << 20;
+
+}  // namespace
+
+TEST(QueryGrantTest, AcquireGrantEvictsTableCachesBeforeShrinking) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/8 * kMiB, 0, 0, false);
+  QueryMemoryCoordinator coord(&b);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 5 * kMiB));
+  size_t evict_limit = std::numeric_limits<size_t>::max();
+  const ScopedReclaimHook cache(ReclaimStage::kColumnar, [&](size_t need) {
+    const size_t freed = std::min({need, evict_limit, b.ColumnarUsed()});
+    b.Release(MemoryPoolKind::kColumnar, freed);
+    return freed;
+  });
+  const ForbiddenStageCounter forbidden;
+
+  // Only ~1.4 MiB is idle: halving alone would settle for 1 MiB.
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, full,
+                        coord.AcquireGrant(4 * kMiB, 64 << 10, 0));
+
+  EXPECT_EQ(full.GrantedBytes(), 4 * kMiB);
+  EXPECT_EQ(forbidden.Hits(), 0);
+  EXPECT_LT(b.ColumnarUsed(), 5 * kMiB);
+  full.ReleaseGrant();
+  ASSERT_TRUE(
+      b.TryReserve(MemoryPoolKind::kColumnar, 5 * kMiB - b.ColumnarUsed()));
+  // A cache that frees only part of the deficit: the grant takes all the
+  // headroom left instead of halving it away.
+  evict_limit = kMiB;
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, partial,
+                        coord.AcquireGrant(4 * kMiB, 64 << 10, 0));
+
+  EXPECT_EQ(b.ColumnarUsed(), 4 * kMiB);
+  EXPECT_EQ(partial.GrantedBytes(), b.SoftLimit() - 4 * kMiB);
+  EXPECT_GT(partial.GrantedBytes(), 2 * kMiB);
+  EXPECT_EQ(forbidden.Hits(), 0);
+  partial.ReleaseGrant();
+}
+
+TEST(QueryGrantTest,
+     AcquireGrantPreservesColumnarCacheWhenHalfHeadroomAvailable) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/8 * kMiB, 0, 0, false);  // soft = 6.4 MiB
+  QueryMemoryCoordinator coord(&b);
+  std::atomic<int> columnar_hits{0};
+  const ScopedReclaimHook cache(ReclaimStage::kColumnar, [&](size_t need) {
+    columnar_hits.fetch_add(1, std::memory_order_relaxed);
+    const size_t freed = std::min(need, b.ColumnarUsed());
+    b.Release(MemoryPoolKind::kColumnar, freed);
+    return freed;
+  });
+  const ForbiddenStageCounter forbidden;
+
+  // 4 MiB in kColumnar leaves 2.4 MiB idle (>= 4 MiB / 2): take 2.4 MiB with
+  // zero kColumnar eviction.
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 4 * kMiB));
+  const size_t expected_room = b.SoftLimit() - 4 * kMiB;
+  ASSERT_GE(expected_room, 2 * kMiB);
+  ASSERT_LT(expected_room, 4 * kMiB);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, kept,
+                        coord.AcquireGrant(4 * kMiB, 64 << 10, 0));
+
+  EXPECT_EQ(kept.GrantedBytes(), expected_room);
+  EXPECT_EQ(b.ColumnarUsed(), 4 * kMiB);
+  EXPECT_EQ(columnar_hits.load(), 0);
+  EXPECT_EQ(forbidden.Hits(), 0);
+  kept.ReleaseGrant();
+
+  // 4.5 MiB in kColumnar leaves 1.9 MiB idle (< 4 MiB / 2): reclaim kColumnar
+  // to obtain the full 4 MiB without hitting kCodegen or kSpillableQuery.
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, kMiB / 2));
+  ASSERT_LT(b.SoftLimit() - b.ColumnarUsed(), 2 * kMiB);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, reclaimed,
+                        coord.AcquireGrant(4 * kMiB, 64 << 10, 0));
+
+  EXPECT_EQ(reclaimed.GrantedBytes(), 4 * kMiB);
+  EXPECT_GE(columnar_hits.load(), 1);
+  EXPECT_LT(b.ColumnarUsed(), 4 * kMiB + kMiB / 2);
+  EXPECT_EQ(forbidden.Hits(), 0);
+  reclaimed.ReleaseGrant();
+}
+
+TEST(QueryGrantTest, TryGrowEvictsTableCachesUnderSoftPressureOnly) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/8 * kMiB, 0, 0, false);
+  b.SetColumnarHighPriorityReserveForTest(512 << 10);
+  QueryMemoryCoordinator coord(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(kMiB, kMiB, 0));
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, other,
+                        coord.AcquireGrant(kMiB, kMiB, 0));
+  ASSERT_TRUE(other.TryConsume(512 << 10));
+  // Table caches fill tracked usage up to the soft limit.
+  b.ReserveForced(MemoryPoolKind::kColumnar, b.SoftLimit() - b.TotalUsed());
+  ASSERT_TRUE(b.UnderMemoryPressure());
+  const ScopedReclaimHook cache(ReclaimStage::kColumnar, [&](size_t need) {
+    const size_t freed =
+        std::min(need, b.ColumnarUsed() - b.ColumnarHighPriorityUsed());
+    b.Release(MemoryPoolKind::kColumnar, freed);
+    return freed;
+  });
+  const ForbiddenStageCounter forbidden;
+
+  EXPECT_TRUE(grant.TryGrow(kMiB));
+
+  EXPECT_EQ(grant.GrantedBytes(), 2 * kMiB);
+  EXPECT_EQ(forbidden.Hits(), 0);
+  // The other query keeps its idle credit and is not asked to spill, and
+  // the unused kHigh (JIT) reserve is still there.
+  EXPECT_EQ(other.GrantedBytes(), kMiB);
+  EXPECT_FALSE(other.SpillRequested());
+  EXPECT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 512 << 10, true,
+                           MemoryReservePriority::kHigh));
+  b.Release(MemoryPoolKind::kColumnar, 512 << 10, MemoryReservePriority::kHigh);
+  other.ReleaseConsumed(512 << 10);
+}
+
+TEST(QueryGrantTest, TryGrowEvictsTableCachesUnderRssPressure) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  (void)platform::ReleaseFreeHeapToOs();
+  const uint64_t rss0 = platform::CurrentProcessRssBytes();
+  if (rss0 < 16 * kMiB) {
+    GTEST_SKIP() << "RSS reporting unavailable: " << rss0;
+  }
+  // RssWarnLimit() sits ~64 MiB above the current RSS.
+  const size_t limit = ((static_cast<size_t>(rss0) + 64 * kMiB) / 7 + 1) * 8;
+  b.ResetForTest(limit, 0, 0, /*check_rss_pressure=*/true);
+  QueryMemoryCoordinator coord(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(kMiB, kMiB, 0));
+  std::vector<char> ballast(128 * kMiB, 1);
+  if (platform::CurrentProcessRssBytes() <= b.RssWarnLimit() + kMiB) {
+    GTEST_SKIP() << "RSS did not cross the warn line";
+  }
+  (void)b.SampledRssBytes(/*force_refresh=*/true);
+  bool saw_rss_pressure = false;
+  const ScopedReclaimHook cache(ReclaimStage::kColumnar, [&](size_t) {
+    saw_rss_pressure =
+        ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure;
+    ballast.clear();
+    ballast.shrink_to_fit();  // untracked resident pages; 0 tracked bytes
+    return size_t{0};
+  });
+  const ForbiddenStageCounter forbidden;
+
+  const bool grew = grant.TryGrow(kMiB);
+
+  EXPECT_TRUE(saw_rss_pressure);
+  EXPECT_EQ(forbidden.Hits(), 0);
+  if (!grew) {
+    GTEST_SKIP() << "Allocator kept the freed ballast resident";
+  }
+  EXPECT_EQ(grant.GrantedBytes(), 2 * kMiB);
+}
+
+TEST(QueryGrantTest, ResidentConsumersStopSharingOperatorBudget) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/64 * kMiB, 0, 0, false);
+  QueryMemoryCoordinator coord(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(8 * kMiB, 8 * kMiB, 0));
+  constexpr size_t kTiny = 10 << 10;
+  std::vector<QueryMemoryGrant::ActiveConsumerGuard> resident;
+  for (int i = 0; i < 7; ++i) {
+    auto guard = grant.TrackActiveConsumer();
+    guard.MarkResident(kTiny);
+    resident.push_back(std::move(guard));
+  }
+  auto growing = grant.TrackActiveConsumer();
+
+  // Seven built dimension tables no longer divide the growing build's share.
+  EXPECT_EQ(grant.ActiveConsumerCount(), 8U);
+  EXPECT_EQ(grant.GrowingConsumerCount(), 1U);
+  EXPECT_EQ(grant.FixedResidentBytes(), 7 * kTiny);
+  EXPECT_EQ(grant.OperatorBudgetBytes(), 8 * kMiB - 7 * kTiny);
+  EXPECT_TRUE(resident[0].IsResident());
+  EXPECT_FALSE(growing.IsResident());
+
+  resident[0].MarkResident(kMiB);
+  resident[1].UpdateResidentBytes(0);
+  growing.UpdateResidentBytes(5 * kMiB);  // not resident: no-op
+  const size_t fixed = 5 * kTiny + kMiB;
+  EXPECT_EQ(grant.FixedResidentBytes(), fixed);
+  EXPECT_EQ(grant.ActiveConsumerCount(), 8U);
+  EXPECT_EQ(grant.GrowingConsumerCount(), 1U);
+  QueryMemoryGrant::ActiveConsumerGuard moved(std::move(resident[0]));
+  EXPECT_FALSE(resident[0].IsResident());  // NOLINT(bugprone-use-after-move)
+  EXPECT_TRUE(moved.IsResident());
+  EXPECT_EQ(grant.ActiveConsumerCount(), 8U);
+  EXPECT_EQ(grant.FixedResidentBytes(), fixed);
+  // Assigning over the growing guard releases it: only resident ones remain.
+  growing = std::move(moved);
+  EXPECT_EQ(grant.ActiveConsumerCount(), 7U);
+  EXPECT_EQ(grant.GrowingConsumerCount(), 0U);
+  EXPECT_EQ(grant.FixedResidentBytes(), fixed);
+  EXPECT_EQ(grant.OperatorBudgetBytes(), 8 * kMiB - fixed);
+  growing.UpdateResidentBytes(16 * kMiB);
+  EXPECT_EQ(grant.OperatorBudgetBytes(), 1U);  // never 0 ("no budget")
+  growing.Reset();
+  resident.clear();
+  EXPECT_EQ(grant.ActiveConsumerCount(), 0U);
+  EXPECT_EQ(grant.GrowingConsumerCount(), 0U);
+  EXPECT_EQ(grant.FixedResidentBytes(), 0U);
+  EXPECT_EQ(grant.OperatorBudgetBytes(), 8 * kMiB);
+
+  // A guard outliving its grant turns every update into a no-op.
+  auto heap = std::make_unique<QueryMemoryGrant>(std::move(grant));
+  auto late = heap->TrackActiveConsumer();
+  late.MarkResident(kTiny);
+  EXPECT_EQ(heap->FixedResidentBytes(), kTiny);
+  heap.reset();
+  late.UpdateResidentBytes(2 * kTiny);
+  late.MarkResident(3 * kTiny);
+  late.Reset();
+  EXPECT_FALSE(late.IsResident());
+}
+
+TEST(QueryGrantTest, SoloQueryExceedsHalfCapAndSecondQueryTrimsUnused) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/8 * kMiB, 0, 0, false);
+  QueryMemoryCoordinator coord(&b);
+  const size_t pool_max = b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  const size_t half = coord.MaxGrantFromEnv();
+  ASSERT_EQ(half, pool_max / 2);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, q1,
+                        coord.AcquireGrant(kMiB, kMiB, 0));
+  EXPECT_EQ(coord.ActiveGrantCount(), 1U);
+
+  // Solo: grows past the per-query half cap, up to the query pool.
+  ASSERT_TRUE(q1.TryGrow(4 * kMiB));
+  EXPECT_GT(q1.GrantedBytes(), half);
+  EXPECT_EQ(coord.MaxGrantFromEnv(), half);  // plan-facing cap unchanged
+  ASSERT_TRUE(q1.TryConsume(kMiB));
+  // A second query needs more than the idle pool: MB-1 trims q1's unused
+  // credit synchronously, with no wait and no spill request.
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, q2,
+                        coord.AcquireGrant(4 * kMiB, 4 * kMiB, 1000));
+
+  EXPECT_EQ(q2.GrantedBytes(), 4 * kMiB);
+  EXPECT_EQ(coord.ActiveGrantCount(), 2U);
+  EXPECT_GE(q1.GrantedBytes(), kMiB);
+  EXPECT_LE(q1.GrantedBytes(), pool_max - 4 * kMiB);
+  EXPECT_FALSE(q1.SpillRequested());
+  // No longer solo: growth is back under the half cap.
+  EXPECT_FALSE(q1.TryGrow(half));
+  q2.ReleaseGrant();
+  EXPECT_EQ(coord.ActiveGrantCount(), 1U);
+  EXPECT_TRUE(q1.TryGrow(half));
+  EXPECT_GT(q1.GrantedBytes(), half);
+  q1.ReleaseConsumed(kMiB);
+  q1.ReleaseGrant();
+  EXPECT_EQ(coord.ActiveGrantCount(), 0U);
+
+  // An explicit TINYLAMB_QUERY_MEMORY_BYTES stays a hard per-query cap.
+  ScopedQueryMemoryEnv::Set(std::to_string(half).c_str());
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, capped,
+                        coord.AcquireGrant(kMiB, kMiB, 0));
+  EXPECT_FALSE(capped.TryGrow(half));
+  EXPECT_TRUE(capped.TryGrow(half - kMiB));
+  capped.ReleaseGrant();
+}
+
+TEST(QueryGrantTest, GrantOutlivingCoordinatorReleasesSharedCountOnce) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/8 * kMiB, 0, 0, false);
+  auto coord = std::make_unique<QueryMemoryCoordinator>(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord->AcquireGrant(kMiB, kMiB, 0));
+  QueryMemoryGrant moved = std::move(grant);
+  EXPECT_EQ(coord->ActiveGrantCount(), 1U);
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, scoped,
+                          coord->AcquireGrant(kMiB, kMiB, 0));
+    EXPECT_EQ(coord->ActiveGrantCount(), 2U);
+  }
+  grant.ReleaseGrant();  // NOLINT(bugprone-use-after-move): moved-from
+  EXPECT_EQ(coord->ActiveGrantCount(), 1U);
+
+  coord.reset();
+
+  EXPECT_TRUE(moved.TryGrow(64 << 10));
+  moved.ReleaseGrant();
+  moved.ReleaseGrant();
+  EXPECT_EQ(b.QueryUsed(), 0U);
+}
+
+TEST(QueryGrantTest, GrantsBorrowUnusedOltpFloorsAndGiveThemBack) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/10 * kMiB, 0, 0, false);  // soft 8 MiB
+  b.SetPoolFloorsForTest(2 * kMiB, 0, 2 * kMiB, kMiB / 2);
+  b.SetColumnarHighPriorityReserveForTest(kMiB / 2);
+  const size_t pool_max = b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  ASSERT_EQ(pool_max, 5 * kMiB);
+  // Callers other than grants never borrow a floor.
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kQuery, pool_max + 1));
+  EXPECT_FALSE(
+      b.TryReserveReclaimingColumnar(MemoryPoolKind::kQuery, pool_max + 1));
+  QueryMemoryCoordinator coord(&b);
+  std::atomic<int> cache_hits{0};
+  auto count = [&](size_t) {
+    cache_hits.fetch_add(1, std::memory_order_relaxed);
+    return size_t{0};
+  };
+  const ScopedReclaimHook columnar(ReclaimStage::kColumnar, count);
+  const ScopedReclaimHook metadata(ReclaimStage::kQueryMetadataCache, count);
+  const ScopedReclaimHook codegen(ReclaimStage::kCodegen, count);
+  constexpr auto kHigh = MemoryReservePriority::kHigh;
+
+  // The unused storage and tx floors are lent; the kHigh reserve is not.
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(15 * kMiB / 2, 15 * kMiB / 2, 0));
+
+  EXPECT_EQ(grant.GrantedBytes(), 15 * kMiB / 2);
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kQuery, 1));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1));
+  // JIT code claims its whole reserve at once: lent floors do not count.
+  ASSERT_TRUE(
+      b.TryReserveNoFault(MemoryPoolKind::kColumnar, kMiB / 2, true, kHigh));
+  b.Release(MemoryPoolKind::kColumnar, kMiB / 2, kHigh);
+  EXPECT_EQ(grant.GrantedBytes(), 15 * kMiB / 2);
+  // A plain storage reservation never runs a reclaim hook (lock order).
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kStorage, kMiB));
+  EXPECT_EQ(grant.GrantedBytes(), 15 * kMiB / 2);
+  // Reclaim takes the floor back from idle credit first (MB-1 trim): exactly
+  // the deficit, without charging the unused tx floor, no spill request and
+  // no cache or code eviction.
+  EXPECT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, kMiB));
+  EXPECT_EQ(grant.GrantedBytes(), 13 * kMiB / 2);
+  EXPECT_FALSE(grant.SpillRequested());
+  EXPECT_EQ(cache_hits.load(), 0);
+  // With the lent credit in use (nothing trimmable), kHigh still gets its
+  // reserve: no trim, no kCodegen, no spill request.
+  ASSERT_TRUE(grant.TryConsume(13 * kMiB / 2));
+  ASSERT_TRUE(
+      b.TryReserveNoFault(MemoryPoolKind::kColumnar, kMiB / 2, true, kHigh));
+  b.Release(MemoryPoolKind::kColumnar, kMiB / 2, kHigh);
+  ASSERT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kMiB / 2,
+                                      kHigh, nullptr));
+  b.Release(MemoryPoolKind::kColumnar, kMiB / 2, kHigh);
+  EXPECT_EQ(grant.GrantedBytes(), 13 * kMiB / 2);
+  EXPECT_FALSE(grant.SpillRequested());
+  EXPECT_EQ(cache_hits.load(), 0);
+  // Storage within its floor fails plainly; reclaim asks the query to spill,
+  // and once it does the floor is back.
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kStorage, kMiB));
+  Status st;
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, kMiB, &st));
+  EXPECT_TRUE(grant.SpillRequested());
+  grant.ReleaseConsumed(13 * kMiB / 2);
+  EXPECT_EQ(grant.ReleaseUnusedGrantForReclaim(0), kMiB);
+  EXPECT_TRUE(b.TryReserve(MemoryPoolKind::kStorage, kMiB));
+  b.Release(MemoryPoolKind::kStorage, 2 * kMiB);
+  grant.ReleaseGrant();
+}
+
+TEST(QueryGrantTest, FloorRevocationTrimsIdleGrantsToZeroWithoutSpill) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/kMiB, 0, 0, false);
+  b.SetPoolFloorsForTest(128 << 10, 0, 0, 64 << 10);
+  QueryMemoryCoordinator coord(&b);
+  std::atomic<int> cache_hits{0};
+  const ScopedReclaimHook columnar(ReclaimStage::kColumnar, [&](size_t) {
+    cache_hits.fetch_add(1, std::memory_order_relaxed);
+    return size_t{0};
+  });
+  // Idle 64 KiB grants (the normal MB-1 retain size) fill the lent floors.
+  std::vector<QueryMemoryGrant> idle;
+  while (b.TotalUsed() + (64 << 10) <= b.SoftLimit()) {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(64 << 10, 64 << 10, 0));
+    idle.push_back(std::move(g));
+  }
+  ASSERT_GE(idle.size(), 2U);
+  const size_t before = b.QueryUsed();
+  // More than one idle grant's worth: some grant must go below 64 KiB.
+  const size_t need = b.TotalUsed() + (128 << 10) - b.SoftLimit();
+  ASSERT_GT(need, size_t{64} << 10);
+  ASSERT_FALSE(b.TryReserve(MemoryPoolKind::kStorage, 128 << 10));
+
+  EXPECT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, 128 << 10));
+
+  EXPECT_EQ(cache_hits.load(), 0);
+  EXPECT_EQ(b.QueryUsed(), before - need);
+  EXPECT_EQ(b.TotalUsed(), b.SoftLimit());
+  EXPECT_EQ(idle.front().GrantedBytes(), 0U);
+  for (const QueryMemoryGrant& g : idle) {
+    EXPECT_FALSE(g.SpillRequested());
+  }
+  EXPECT_EQ(idle.front().OperatorBudgetBytes(), 1U);
+  b.Release(MemoryPoolKind::kStorage, 128 << 10);
+}
+
+TEST(QueryGrantTest, FloorRevocationSkipsGrantsWhenRssBlocks) {
+  const ScopedQueryMemoryEnv env(nullptr);
+  auto& b = ProcessMemoryBudget::Global();
+  (void)platform::ReleaseFreeHeapToOs();
+  const uint64_t rss0 = platform::CurrentProcessRssBytes();
+  if (rss0 < 16 * kMiB) {
+    GTEST_SKIP() << "RSS reporting unavailable: " << rss0;
+  }
+  // RssWarnLimit() sits ~64 MiB above the current RSS.
+  const size_t limit = ((static_cast<size_t>(rss0) + 64 * kMiB) / 7 + 1) * 8;
+  b.ResetForTest(limit, 0, 0, /*check_rss_pressure=*/true);
+  b.SetPoolFloorsForTest(8 * kMiB, 0, 0, 0);
+  QueryMemoryCoordinator coord(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(64 << 10, 64 << 10, 0));
+  b.ReserveForced(MemoryPoolKind::kQuery, b.SoftLimit() - b.TotalUsed());
+  std::vector<char> ballast(128 * kMiB, 1);
+  if (platform::CurrentProcessRssBytes() <= b.RssWarnLimit() + kMiB) {
+    b.Release(MemoryPoolKind::kQuery, b.QueryUsed() - (64 << 10));
+    GTEST_SKIP() << "RSS did not cross the warn line";
+  }
+  (void)b.SampledRssBytes(/*force_refresh=*/true);
+
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, kMiB));
+
+  // Without the RSS gate the floor revocation would trim it to 0; the
+  // regular MB-1 trim keeps its 64 KiB.
+  EXPECT_EQ(grant.GrantedBytes(), size_t{64} << 10);
+  volatile char keep = ballast[kMiB];
+  EXPECT_EQ(keep, 1);
+  b.Release(MemoryPoolKind::kQuery, b.QueryUsed() - (64 << 10));
 }
 
 }  // namespace tinylamb

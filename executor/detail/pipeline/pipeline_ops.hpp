@@ -475,6 +475,7 @@ class ParallelTableScanSource final : public PipelineSource {
     const uint8_t* data{nullptr};
     size_t size{0};
     size_t cursor{0};
+    bool all_for_bp{false};
     PaxPackedIndex index;
   };
   struct PaxNumericScratch {
@@ -602,6 +603,9 @@ class ParallelTableScanSource final : public PipelineSource {
       active_block_idx = std::numeric_limits<size_t>::max();
     }
 
+    [[nodiscard]] const int64_t* FindCached(
+        const LSTablePageBlock& block, slot_t col_slot,
+        const LSTableColumnBlock& cb) const noexcept;
     [[nodiscard]] StatusOr<const int64_t*> GetOrDecode(
         const LSTablePageBlock& block, slot_t col_slot,
         const LSTableColumnBlock& cb);
@@ -863,10 +867,12 @@ class ParallelTableScanSource final : public PipelineSource {
     PaxNumericScratch pax_num_scratch;
     size_t pax_packed_block_idx{std::numeric_limits<size_t>::max()};
     const LSTableStore* pax_packed_store{nullptr};
+    uint64_t pax_rf_skip_mask{0};
     void ResetPaxPackedCache() noexcept {
       pax_packed_cache.clear();
       pax_packed_block_idx = std::numeric_limits<size_t>::max();
       pax_packed_store = nullptr;
+      pax_rf_skip_mask = 0;
     }
     size_t lazy_block_idx{std::numeric_limits<size_t>::max()};
     const LSTableStore* lazy_store{nullptr};
@@ -990,6 +996,12 @@ class ParallelTableScanSource final : public PipelineSource {
       const LSTablePageBlock* rf_block = nullptr,
       const uint64_t* active_mask = nullptr,
       uint64_t* fused_rf_mask_out = nullptr) const;
+  [[nodiscard]] StatusOr<bool> TryApplyEncodedRuntimeFilters(
+      PipelineContext* ctx, const LSTablePageBlock& rf_block, uint32_t r0,
+      size_t take, std::span<uint32_t> in_sel, uint32_t* out_sel_buf,
+      size_t* out_sel_n, std::vector<PaxPackedCacheEntry>* pax_cache,
+      const PaxNumericScratch* pax_num_scratch, uint64_t* fused_rf_mask_out,
+      uint64_t* skip_block_mask_io = nullptr) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr,
@@ -1161,9 +1173,11 @@ class ParallelTableScanSource final : public PipelineSource {
   bool parachute_active_{false};
   mutable std::atomic<uint64_t> parachute_blocks_skipped_{0};
   mutable std::atomic<uint64_t> parachute_rows_skipped_{0};
+  EncodedStageCache encoded_rf_cache_{StageGuardCapability::kNone, {}};
   mutable std::atomic<uint64_t> encoded_rf_fused_batches_{0};
   mutable std::atomic<uint64_t> encoded_active_mask_batches_{0};
   bool opened_{false};
+  bool stage_jit_enabled_{true};
   size_t active_workers_{1};
   std::vector<WorkerState> workers_;
 };

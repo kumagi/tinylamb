@@ -39,6 +39,7 @@
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
@@ -8482,6 +8483,505 @@ TEST(TlcsFileTest, TryPinBlockForBpRejectsCorruptBitPackedFor) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create(prefix));
   db->DeleteAll();
+}
+
+TEST(TlcsFileTest, LruRecencyEvictsOlderAccessedFileFirst) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{256} << 20, size_t{64} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  const Schema schema("lru_t", {Column("id", ValueType::kInt64),
+                                Column("v", ValueType::kInt64)});
+  const std::string p1 = "tlcs_lru_a_" + RandomString();
+  const std::string p2 = "tlcs_lru_b_" + RandomString();
+  auto make_file = [&](const std::string& prefix, std::string* out_path) {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    page_id_t first_pid = 0;
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+      first_pid = tbl.FirstPageId();
+      for (int64_t i = 0; i < 40000; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 17 ^ 0x5A5A)}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "lru_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    db.reset();
+    *out_path = prefix + ".db.tlcs." + std::to_string(first_pid);
+  };
+  std::string path1;
+  std::string path2;
+  make_file(p1, &path1);
+  make_file(p2, &path2);
+  ASSERT_FALSE(HasFatalFailure());
+  const ScopeExit cleanup([&] {
+    for (const std::string& prefix : {p1, p2}) {
+      if (auto db = Database::Create(prefix); db.HasValue()) {
+        db.Value()->DeleteAll();
+      }
+    }
+  });
+
+  // Open f1 before f2, then touch f1 so f1 is more recent than f2; reclaim
+  // smaller than one file's resident store must evict f2 and spare f1.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f1,
+                          TlcsFile::Open(path1, schema));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f2,
+                          TlcsFile::Open(path2, schema));
+    ASSERT_FALSE(f1->IsPaged());
+    ASSERT_FALSE(f2->IsPaged());
+
+    TlcsFile::DecodedBlock blk;
+    const std::array<slot_t, 1> col0 = {0};
+    ASSERT_SUCCESS(f1->DecodeBlockColumns(0, col0, schema, &blk));
+    EXPECT_EQ(blk.Column(0).int_cells[0], 0);
+
+    const size_t fill =
+        budget.SoftLimit() - budget.TotalUsed() - (size_t{64} << 10);
+    ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kQuery, fill, true));
+    ASSERT_TRUE(budget.TryReserveWithReclaim(MemoryPoolKind::kQuery,
+                                             size_t{128} << 10));
+    budget.Release(MemoryPoolKind::kQuery, size_t{128} << 10);
+    budget.Release(MemoryPoolKind::kQuery, fill);
+
+    EXPECT_TRUE(f2->IsPaged());
+    EXPECT_FALSE(f1->IsPaged());
+  }
+
+  // Repeat with f2 touched last to prove eviction follows access recency
+  // rather than open order or object address.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f1,
+                          TlcsFile::Open(path1, schema));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f2,
+                          TlcsFile::Open(path2, schema));
+    ASSERT_FALSE(f1->IsPaged());
+    ASSERT_FALSE(f2->IsPaged());
+
+    TlcsFile::DecodedBlock blk;
+    const std::array<slot_t, 1> col0 = {0};
+    ASSERT_SUCCESS(f1->DecodeBlockColumns(0, col0, schema, &blk));
+    ASSERT_SUCCESS(f2->DecodeBlockColumns(0, col0, schema, &blk));
+
+    const size_t fill =
+        budget.SoftLimit() - budget.TotalUsed() - (size_t{64} << 10);
+    ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kQuery, fill, true));
+    ASSERT_TRUE(budget.TryReserveWithReclaim(MemoryPoolKind::kQuery,
+                                             size_t{128} << 10));
+    budget.Release(MemoryPoolKind::kQuery, size_t{128} << 10);
+    budget.Release(MemoryPoolKind::kQuery, fill);
+
+    EXPECT_TRUE(f1->IsPaged());
+    EXPECT_FALSE(f2->IsPaged());
+  }
+}
+
+TEST(TlcsFileTest, AdmitStreamCacheRespectsSoftLimitAndHighReserve) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const std::string prefix = "tlcs_stream_soft_" + RandomString();
+  const Schema schema("soft_t", {Column("id", ValueType::kInt64),
+                                 Column("v", ValueType::kInt64)});
+  page_id_t first_pid = 0;
+  constexpr int64_t kRows = 70000;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+      first_pid = tbl.FirstPageId();
+      for (int64_t i = 0; i < kRows; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "soft_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+  }
+  const ScopeExit cleanup([&] {
+    if (auto db = Database::Create(prefix); db.HasValue()) {
+      db.Value()->DeleteAll();
+    }
+  });
+  const std::string path = prefix + ".db.tlcs." + std::to_string(first_pid);
+
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  ScopedEnvVar big_stream_cache("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "16777216");
+  budget.ResetForTest(size_t{40} << 20, size_t{10} << 20, size_t{20} << 20,
+                      /*check_rss_pressure=*/false);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, schema));
+  ASSERT_GE(tlcs->BlockCount(), 2U);
+  const std::array<slot_t, 1> col0 = {0};
+  TlcsFile::DecodedBlock blk;
+
+  const size_t q_fill = budget.SoftLimit() - budget.TotalUsed() - (64U << 10);
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kQuery, q_fill, true));
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      0, col0, schema, &blk, true, nullptr, {}, false, {}, true));
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      0, col0, schema, &blk, true, nullptr, {}, false, {}, true));
+
+  EXPECT_EQ(tlcs->StreamCacheBytesForTest(), 0U);
+  EXPECT_LE(budget.TotalUsed(), budget.SoftLimit());
+  ASSERT_EQ(blk.Column(0).row_count, 32768U);
+  EXPECT_EQ(blk.Column(0).int_cells[0], 0);
+  EXPECT_EQ(blk.Column(0).int_cells[32767], 32767);
+  budget.Release(MemoryPoolKind::kQuery, q_fill);
+
+  constexpr size_t kHighReserve = size_t{2} << 20;
+  budget.SetColumnarHighPriorityReserveForTest(kHighReserve);
+  const size_t col_cap_normal = budget.ColumnarPoolLimit() - kHighReserve;
+  const size_t c_fill = col_cap_normal - budget.ColumnarUsed() - (64U << 10);
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, c_fill, true));
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      1, col0, schema, &blk, true, nullptr, {}, false, {}, true));
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      1, col0, schema, &blk, true, nullptr, {}, false, {}, true));
+
+  EXPECT_EQ(tlcs->StreamCacheBytesForTest(), 0U);
+  EXPECT_LE(budget.ColumnarUsed(), col_cap_normal);
+  EXPECT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, size_t{1} << 20,
+                                true, MemoryReservePriority::kHigh));
+  budget.Release(MemoryPoolKind::kColumnar, size_t{1} << 20,
+                 MemoryReservePriority::kHigh);
+  budget.Release(MemoryPoolKind::kColumnar, c_fill);
+  ASSERT_EQ(blk.Column(0).row_count, 32768U);
+  EXPECT_EQ(blk.Column(0).int_cells[0], 32768);
+  EXPECT_EQ(blk.Column(0).int_cells[32767], 65535);
+
+  // Positive control: once headroom is released, stream cache admits block 2.
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      2, col0, schema, &blk, true, nullptr, {}, false, {}, true));
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      2, col0, schema, &blk, true, nullptr, {}, false, {}, true));
+  EXPECT_GT(tlcs->StreamCacheBytesForTest(), 0U);
+}
+
+TEST(TlcsFileTest, PinnedResidentMmapAdviseDontNeedReclaimsRssPressure) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const std::string prefix = "tlcs_mmap_rss_" + RandomString();
+  const Schema schema("rss_t", {Column("id", ValueType::kInt64),
+                                Column("payload", ValueType::kVarChar)});
+  page_id_t first_pid = 0;
+  constexpr int64_t kRows = 22000;
+  constexpr size_t kPayloadLen = 1500;
+  auto make_payload = [](int64_t row) -> std::string {
+    std::string s(kPayloadLen, '\0');
+    uint64_t x = static_cast<uint64_t>(row) * 0x9E3779B97F4A7C15ULL + 1ULL;
+    for (size_t i = 0; i < kPayloadLen; ++i) {
+      x ^= x >> 12;
+      x ^= x << 25;
+      x ^= x >> 27;
+      const uint64_t v = x * 0x2545F4914F6CDD1DULL;
+      s[i] = static_cast<char>(0x21 + (v % 94));
+    }
+    return s;
+  };
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+      first_pid = tbl.FirstPageId();
+      for (int64_t i = 0; i < kRows; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(make_payload(i))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "rss_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+  }
+  const ScopeExit cleanup([&] {
+    if (auto db = Database::Create(prefix); db.HasValue()) {
+      db.Value()->DeleteAll();
+    }
+  });
+  const std::string path = prefix + ".db.tlcs." + std::to_string(first_pid);
+  const auto fsize = static_cast<size_t>(std::filesystem::file_size(path));
+  ASSERT_GE(fsize, size_t{20} << 20);
+
+  (void)platform::ReleaseFreeHeapToOs();
+  budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{256} << 20,
+                      /*check_rss_pressure=*/true);
+  const uint64_t rss_before_open = budget.SampledRssBytes(true);
+  budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{256} << 20,
+                      /*check_rss_pressure=*/false);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, schema));
+  ASSERT_TRUE(tlcs->HasResidentMmapForTest());
+  std::shared_ptr<const LSTableStore> pinned_store = tlcs->ResidentStore();
+  TlcsFile::MmapReadContext read_ctx;
+  TlcsFile::DecodedBlock blk;
+  const std::array<slot_t, 2> cols = {0, 1};
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      0, cols, schema, &blk, true, nullptr, {}, false, {}, true, &read_ctx));
+  ASSERT_NE(read_ctx.mmap_pin, nullptr);
+  ASSERT_GT(read_ctx.mmap_pin->Size(), 0U);
+
+  const uint8_t* map_data = read_ctx.mmap_pin->Data();
+  const size_t map_size = read_ctx.mmap_pin->Size();
+  std::vector<uint8_t> expected_samples;
+  for (size_t off = 0; off < map_size; off += 4096) {
+    expected_samples.push_back(map_data[off]);
+  }
+  volatile uint64_t checksum = 0;
+  for (size_t off = 0; off < map_size; off += 4096) {
+    checksum += map_data[off];
+  }
+  EXPECT_GT(checksum, 0U);
+
+  budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{256} << 20,
+                      /*check_rss_pressure=*/true);
+  const uint64_t rss_after_fault = budget.SampledRssBytes(true);
+#ifdef __linux__
+  constexpr uint64_t kMinFaultRise = 12U << 20;
+  if (rss_before_open > 0 && rss_after_fault > rss_before_open &&
+      (rss_after_fault - rss_before_open) >= kMinFaultRise) {
+    // Pure tracked-budget reclaim (from_rss_pressure == false) must not call
+    // AdviseDontNeed on a pinned resident_mmap_.
+    budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{256} << 20,
+                        /*check_rss_pressure=*/false);
+    bool saw_columnar_reclaim = false;
+    bool saw_rss_pressure = true;
+    {
+      const ScopedReclaimHook observer(ReclaimStage::kColumnar, [&](size_t) {
+        saw_columnar_reclaim = true;
+        saw_rss_pressure =
+            ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure;
+        return size_t{0};
+      });
+      const size_t tracked_req = size_t{64} << 20;
+      budget.ReserveForced(MemoryPoolKind::kQuery, budget.SoftLimit());
+      EXPECT_FALSE(
+          budget.TryReserveWithReclaim(MemoryPoolKind::kQuery, tracked_req));
+      budget.Release(MemoryPoolKind::kQuery, budget.SoftLimit());
+    }
+    EXPECT_TRUE(saw_columnar_reclaim);
+    EXPECT_FALSE(saw_rss_pressure);
+    EXPECT_TRUE(tlcs->HasResidentMmapForTest());
+    const uint64_t rss_after_tracked = platform::CurrentProcessRssBytes();
+    EXPECT_GE(rss_after_tracked + (size_t{4} << 20), rss_after_fault);
+
+    const size_t target_warn =
+        static_cast<size_t>(rss_after_fault - (4U << 20));
+    const size_t tight_limit = (target_warn / 7U) * 8U;
+    budget.ResetForTest(tight_limit, tight_limit / 4U, tight_limit / 2U,
+                        /*check_rss_pressure=*/true);
+    ASSERT_LT(budget.RssWarnLimit(), rss_after_fault);
+    ASSERT_LT(budget.TotalUsed() + (24U << 10), budget.SoftLimit());
+
+    const bool ok = budget.TryReserveWithReclaim(
+        MemoryPoolKind::kColumnar, 24U << 10, MemoryReservePriority::kHigh);
+    const uint64_t rss_after_reclaim = budget.SampledRssBytes(true);
+
+    EXPECT_TRUE(ok);
+    EXPECT_LT(rss_after_reclaim, rss_after_fault);
+    EXPECT_GE(rss_after_fault - rss_after_reclaim, size_t{8} << 20);
+    EXPECT_TRUE(tlcs->HasResidentMmapForTest());
+    if (ok) {
+      budget.Release(MemoryPoolKind::kColumnar, 24U << 10,
+                     MemoryReservePriority::kHigh);
+    }
+
+    // Re-fault the still-pinned mapping and verify a second RSS-pressure
+    // reclaim advises the same mapping again rather than losing it.
+    volatile uint64_t checksum2 = 0;
+    for (size_t off = 0; off < map_size; off += 4096) {
+      checksum2 += map_data[off];
+    }
+    EXPECT_EQ(checksum2, checksum);
+    const uint64_t rss_after_refault = budget.SampledRssBytes(true);
+    if (rss_after_refault > budget.RssWarnLimit()) {
+      const bool ok2 = budget.TryReserveWithReclaim(
+          MemoryPoolKind::kColumnar, 24U << 10, MemoryReservePriority::kHigh);
+      const uint64_t rss_after_reclaim2 = budget.SampledRssBytes(true);
+      EXPECT_TRUE(ok2);
+      EXPECT_LT(rss_after_reclaim2, rss_after_refault);
+      EXPECT_GE(rss_after_refault - rss_after_reclaim2, size_t{8} << 20);
+      EXPECT_TRUE(tlcs->HasResidentMmapForTest());
+      if (ok2) {
+        budget.Release(MemoryPoolKind::kColumnar, 24U << 10,
+                       MemoryReservePriority::kHigh);
+      }
+    }
+  }
+#else
+  (void)rss_before_open;
+  (void)rss_after_fault;
+#endif
+
+  for (size_t i = 0; i < expected_samples.size(); ++i) {
+    ASSERT_EQ(map_data[i * 4096], expected_samples[i]);
+  }
+  TlcsFile::DecodedBlock verify_blk;
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      0, cols, schema, &verify_blk, true, nullptr, {}, false, {}, true,
+      &read_ctx));
+  ASSERT_EQ(verify_blk.Column(0).int_cells[0], 0);
+  EXPECT_EQ(verify_blk.Column(1).VarcharAt(0), make_payload(0));
+  EXPECT_EQ(verify_blk.Column(1).VarcharAt(17), make_payload(17));
+}
+
+TEST(TlcsFileTest, ReclaimableColumnarBytesEstimateTracksTlcsCachesOnly) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&] {
+    budget.ResetTestKnobs();
+    budget.ResetForTest(ProcessMemoryBudget::kDefaultLimitBytes);
+  });
+  budget.ResetForTest(size_t{256} << 20, size_t{64} << 20, size_t{128} << 20,
+                      /*check_rss_pressure=*/false);
+  const std::string prefix = "tlcs_reclaim_est_" + RandomString();
+  const Schema schema("est_t", {Column("k", ValueType::kInt64),
+                                Column("v", ValueType::kVarChar)});
+  page_id_t first_pid = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+      first_pid = tbl.FirstPageId();
+      for (int64_t i = 0; i < 4000; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(std::string(128, 'a'))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "est_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+  }
+  const ScopeExit cleanup([&] {
+    if (auto db = Database::Create(prefix); db.HasValue()) {
+      db.Value()->DeleteAll();
+    }
+  });
+  const std::string path = prefix + ".db.tlcs." + std::to_string(first_pid);
+  ASSERT_EQ(budget.ReclaimableColumnarBytesEstimate(), 0U);
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, schema));
+  ASSERT_TRUE(tlcs->HasResidentMmapForTest());
+  const std::array<slot_t, 2> cols = {0, 1};
+  // 2-hit stream cache admits decoded block chunks on the second decode;
+  // release `blk` so no BufferPin keeps the cached chunk pinned.
+  {
+    TlcsFile::DecodedBlock blk;
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        0, cols, schema, &blk, true, nullptr, {}, false, {}, true, nullptr));
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        0, cols, schema, &blk, true, nullptr, {}, false, {}, true, nullptr));
+  }
+
+  const size_t est_before_high = budget.ReclaimableColumnarBytesEstimate();
+  EXPECT_GT(est_before_high, 0U);
+  EXPECT_LE(est_before_high,
+            budget.ColumnarUsed() - budget.ColumnarHighPriorityUsed());
+
+  const size_t high_bytes = size_t{4} << 20;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, high_bytes, true,
+                                MemoryReservePriority::kHigh));
+  EXPECT_EQ(budget.ReclaimableColumnarBytesEstimate(), est_before_high);
+  budget.Release(MemoryPoolKind::kColumnar, high_bytes,
+                 MemoryReservePriority::kHigh);
+
+  // Hold extra unhinted kNormal kColumnar bytes so the pool clamp cannot mask
+  // double-counting across TlcsFile and TableIncarnation.
+  {
+    auto res = tlcs->ResidentStore();
+    ASSERT_NE(res, nullptr);
+    ASSERT_NE(res->memory_charge, nullptr);
+    const size_t res_bytes = res->memory_charge->Bytes();
+    ASSERT_GT(res_bytes, 0U);
+    const size_t unhinted_pad = res_bytes * 2;
+    ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, unhinted_pad, true,
+                                  MemoryReservePriority::kNormal));
+    const ScopeExit rel_pad([&] {
+      budget.Release(MemoryPoolKind::kColumnar, unhinted_pad,
+                     MemoryReservePriority::kNormal);
+    });
+    const size_t est_with_tlcs_only = budget.ReclaimableColumnarBytesEstimate();
+    EXPECT_GE(est_with_tlcs_only, res_bytes);
+    Table table(schema, first_pid);
+    table.RefillBackingTLCSStore(tlcs);
+    EXPECT_EQ(budget.ReclaimableColumnarBytesEstimate(), est_with_tlcs_only);
+    table.SetBackingTLCSStore(nullptr);
+  }
+
+  // Trigger kColumnar-only reclaim via kQuery near soft limit.
+  const size_t col_normal =
+      budget.ColumnarUsed() - budget.ColumnarHighPriorityUsed();
+  ASSERT_GT(col_normal, 0U);
+  const size_t fill_need = budget.SoftLimit() > budget.TotalUsed()
+                               ? (budget.SoftLimit() - budget.TotalUsed())
+                               : 0;
+  budget.ReserveForced(MemoryPoolKind::kQuery, fill_need);
+  EXPECT_TRUE(budget.TryReserveReclaimingColumnar(
+      MemoryPoolKind::kQuery, std::min(est_before_high, col_normal)));
+  budget.Release(MemoryPoolKind::kQuery,
+                 fill_need + std::min(est_before_high, col_normal));
+
+  EXPECT_EQ(budget.ReclaimableColumnarBytesEstimate(), 0U);
+
+  // Re-cache a block, then verify close drops the estimate back to 0.
+  {
+    TlcsFile::DecodedBlock blk;
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        0, cols, schema, &blk, true, nullptr, {}, false, {}, true, nullptr));
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        0, cols, schema, &blk, true, nullptr, {}, false, {}, true, nullptr));
+  }
+  EXPECT_GT(budget.ReclaimableColumnarBytesEstimate(), 0U);
+  tlcs.reset();
+  EXPECT_EQ(budget.ReclaimableColumnarBytesEstimate(), 0U);
+}
+
+TEST(TlcsFileTest, TableIncarnationHintReflectsCachedColumns) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&] {
+    budget.ResetTestKnobs();
+    budget.ResetForTest(ProcessMemoryBudget::kDefaultLimitBytes);
+  });
+  budget.ResetForTest(size_t{64} << 20, size_t{16} << 20, size_t{32} << 20,
+                      /*check_rss_pressure=*/false);
+  ASSERT_EQ(budget.ReclaimableColumnarBytesEstimate(), 0U);
+
+  constexpr size_t kBytes = size_t{1} << 20;
+  ProcessMemoryCharge charge(MemoryPoolKind::kColumnar);
+  ASSERT_TRUE(charge.TryAdd(kBytes, true));
+  TableIncarnation inc;
+  auto payload = std::make_shared<int>(42);
+  inc.PutCachedColumnRaw(0, 1, kBytes, payload);
+  EXPECT_EQ(budget.ReclaimableColumnarBytesEstimate(), kBytes);
+
+  payload.reset();
+  EXPECT_EQ(inc.EvictIdleColumnsForHeadroom(kBytes), 0U);
+  EXPECT_EQ(budget.ReclaimableColumnarBytesEstimate(), 0U);
 }
 
 }  // namespace

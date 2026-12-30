@@ -3673,8 +3673,9 @@ TEST(JitTest, PoolPressureSkipsPinnedCodeAndReclaimsNextKernel) {
     ASSERT_GT(both, pinned);
     budget.SetColumnarPoolLimitForTest(both);
 
-    ASSERT_TRUE(budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1));
-    budget.Release(MemoryPoolKind::kColumnar, 1);
+    ASSERT_TRUE(budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1,
+                                             MemoryReservePriority::kHigh));
+    budget.Release(MemoryPoolKind::kColumnar, 1, MemoryReservePriority::kHigh);
 
     EXPECT_EQ(budget.ColumnarUsed(), pinned);
     EXPECT_EQ(cache.TotalCachedBytes() - cache.IdlePoolBytes(),
@@ -33887,14 +33888,17 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
   std::vector<uint8_t> fl_packed(fastlanes::TileByteSize(5));
   fastlanes::PackTile1024U64(fl_deltas.data(), 5, fl_packed.data());
 
-  // Make inactive rows trigger div-by-zero if evaluated without active_mask.
+  // Make inactive rows trigger signed-overflow trap (INT64_MAX + 1) if
+  // evaluated without active_mask, without emitting idiv/udiv.
   std::vector<uint64_t> partial_mask(kWords, 0);
   for (size_t i = 0; i < kRows; ++i) {
     if (i == 0 || i == 63 || i == 64 || i == 127 || i == 128 || i == 258 ||
         (i % 3 != 0 && i % 5 != 0)) {
       partial_mask[i >> 6U] |= uint64_t{1} << (i & 63U);
     } else {
-      flat_div[i] = 0;
+      flat_v[i] = 1;
+      flat_div[i] = std::numeric_limits<int64_t>::max();
+      flat_nulls[i >> 6U] &= ~(uint64_t{1} << (i & 63U));
     }
   }
   const std::vector<uint64_t> empty_mask(kWords, 0);
@@ -33951,7 +33955,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
     dense_words[off >> 6U] |= uint64_t{1} << (off & 63U);
   }
 
-  // Filter: (c0 / c1 >= -5) AND (c2 = 7)
+  // Filter: (c0 + c1 >= 0) AND (c2 = 7)
   LambScalar flt;
   auto push = [&](LambScalar::Inst ins) {
     const auto id = static_cast<uint32_t>(flt.code.size());
@@ -33967,9 +33971,9 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
     return push({K::kImm, w, 0, BO::kAdd, ValueType::kInt64});
   };
   const uint32_t q0 =
-      push({K::kBinary, i_c0, i_c1, BO::kModulo, ValueType::kInt64});
-  const uint32_t p0 = push(
-      {K::kBinary, q0, imm(-5), BO::kGreaterThanEquals, ValueType::kInt64});
+      push({K::kBinary, i_c0, i_c1, BO::kAdd, ValueType::kInt64});
+  const uint32_t p0 =
+      push({K::kBinary, q0, imm(0), BO::kGreaterThanEquals, ValueType::kInt64});
   const uint32_t p1 =
       push({K::kBinary, i_c2, imm(7), BO::kEquals, ValueType::kInt64});
   (void)push({K::kBinary, p0, p1, BO::kAnd, ValueType::kInt64});
@@ -34052,7 +34056,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
     const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier_str);
 
     // 1. active_mask only (partial/empty/full, dense + sel). Inactive rows hold
-    //    divisor 0, proving they are never evaluated.
+    //    INT64_MAX + 1, proving they are never evaluated.
     {
       const std::vector<StageProgram::EncodedReadSpec> m_specs(
           specs.begin(), specs.begin() + 3);
@@ -34060,9 +34064,9 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
           JitEncodedStage::Compile(flt, m_specs, /*is_filter=*/true, nullptr,
                                    {}, /*has_active_mask=*/true);
       ASSERT_TRUE(stg.has_value());
-      const auto cols_div0 = make_cols(flat_div);
+      const auto cols_ovf = make_cols(flat_div);
       const auto cols_safe = make_cols(safe_div);
-      const std::span<const EncodedColRuntime> m_div0(cols_div0.data(), 3);
+      const std::span<const EncodedColRuntime> m_ovf(cols_ovf.data(), 3);
       const std::span<const EncodedColRuntime> m_safe(cols_safe.data(), 3);
       for (const auto& [name, bm, use_safe, use_sel] :
            std::vector<std::tuple<const char*, const uint64_t*, bool, bool>>{
@@ -34075,7 +34079,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
         const uint32_t* sp = use_sel ? sel.data() : nullptr;
         std::vector<uint32_t> got(cnt), want;
         size_t out_n = 0;
-        ASSERT_TRUE(stg->Run(use_safe ? m_safe : m_div0, nullptr, sp, cnt,
+        ASSERT_TRUE(stg->Run(use_safe ? m_safe : m_ovf, nullptr, sp, cnt,
                              got.data(), nullptr, nullptr, &out_n, bm));
         got.resize(out_n);
         for (size_t i = 0; i < cnt; ++i) {
@@ -34083,8 +34087,8 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
           if (pr == kNullRowIndex || !bit_set(bm, pr)) continue;
           if (bit_set(flat_nulls.data(), pr)) continue;
           const int64_t d = use_safe ? safe_div[pr] : flat_div[pr];
-          ASSERT_NE(d, 0);
-          if (flat_v[pr] % d >= -5) want.push_back(static_cast<uint32_t>(i));
+          ASSERT_LT(d, 100);
+          if (flat_v[pr] + d >= 0) want.push_back(static_cast<uint32_t>(i));
         }
         EXPECT_EQ(got, want);
         if (std::string_view(name) == "empty") EXPECT_TRUE(got.empty());
@@ -34095,23 +34099,26 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
       std::vector<uint32_t> tmp(kRows);
       EXPECT_FALSE(stg->Run(m_safe, nullptr, nullptr, kRows, tmp.data(),
                             nullptr, nullptr, &out_n, nullptr));
+      // Negative control: full_mask exposes inactive rows holding INT64_MAX+1.
+      EXPECT_FALSE(stg->Run(m_ovf, nullptr, nullptr, kRows, tmp.data(), nullptr,
+                            nullptr, &out_n, full_mask.data()));
     }
 
-    // 2. active_mask in projection mode (inactive rows emit 0/NULL, no div0).
+    // 2. active_mask in projection mode (inactive rows emit 0/NULL, no ovf).
     {
       LambScalar proj({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
                        {K::kInput, 1, 0, BO::kAdd, ValueType::kInt64},
-                       {K::kBinary, 0, 1, BO::kModulo, ValueType::kInt64}});
+                       {K::kBinary, 0, 1, BO::kAdd, ValueType::kInt64}});
       const std::vector<StageProgram::EncodedReadSpec> p_specs(
           specs.begin(), specs.begin() + 2);
       const auto stg = JitEncodedStage::Compile(
           proj, p_specs, /*is_filter=*/false, nullptr, {},
           /*has_active_mask=*/true);
       ASSERT_TRUE(stg.has_value());
-      const auto cols_div0 = make_cols(flat_div);
+      const auto cols_ovf = make_cols(flat_div);
       std::vector<uint64_t> vals(kRows, 123), nulls(kWords, 0);
       size_t out_n = 0;
-      ASSERT_TRUE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+      ASSERT_TRUE(stg->Run(std::span(cols_ovf.data(), 2), nullptr, nullptr,
                            kRows, nullptr, vals.data(), nulls.data(), &out_n,
                            partial_mask.data()));
       ASSERT_EQ(out_n, kRows);
@@ -34122,14 +34129,14 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
           EXPECT_EQ(vals[i], 0ULL) << "row=" << i;
         } else {
           EXPECT_FALSE(is_null) << "row=" << i;
-          EXPECT_EQ(static_cast<int64_t>(vals[i]), flat_v[i] % flat_div[i])
+          EXPECT_EQ(static_cast<int64_t>(vals[i]), flat_v[i] + flat_div[i])
               << "row=" << i;
         }
       }
-      EXPECT_FALSE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+      EXPECT_FALSE(stg->Run(std::span(cols_ovf.data(), 2), nullptr, nullptr,
                             kRows, nullptr, vals.data(), nullptr, &out_n,
                             partial_mask.data()));
-      EXPECT_FALSE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+      EXPECT_FALSE(stg->Run(std::span(cols_ovf.data(), 2), nullptr, nullptr,
                             kRows, nullptr, nullptr, nulls.data(), &out_n,
                             partial_mask.data()));
     }
@@ -34187,7 +34194,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
               if (with_mask && !bit_set(am, pr)) continue;
               if (bit_set(flat_nulls.data(), pr)) continue;
               const int64_t d = with_mask ? flat_div[pr] : safe_div[pr];
-              if (flat_v[pr] % d < -5) continue;
+              if (flat_v[pr] + d < 0) continue;
               bool pass = true;
               for (size_t r = 0; r < rf_specs.size() && pass; ++r) {
                 if (!ref_eval_rf(rf_specs[r], rts[r], pr)) {
@@ -34229,8 +34236,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
       size_t bad_row = kRows;
       for (size_t i = 0; i < kRows; ++i) {
         if (!bit_set(flat_nulls.data(), i) && !bit_set(dict_nulls.data(), i) &&
-            flat_v[i] % safe_div[i] >= -5 && flat_v[i] >= 0 &&
-            flat_v[i] <= 35) {
+            flat_v[i] + safe_div[i] >= 0 && flat_v[i] >= 0 && flat_v[i] <= 35) {
           bad_row = i;
           break;
         }
@@ -34255,6 +34261,24 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
       EXPECT_FALSE(rf_stg->Run(bad_cols, nullptr, nullptr, kRows, nout.data(),
                                nullptr, nullptr, &bad_out, nullptr, bad_rts));
 
+      // Inlined single-RF RF-only path also bails out cleanly on corrupt kDict
+      // codes.
+      LambScalar always_true;
+      always_true.imm_words.push_back(1);
+      always_true.code.push_back(
+          {LambScalar::Kind::kImm, 0, 0, BO::kAdd, ValueType::kInt64});
+      always_true.SyncSlotCounts();
+      const std::vector<StageProgram::EncodedReadSpec> one_dict_spec{specs[3]};
+      const std::vector<StageProgram::EncodedRfSpec> inlined_dict_rf{
+          {.col_idx = 0, .kind = RK::kBloomWord, .has_bounds = true}};
+      const auto inlined_rf_stg = JitEncodedStage::Compile(
+          always_true, one_dict_spec,
+          /*is_filter=*/true, nullptr, inlined_dict_rf, false);
+      ASSERT_TRUE(inlined_rf_stg.has_value());
+      EXPECT_FALSE(inlined_rf_stg->Run(
+          std::span(&bad_cols[3], 1), nullptr, nullptr, kRows, nout.data(),
+          nullptr, nullptr, &bad_out, nullptr, std::span(&bad_rts[1], 1)));
+
       for (const uint64_t bad_mask :
            {uint64_t{UINT64_MAX}, (uint64_t{1} << 33U) - uint64_t{1}}) {
         auto mask_rts = bad_rts;
@@ -34273,18 +34297,35 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
           std::numeric_limits<int64_t>::min() + 100,
           std::numeric_limits<int64_t>::max(),
       };
-      const std::array<int64_t, 5> bnd_divs{1, 1, 1, 1, 1};
+      const std::array<int64_t, 5> bnd_divs{0, 0, 0, 0, 0};
       const uint64_t bnd_nulls = 0ULL;
       const std::array<EncodedColRuntime, 3> bnd_cols{{
           {.data = bnd_vals.data(), .null_bm = &bnd_nulls, .phys_rows = 5},
           {.data = bnd_divs.data(), .phys_rows = 5},
           {.param0 = 7, .phys_rows = 5},
       }};
+      LambScalar bnd_flt;
+      auto bpush = [&](LambScalar::Inst ins) {
+        const auto id = static_cast<uint32_t>(bnd_flt.code.size());
+        bnd_flt.code.push_back(ins);
+        return id;
+      };
+      const uint32_t bi_c0 =
+          bpush({K::kInput, 0, 0, BO::kAdd, ValueType::kInt64});
+      const uint32_t bi_c2 =
+          bpush({K::kInput, 2, 0, BO::kAdd, ValueType::kInt64});
+      const auto bimm_w = static_cast<uint32_t>(bnd_flt.imm_words.size());
+      bnd_flt.imm_words.push_back(7);
+      const uint32_t bi_7 =
+          bpush({K::kImm, bimm_w, 0, BO::kAdd, ValueType::kInt64});
+      (void)bpush({K::kBinary, bi_c2, bi_7, BO::kEquals, ValueType::kInt64});
+      (void)bi_c0;
+      bnd_flt.SyncSlotCounts();
       const std::array<uint64_t, 2> bnd_dense_words{uint64_t{1}, uint64_t{1}};
       const std::vector<StageProgram::EncodedRfSpec> bnd_dense_rf{
           {.col_idx = 0, .kind = RK::kDenseBits, .has_bounds = true}};
       const auto bnd_dense_stg = JitEncodedStage::Compile(
-          flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_dense_rf, false);
+          bnd_flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_dense_rf, false);
       ASSERT_TRUE(bnd_dense_stg.has_value());
       const EncodedRfRuntime bnd_dense_rt{
           .words = bnd_dense_words.data(),
@@ -34304,7 +34345,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
       const std::vector<StageProgram::EncodedRfSpec> bnd_mm_rf{
           {.col_idx = 0, .kind = RK::kMinMax, .has_bounds = true}};
       const auto bnd_mm_stg = JitEncodedStage::Compile(
-          flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_mm_rf, false);
+          bnd_flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_mm_rf, false);
       ASSERT_TRUE(bnd_mm_stg.has_value());
       const EncodedRfRuntime bnd_mm_min{
           .lo = std::numeric_limits<int64_t>::min(),
@@ -34327,8 +34368,336 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
                                   std::span(&bnd_mm_all, 1)));
       bnd_out.resize(bnd_n);
       EXPECT_EQ(bnd_out, (std::vector<uint32_t>{0, 1, 2, 3, 4}));
+      EXPECT_FALSE(bnd_mm_stg->Run(bnd_cols, nullptr, nullptr, 5, nullptr,
+                                   nullptr, nullptr, &bnd_n, nullptr,
+                                   std::span(&bnd_mm_all, 1)));
     }
   }
+}
+
+TEST(JitTest, HighPriorityJitCompilesWhenNormalColumnarPinFillsHeadroom) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  const size_t saved_col_limit = budget.ColumnarPoolLimit();
+  const size_t saved_high_reserve = budget.ColumnarHighPriorityReserve();
+  const bool was_explicit =
+      budget.IsColumnarHighPriorityReserveExplicitForTest();
+  bool override_high = false;
+  const ScopeExit restore([&] {
+    DrainBackgroundTasksForTest();
+    (void)cache.Reclaim(SIZE_MAX);
+    budget.SetColumnarPoolLimitForTest(saved_col_limit);
+    if (override_high) {
+      if (was_explicit) {
+        budget.SetColumnarHighPriorityReserveForTest(saved_high_reserve);
+      } else {
+        budget.ResetColumnarHighPriorityReserveToAutoForTest();
+      }
+    }
+  });
+  const size_t baseline_col = budget.ColumnarUsed();
+  const size_t baseline_high = budget.ColumnarHighPriorityUsed();
+  const size_t col_cap = baseline_col + (size_t{24} << 20);
+  budget.SetColumnarPoolLimitForTest(col_cap);
+  size_t high_reserve = budget.ColumnarHighPriorityReserve();
+  if (high_reserve < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes ||
+      high_reserve >= col_cap - baseline_col) {
+    override_high = true;
+    high_reserve = size_t{6} << 20;
+    budget.SetColumnarHighPriorityReserveForTest(high_reserve);
+  }
+  ASSERT_GT(col_cap - baseline_col, high_reserve);
+  const size_t pin_bytes = (col_cap - high_reserve) - baseline_col;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, pin_bytes,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kNormal));
+  const ScopeExit unpin([&] {
+    budget.Release(MemoryPoolKind::kColumnar, pin_bytes,
+                   MemoryReservePriority::kNormal);
+  });
+  ASSERT_FALSE(budget.TryReserve(MemoryPoolKind::kColumnar, 1,
+                                 /*respect_soft_limit=*/true,
+                                 MemoryReservePriority::kNormal));
+
+  {
+    auto kernel = JitInt64Kernels::CompileStage(AffineStage());
+    ASSERT_TRUE(WarmStage(kernel));
+    EXPECT_GT(budget.ColumnarHighPriorityUsed(), baseline_high);
+    const int64_t in_val = 5;
+    const LambScalar::Input in{&in_val, nullptr};
+    const int64_t lits[] = {3, 2};
+    int64_t out_val = 0;
+    uint64_t out_null = 1;
+    ASSERT_EQ(kernel->RunStage(&in, lits, nullptr, 1, &out_val, &out_null), 1U);
+    EXPECT_EQ(out_null, 0U);
+    EXPECT_EQ(out_val, 17);
+  }
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+
+  EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_col + pin_bytes);
+}
+
+TEST(JitTest, ColumnarReclaimOrderProtectsJitFromNormalAndEvictsCachesFirst) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  const size_t saved_col_limit = budget.ColumnarPoolLimit();
+  const size_t saved_high_reserve = budget.ColumnarHighPriorityReserve();
+  const bool was_explicit =
+      budget.IsColumnarHighPriorityReserveExplicitForTest();
+  bool override_high = false;
+  size_t col_held = 0;
+  size_t meta_held = 0;
+  const ScopeExit restore([&] {
+    DrainBackgroundTasksForTest();
+    if (col_held > 0) {
+      budget.Release(MemoryPoolKind::kColumnar, col_held,
+                     MemoryReservePriority::kNormal);
+    }
+    if (meta_held > 0) {
+      budget.Release(MemoryPoolKind::kColumnar, meta_held,
+                     MemoryReservePriority::kNormal);
+    }
+    (void)cache.Reclaim(SIZE_MAX);
+    budget.SetColumnarPoolLimitForTest(saved_col_limit);
+    if (override_high) {
+      if (was_explicit) {
+        budget.SetColumnarHighPriorityReserveForTest(saved_high_reserve);
+      } else {
+        budget.ResetColumnarHighPriorityReserveToAutoForTest();
+      }
+    }
+  });
+  const size_t baseline_col = budget.ColumnarUsed();
+  const size_t baseline_high = budget.ColumnarHighPriorityUsed();
+  const auto stage = PredicateStage(BinaryOperation::kNotEquals);
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
+  const size_t jit_bytes = budget.ColumnarUsed() - baseline_col;
+  ASSERT_GT(jit_bytes, 0U);
+  ASSERT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high + jit_bytes);
+
+  constexpr size_t kChunk = size_t{64} << 10;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, kChunk,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kNormal));
+  col_held = kChunk;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, kChunk,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kNormal));
+  meta_held = kChunk;
+  std::vector<const char*> order;
+  const ScopedReclaimHook col_hook(ReclaimStage::kColumnar, [&](size_t) {
+    order.push_back("columnar");
+    const size_t freed = std::exchange(col_held, 0);
+    if (freed > 0) {
+      budget.Release(MemoryPoolKind::kColumnar, freed,
+                     MemoryReservePriority::kNormal);
+    }
+    return freed;
+  });
+  const ScopedReclaimHook meta_hook(
+      ReclaimStage::kQueryMetadataCache, [&](size_t) {
+        order.push_back("metadata");
+        const size_t freed = std::exchange(meta_held, 0);
+        if (freed > 0) {
+          budget.Release(MemoryPoolKind::kColumnar, freed,
+                         MemoryReservePriority::kNormal);
+        }
+        return freed;
+      });
+  budget.SetColumnarPoolLimitForTest(budget.ColumnarUsed());
+  if (budget.ColumnarHighPriorityReserve() != 0) {
+    override_high = true;
+    budget.SetColumnarHighPriorityReserveForTest(0);
+  }
+  const size_t req = (2 * kChunk) + 1;
+
+  EXPECT_FALSE(budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, req,
+                                            MemoryReservePriority::kNormal));
+  EXPECT_EQ(order, (std::vector<const char*>{"columnar", "metadata"}));
+  EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
+
+  order.clear();
+  budget.ReserveForced(MemoryPoolKind::kColumnar, kChunk,
+                       MemoryReservePriority::kNormal);
+  col_held = kChunk;
+  budget.ReserveForced(MemoryPoolKind::kColumnar, kChunk,
+                       MemoryReservePriority::kNormal);
+  meta_held = kChunk;
+  budget.SetColumnarPoolLimitForTest(budget.ColumnarUsed());
+  const bool high_ok = budget.TryReserveWithReclaim(
+      MemoryPoolKind::kColumnar, req, MemoryReservePriority::kHigh);
+  if (high_ok) {
+    budget.Release(MemoryPoolKind::kColumnar, req,
+                   MemoryReservePriority::kHigh);
+  }
+
+  EXPECT_TRUE(high_ok);
+  EXPECT_EQ(order, (std::vector<const char*>{"columnar", "metadata"}));
+  EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
+  EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_col);
+}
+
+TEST(JitTest, LazyKernelFamilyRetriesAfterColumnarReleaseAdvancesEpoch) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  const size_t saved_col_limit = budget.ColumnarPoolLimit();
+  size_t pin_bytes = 0;
+  const ScopeExit restore([&] {
+    DrainBackgroundTasksForTest();
+    if (pin_bytes > 0) {
+      budget.Release(MemoryPoolKind::kColumnar, pin_bytes,
+                     MemoryReservePriority::kHigh);
+    }
+    (void)cache.Reclaim(SIZE_MAX);
+    budget.SetColumnarPoolLimitForTest(saved_col_limit);
+  });
+
+  const size_t baseline_col = budget.ColumnarUsed();
+  const size_t baseline_high = budget.ColumnarHighPriorityUsed();
+  constexpr auto kKernel = JitHtProbeStage::Kernel::kFlatHeads;
+  ASSERT_FALSE(JitHtProbeStage::Lookup(kKernel).has_value());
+
+  const size_t col_cap = baseline_col + (size_t{8} << 20);
+  budget.SetColumnarPoolLimitForTest(col_cap);
+  pin_bytes = col_cap - baseline_col;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, pin_bytes,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kHigh));
+  ASSERT_FALSE(budget.TryReserve(MemoryPoolKind::kColumnar, 1,
+                                 /*respect_soft_limit=*/true,
+                                 MemoryReservePriority::kHigh));
+
+  // Observe CompileModule reclaim attempts without advancing
+  // ColumnarReleaseEpoch() (returning 0 from kQueryMetadataCache never bumps
+  // the epoch, even under RSS pressure).
+  std::atomic<uint64_t> reclaim_hits{0};
+  const ScopedReclaimHook observer(
+      ReclaimStage::kQueryMetadataCache, [&](size_t) {
+        reclaim_hits.fetch_add(1, std::memory_order_relaxed);
+        return size_t{0};
+      });
+  auto acquire_and_drain = [&] {
+    auto res = JitHtProbeStage::Acquire(kKernel, /*allow_async_compile=*/true);
+    DrainBackgroundTasksForTest();
+    return res ? res : JitHtProbeStage::Lookup(kKernel);
+  };
+
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  const uint64_t hits_after_fail = reclaim_hits.load(std::memory_order_relaxed);
+  const uint64_t epoch_after_fail = budget.ColumnarReleaseEpoch();
+  EXPECT_GT(hits_after_fail, 0U);
+
+  // While the epoch is unchanged, LazyKernelFamily suppresses re-attempts.
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  EXPECT_EQ(budget.ColumnarReleaseEpoch(), epoch_after_fail);
+  EXPECT_EQ(reclaim_hits.load(std::memory_order_relaxed), hits_after_fail);
+
+  // Releasing kColumnar advances ColumnarReleaseEpoch() and triggers retry.
+  budget.Release(MemoryPoolKind::kColumnar, std::exchange(pin_bytes, 0),
+                 MemoryReservePriority::kHigh);
+  ASSERT_GT(budget.ColumnarReleaseEpoch(), epoch_after_fail);
+
+  auto recovered = acquire_and_drain();
+  ASSERT_TRUE(recovered.has_value());
+  EXPECT_TRUE(JitHtProbeStage::Lookup(kKernel).has_value());
+  recovered.reset();
+  (void)cache.Reclaim(SIZE_MAX);
+  EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_col);
+}
+
+TEST(JitTest, PostPreReserveFailureSuppressesRecompileUntilEpochAdvances) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  constexpr auto kKernel = JitHtProbeStage::Kernel::kFlatHeads;
+  ASSERT_FALSE(JitHtProbeStage::Lookup(kKernel).has_value());
+  const size_t baseline_col = budget.ColumnarUsed();
+  const size_t baseline_high = budget.ColumnarHighPriorityUsed();
+  std::optional<jit_detail::ScopedJitSlabCapForTest> cap;
+  const ScopeExit restore([&] {
+    cap.reset();
+    DrainBackgroundTasksForTest();
+    (void)cache.Reclaim(SIZE_MAX);
+  });
+  std::atomic<uint64_t> reclaim_hits{0};
+  const ScopedReclaimHook observer(
+      ReclaimStage::kQueryMetadataCache, [&](size_t) {
+        reclaim_hits.fetch_add(1, std::memory_order_relaxed);
+        return size_t{0};
+      });
+  auto acquire_and_drain = [&] {
+    auto res = JitHtProbeStage::Acquire(kKernel, /*allow_async_compile=*/true);
+    DrainBackgroundTasksForTest();
+    return res ? res : JitHtProbeStage::Lookup(kKernel);
+  };
+  auto stage = JitInt64Kernels::CompileStage(AffineStage());
+  ASSERT_TRUE(stage.has_value());
+
+  cap.emplace(0);
+  const uint64_t ep0 = budget.ColumnarReleaseEpoch();
+  const uint64_t exh0 = jit_detail::GetJitSlabStatsForTest().exhaustion_count;
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  const uint64_t ep1 = budget.ColumnarReleaseEpoch();
+  const uint64_t exh1 = jit_detail::GetJitSlabStatsForTest().exhaustion_count;
+  const uint64_t hits1 = reclaim_hits.load(std::memory_order_relaxed);
+  EXPECT_GT(ep1, ep0);
+  EXPECT_GT(exh1, exh0);
+
+  // Subsequent Acquire calls must stay suppressed even though pre_guard
+  // released its initial_est reservation and bumped ColumnarReleaseEpoch()
+  // during the failed compile.
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  EXPECT_FALSE(acquire_and_drain().has_value());
+  EXPECT_EQ(budget.ColumnarReleaseEpoch(), ep1);
+  EXPECT_EQ(jit_detail::GetJitSlabStatsForTest().exhaustion_count, exh1);
+  EXPECT_EQ(reclaim_hits.load(std::memory_order_relaxed), hits1);
+
+  // Same contract for EnsureCompiledSlot via WarmStage.
+  EXPECT_FALSE(WarmStage(stage));
+  const uint64_t ep2 = budget.ColumnarReleaseEpoch();
+  const uint64_t exh2 = jit_detail::GetJitSlabStatsForTest().exhaustion_count;
+  const uint64_t hits2 = reclaim_hits.load(std::memory_order_relaxed);
+  EXPECT_GT(ep2, ep1);
+  EXPECT_GT(exh2, exh1);
+
+  EXPECT_FALSE(WarmStage(stage));
+  EXPECT_FALSE(WarmStage(stage));
+  EXPECT_EQ(budget.ColumnarReleaseEpoch(), ep2);
+  EXPECT_EQ(jit_detail::GetJitSlabStatsForTest().exhaustion_count, exh2);
+  EXPECT_EQ(reclaim_hits.load(std::memory_order_relaxed), hits2);
+
+  // Lifting the slab cap advances the retry epoch so both retry and succeed.
+  cap.reset();
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, 1,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kHigh));
+  budget.Release(MemoryPoolKind::kColumnar, 1, MemoryReservePriority::kHigh);
+  ASSERT_GT(budget.ColumnarReleaseEpoch(), ep2);
+
+  auto recovered = acquire_and_drain();
+  EXPECT_TRUE(recovered.has_value());
+  EXPECT_TRUE(WarmStage(stage));
+  recovered.reset();
+  stage.reset();
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_col);
 }
 
 }  // namespace tinylamb

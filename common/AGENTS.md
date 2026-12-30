@@ -15,9 +15,12 @@ layer (`check_layering.py` enforces with zero allowlisted edges).
 - `constants.hpp` — canonical aliases: `lsn_t`/`txn_id_t`/`page_id_t` = u64,
   `slot_t` = u16, plus `StatusCode` (including `kMemoryLimitExceeded` and `kNoSpace`).
 - `memory_budget.{hpp,cpp}` — `ProcessMemoryBudget` global memory arbiter
-  (`kStorage`/`kColumnar`/`kQuery`/`kTx` pools, per-pool floors, RSS safety
-  threshold, `ReclaimStage` callbacks `kColumnar` -> `kCleanStorage` ->
-  `kSpillableQuery`). See ADR 0003.
+  (`kStorage`/`kColumnar`/`kQuery`/`kTx` pools, per-pool floors,
+  `MemoryReservePriority` `kNormal`/`kHigh` reserve inside `kColumnar`, RSS
+  safety threshold with overshoot target and post-stage re-sampling, 5-stage
+  `ReclaimStage` callbacks `kColumnar` -> `kQueryMetadataCache` ->
+  `kCleanStorage` -> `kCodegen` -> `kSpillableQuery`, and
+  `ColumnarReleaseEpoch`). See ADR 0003.
 - `query_grant.{hpp,cpp}` — `QueryMemoryCoordinator`, `QueryMemoryGrant`,
   `ActiveConsumerGuard`, `LocalBatchCache`, and `ComputeEffectiveDop`
   (query admission control and operator budget division). See ADR 0004.
@@ -61,8 +64,9 @@ rely on libstdc++-only library features (`std::chrono::locate_zone`,
 
 - `endian.hpp` — `htobe64`/`be64toh` family (glibc `<endian.h>`, Apple
   `OSByteOrder`, or a portable fallback).
-- `file_io.hpp` — `DataSync` (fdatasync / `F_FULLFSYNC`), `AdviseDontNeed`,
-  `Preallocate`, `OpenUnlinkedTempFile` (`O_TMPFILE` / unlinked `mkstemp`).
+- `file_io.hpp` — `DataSync` (fdatasync / `F_FULLFSYNC`), `AdviseDontNeed`
+  (plus `MemoryMap::AdviseDontNeed`), `Preallocate`, `OpenUnlinkedTempFile`
+  (`O_TMPFILE` / unlinked `mkstemp`).
 - `process.{hpp,cpp}` — `CurrentProcessRssBytes` and process memory probes.
 - `socket.hpp` — `OpenSocket`/`AcceptSocket`/`OpenPipe` with atomic or
   fcntl-applied `FdFlags`, `SendNoSignal`, `InitSpawnAttributes`

@@ -695,7 +695,8 @@ enum class DistinctInsertOutcome : uint8_t { kDuplicate, kInserted, kOverflow };
 StatusOr<DistinctInsertOutcome> InsertNewDistinctRow(
     FlatIndex* index, std::vector<Row>* rows, Row* row,
     std::optional<Row>* ckey, uint64_t hash, size_t budget, OptCache* opt_cache,
-    size_t* mem_bytes, SharedOpBudgetLease* op_lease = nullptr) {
+    size_t* mem_bytes, SharedOpBudgetLease* op_lease = nullptr,
+    size_t* needed_add = nullptr) {
   const size_t cur_cap = index->slots.size();
   const size_t new_cap =
       (cur_cap == 0 || (rows->size() + 1) * 10 >= cur_cap * 7)
@@ -712,14 +713,23 @@ StatusOr<DistinctInsertOutcome> InsertNewDistinctRow(
       (opt_cache != nullptr && opt_cache->has_value()) ? &**opt_cache : nullptr;
   if (op_lease != nullptr) {
     if (!op_lease->Reserve(add)) {
+      if (needed_add != nullptr) {
+        *needed_add = add;
+      }
       return DistinctInsertOutcome::kOverflow;
     }
   } else if (WillAddExceed(*mem_bytes, add, budget)) {
+    if (needed_add != nullptr) {
+      *needed_add = add;
+    }
     return DistinctInsertOutcome::kOverflow;
   }
   if (cache != nullptr && !cache->Reserve(add)) {
     if (op_lease != nullptr) {
       op_lease->Release(add);
+    }
+    if (needed_add != nullptr) {
+      *needed_add = add;
     }
     return DistinctInsertOutcome::kOverflow;
   }
@@ -778,7 +788,7 @@ StatusOr<DistinctInsertOutcome> TryInsertDistinctRow(
     FlatIndex* index, std::vector<Row>* rows, Row* row,
     const DistinctKeySpec& spec, size_t strip_width, size_t budget,
     OptCache* opt_cache, size_t* mem_bytes,
-    SharedOpBudgetLease* op_lease = nullptr) {
+    SharedOpBudgetLease* op_lease = nullptr, size_t* needed_add = nullptr) {
   std::optional<Row> ckey;
   uint64_t hash = 0;
   if (!spec.exprs.empty()) {
@@ -803,7 +813,7 @@ StatusOr<DistinctInsertOutcome> TryInsertDistinctRow(
     row->values_.resize(strip_width);
   }
   return InsertNewDistinctRow(index, rows, row, &ckey, hash, budget, opt_cache,
-                              mem_bytes, op_lease);
+                              mem_bytes, op_lease, needed_add);
 }
 
 class DistinctOutputSource final : public PipelineSource {
@@ -1388,7 +1398,7 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
       stage_disabled ? SIZE_MAX : JitEarlyPromotionRows();
   sort_jit_rows_.store(0, std::memory_order_relaxed);
   batch_fence_skipped_rows_.store(0, std::memory_order_relaxed);
-  op_budget_ = ctx->OperatorBudgetBytes();
+  const size_t init_op_budget = ctx->OperatorBudgetBytes();
   shared_tuple_bytes_ = std::make_shared<std::atomic<size_t>>(0);
   workers_.clear();
   workers_.resize(worker_count_);
@@ -1452,7 +1462,7 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
       if (tuple_sort_layout_.Valid() && tuple_sort_layout_.key_width > 0) {
         tuple_sort_enabled_ = true;
         const size_t tuple_refill = ComputeOocGrantRefillBytes(
-            PipelineContext::WorkerBudgetBytes(op_budget_, worker_count_),
+            PipelineContext::WorkerBudgetBytes(init_op_budget, worker_count_),
             kMinWorkerBudget);
         for (WorkerState& w : workers_) {
           w.tuples.emplace(tuple_layout_);
@@ -1515,20 +1525,27 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
         w.payload_cols = schema_cols;
         w.sorter_keys = sorter_keys;
         ExternalSorter::Options opts =
-            MakeOocSorterOptions(&ctx->spill_store, op_budget_, &ctx->grant,
+            MakeOocSorterOptions(&ctx->spill_store, init_op_budget, &ctx->grant,
                                  sorter_keys, effective_limit);
         const size_t worker_floor =
-            PipelineContext::WorkerBudgetBytes(op_budget_, worker_count_);
+            PipelineContext::WorkerBudgetBytes(init_op_budget, worker_count_);
         const size_t grant_refill =
             ComputeOocGrantRefillBytes(worker_floor, kMinWorkerBudget);
         opts.shared_op_bytes = shared_tuple_bytes_;
         opts.grant_refill_bytes = grant_refill;
         opts.merge_budget_bytes = worker_floor;
         opts.min_worker_budget_bytes = worker_floor;
+        opts.wave_stage_count = ctx->WaveStageCount();
+        opts.wave_start_used = ctx->WaveStartUsedBytes();
+        opts.follow_grant_budget =
+            !ctx->grant.Unlimited() &&
+            ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
+            !ctx->HasWaveMemoryOverride();
         opts.shared_op_refill_bytes =
-            (op_budget_ > 0 && worker_count_ > 1)
-                ? std::min(grant_refill,
-                           std::max<size_t>(1, op_budget_ / worker_count_ / 4))
+            (init_op_budget > 0 && worker_count_ > 1)
+                ? std::min(
+                      grant_refill,
+                      std::max<size_t>(1, init_op_budget / worker_count_ / 4))
                 : grant_refill;
         w.sorter = std::make_unique<ExternalSorter>(std::move(opts));
         w.sorter->SetSharedTopKFence(shared_fence);
@@ -1587,21 +1604,28 @@ Status OocSortSink::EnsureWorkerSorter(PipelineContext* ctx, size_t worker_id,
         offset_ > kMaxSize - *limit_ ? kMaxSize : (*limit_ + offset_);
   }
   w.sorter_keys = sorter_keys;
+  const size_t cur_op_budget = ctx->OperatorBudgetBytes();
   ExternalSorter::Options opts =
-      MakeOocSorterOptions(&ctx->spill_store, op_budget_, &ctx->grant,
+      MakeOocSorterOptions(&ctx->spill_store, cur_op_budget, &ctx->grant,
                            std::move(sorter_keys), effective_limit);
   const size_t worker_floor =
-      PipelineContext::WorkerBudgetBytes(op_budget_, worker_count_);
+      PipelineContext::WorkerBudgetBytes(cur_op_budget, worker_count_);
   const size_t grant_refill =
       ComputeOocGrantRefillBytes(worker_floor, kMinWorkerBudget);
   opts.shared_op_bytes = shared_tuple_bytes_;
   opts.grant_refill_bytes = grant_refill;
   opts.merge_budget_bytes = worker_floor;
   opts.min_worker_budget_bytes = worker_floor;
+  opts.wave_stage_count = ctx->WaveStageCount();
+  opts.wave_start_used = ctx->WaveStartUsedBytes();
+  opts.follow_grant_budget =
+      !ctx->grant.Unlimited() &&
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
+      !ctx->HasWaveMemoryOverride();
   opts.shared_op_refill_bytes =
-      (op_budget_ > 0 && worker_count_ > 1)
+      (cur_op_budget > 0 && worker_count_ > 1)
           ? std::min(grant_refill,
-                     std::max<size_t>(1, op_budget_ / worker_count_ / 4))
+                     std::max<size_t>(1, cur_op_budget / worker_count_ / 4))
           : grant_refill;
   w.sorter = std::make_unique<ExternalSorter>(std::move(opts));
   return Status::kSuccess;
@@ -1766,9 +1790,39 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         w.tuples.has_value() && !AlwaysSpill() &&
         !ctx->grant.SpillRequested()) {
       const size_t est_bytes = input.Size() * tuple_layout_.RowWidth();
-      if (shared_tuple_bytes_ != nullptr &&
-          TryReserveSharedOp(*shared_tuple_bytes_, est_bytes, op_budget_)) {
-        if (w.tuple_cache.has_value() && w.tuple_cache->Reserve(est_bytes)) {
+      auto try_reserve_shared_or_grow = [&](size_t bytes) noexcept -> bool {
+        if (shared_tuple_bytes_ == nullptr) {
+          return false;
+        }
+        size_t cur_op = ctx->OperatorBudgetBytes();
+        if (TryReserveSharedOp(*shared_tuple_bytes_, bytes, cur_op)) {
+          return true;
+        }
+        const size_t used =
+            shared_tuple_bytes_->load(std::memory_order_relaxed);
+        const size_t need_op = used > std::numeric_limits<size_t>::max() - bytes
+                                   ? std::numeric_limits<size_t>::max()
+                                   : used + bytes;
+        if (!ctx->TryGrowOperatorBudget(need_op, bytes)) {
+          return false;
+        }
+        cur_op = ctx->OperatorBudgetBytes();
+        return TryReserveSharedOp(*shared_tuple_bytes_, bytes, cur_op);
+      };
+      auto try_reserve_cache_or_grow = [&](size_t bytes) -> bool {
+        if (!w.tuple_cache.has_value()) {
+          return false;
+        }
+        if (w.tuple_cache->Reserve(bytes)) {
+          return true;
+        }
+        if (!ctx->TryGrowOperatorBudget(0, bytes)) {
+          return false;
+        }
+        return w.tuple_cache->Reserve(bytes);
+      };
+      if (try_reserve_shared_or_grow(est_bytes)) {
+        if (try_reserve_cache_or_grow(est_bytes)) {
           const size_t before_bytes = w.tuples->MemoryBytes();
           if (w.tuples->AppendTile(input)) {
             const size_t actual_delta =
@@ -1778,10 +1832,9 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
             bool reserve_ok = true;
             if (actual_delta > est_bytes) {
               const size_t extra = actual_delta - est_bytes;
-              if (!TryReserveSharedOp(*shared_tuple_bytes_, extra,
-                                      op_budget_)) {
+              if (!try_reserve_shared_or_grow(extra)) {
                 reserve_ok = false;
-              } else if (!w.tuple_cache->Reserve(extra)) {
+              } else if (!try_reserve_cache_or_grow(extra)) {
                 ReleaseSharedOp(*shared_tuple_bytes_, extra);
                 reserve_ok = false;
               }
@@ -2853,22 +2906,23 @@ bool OocDistinctSink::TileMatchesDelegatedSchema(
 }
 
 void OocDistinctSink::InitNativeWorkers(PipelineContext* ctx) {
+  size_t init_budget = 0;
   if (ctx != nullptr) {
     consumer_guard_.emplace(&ctx->grant);
-    budget_bytes_ = ctx->OperatorBudgetBytes();
+    init_budget = ctx->OperatorBudgetBytes();
   } else {
     consumer_guard_.reset();
-    budget_bytes_ = 0;
   }
+  budget_bytes_.store(init_budget, std::memory_order_release);
   shared_mem_bytes_.store(0, std::memory_order_relaxed);
   const size_t worker_floor =
-      PipelineContext::WorkerBudgetBytes(budget_bytes_, worker_count_);
+      PipelineContext::WorkerBudgetBytes(init_budget, worker_count_);
   const size_t refill =
       ComputeOocGrantRefillBytes(worker_floor, kMinWorkerBudget);
   const size_t op_refill =
-      (budget_bytes_ > 0 && worker_count_ > 1)
+      (init_budget > 0 && worker_count_ > 1)
           ? std::min(refill,
-                     std::max<size_t>(1, budget_bytes_ / worker_count_ / 4))
+                     std::max<size_t>(1, init_budget / worker_count_ / 4))
           : refill;
   workers_.clear();
   workers_.resize(worker_count_);
@@ -3001,6 +3055,14 @@ Status OocDistinctSink::Combine(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   combined_ = true;
+  if (ctx != nullptr) {
+    const size_t next = ctx->OperatorBudgetBytes();
+    size_t cur = budget_bytes_.load(std::memory_order_relaxed);
+    while (next > cur && !budget_bytes_.compare_exchange_weak(
+                             cur, next, std::memory_order_release,
+                             std::memory_order_relaxed)) {
+    }
+  }
   if (group_agg_ != nullptr) {
     if (!group_agg_demoted_.load(std::memory_order_acquire)) {
       return group_agg_->Combine(ctx);
@@ -3062,7 +3124,8 @@ Status OocDistinctSink::TransitionWorkerToSpill(PipelineContext* ctx,
   w->partitioner = std::move(candidate);
   w->next_seq = std::max<uint64_t>(w->next_seq, w->unique_rows.size());
   SharedOpBudgetLease lease{&shared_mem_bytes_, &w->op_credit_bytes,
-                            budget_bytes_, w->op_refill_bytes};
+                            budget_bytes_.load(std::memory_order_acquire),
+                            w->op_refill_bytes};
   ClearDistinctMem(w->index, w->unique_rows, w->mem_bytes, w->grant_cache,
                    false, &lease);
   w->int_seen = FlatHashMap<int64_t, uint8_t>{};
@@ -3145,6 +3208,21 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       }
     }
   }
+  auto publish_budget_max = [&](size_t next) noexcept {
+    size_t cur = budget_bytes_.load(std::memory_order_relaxed);
+    while (next > cur && !budget_bytes_.compare_exchange_weak(
+                             cur, next, std::memory_order_release,
+                             std::memory_order_relaxed)) {
+    }
+  };
+  size_t cur_op = ctx != nullptr
+                      ? ctx->OperatorBudgetBytes()
+                      : budget_bytes_.load(std::memory_order_acquire);
+  publish_budget_max(cur_op);
+  if (ctx != nullptr && !ctx->grant.Unlimited() &&
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
+    w.budget_bytes = PipelineContext::WorkerBudgetBytes(cur_op, worker_count_);
+  }
   for (uint32_t r = 0; r < input.Size(); ++r) {
     bool row_is_int_null = false;
     int64_t row_int_key = 0;
@@ -3166,13 +3244,40 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     }
     Row row = input.RowAt(r);
     if (!w.spilled) {
-      SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
-                                budget_bytes_, w.op_refill_bytes};
+      SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes, cur_op,
+                                w.op_refill_bytes};
+      size_t overflow_add = 0;
       ASSIGN_OR_RETURN(
           DistinctInsertOutcome, res,
           TryInsertDistinctRow(&w.index, &w.unique_rows, &row, spec, kMaxSize,
                                w.budget_bytes, &w.grant_cache, &w.mem_bytes,
-                               &lease));
+                               &lease, &overflow_add));
+      if (res == DistinctInsertOutcome::kOverflow && ctx != nullptr &&
+          !AlwaysSpill() && !ctx->grant.SpillRequested()) {
+        const size_t grow_need =
+            std::max(overflow_add,
+                     EstimateRowMemoryBytes(row) +
+                         std::max<size_t>(w.op_refill_bytes, size_t{65536}));
+        const size_t target_op =
+            cur_op > std::numeric_limits<size_t>::max() - grow_need
+                ? std::numeric_limits<size_t>::max()
+                : cur_op + grow_need;
+        if (ctx->TryGrowOperatorBudget(target_op, grow_need)) {
+          cur_op = ctx->OperatorBudgetBytes();
+          publish_budget_max(cur_op);
+          w.budget_bytes =
+              PipelineContext::WorkerBudgetBytes(cur_op, worker_count_);
+          SharedOpBudgetLease retry_lease{&shared_mem_bytes_,
+                                          &w.op_credit_bytes, cur_op,
+                                          w.op_refill_bytes};
+          ASSIGN_OR_RETURN(
+              DistinctInsertOutcome, retry_res,
+              TryInsertDistinctRow(&w.index, &w.unique_rows, &row, spec,
+                                   kMaxSize, w.budget_bytes, &w.grant_cache,
+                                   &w.mem_bytes, &retry_lease));
+          res = retry_res;
+        }
+      }
       if (res != DistinctInsertOutcome::kOverflow) {
         if (res == DistinctInsertOutcome::kInserted) {
           ++w.next_seq;
@@ -3220,6 +3325,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
   }
   if (!combined_) {
     RETURN_IF_FAIL(Combine(ctx));
+  }
+  if (ctx != nullptr) {
+    const size_t next = ctx->OperatorBudgetBytes();
+    size_t cur = budget_bytes_.load(std::memory_order_relaxed);
+    while (next > cur && !budget_bytes_.compare_exchange_weak(
+                             cur, next, std::memory_order_release,
+                             std::memory_order_relaxed)) {
+    }
   }
   auto make_row_src = [&](std::vector<Row> rows, OptCache cache = {}) {
     workers_.clear();

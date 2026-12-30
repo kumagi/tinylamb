@@ -380,6 +380,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] std::shared_ptr<const LSTableStore> ResidentStore()
       const noexcept {
     std::shared_lock lk(resident_mu_);
+    if (resident_store_ != nullptr) {
+      TouchCacheRecency();
+    }
     return resident_store_;
   }
   [[nodiscard]] bool HasSerializedColumnStats() const noexcept {
@@ -824,6 +827,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   mutable std::shared_mutex resident_mu_;
   mutable std::shared_ptr<const platform::MemoryMap> resident_mmap_;
   mutable std::shared_ptr<LSTableStore> resident_store_;
+  mutable size_t resident_store_bytes_{0};
   size_t meta_reserved_bytes_{0};
   bool meta_emergency_{false};
 
@@ -832,7 +836,21 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     TlcsFile* self{nullptr};
   };
   std::shared_ptr<CacheReclaimBridge> cache_reclaim_bridge_;
+  mutable ReclaimRecency cache_recency_{
+      std::make_shared<std::atomic<uint64_t>>(0)};
+  // Tracked kColumnar bytes currently reclaimable by
+  // EvictDecodedCacheForReclaim (excludes meta_reserved_bytes_ and untracked
+  // resident_mmap_).
+  mutable std::shared_ptr<std::atomic<size_t>> reclaimable_bytes_hint_{
+      std::make_shared<std::atomic<size_t>>(0)};
   ScopedReclaimHook cache_reclaim_hook_;
+  void AddReclaimableBytes(size_t bytes) const noexcept {
+    if (bytes > 0) {
+      reclaimable_bytes_hint_->fetch_add(bytes, std::memory_order_relaxed);
+    }
+  }
+  void SubReclaimableBytes(size_t bytes) const noexcept;
+  void TouchCacheRecency() const noexcept;
   size_t EvictDecodedCacheForReclaim(size_t target_bytes) const noexcept;
 
   mutable std::shared_mutex dir_cache_mu_;

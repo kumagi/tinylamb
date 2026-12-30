@@ -20,6 +20,8 @@ namespace tinylamb {
 // Appends one encoded chunk to `dst`, preserving any existing prefix.
 // The payload includes column types and flags, positions, nulls, collation,
 // and column data. Fallback values also carry their individual tags.
+// When Zstd is enabled and the encoded payload is at least 4 KiB and shrinks
+// by more than 12.5% (including header), wraps it in a Zstd level-1 frame.
 [[nodiscard]] Status EncodeDataChunk(const DataChunk& chunk, std::string* dst);
 
 class QueryMemoryCharge;

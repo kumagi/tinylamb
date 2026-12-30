@@ -90,6 +90,12 @@ class MemoryMap {
   void AdviseSequential(size_t offset, size_t length) const noexcept;
   void AdviseWillNeed(size_t offset, size_t length) const noexcept;
   void AdviseRandom(size_t offset, size_t length) const noexcept;
+  // Drops clean file-backed PTEs in [offset, offset + length) via POSIX
+  // MADV_DONTNEED so RSS falls immediately. Safe because MemoryMap is strictly
+  // a read-only PROT_READ/MAP_PRIVATE mapping over immutable bytes, so later
+  // reads fault back identical bytes from the backing file. Never apply this
+  // semantics to writable anonymous mappings. No-op on Windows.
+  void AdviseDontNeed(size_t offset, size_t length) const noexcept;
 
  private:
   const uint8_t* data_ = nullptr;

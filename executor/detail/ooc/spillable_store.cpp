@@ -77,7 +77,6 @@ bool TryGrowGrantForSpillableStore(const SpillableStore::Options& options,
       ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
       options.grant == nullptr || options.grant->SpillRequested() ||
       !options.grant->AllowAutoGrow() || options.grant->Unlimited() ||
-      options.grant->IsBudgetUnderPressure() ||
       ProcessMemoryBudget::Global().OpMemoryOverrideBytes() != 0) {
     return false;
   }
@@ -92,10 +91,31 @@ bool TryGrowGrantForSpillableStore(const SpillableStore::Options& options,
   if (deficit == 0) {
     return false;
   }
-  const size_t grow = std::max(
-      deficit,
-      std::min<size_t>(options.grant->GrantedBytes(), size_t{64} << 20));
-  return options.grant->TryGrow(grow);
+  auto sat_add = [](size_t a, size_t b) noexcept {
+    return a > std::numeric_limits<size_t>::max() - b
+               ? std::numeric_limits<size_t>::max()
+               : a + b;
+  };
+  auto sat_mul = [](size_t a, size_t b) noexcept {
+    return (b > 0 && a > std::numeric_limits<size_t>::max() / b)
+               ? std::numeric_limits<size_t>::max()
+               : a * b;
+  };
+  const size_t growing =
+      std::max<size_t>(1, options.grant->GrowingConsumerCount());
+  const size_t fixed = options.grant->FixedResidentBytes();
+  const size_t needed_granted =
+      sat_add(fixed, sat_mul(sat_add(budget, deficit), growing));
+  const size_t cur_granted = options.grant->GrantedBytes();
+  const size_t exact_delta = std::max(
+      needed_granted > cur_granted ? (needed_granted - cur_granted) : size_t{0},
+      deficit);
+  const size_t chunk =
+      std::max(exact_delta, std::min<size_t>(cur_granted, size_t{64} << 20));
+  if (options.grant->TryGrow(chunk)) {
+    return true;
+  }
+  return chunk > exact_delta && options.grant->TryGrow(exact_delta);
 }
 }  // namespace
 

@@ -177,7 +177,6 @@ class OocSortSink final : public PipelineSink {
   size_t input_rows_{0};
   size_t output_rows_{0};
   size_t worker_count_{1};
-  size_t op_budget_{0};
   std::shared_ptr<std::atomic<size_t>> shared_tuple_bytes_;
   bool spilled_{false};
   bool combined_{false};
@@ -302,7 +301,7 @@ class OocDistinctSink final : public PipelineSink {
   std::vector<Expression> distinct_on_exprs_;
   bool preserve_input_order_{false};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  size_t budget_bytes_{0};
+  std::atomic<size_t> budget_bytes_{0};
   size_t worker_count_{1};
   std::atomic<size_t> shared_mem_bytes_{0};
   bool combined_{false};
@@ -761,10 +760,13 @@ class OocGroupAggSink final : public PipelineSink {
   bool SyncCompactSumStorage() noexcept;
   [[nodiscard]] bool HasPendingGroups() const noexcept;
   void ReleaseCompactMissBuf() noexcept;
+  void ReleaseCompactKeyCache() noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
   struct ChildBatch;
   std::unique_ptr<ChildBatch> child_batch_;
+  struct CompactKeyCache;
+  std::unique_ptr<CompactKeyCache> compact_key_cache_;
   struct AffineGuardCache;
   std::unique_ptr<AffineGuardCache> affine_guard_cache_;
   [[nodiscard]] Status ConsumeGroupJoinBatch(PipelineContext* ctx,
@@ -1391,6 +1393,19 @@ struct OocHashJoinContext {
   size_t dynamic_filter_keys{0};
   size_t small_build_distinct_keys{0};
   OocHashProbeStats probe_stats;
+  // R19-3 Grace payload separation: a root build bucket that must be
+  // recursively re-partitioned keeps its spilled segments as the payload
+  // side segment, while depth >= 1 partitions carry only the key/residual
+  // columns plus a trailing row id. Counters are bumped per tile/partition.
+  struct GracePayloadStats {
+    std::atomic<uint64_t> side_segments{0};
+    std::atomic<uint64_t> side_rows{0};
+    std::atomic<uint64_t> side_chunks{0};
+    std::atomic<uint64_t> gathered_rows{0};
+    std::atomic<uint64_t> chunk_reads{0};
+    std::atomic<uint32_t> max_depth{0};
+  };
+  GracePayloadStats grace_payload;
   size_t io_buf_bytes{16384};
   size_t serial_io_buf_bytes{16384};
   uint64_t total_build_bytes{0};
@@ -2121,6 +2136,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
                                        PipelineWeights* weights);
   StatusOr<bool> FinishOutput(StatusOr<bool> result, TileView* out) const;
   void ClearSurrogateIds(std::optional<size_t> worker) noexcept;
+  struct GraceSidePayload;
   struct PendingJoinPair {
     std::vector<SpillSegmentId> build_segs;
     uint64_t build_rows{0};
@@ -2131,6 +2147,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     uint64_t probe_bytes{0};
     uint32_t depth{0};
     uint32_t bit_offset{0};
+    // R19-3: root bucket payload side segment shared by every descendant
+    // partition (null when the pair carries full-width build rows).
+    std::shared_ptr<GraceSidePayload> side;
   };
   struct GracePartitionCursor;
   // A sealed pair and its recursive descendants have one logical owner.

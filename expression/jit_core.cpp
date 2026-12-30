@@ -842,7 +842,7 @@ ScopedJitCompileTierForTest::~ScopedJitCompileTierForTest() noexcept {
 JitCacheRegistry& JitCacheRegistry::Global() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const instance = new JitCacheRegistry();
-  static const ScopedReclaimHook hook(ReclaimStage::kColumnar, [](size_t n) {
+  static const ScopedReclaimHook hook(ReclaimStage::kCodegen, [](size_t n) {
     return instance->Reclaim(n, Mode::kReleaseCode);
   });
   return *instance;
@@ -857,9 +857,9 @@ void JitCacheRegistry::RegisterCache(ReclaimFn reclaim_fn,
   target = std::move(next);
 }
 namespace {
-// Monotonic reclaim/slab-cap epoch (starts at 1 so 0 means "never failed").
-// Transient variant compile failures (slab/kColumnar shortfall) are suppressed
-// until this epoch advances rather than permanently latched.
+// Monotonic reclaim/slab-cap epoch (combined with ColumnarReleaseEpoch() in
+// CurrentJitRetryEpoch() so transient slab/kColumnar shortfalls retry after
+// reclaim or release rather than staying permanently latched).
 }  // namespace
 std::atomic<uint64_t> g_jit_reclaim_epoch{1};
 size_t JitCacheRegistry::Reclaim(size_t target_bytes, Mode mode) noexcept {
@@ -899,7 +899,8 @@ CompiledModuleHandle::~CompiledModuleHandle() {
   }
   if (charged_to_budget_ && charged_bytes_ > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                          charged_bytes_);
+                                          charged_bytes_,
+                                          MemoryReservePriority::kHigh);
   }
 }
 namespace {
@@ -1537,7 +1538,8 @@ class SlabJitLinkMemoryManager final
     }
     if (committed_bytes_ > 0 && !IsJitProcessExiting()) {
       ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                            committed_bytes_);
+                                            committed_bytes_,
+                                            MemoryReservePriority::kHigh);
       committed_bytes_ = 0;
     }
   }
@@ -1624,7 +1626,8 @@ class SlabJitLinkMemoryManager final
         ReturnUncommittedSpan(fin_span);
         ReturnUncommittedSpan(std_span);
         ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                              total_bytes);
+                                              total_bytes,
+                                              MemoryReservePriority::kHigh);
         on_allocated(llvm::errorCodeToError(
             std::error_code(err, std::generic_category())));
         return;
@@ -1634,8 +1637,8 @@ class SlabJitLinkMemoryManager final
                      PROT_READ | PROT_WRITE) != 0) {
         const int err = errno;
         ReturnUncommittedSpan(fin_span);
-        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                              fin_bytes);
+        ProcessMemoryBudget::Global().Release(
+            MemoryPoolKind::kColumnar, fin_bytes, MemoryReservePriority::kHigh);
         FreeSpan(std_span);
         on_allocated(llvm::errorCodeToError(
             std::error_code(err, std::generic_category())));
@@ -1944,8 +1947,9 @@ class SlabJitLinkMemoryManager final
     if (rem == 0) return true;
     // Strictly non-reclaiming: allocate() runs under link_mu_, and reclaim can
     // call RemoveTracker() which acquires link_mu_.
-    if (ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kColumnar,
-                                                 rem)) {
+    if (ProcessMemoryBudget::Global().TryReserve(
+            MemoryPoolKind::kColumnar, rem, /*respect_soft_limit=*/true,
+            MemoryReservePriority::kHigh)) {
       return true;
     }
     size_t refund_outside = 0;
@@ -1964,7 +1968,8 @@ class SlabJitLinkMemoryManager final
     }
     if (refund_outside > 0) {
       ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                            refund_outside);
+                                            refund_outside,
+                                            MemoryReservePriority::kHigh);
     }
     return false;
   }
@@ -1989,8 +1994,8 @@ class SlabJitLinkMemoryManager final
       ReturnOneLocked(span);
     }
     if (!IsJitProcessExiting()) {
-      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                            span.bytes);
+      ProcessMemoryBudget::Global().Release(
+          MemoryPoolKind::kColumnar, span.bytes, MemoryReservePriority::kHigh);
     }
   }
 
@@ -2260,13 +2265,14 @@ shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
           ? obj_aligned + 4U * page_sz
           : obj_aligned;
   size_t pre_reserved = 0;
-  if (mem_budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar,
-                                       initial_est)) {
+  if (mem_budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, initial_est,
+                                       MemoryReservePriority::kHigh)) {
     pre_reserved = initial_est;
   }
   auto release_unused_pre = [&mem_budget](size_t* rem) noexcept {
     if (rem != nullptr && *rem > 0) {
-      mem_budget.Release(MemoryPoolKind::kColumnar, *rem);
+      mem_budget.Release(MemoryPoolKind::kColumnar, *rem,
+                         MemoryReservePriority::kHigh);
       *rem = 0;
     }
   };
@@ -2346,7 +2352,8 @@ shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     }
     if (scope.shortfall > 0) {
       if (!mem_budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar,
-                                            scope.shortfall)) {
+                                            scope.shortfall,
+                                            MemoryReservePriority::kHigh)) {
         break;
       }
       pre_reserved += scope.shortfall;

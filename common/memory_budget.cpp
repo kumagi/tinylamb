@@ -53,6 +53,18 @@ constexpr size_t DefaultPoolCap(size_t idx, size_t lim) noexcept {
   return lim == 0 ? (size_t{4} << (30 + idx)) : lim / (idx == 0 ? 4 : 2);
 }
 
+// JIT code and metadata reserve inside kColumnar: 64 MiB, but at most a
+// quarter of the pool, 1/32 of the soft limit (25.6 MiB at M = 1 GiB), and
+// what the non-columnar floors leave below the soft limit (0 when unlimited).
+constexpr size_t DefaultHighPriorityReserve(size_t col_cap, size_t soft,
+                                            size_t other_floors) noexcept {
+  if (col_cap < (size_t{16} << 20) || soft < (size_t{64} << 20)) {
+    return 0;
+  }
+  return std::min(
+      {size_t{64} << 20, col_cap / 4, soft / 32, SatSub(soft, other_floors)});
+}
+
 constexpr bool ExceedsBudget(size_t cur, size_t bytes, size_t cap,
                              size_t extra = 0) noexcept {
   return (cap > 0 &&
@@ -465,15 +477,21 @@ ProcessMemoryBudget::ComputeConfigFromEnv() noexcept {
     const size_t fl = PercentOf(soft, pct);
     return cap > 0 ? std::min(fl, cap) : fl;
   };
+  const size_t storage_floor = cap_floor(pcts[0], storage_lim);
+  const size_t query_floor = PercentOf(soft, pcts[2]);
+  const size_t tx_floor = PercentOf(soft, pcts[3]);
   return {
       .limit = lim,
       .storage_limit = storage_lim,
       .columnar_limit = columnar_lim,
-      .storage_floor = cap_floor(pcts[0], storage_lim),
+      .storage_floor = storage_floor,
       .columnar_floor = cap_floor(pcts[1], columnar_lim),
-      .query_floor = PercentOf(soft, pcts[2]),
-      .tx_floor = PercentOf(soft, pcts[3]),
+      .query_floor = query_floor,
+      .tx_floor = tx_floor,
       .emergency_limit = DefaultEmergencyLimit(lim),
+      .columnar_high_prio_reserve = DefaultHighPriorityReserve(
+          columnar_lim, soft,
+          SatAdd(SatAdd(storage_floor, query_floor), tx_floor)),
   };
 }
 
@@ -488,6 +506,7 @@ ProcessMemoryBudget::ProcessMemoryBudget() {
     pool_floor_[i].store(floors[i], kRlx);
   }
   emergency_limit_.store(cfg.emergency_limit, kRlx);
+  columnar_high_prio_reserve_.store(cfg.columnar_high_prio_reserve, kRlx);
   op_memory_override_bytes_.store(
       platform::ReadEnvUnsignedSize("TINYLAMB_OP_MEMORY_BYTES", 0), kRlx);
   always_spill_enabled_.store(platform::EnvTruthy("TINYLAMB_ALWAYS_SPILL"),
@@ -545,13 +564,31 @@ void ProcessMemoryBudget::SubServerBufferFloorBytes(size_t bytes) noexcept {
   (void)SubSaturatingAtomic(server_tx_floor_, bytes, kRel);
 }
 
-size_t ProcessMemoryBudget::SumOtherPoolFloors(
-    MemoryPoolKind pool, bool only_unused) const noexcept {
+size_t ProcessMemoryBudget::UnusedColumnarHighReserve() const noexcept {
+  return SatSub(ColumnarHighPriorityReserve(),
+                columnar_high_prio_used_.load(kAcq));
+}
+
+// The kColumnar share protects both its floor and the kHigh reserve; the
+// floor already leaves room for kHigh bytes, so the two overlap (max).
+// lend_oltp leaves out the kStorage and kTx floors (lent to grants).
+size_t ProcessMemoryBudget::SumOtherPoolFloors(MemoryPoolKind pool,
+                                               bool only_unused,
+                                               bool lend_oltp) const noexcept {
   size_t sum = 0;
   for (MemoryPoolKind k : kAllPools) {
+    if (lend_oltp &&
+        (k == MemoryPoolKind::kStorage || k == MemoryPoolKind::kTx)) {
+      continue;
+    }
     if (k != pool) {
       const size_t fl = PoolFloorBytes(k);
-      sum = SatAdd(sum, only_unused ? SatSub(fl, PoolUsed(k)) : fl);
+      size_t part = only_unused ? SatSub(fl, PoolUsed(k)) : fl;
+      if (k == MemoryPoolKind::kColumnar) {
+        part = std::max(part, only_unused ? UnusedColumnarHighReserve()
+                                          : ColumnarHighPriorityReserve());
+      }
+      sum = SatAdd(sum, part);
     }
   }
   return sum;
@@ -566,6 +603,14 @@ size_t ProcessMemoryBudget::EffectivePoolMaxBytes(
   }
   const size_t max_bytes = SatSub(SoftLimit(), SumOtherPoolFloors(pool, false));
   return cap > 0 ? std::min(max_bytes, cap) : max_bytes;
+}
+
+size_t ProcessMemoryBudget::GrantPoolMaxBytes() const noexcept {
+  if (limit_.load(kAcq) == 0) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return SatSub(SoftLimit(), SumOtherPoolFloors(MemoryPoolKind::kQuery, false,
+                                                /*lend_oltp=*/true));
 }
 
 size_t ProcessMemoryBudget::RssHeadroom(bool respect_soft) const noexcept {
@@ -684,23 +729,84 @@ bool ProcessMemoryBudget::UnderMemoryPressure() const noexcept {
                                      SampledRssBytes(false) >= RssWarnLimit()));
 }
 
-bool ProcessMemoryBudget::CanReserve(MemoryPoolKind pool,
-                                     size_t bytes) const noexcept {
+bool ProcessMemoryBudget::CanReserve(
+    MemoryPoolKind pool, size_t bytes,
+    MemoryReservePriority priority) const noexcept {
   if (bytes == 0) {
     return true;
   }
-  if (const size_t cap = PoolLimitFor(pool);
-      cap > 0 && ExceedsBudget(PoolUsed(pool), bytes, cap)) {
-    return false;
+  const size_t held_back = HeldBackHighReserve(pool, priority);
+  if (const size_t cap = PoolLimitFor(pool); cap > 0) {
+    const size_t eff_cap = SatSub(cap, held_back);
+    if (eff_cap == 0 || ExceedsBudget(PoolUsed(pool), bytes, eff_cap)) {
+      return false;
+    }
   }
   if (limit_.load(kAcq) == 0) {
     return true;
   }
-  if (ExceedsBudget(total_used_.load(kAcq), bytes, SoftLimit(),
-                    SumOtherPoolFloors(pool, true))) {
+  // Within its own unused floor (or kHigh within the unused kHigh reserve)
+  // the lendable OLTP floors do not count (see ReserveNoFaultImpl).
+  const bool own_share = WithinOwnShare(pool, priority, bytes);
+  if (ExceedsBudget(
+          total_used_.load(kAcq), bytes, SoftLimit(),
+          SatAdd(SumOtherPoolFloors(pool, true, own_share), held_back))) {
     return false;
   }
   return !check_rss_pressure_.load(kAcq) || bytes <= RssHeadroom(true);
+}
+
+size_t ProcessMemoryBudget::ReserveHeadroom(
+    MemoryPoolKind pool, MemoryReservePriority priority) const noexcept {
+  return ReserveHeadroomImpl(pool, priority, /*lend_oltp=*/false);
+}
+
+size_t ProcessMemoryBudget::ReserveHeadroomImpl(MemoryPoolKind pool,
+                                                MemoryReservePriority priority,
+                                                bool lend_oltp) const noexcept {
+  const size_t held_back = HeldBackHighReserve(pool, priority);
+  size_t pool_room = std::numeric_limits<size_t>::max();
+  if (const size_t cap = PoolLimitFor(pool); cap > 0) {
+    pool_room = SatSub(SatSub(cap, held_back), PoolUsed(pool));
+  }
+  if (limit_.load(kAcq) == 0) {
+    return pool_room;
+  }
+  const size_t rss_room = check_rss_pressure_.load(kAcq)
+                              ? RssHeadroom(true)
+                              : std::numeric_limits<size_t>::max();
+  auto room = [&](bool lend) {
+    const size_t prot = SatAdd(SumOtherPoolFloors(pool, true, lend), held_back);
+    return std::min(
+        {pool_room, rss_room,
+         SatSub(SoftLimit(), SatAdd(total_used_.load(kAcq), prot))});
+  };
+  const size_t plain = room(lend_oltp);
+  // A reservation within the caller's own unused share may also take what
+  // lent OLTP floors would otherwise hold back.
+  const size_t own = lend_oltp ? 0 : OwnShareUnused(pool, priority);
+  return own == 0 ? plain : std::max(plain, std::min(own, room(true)));
+}
+
+size_t ProcessMemoryBudget::ReclaimableColumnarBytesEstimate() const noexcept {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+  const ReclaimViewPtr view = reclaim_view_.load(kAcq);
+#else
+  const ReclaimViewPtr view = std::atomic_load_explicit(&reclaim_view_, kAcq);
+#endif
+  if (!view) {
+    return 0;
+  }
+  size_t hinted = 0;
+  for (const ReclaimHookEntry& e : *view) {
+    if (e.stage == ReclaimStage::kColumnar && e.used_bytes != nullptr) {
+      hinted = SatAdd(hinted, e.used_bytes->load(kRlx));
+    }
+  }
+  // kHigh bytes are JIT code/metadata, never freed by kColumnar hooks.
+  return std::min(hinted,
+                  SatSub(ColumnarUsed(), columnar_high_prio_used_.load(kAcq)));
 }
 
 bool ProcessMemoryBudget::IsQueryRequestTight(size_t bytes) const noexcept {
@@ -716,11 +822,194 @@ bool ProcessMemoryBudget::IsQueryRequestTight(size_t bytes) const noexcept {
          ExceedsBudget(PoolUsed(MemoryPoolKind::kQuery), bytes, qcap);
 }
 
-bool ProcessMemoryBudget::TryReserveNoFault(MemoryPoolKind pool, size_t bytes,
-                                            bool respect_soft_limit) noexcept {
+bool ProcessMemoryBudget::TryReserveNoFault(
+    MemoryPoolKind pool, size_t bytes, bool respect_soft_limit,
+    MemoryReservePriority priority) noexcept {
+  return ReserveNoFaultImpl(pool, bytes, respect_soft_limit, priority,
+                            /*lend_oltp=*/false);
+}
+
+size_t ProcessMemoryBudget::OwnShareSlot(
+    MemoryPoolKind pool, MemoryReservePriority priority) noexcept {
+  return IsHighColumnar(pool, priority) ? kHighShareSlot : PoolIdx(pool);
+}
+
+size_t ProcessMemoryBudget::OwnShareUnused(
+    MemoryPoolKind pool, MemoryReservePriority priority) const noexcept {
+  const size_t slot = OwnShareSlot(pool, priority);
+  const size_t claimed = share_claims_[slot].val.load(kAcq);
+  if (slot == kHighShareSlot) {
+    return SatSub(ColumnarHighPriorityReserve(),
+                  SatAdd(columnar_high_prio_used_.load(kAcq), claimed));
+  }
+  return UnusedFloorShare(pool, PoolFloorBytes(pool), claimed);
+}
+
+size_t ProcessMemoryBudget::UnusedFloorShare(MemoryPoolKind pool, size_t floor,
+                                             size_t claimed) const noexcept {
+  const size_t unused = SatSub(floor, SatAdd(PoolUsed(pool), claimed));
+  if (pool != MemoryPoolKind::kColumnar) {
+    return unused;
+  }
+  // kNormal kColumnar cannot use the unused kHigh reserve, which overlaps
+  // its floor (max): only the floor above it is its own. With
+  // pool_used = normal_used + high_used,
+  //   floor - pool_used - max(0, R - high_used)
+  //     == min(floor - pool_used, floor - R - normal_used),
+  // and the right side never reads high_used, so a racing kHigh reserve or
+  // release cannot make it over-read (kHigh only raises pool_used).
+  return std::min(unused,
+                  SatSub(SatSub(floor, ColumnarHighPriorityReserve()),
+                         SatAdd(columnar_normal_used_.load(kAcq), claimed)));
+}
+
+bool ProcessMemoryBudget::RegisterShareClaim(size_t slot, size_t claim,
+                                             size_t* prior) noexcept {
+  size_t next = 0;
+  if (!TryAddCappedAtomic(share_claims_[slot].val, claim, 0, &next)) {
+    return false;
+  }
+  *prior = next - claim;
+  return true;
+}
+
+bool ProcessMemoryBudget::WithinOwnShare(MemoryPoolKind pool,
+                                         MemoryReservePriority priority,
+                                         size_t bytes) const noexcept {
+  return bytes > 0 && bytes <= OwnShareUnused(pool, priority);
+}
+
+bool ProcessMemoryBudget::RevokeLentFloor(
+    MemoryPoolKind pool, size_t bytes, bool respect_soft_limit,
+    MemoryReservePriority priority) noexcept {
+  const bool oltp =
+      pool == MemoryPoolKind::kStorage || pool == MemoryPoolKind::kTx;
+  if (!respect_soft_limit || bytes == 0 || tl_in_reclaim_hook ||
+      (!oltp && !IsHighColumnar(pool, priority)) || limit_.load(kAcq) == 0 ||
+      PoolUsed(MemoryPoolKind::kQuery) == 0 ||
+      !WithinOwnShare(pool, priority, bytes)) {
+    return false;
+  }
+  if (const size_t cap = PoolLimitFor(pool);
+      cap > 0 && SatAdd(PoolUsed(pool), bytes) > cap) {
+    return false;
+  }
+  // Trimming query credit cannot lower RSS.
+  if (check_rss_pressure_.load(kAcq) && bytes > RssHeadroom(true)) {
+    return false;
+  }
+  // Within its own share only the soft limit can refuse it: take the deficit
+  // back from unused grant credit, MB-1 Phase 0 only, down to 0 bytes per
+  // grant (revoke_lent_floor). Never spills, never evicts a cache.
+  const size_t need =
+      SatSub(SatAdd(SatAdd(total_used_.load(kAcq), bytes),
+                    SumOtherPoolFloors(pool, true, /*lend_oltp=*/true)),
+             SoftLimit());
+  if (need == 0) {
+    return false;
+  }
+  const ReclaimCallContext prev_ctx = tl_reclaim_ctx;
+  UnwindGuard restore_ctx([prev_ctx] { tl_reclaim_ctx = prev_ctx; });
+  tl_reclaim_ctx.revoke_lent_floor = true;
+  (void)InvokeReclaimStage(ReclaimStage::kSpillableQuery, need, nullptr,
+                           /*trim_only=*/true);
+  return ReserveNoFaultImpl(pool, bytes, true, priority, /*lend_oltp=*/false);
+}
+
+bool ProcessMemoryBudget::TryReserveGrantBytes(size_t bytes,
+                                               bool reclaim_columnar) noexcept {
+  return reclaim_columnar
+             ? ReserveReclaiming(MemoryPoolKind::kQuery, bytes,
+                                 MemoryReservePriority::kNormal,
+                                 /*columnar_only=*/true, /*lend_oltp=*/true)
+             : ReserveNoFaultImpl(MemoryPoolKind::kQuery, bytes, true,
+                                  MemoryReservePriority::kNormal,
+                                  /*lend_oltp=*/true);
+}
+
+bool ProcessMemoryBudget::TryReserveGrantBytesWithReclaim(size_t bytes,
+                                                          Status* status_out) {
+  return TryReserveWithReclaimImpl(MemoryPoolKind::kQuery, bytes, status_out,
+                                   MemoryReservePriority::kNormal,
+                                   /*lend_oltp=*/true);
+}
+
+size_t ProcessMemoryBudget::GrantReserveHeadroom() const noexcept {
+  return ReserveHeadroomImpl(MemoryPoolKind::kQuery,
+                             MemoryReservePriority::kNormal,
+                             /*lend_oltp=*/true);
+}
+
+bool ProcessMemoryBudget::ReserveNoFaultImpl(MemoryPoolKind pool, size_t bytes,
+                                             bool respect_soft_limit,
+                                             MemoryReservePriority priority,
+                                             bool lend_oltp) noexcept {
   if (bytes == 0) {
     return true;
   }
+  if (!respect_soft_limit || lend_oltp || limit_.load(kAcq) == 0) {
+    return ReserveNoFaultBody(pool, bytes, respect_soft_limit, priority,
+                              lend_oltp);
+  }
+  // Requests no reservation could satisfy never register a claim.
+  if (bytes > SoftLimit()) {
+    return false;
+  }
+  if (const size_t cap = PoolLimitFor(pool);
+      cap > 0 && bytes > SatSub(cap, HeldBackHighReserve(pool, priority))) {
+    return false;
+  }
+  const bool high = IsHighColumnar(pool, priority);
+  const size_t slot = OwnShareSlot(pool, priority);
+  const size_t share =
+      high ? ColumnarHighPriorityReserve() : PoolFloorBytes(pool);
+  // kHigh also uses the kColumnar floor it shares with kNormal.
+  const size_t col_slot = PoolIdx(MemoryPoolKind::kColumnar);
+  const size_t col_floor = high ? PoolFloorBytes(MemoryPoolKind::kColumnar) : 0;
+  if (share == 0 && col_floor == 0) {
+    return ReserveNoFaultBody(pool, bytes, true, priority, false);
+  }
+  // Every reservation against an own share (pool floor, or kHigh reserve)
+  // registers in flight (clamped to the share) first, then reads the usage:
+  // a finished one publishes its usage before deregistering, so racers see
+  // each other in one or both. One within the unused share keeps total_used
+  // plus the unused floors unchanged, so the floors lent to grants need not
+  // be held back from it (they come back through RevokeLentFloor and
+  // kSpillableQuery). One beyond it holds back the other in-flight claims.
+  const size_t claim = std::min(bytes, share);
+  const size_t col_claim = std::min(bytes, col_floor);
+  size_t prior = 0;
+  size_t col_prior = 0;
+  if (claim > 0 && !RegisterShareClaim(slot, claim, &prior)) {
+    return false;
+  }
+  if (col_claim > 0 && !RegisterShareClaim(col_slot, col_claim, &col_prior)) {
+    (void)SubSaturatingAtomic(share_claims_[slot].val, claim);
+    return false;
+  }
+  bool within = false;
+  if (share > 0) {
+    within = high ? bytes <= SatSub(share,
+                                    SatAdd(columnar_high_prio_used_.load(kAcq),
+                                           prior))
+                  : bytes <= UnusedFloorShare(pool, share, prior);
+  }
+  const size_t extra =
+      within ? 0
+             : SatAdd(std::min(prior, share), std::min(col_prior, col_floor));
+  const bool ok =
+      ReserveNoFaultBody(pool, bytes, true, priority, within, extra);
+  // After the body published the pool (and kHigh) usage.
+  (void)SubSaturatingAtomic(share_claims_[slot].val, claim);
+  (void)SubSaturatingAtomic(share_claims_[col_slot].val, col_claim);
+  return ok;
+}
+
+bool ProcessMemoryBudget::ReserveNoFaultBody(MemoryPoolKind pool, size_t bytes,
+                                             bool respect_soft_limit,
+                                             MemoryReservePriority priority,
+                                             bool lend_oltp,
+                                             size_t extra_prot) noexcept {
   const size_t l = limit_.load(kAcq);
   if (l > 0 && check_rss_pressure_.load(kAcq)) {
     const size_t rss_cap = respect_soft_limit ? RssWarnLimit() : RssHardLimit();
@@ -732,7 +1021,12 @@ bool ProcessMemoryBudget::TryReserveNoFault(MemoryPoolKind pool, size_t bytes,
   const size_t cap = l == 0 ? 0 : (respect_soft_limit ? SoftLimit() : l);
   size_t cur_total = total_used_.load(kAcq);
   while (true) {
-    const size_t prot = respect_soft_limit ? SumOtherPoolFloors(pool, true) : 0;
+    const size_t prot =
+        respect_soft_limit && cap > 0
+            ? SatAdd(SatAdd(SumOtherPoolFloors(pool, true, lend_oltp),
+                            HeldBackHighReserve(pool, priority)),
+                     extra_prot)
+            : 0;
     if (ExceedsBudget(cur_total, bytes, cap, prot)) {
       return false;
     }
@@ -742,24 +1036,51 @@ bool ProcessMemoryBudget::TryReserveNoFault(MemoryPoolKind pool, size_t bytes,
     }
   }
   if (const size_t p_cap = PoolLimitFor(pool); p_cap > 0) {
-    size_t next_pool = 0;
-    if (!TryAddCappedAtomic(pool_used_[PoolIdx(pool)].val, bytes, p_cap,
-                            &next_pool)) {
-      total_used_.fetch_sub(bytes, kAcqRel);
-      return false;
+    // kNormal kColumnar stops short of the unused kHigh reserve. Load the
+    // pool before the reserve (as cur_total before prot above): a kHigh
+    // release drops its reserve usage before its pool bytes, so a pool value
+    // that already reflects the release comes with the refilled reserve.
+    std::atomic<size_t>& used = pool_used_[PoolIdx(pool)].val;
+    size_t cur_pool = used.load(kAcq);
+    while (true) {
+      const size_t eff_cap = SatSub(p_cap, HeldBackHighReserve(pool, priority));
+      if (eff_cap == 0 || ExceedsBudget(cur_pool, bytes, eff_cap)) {
+        total_used_.fetch_sub(bytes, kAcqRel);
+        return false;
+      }
+      if (used.compare_exchange_weak(cur_pool, cur_pool + bytes, kAcqRel,
+                                     kAcq)) {
+        break;
+      }
     }
-    UpdateMaxAtomic(pool_peak_[PoolIdx(pool)].val, next_pool);
+    UpdateMaxAtomic(pool_peak_[PoolIdx(pool)].val, cur_pool + bytes);
     UpdateMaxAtomic(total_peak_, cur_total + bytes);
-    return true;
+  } else {
+    AddPoolBytesAndTrackPeak(pool, bytes, cur_total + bytes);
   }
-  AddPoolBytesAndTrackPeak(pool, bytes, cur_total + bytes);
+  // Publish kHigh usage only after the pool bytes: until then concurrent
+  // kNormal callers still see the reserve as unused, the conservative side.
+  // kNormal kColumnar usage is published before the share claim is dropped.
+  PublishColumnarPriorityUsage(pool, priority, bytes);
   return true;
 }
 
+void ProcessMemoryBudget::PublishColumnarPriorityUsage(
+    MemoryPoolKind pool, MemoryReservePriority priority,
+    size_t bytes) noexcept {
+  if (pool != MemoryPoolKind::kColumnar) {
+    return;
+  }
+  (IsHighColumnar(pool, priority) ? columnar_high_prio_used_
+                                  : columnar_normal_used_)
+      .fetch_add(bytes, kAcqRel);
+}
+
 bool ProcessMemoryBudget::TryReserve(MemoryPoolKind pool, size_t bytes,
-                                     bool respect_soft_limit) noexcept {
+                                     bool respect_soft_limit,
+                                     MemoryReservePriority priority) noexcept {
   return (bytes == 0 || !ConsumeInjectedMemoryFailure()) &&
-         TryReserveNoFault(pool, bytes, respect_soft_limit);
+         TryReserveNoFault(pool, bytes, respect_soft_limit, priority);
 }
 
 void ProcessMemoryBudget::AddPoolBytesAndTrackPeak(MemoryPoolKind pool,
@@ -875,7 +1196,11 @@ void ProcessMemoryBudget::PublishReleaseListenerView() {
 }
 
 size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
-    ReclaimStage stage, size_t target_bytes) noexcept {
+    ReclaimStage stage, size_t target_bytes, bool* hooks_ran,
+    bool trim_only) noexcept {
+  if (hooks_ran != nullptr) {
+    *hooks_ran = false;
+  }
   if (target_bytes == 0) {
     return 0;
   }
@@ -929,6 +1254,12 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
     suppressed_reclaim_staging.fetch_add(1, kRlx);
     return 0;
   }
+  if (ordered.empty()) {
+    return 0;
+  }
+  if (hooks_ran != nullptr) {
+    *hooks_ran = true;
+  }
   auto invoke_cb = [](const ReclaimCallback& cb, size_t req) noexcept {
     try {
       return cb(req);
@@ -948,6 +1279,12 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
       reclaimed_stage =
           SatAdd(reclaimed_stage,
                  invoke_cb((*view)[idx].cb, target_bytes - reclaimed_stage));
+    }
+    // Cache stages that returned kColumnar bytes. Under RSS pressure,
+    // TryReserveWithReclaim bumps the epoch when untracked resident pages
+    // actually drop even if hooks report 0.
+    if (stage != ReclaimStage::kCleanStorage && reclaimed_stage > 0) {
+      columnar_reclaim_or_release_epoch_.fetch_add(1, kRel);
     }
     return reclaimed_stage;
   }
@@ -971,7 +1308,7 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
         SatAdd(reclaimed_stage,
                invoke_cb((*view)[idx].cb, target_bytes - reclaimed_stage));
   }
-  if (reclaimed_stage >= target_bytes) {
+  if (reclaimed_stage >= target_bytes || trim_only) {
     return reclaimed_stage;
   }
   // Phase 1 (MB-2): split only the remaining deficit across active grants in
@@ -985,7 +1322,7 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
           SatAdd(total_used_weight, (*view)[idx].used_bytes->load(kRlx));
     }
   }
-  // Re-sample pressure after kColumnar/kCleanStorage and Phase 0 trimming so
+  // Re-sample pressure after the cache stages and Phase 0 trimming so
   // a small release dipping below SoftLimit() does not tag a still-tight
   // request with stale from_pressure=true that immediately self-clears.
   tl_reclaim_ctx.from_pressure = UnderMemoryPressure();
@@ -1027,43 +1364,20 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
 }
 
 size_t ProcessMemoryBudget::InvokeReclaimStage(ReclaimStage stage,
-                                               size_t target_bytes) noexcept {
+                                               size_t target_bytes,
+                                               bool* hooks_ran,
+                                               bool trim_only) noexcept {
+  if (hooks_ran != nullptr) {
+    *hooks_ran = false;
+  }
   return target_bytes == 0
              ? 0
              : RunReclaimHookScope(
                    [&] {
-                     return InvokeReclaimStageUnlocked(stage, target_bytes);
+                     return InvokeReclaimStageUnlocked(stage, target_bytes,
+                                                       hooks_ran, trim_only);
                    },
                    *this);
-}
-
-size_t ProcessMemoryBudget::InvokeReclaimHooks(size_t target_bytes) noexcept {
-  return RunReclaimHookScope(
-      [&] {
-        const ReclaimCallContext prev_ctx = tl_reclaim_ctx;
-        UnwindGuard restore_ctx([prev_ctx] { tl_reclaim_ctx = prev_ctx; });
-        tl_reclaim_ctx = {
-            .epoch = reclaim_epoch_.fetch_add(1, kAcqRel) + 1,
-            .phase = ReclaimPhase::kRequestSpill,
-            .from_pressure = UnderMemoryPressure(),
-            .from_waiter = ActiveReleaseWaiters() > 0,
-            .request_bytes = target_bytes,
-        };
-        const size_t start_total = total_used_.load(kAcq);
-        size_t reclaimed = 0;
-        for (ReclaimStage stage :
-             {ReclaimStage::kColumnar, ReclaimStage::kCleanStorage,
-              ReclaimStage::kSpillableQuery}) {
-          const size_t dropped = SatSub(start_total, total_used_.load(kAcq));
-          if (dropped >= target_bytes) {
-            break;
-          }
-          reclaimed = SatAdd(reclaimed, InvokeReclaimStageUnlocked(
-                                            stage, target_bytes - dropped));
-        }
-        return reclaimed;
-      },
-      *this);
 }
 
 void ProcessMemoryBudget::NotifyReleaseListeners() {
@@ -1094,16 +1408,26 @@ void ProcessMemoryBudget::NotifyReleaseListeners() {
   }
 }
 
-bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
-                                                size_t bytes,
-                                                Status* status_out) {
+bool ProcessMemoryBudget::TryReserveWithReclaim(
+    MemoryPoolKind pool, size_t bytes, Status* status_out,
+    MemoryReservePriority priority) {
+  return TryReserveWithReclaimImpl(pool, bytes, status_out, priority,
+                                   /*lend_oltp=*/false);
+}
+
+bool ProcessMemoryBudget::TryReserveWithReclaimImpl(
+    MemoryPoolKind pool, size_t bytes, Status* status_out,
+    MemoryReservePriority priority, bool lend_oltp) {
+  const bool high = IsHighColumnar(pool, priority);
   auto fail = [&] {
     if (status_out != nullptr) {
       *status_out = StatusError(
           StatusCode::kMemoryLimitExceeded,
           "memory limit exceeded reserving " + std::to_string(bytes) +
-              " bytes from pool '" + std::string(MemoryPoolName(pool)) +
-              "' (pool_max=" + std::to_string(EffectivePoolMaxBytes(pool)) +
+              " bytes from pool '" + std::string(MemoryPoolName(pool)) + "' (" +
+              (high ? "priority=high, " : "") + "pool_max=" +
+              std::to_string(lend_oltp ? GrantPoolMaxBytes()
+                                       : EffectivePoolMaxBytes(pool)) +
               ", total_soft_limit=" + std::to_string(SoftLimit()) + ")");
     }
     return false;
@@ -1111,69 +1435,196 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
   if (bytes > 0 && ConsumeInjectedMemoryFailure()) {
     return fail();
   }
-  if (TryReserveNoFault(pool, bytes, true)) {
+  return ReserveReclaiming(pool, bytes, priority, /*columnar_only=*/false,
+                           lend_oltp) ||
+         fail();
+}
+
+bool ProcessMemoryBudget::TryReserveReclaimingColumnar(
+    MemoryPoolKind pool, size_t bytes,
+    MemoryReservePriority priority) noexcept {
+  return ReserveReclaiming(pool, bytes, priority, /*columnar_only=*/true,
+                           /*lend_oltp=*/false);
+}
+
+bool ProcessMemoryBudget::ReserveReclaiming(MemoryPoolKind pool, size_t bytes,
+                                            MemoryReservePriority priority,
+                                            bool columnar_only,
+                                            bool lend_oltp) noexcept {
+  const bool high = IsHighColumnar(pool, priority);
+  auto reserve = [&] {
+    return ReserveNoFaultImpl(pool, bytes, true, priority, lend_oltp);
+  };
+  if (reserve()) {
     return true;
   }
   if (tl_in_reclaim_hook) {
-    return fail();
+    return false;
   }
+  // A floor lent to grants comes back from their unused credit before any
+  // cache is evicted (no-op for other pools or outside the floor).
+  if (!columnar_only && RevokeLentFloor(pool, bytes, true, priority)) {
+    return true;
+  }
+  const bool normal_columnar = pool == MemoryPoolKind::kColumnar && !high;
+  const bool rss_checked = Limit() > 0 && check_rss_pressure_.load(kAcq);
+  const size_t rss_warn = RssWarnLimit();
+  // RSS over the warn line by this much blocks the request (0 when clear).
+  auto rss_deficit = [&](uint64_t rss) -> size_t {
+    const auto r = static_cast<size_t>(
+        std::min<uint64_t>(rss, std::numeric_limits<size_t>::max()));
+    return r >= rss_warn ? SatAdd(r - rss_warn, bytes)
+                         : SatSub(bytes, rss_warn - r);
+  };
+  const bool from_rss =
+      rss_checked && rss_deficit(SampledRssBytes(/*force_refresh=*/true)) > 0;
+  const ReclaimCallContext prev_ctx = tl_reclaim_ctx;
+  UnwindGuard restore_ctx([prev_ctx] { tl_reclaim_ctx = prev_ctx; });
+  tl_reclaim_ctx = {
+      .epoch = reclaim_epoch_.fetch_add(1, kAcqRel) + 1,
+      .phase = ReclaimPhase::kRequestSpill,
+      .from_pressure = UnderMemoryPressure(),
+      .from_waiter = ActiveReleaseWaiters() > 0,
+      .from_rss_pressure = from_rss,
+      .request_bytes = bytes,
+  };
+  // Runs one stage and retries. Under RSS pressure a stage with hooks may
+  // have dropped untracked pages (MADV_DONTNEED reports 0 tracked bytes), so
+  // re-sample RSS before retrying. Purge the retained heap only when the
+  // stage freed something: ReleaseFreeHeapToOs() is rate limited, and an
+  // empty purge would starve the stage that actually frees heap.
+  auto run_stage = [&](ReclaimStage stage, size_t target, bool stage_from_rss) {
+    bool hooks_ran = false;
+    const size_t before_total = total_used_.load(kAcq);
+    const uint64_t rss_before =
+        (stage_from_rss && stage == ReclaimStage::kColumnar)
+            ? SampledRssBytes(/*force_refresh=*/true)
+            : 0;
+    const size_t freed = InvokeReclaimStage(stage, target, &hooks_ran);
+    if (!stage_from_rss || !hooks_ran) {
+      return reserve();
+    }
+    const uint64_t rss_after = SampledRssBytes(/*force_refresh=*/true);
+    // Avoid thrashing kColumnar retry epochs under un-reclaimable RSS
+    // pressure: bump on a zero-byte pass only when RSS actually fell.
+    if (stage == ReclaimStage::kColumnar && freed == 0 &&
+        rss_after < rss_before) {
+      columnar_reclaim_or_release_epoch_.fetch_add(1, kRel);
+    }
+    if (reserve()) {
+      return true;
+    }
+    if ((freed == 0 && total_used_.load(kAcq) >= before_total) ||
+        !platform::ReleaseFreeHeapToOs()) {
+      return false;
+    }
+    (void)SampledRssBytes(/*force_refresh=*/true);
+    return reserve();
+  };
   const size_t cap = PoolLimitFor(pool);
   auto pool_need = [&]() -> size_t {
     if (cap == 0) {
       return 0;
     }
+    const size_t eff_cap = SatSub(cap, HeldBackHighReserve(pool, priority));
     const size_t pu = PoolUsed(pool);
-    return pu > cap ? SatAdd(pu - cap, bytes) : SatSub(bytes, cap - pu);
+    return pu > eff_cap ? SatAdd(pu - eff_cap, bytes)
+                        : SatSub(bytes, eff_cap - pu);
   };
-  size_t p_need = pool_need();
-  if ((pool == MemoryPoolKind::kStorage || pool == MemoryPoolKind::kColumnar) &&
-      p_need > 0) {
-    const ReclaimStage stage = pool == MemoryPoolKind::kColumnar
-                                   ? ReclaimStage::kColumnar
-                                   : ReclaimStage::kCleanStorage;
-    (void)InvokeReclaimStage(stage, p_need);
-    if (TryReserveNoFault(pool, bytes, true)) {
-      return true;
+  // Pool-cap deficit: only stages whose hooks can return bytes of this pool.
+  // kCodegen is the last resort of kHigh kColumnar requests alone. A
+  // columnar-only caller stops after kColumnar, and never evicts table
+  // caches for another pool's cap, which they cannot raise.
+  if (size_t p_need = pool_need(); p_need > 0) {
+    std::array<ReclaimStage, 3> stages{};
+    size_t n = 0;
+    if (pool == MemoryPoolKind::kStorage) {
+      if (!columnar_only) {
+        stages[n++] = ReclaimStage::kCleanStorage;
+      }
+    } else if (pool == MemoryPoolKind::kColumnar) {
+      stages[n++] = ReclaimStage::kColumnar;
+      if (!columnar_only) {
+        stages[n++] = ReclaimStage::kQueryMetadataCache;
+        if (high) {
+          stages[n++] = ReclaimStage::kCodegen;
+        }
+      }
     }
-    if (pool_need() > 0) {
-      return fail();
+    for (size_t i = 0; i < n && p_need > 0; ++i) {
+      const bool stage_from_rss = from_rss && rss_deficit(CachedRssBytes()) > 0;
+      tl_reclaim_ctx.from_rss_pressure = stage_from_rss;
+      tl_reclaim_ctx.request_bytes = p_need;
+      if (run_stage(stages[i], p_need, stage_from_rss)) {
+        return true;
+      }
+      p_need = pool_need();
     }
-    p_need = 0;
+    if (p_need > 0) {
+      return false;
+    }
   }
   const size_t soft = SoftLimit();
-  const bool soft_exceeded =
-      soft > 0 && ExceedsBudget(total_used_.load(kAcq), bytes, soft,
-                                SumOtherPoolFloors(pool, true));
-  size_t target = std::max(bytes, p_need);
-  if (soft > 0) {
-    const size_t u = total_used_.load(kAcq);
-    target = std::max(
-        target, SatAdd(SatSub(u, soft) + SatSub(SumOtherPoolFloors(pool, true),
-                                                SatSub(soft, u)),
-                       bytes));
+  const size_t u = total_used_.load(kAcq);
+  const size_t prot = SatAdd(
+      SumOtherPoolFloors(pool, true,
+                         lend_oltp || WithinOwnShare(pool, priority, bytes)),
+      HeldBackHighReserve(pool, priority));
+  const bool soft_exceeded = soft > 0 && ExceedsBudget(u, bytes, soft, prot);
+  // Keep tracked soft-limit deficit separate from live RSS deficit so a
+  // zero-byte RSS drop does not leave a stale RSS overshoot in later stages.
+  const size_t tracked_target =
+      soft_exceeded
+          ? SatAdd(SatAdd(SatSub(u, soft), SatSub(prot, SatSub(soft, u))),
+                   bytes)
+          : 0;
+  // kNormal kColumnar (table caches) never evicts compiled code or spills
+  // queries. Others drain every cache before kCodegen, and kCodegen before
+  // kSpillableQuery. Pure RSS failures skip kSpillableQuery for all pools
+  // (including kHigh kColumnar) because trimming unused kQuery credit cannot
+  // reduce process RSS. A columnar-only caller runs kColumnar alone.
+  std::array<ReclaimStage, 5> stages{};
+  size_t n = 0;
+  stages[n++] = ReclaimStage::kColumnar;
+  if (!columnar_only) {
+    stages[n++] = ReclaimStage::kQueryMetadataCache;
+    stages[n++] = ReclaimStage::kCleanStorage;
   }
-  // Untracked RSS (rss - TotalUsed) is excluded from the hook target (MB-2),
-  // and tracked > RssWarnLimit (0.875M) is already dominated by SatSub(u, soft)
-  // (0.80M) above. ReleaseFreeHeapToOs() below handles retained untracked heap.
-  // Skip kSpillableQuery on pure RSS failures (p_need == 0 && !soft_exceeded)
-  // or non-kQuery pool-cap deficits because trimming unused kQuery credit
-  // cannot reduce process RSS or another pool's usage.
-  if ((p_need == 0 && !soft_exceeded && check_rss_pressure_.load(kAcq)) ||
-      (pool != MemoryPoolKind::kQuery && p_need > 0 && !soft_exceeded)) {
-    (void)InvokeReclaimStage(ReclaimStage::kColumnar, target);
-    if (!TryReserveNoFault(pool, bytes, true)) {
-      (void)InvokeReclaimStage(ReclaimStage::kCleanStorage, target);
+  if (!normal_columnar && !columnar_only) {
+    stages[n++] = ReclaimStage::kCodegen;
+    if (soft_exceeded || !check_rss_pressure_.load(kAcq)) {
+      stages[n++] = ReclaimStage::kSpillableQuery;
     }
-  } else {
-    (void)InvokeReclaimHooks(target);
   }
-  if (TryReserveNoFault(pool, bytes, true)) {
+  for (size_t i = 0; i < n; ++i) {
+    const size_t live_tracked_need =
+        soft_exceeded
+            ? SatSub(tracked_target, SatSub(u, total_used_.load(kAcq)))
+            : 0;
+    const size_t live_rss_need = from_rss ? rss_deficit(CachedRssBytes()) : 0;
+    const size_t stage_target = std::max(live_tracked_need, live_rss_need);
+    if (stage_target == 0) {
+      break;
+    }
+    const bool stage_from_rss = live_rss_need > 0;
+    tl_reclaim_ctx.from_rss_pressure = stage_from_rss;
+    tl_reclaim_ctx.request_bytes = stage_target;
+    if (run_stage(stages[i], stage_target, stage_from_rss)) {
+      return true;
+    }
+  }
+  if (reserve()) {
     return true;
+  }
+  // A columnar-only caller (e.g. QueryMemoryGrant::TryGrow) may retry often;
+  // run_stage already purged the heap when its stage freed something.
+  if (columnar_only) {
+    return false;
   }
   if (check_rss_pressure_.load(kAcq) && platform::ReleaseFreeHeapToOs()) {
     (void)SampledRssBytes(true);
   }
-  return TryReserveNoFault(pool, bytes, true) || fail();
+  return reserve();
 }
 
 bool ProcessMemoryBudget::ReserveEmergency(MemoryPoolKind pool,
@@ -1191,6 +1642,7 @@ bool ProcessMemoryBudget::ReserveEmergency(MemoryPoolKind pool,
     return false;
   }
   AddPoolBytesAndTrackPeak(pool, bytes, next_total);
+  PublishColumnarPriorityUsage(pool, MemoryReservePriority::kNormal, bytes);
   return true;
 }
 
@@ -1199,11 +1651,13 @@ void ProcessMemoryBudget::ReleaseEmergency(MemoryPoolKind pool,
   Release(pool, SubSaturatingAtomic(emergency_used_, bytes));
 }
 
-void ProcessMemoryBudget::ReserveForced(MemoryPoolKind pool,
-                                        size_t bytes) noexcept {
+void ProcessMemoryBudget::ReserveForced(
+    MemoryPoolKind pool, size_t bytes,
+    MemoryReservePriority priority) noexcept {
   if (bytes > 0) {
     AddPoolBytesAndTrackPeak(pool, bytes,
                              total_used_.fetch_add(bytes, kAcqRel) + bytes);
+    PublishColumnarPriorityUsage(pool, priority, bytes);
   }
 }
 
@@ -1211,16 +1665,27 @@ size_t ProcessMemoryBudget::ThreadColumnarReleasedBytes() noexcept {
   return g_thread_columnar_released_bytes;
 }
 
-void ProcessMemoryBudget::Release(MemoryPoolKind pool, size_t bytes) noexcept {
+void ProcessMemoryBudget::Release(MemoryPoolKind pool, size_t bytes,
+                                  MemoryReservePriority priority) noexcept {
   if (bytes == 0) {
     return;
+  }
+  // Drop kHigh usage before the pool bytes (see TryReserveNoFault): the
+  // window over-protects the reserve instead of handing it to kNormal.
+  if (IsHighColumnar(pool, priority)) {
+    (void)SubSaturatingAtomic(columnar_high_prio_used_, bytes);
+  } else if (pool == MemoryPoolKind::kColumnar) {
+    (void)SubSaturatingAtomic(columnar_normal_used_, bytes);
   }
   if (const size_t released =
           SubSaturatingAtomic(pool_used_[PoolIdx(pool)].val, bytes);
       released > 0) {
     (void)SubSaturatingAtomic(total_used_, released, kSeq);
-    if (pool == MemoryPoolKind::kColumnar && this == &Global()) {
-      g_thread_columnar_released_bytes += released;
+    if (pool == MemoryPoolKind::kColumnar) {
+      columnar_reclaim_or_release_epoch_.fetch_add(1, kRel);
+      if (this == &Global()) {
+        g_thread_columnar_released_bytes += released;
+      }
     }
   }
   NotifyReleaseListeners();
@@ -1236,6 +1701,40 @@ void ProcessMemoryBudget::SetPoolFloorsForTest(size_t storage_floor,
     const size_t cap = i < pool_cap_.size() ? pool_cap_[i].load(kAcq) : 0;
     pool_floor_[i].store(cap > 0 ? std::min(req[i], cap) : req[i], kRel);
   }
+  if (!columnar_high_prio_reserve_explicit_.load(kAcq)) {
+    columnar_high_prio_reserve_.store(
+        AutoHighPriorityReserve(pool_cap_[0].load(kAcq),
+                                pool_cap_[1].load(kAcq)),
+        kRel);
+  }
+}
+
+size_t ProcessMemoryBudget::AutoHighPriorityReserve(
+    size_t storage_cap, size_t columnar_cap) const noexcept {
+  const size_t lim = limit_.load(kAcq);
+  const size_t fl0 = pool_floor_[0].load(kAcq);
+  const size_t storage_floor =
+      storage_cap > 0 ? std::min(fl0, storage_cap) : fl0;
+  return DefaultHighPriorityReserve(
+      columnar_cap, lim == 0 ? 0 : ComputeSoftLimit(lim),
+      SatAdd(SatAdd(storage_floor, pool_floor_[2].load(kAcq)),
+             pool_floor_[3].load(kAcq)));
+}
+
+void ProcessMemoryBudget::SetColumnarHighPriorityReserveForTest(
+    size_t bytes) noexcept {
+  columnar_high_prio_reserve_explicit_.store(true, kRel);
+  const size_t cap = pool_cap_[1].load(kAcq);
+  columnar_high_prio_reserve_.store(cap > 0 ? std::min(bytes, cap) : bytes,
+                                    kRel);
+}
+
+void ProcessMemoryBudget::
+    ResetColumnarHighPriorityReserveToAutoForTest() noexcept {
+  const size_t reserve =
+      AutoHighPriorityReserve(pool_cap_[0].load(kAcq), pool_cap_[1].load(kAcq));
+  columnar_high_prio_reserve_.store(reserve, kRel);
+  columnar_high_prio_reserve_explicit_.store(false, kRel);
 }
 
 void ProcessMemoryBudget::ResetForTest(size_t limit_bytes,
@@ -1251,6 +1750,13 @@ void ProcessMemoryBudget::ResetForTest(size_t limit_bytes,
     pool_peak_[i].val.store(0, kRel);
   }
   server_tx_floor_.store(0, kRel);
+  // pool_used_ is zeroed above, so its kHigh subset must follow. The
+  // ColumnarReleaseEpoch() never moves backwards. Test budgets start without
+  // a reserve and keep it at 0 across pool-cap changes.
+  columnar_high_prio_reserve_explicit_.store(true, kRel);
+  columnar_high_prio_reserve_.store(0, kRel);
+  columnar_high_prio_used_.store(0, kRel);
+  columnar_normal_used_.store(0, kRel);
   emergency_limit_.store(DefaultEmergencyLimit(limit_bytes), kRel);
   tx_floor_clamp_warned_.store(false, kRel);
   emergency_used_.store(0, kRel);
@@ -1270,6 +1776,13 @@ void ProcessMemoryBudget::ApplyConfigForTest(const PoolBudgetConfig& cfg,
                check_rss_pressure);
   SetPoolFloorsForTest(cfg.storage_floor, cfg.columnar_floor, cfg.query_floor,
                        cfg.tx_floor);
+  SetColumnarHighPriorityReserveForTest(cfg.columnar_high_prio_reserve);
+  // A derived (ComputeConfigFromEnv) reserve keeps following pool-cap and
+  // floor changes like the startup budget does.
+  if (cfg.columnar_high_prio_reserve ==
+      AutoHighPriorityReserve(cfg.storage_limit, cfg.columnar_limit)) {
+    columnar_high_prio_reserve_explicit_.store(false, kRel);
+  }
   emergency_limit_.store(cfg.emergency_limit, kRel);
 }
 
@@ -1281,9 +1794,33 @@ bool ProcessMemoryBudget::ConsumeInjectedSpillIoFailure() noexcept {
   return ConsumeInjectedCountdown(inject_spill_io_fail_countdown_);
 }
 
+// While the reserve is derived (startup or ApplyConfigForTest of a computed
+// config) it follows the cap: a test cap below 16 MiB drops it to 0 instead
+// of reserving the whole pool for kHigh. Publish the smaller value first.
 void ProcessMemoryBudget::SetPoolCapForTest(size_t idx, size_t bytes) noexcept {
-  pool_cap_[idx].store(
-      bytes == 0 ? DefaultPoolCap(idx, limit_.load(kAcq)) : bytes, kRel);
+  const size_t cap =
+      bytes == 0 ? DefaultPoolCap(idx, limit_.load(kAcq)) : bytes;
+  if (columnar_high_prio_reserve_explicit_.load(kAcq)) {
+    if (idx == 1 && cap > 0) {
+      const size_t cur = columnar_high_prio_reserve_.load(kAcq);
+      const size_t clamped = std::min(cur, cap);
+      if (clamped < cur) {
+        columnar_high_prio_reserve_.store(clamped, kRel);
+      }
+    }
+    pool_cap_[idx].store(cap, kRel);
+    return;
+  }
+  const size_t reserve =
+      idx == 0 ? AutoHighPriorityReserve(cap, pool_cap_[1].load(kAcq))
+               : AutoHighPriorityReserve(pool_cap_[0].load(kAcq), cap);
+  if (reserve < columnar_high_prio_reserve_.load(kAcq)) {
+    columnar_high_prio_reserve_.store(reserve, kRel);
+    pool_cap_[idx].store(cap, kRel);
+  } else {
+    pool_cap_[idx].store(cap, kRel);
+    columnar_high_prio_reserve_.store(reserve, kRel);
+  }
 }
 
 void ProcessMemoryBudget::SetStoragePoolLimitForTest(size_t bytes) noexcept {
@@ -1338,9 +1875,10 @@ std::filesystem::path ProcessMemoryBudget::ResolveTempDirectory() {
   return ec ? std::filesystem::path{} : os_tmp;
 }
 
-ProcessMemoryCharge::ProcessMemoryCharge(MemoryPoolKind pool, size_t bytes,
-                                         bool forced) noexcept
-    : pool_(pool) {
+ProcessMemoryCharge::ProcessMemoryCharge(
+    MemoryPoolKind pool, size_t bytes, bool forced,
+    MemoryReservePriority priority) noexcept
+    : pool_(pool), priority_(priority) {
   if (bytes > 0) {
     forced ? AddForced(bytes) : (void)TryAdd(bytes, true);
   }
@@ -1351,6 +1889,7 @@ ProcessMemoryCharge& ProcessMemoryCharge::operator=(
   if (this != &other) {
     ReleaseAll();
     pool_ = other.pool_;
+    priority_ = other.priority_;
     bytes_ = std::exchange(other.bytes_, 0);
     valid_ = std::exchange(other.valid_, false);
   }
@@ -1367,20 +1906,20 @@ bool ProcessMemoryCharge::RecordAttempt(size_t bytes, bool ok) noexcept {
 
 bool ProcessMemoryCharge::TryAdd(size_t bytes,
                                  bool respect_soft_limit) noexcept {
-  return RecordAttempt(bytes,
-                       bytes == 0 || ProcessMemoryBudget::Global().TryReserve(
-                                         pool_, bytes, respect_soft_limit));
+  return RecordAttempt(
+      bytes, bytes == 0 || ProcessMemoryBudget::Global().TryReserve(
+                               pool_, bytes, respect_soft_limit, priority_));
 }
 
 bool ProcessMemoryCharge::TryAddWithReclaim(size_t bytes) {
   return RecordAttempt(
       bytes, bytes == 0 || ProcessMemoryBudget::Global().TryReserveWithReclaim(
-                               pool_, bytes));
+                               pool_, bytes, priority_));
 }
 
 void ProcessMemoryCharge::AddForced(size_t bytes) noexcept {
   if (bytes > 0) {
-    ProcessMemoryBudget::Global().ReserveForced(pool_, bytes);
+    ProcessMemoryBudget::Global().ReserveForced(pool_, bytes, priority_);
     bytes_ += bytes;
     valid_ = true;
   }
@@ -1388,21 +1927,21 @@ void ProcessMemoryCharge::AddForced(size_t bytes) noexcept {
 
 void ProcessMemoryCharge::Release(size_t bytes) noexcept {
   if (const size_t n = std::min(bytes, bytes_); n > 0) {
-    ProcessMemoryBudget::Global().Release(pool_, n);
+    ProcessMemoryBudget::Global().Release(pool_, n, priority_);
     bytes_ -= n;
   }
 }
 
 void ProcessMemoryCharge::ReleaseAll() noexcept {
   if (bytes_ > 0) {
-    ProcessMemoryBudget::Global().Release(pool_, bytes_);
+    ProcessMemoryBudget::Global().Release(pool_, bytes_, priority_);
     bytes_ = 0;
   }
 }
 
 size_t ProcessMemoryCharge::TransferTo(ProcessMemoryCharge& dst,
                                        size_t bytes) noexcept {
-  if (this == &dst || pool_ != dst.pool_) {
+  if (this == &dst || pool_ != dst.pool_ || priority_ != dst.priority_) {
     return 0;
   }
   const size_t xfer = std::min(
@@ -1412,10 +1951,11 @@ size_t ProcessMemoryCharge::TransferTo(ProcessMemoryCharge& dst,
   return xfer;
 }
 
-ScopedReclaimHook::ScopedReclaimHook(ReclaimStage stage, ReclaimCallback cb,
-                                     ReclaimRecency recency)
+ScopedReclaimHook::ScopedReclaimHook(
+    ReclaimStage stage, ReclaimCallback cb, ReclaimRecency recency,
+    std::shared_ptr<const std::atomic<size_t>> used_bytes)
     : id_(ProcessMemoryBudget::Global().RegisterReclaimHook(
-          stage, std::move(cb), std::move(recency))) {}
+          stage, std::move(cb), std::move(recency), std::move(used_bytes))) {}
 
 ScopedReclaimHook& ScopedReclaimHook::operator=(
     ScopedReclaimHook&& other) noexcept {
