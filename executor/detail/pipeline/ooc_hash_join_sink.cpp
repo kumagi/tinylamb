@@ -11618,7 +11618,6 @@ bool OocHashBuildSink::CanGrowBudget(const PipelineContext* ctx,
   return ctx != nullptr && cur_budget > 0 &&
          join_ctx_->planned_budget_bytes == 0 && ctx->grant.AllowAutoGrow() &&
          !ctx->grant.Unlimited() && !ctx->grant.SpillRequested() &&
-         !ctx->grant.IsBudgetUnderPressure() &&
          !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
          ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
          ctx->DopBudgetBytes() == ctx->OperatorBudgetBytes();
@@ -11664,12 +11663,17 @@ size_t OocHashBuildSink::TryGrowBudget(PipelineContext* ctx,
     }
     return updated;
   }
-  const size_t active = std::max<size_t>(1, ctx->grant.ActiveConsumerCount());
-  if (needed_total > SIZE_MAX / active) {
+  const size_t cur_granted = ctx->grant.GrantedBytes();
+  const size_t growing = std::max<size_t>(1, ctx->grant.GrowingConsumerCount());
+  const size_t fixed = ctx->grant.FixedResidentBytes();
+  if (needed_total > SIZE_MAX / growing) {
     return cur;
   }
-  const size_t cur_granted = ctx->grant.GrantedBytes();
-  const size_t needed_granted = needed_total * active;
+  const size_t needed_growing = needed_total * growing;
+  if (needed_growing > SIZE_MAX - fixed) {
+    return cur;
+  }
+  const size_t needed_granted = fixed + needed_growing;
   const size_t op_grow =
       needed_granted > cur_granted ? (needed_granted - cur_granted) : 0;
   const size_t min_grow = std::max(op_grow, grant_deficit_for(alloc_bytes));
@@ -11687,10 +11691,13 @@ size_t OocHashBuildSink::TryGrowBudget(PipelineContext* ctx,
   const size_t geom_op = std::max(
       needed_total, cur > SIZE_MAX - op_step ? SIZE_MAX : (cur + op_step));
   size_t geom_grow = min_grow;
-  if (geom_op <= SIZE_MAX / active) {
-    const size_t target_granted = geom_op * active;
-    if (target_granted > cur_granted) {
-      geom_grow = std::max(min_grow, target_granted - cur_granted);
+  if (geom_op <= SIZE_MAX / growing) {
+    const size_t geom_growing = geom_op * growing;
+    if (geom_growing <= SIZE_MAX - fixed) {
+      const size_t target_granted = fixed + geom_growing;
+      if (target_granted > cur_granted) {
+        geom_grow = std::max(min_grow, target_granted - cur_granted);
+      }
     }
   }
   geom_grow = std::min(geom_grow, std::max(min_grow, size_t{64} << 20));
@@ -13128,13 +13135,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     semi_seen_keys_.reset();
     jc.semi_reduction_active = true;
   }
-  if (!partition_.Partitioned() && jc.resident_grant_cache != nullptr &&
-      !jc.resident_grant_cache->Reserve(BuildIndexBytes(
-          spec, jc.BuildRowCount(),
-          jc.build_rows.empty() && jc.build_tile && !jc.build_tile->Empty()
-              ? KeyMode::kInt64
-              : KeyMode::kBytes))) {
-    RETURN_IF_FAIL(TransitionToSpill(ctx));
+  if (!partition_.Partitioned() && jc.resident_grant_cache != nullptr) {
+    const size_t idx_bytes = BuildIndexBytes(
+        spec, jc.BuildRowCount(),
+        jc.build_rows.empty() && jc.build_tile && !jc.build_tile->Empty()
+            ? KeyMode::kInt64
+            : KeyMode::kBytes);
+    const size_t cached = jc.resident_grant_cache->CachedBytes();
+    const size_t alloc_bytes = idx_bytes > cached ? (idx_bytes - cached) : 0;
+    const size_t needed_total =
+        mem_bytes_ > SIZE_MAX - idx_bytes ? SIZE_MAX : (mem_bytes_ + idx_bytes);
+    TryGrowBudget(ctx, needed_total, alloc_bytes);
+    if (!jc.resident_grant_cache->Reserve(idx_bytes)) {
+      RETURN_IF_FAIL(TransitionToSpill(ctx));
+    }
   }
   if (partition_.Partitioned()) {
     bool keep_p0 = false;

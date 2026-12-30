@@ -1163,7 +1163,6 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
                                              size_t current_budget) noexcept {
   return ctx != nullptr && current_budget > 0 && ctx->grant.AllowAutoGrow() &&
          !ctx->grant.Unlimited() && !ctx->grant.SpillRequested() &&
-         !ctx->grant.IsBudgetUnderPressure() &&
          !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
          ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
          ctx->DopBudgetBytes() == ctx->OperatorBudgetBytes();
@@ -1195,23 +1194,37 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
     if (grant_op >= needed_peak) {
       *budget = grant_op;
     } else {
-      const size_t active =
-          std::max<size_t>(1, ctx->grant.ActiveConsumerCount());
-      const size_t op_deficit = needed_peak - grant_op;
+      const size_t cur_granted = ctx->grant.GrantedBytes();
+      const size_t growing =
+          std::max<size_t>(1, ctx->grant.GrowingConsumerCount());
+      const size_t fixed = ctx->grant.FixedResidentBytes();
+      // OperatorBudgetBytes() == max(1, (granted - fixed) / growing).
+      // Solve (needed_granted - fixed) / growing >= needed_peak.
+      const size_t needed_growing =
+          needed_peak > SIZE_MAX / growing ? SIZE_MAX : (needed_peak * growing);
+      const size_t needed_granted = needed_growing > SIZE_MAX - fixed
+                                        ? SIZE_MAX
+                                        : (needed_growing + fixed);
       const size_t op_grow =
-          (op_deficit > SIZE_MAX / active) ? SIZE_MAX : (op_deficit * active);
+          needed_granted == SIZE_MAX
+              ? SIZE_MAX
+              : (needed_granted > cur_granted ? (needed_granted - cur_granted)
+                                              : 0);
       const size_t min_grow = std::max(op_grow, grant_deficit_for(want_bytes));
-      if (min_grow == 0 || min_grow == SIZE_MAX) {
+      if (min_grow == SIZE_MAX) {
         return false;
       }
-      size_t grow = min_grow;
-      if (geometric) {
-        const size_t step = std::min<size_t>(
-            std::max<size_t>(*budget / 2, size_t{256} << 10), size_t{64} << 20);
-        grow = std::max(grow, step);
+      if (min_grow > 0) {
+        size_t grow = min_grow;
+        if (geometric) {
+          const size_t step =
+              std::min<size_t>(std::max<size_t>(*budget / 2, size_t{256} << 10),
+                               size_t{64} << 20);
+          grow = std::max(grow, step);
+        }
+        (void)(ctx->grant.TryGrow(grow) ||
+               (grow > min_grow && ctx->grant.TryGrow(min_grow)));
       }
-      (void)(ctx->grant.TryGrow(grow) ||
-             (grow > min_grow && ctx->grant.TryGrow(min_grow)));
       const size_t new_op = ctx->grant.OperatorBudgetBytes();
       if (new_op < needed_peak) {
         return false;
