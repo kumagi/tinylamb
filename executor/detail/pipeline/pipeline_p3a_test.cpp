@@ -15152,5 +15152,560 @@ TEST(PipelineP3aTest, FusedStarProbeGroupAggLargeMissQueueParity) {
   EXPECT_EQ(jit_out, ast_out);
 }
 
+TEST(PipelineP3aTest,
+     SevenResidentHashTablesDoNotAmplifyGrowingConsumerBudget) {
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{4} << 20, 0, 0, false);
+  const ScopeExit restore(RestoreProcessBudget);
+
+  QueryMemoryCoordinator coordinator(&budget);
+  constexpr size_t kInitialGrant = size_t{256} << 10;
+  auto make_seven_resident =
+      [](PipelineContext* pctx,
+         std::vector<std::shared_ptr<OocHashJoinContext>>* out_joins,
+         size_t* expected_fixed) {
+        const Schema tiny_schema("t", {Column("k", ValueType::kInt64),
+                                       Column("v", ValueType::kInt64)});
+        DataChunk tiny_chunk;
+        tiny_chunk.Initialize(tiny_schema, 8);
+        for (int64_t i = 0; i < 8; ++i) {
+          tiny_chunk.Append(Row({Value(i), Value(i * 10)}));
+        }
+        *expected_fixed = 0;
+        for (int t = 0; t < 7; ++t) {
+          OocHashJoinSpec spec;
+          spec.left_schema = spec.right_schema = tiny_schema;
+          spec.kind = JoinKind::kInner;
+          spec.left_cols = {0};
+          spec.right_cols = {0};
+          auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+          OocHashBuildSink sink(jc, "TinyBuild" + std::to_string(t));
+          ASSERT_SUCCESS(sink.Init(pctx, 1));
+          ASSERT_SUCCESS(TestConsumeChunk(sink, pctx, 0, tiny_chunk));
+          ASSERT_SUCCESS(sink.Combine(pctx));
+          ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                                sink.Finalize(pctx));
+          (void)out;
+
+          ASSERT_FALSE(jc->spilled);
+          ASSERT_TRUE(jc->resident_guard.has_value());
+          EXPECT_TRUE(jc->resident_guard->IsResident());
+          ASSERT_NE(jc->resident_grant_cache, nullptr);
+          *expected_fixed += jc->resident_grant_cache->HeldBytes();
+          out_joins->push_back(std::move(jc));
+        }
+        EXPECT_GT(*expected_fixed, 0U);
+        EXPECT_EQ(pctx->grant.ActiveConsumerCount(), 7U);
+        EXPECT_EQ(pctx->grant.GrowingConsumerCount(), 0U);
+        EXPECT_EQ(pctx->grant.FixedResidentBytes(), *expected_fixed);
+      };
+
+  constexpr size_t kHeadroomCap = size_t{1} << 20;
+  {
+    SCOPED_TRACE("OocGroupAggSink");
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coordinator.AcquireGrant(kInitialGrant, kInitialGrant));
+    grant.EnableAutoGrow(true);
+    PipelineContext pctx(nullptr, std::move(grant), 1);
+    std::vector<std::shared_ptr<OocHashJoinContext>> resident_joins;
+    size_t expected_fixed = 0;
+    make_seven_resident(&pctx, &resident_joins, &expected_fixed);
+    ASSERT_FALSE(HasFailure());
+
+    {
+      auto growing_guard = pctx.grant.TrackActiveConsumer();
+      const size_t granted = pctx.grant.GrantedBytes();
+      EXPECT_EQ(pctx.grant.ActiveConsumerCount(), 8U);
+      EXPECT_EQ(pctx.grant.GrowingConsumerCount(), 1U);
+      EXPECT_EQ(pctx.grant.OperatorBudgetBytes(), granted - expected_fixed);
+    }
+
+    // Leave only 1 MiB of idle pool headroom above the initial grant so an 8x
+    // amplification would fail to grow and spill.
+    const size_t granted_before = pctx.grant.GrantedBytes();
+    ASSERT_GT(budget.SoftLimit(), budget.TotalUsed() + kHeadroomCap);
+    ProcessMemoryCharge cap_charge(
+        MemoryPoolKind::kStorage,
+        budget.SoftLimit() - budget.TotalUsed() - kHeadroomCap);
+    ASSERT_TRUE(cap_charge.Ok());
+
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics, &pctx.grant);
+    const Schema agg_in("a", {Column("k", ValueType::kVarChar),
+                              Column("v", ValueType::kInt64)});
+    const Schema agg_out("ao", {Column("k", ValueType::kVarChar),
+                                Column("s", ValueType::kInt64)});
+    std::vector<Expression> groups{ColumnValueExp("k")};
+    std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))};
+    OocGroupAggSink agg(agg_in, groups, aggs, agg_out);
+    ASSERT_SUCCESS(agg.Init(&pctx, 1));
+    const std::string grp_pad(64, 'g');
+    DataChunk batch;
+    batch.Initialize(agg_in, 1024);
+    for (int64_t i = 0; i < 4000; ++i) {
+      batch.Append(
+          Row({Value(grp_pad + "group_key_" + std::to_string(i)), Value(i)}));
+      if (batch.Size() == 1024) {
+        ASSERT_SUCCESS(TestConsumeChunk(agg, &pctx, 0, batch));
+        batch.Initialize(agg_in, 1024);
+      }
+    }
+    if (!batch.Empty()) {
+      ASSERT_SUCCESS(TestConsumeChunk(agg, &pctx, 0, batch));
+    }
+    ASSERT_SUCCESS(agg.Combine(&pctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          agg.Finalize(&pctx));
+    ASSERT_SUCCESS(src->Open(&pctx));
+    size_t out_rows = 0;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &pctx, &out));
+      if (!more) {
+        break;
+      }
+      out_rows += out.Size();
+    }
+
+    EXPECT_EQ(out_rows, 4000U);
+    EXPECT_EQ(metrics.spill_bytes.load(), 0U);
+    EXPECT_GT(pctx.grant.GrantedBytes(), granted_before);
+    EXPECT_LE(pctx.grant.GrantedBytes() - granted_before, kHeadroomCap);
+
+    for (auto& jc : resident_joins) {
+      jc->ReleaseResidentMemory();
+    }
+    EXPECT_EQ(pctx.grant.FixedResidentBytes(), 0U);
+    EXPECT_EQ(pctx.grant.ActiveConsumerCount(), 0U);
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+  }
+
+  {
+    SCOPED_TRACE("OocHashBuildSink");
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coordinator.AcquireGrant(kInitialGrant, kInitialGrant));
+    grant.EnableAutoGrow(true);
+    PipelineContext pctx(nullptr, std::move(grant), 1);
+    std::vector<std::shared_ptr<OocHashJoinContext>> resident_joins;
+    size_t expected_fixed = 0;
+    make_seven_resident(&pctx, &resident_joins, &expected_fixed);
+    ASSERT_FALSE(HasFailure());
+
+    const size_t granted_before = pctx.grant.GrantedBytes();
+    ASSERT_GT(budget.SoftLimit(), budget.TotalUsed() + kHeadroomCap);
+    ProcessMemoryCharge cap_charge(
+        MemoryPoolKind::kStorage,
+        budget.SoftLimit() - budget.TotalUsed() - kHeadroomCap);
+    ASSERT_TRUE(cap_charge.Ok());
+
+    const Schema wide_schema("w", {Column("k", ValueType::kInt64),
+                                   Column("p", ValueType::kVarChar)});
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = wide_schema;
+    spec.kind = JoinKind::kInner;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    auto join8 = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink sink8(join8, "Build8");
+    ASSERT_SUCCESS(sink8.Init(&pctx, 1));
+    const std::string pad(128, 'x');
+    DataChunk batch;
+    batch.Initialize(wide_schema, 1024);
+    for (int64_t i = 0; i < 4000; ++i) {
+      batch.Append(Row({Value(i), Value(pad + std::to_string(i))}));
+      if (batch.Size() == 1024) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink8, &pctx, 0, batch));
+        batch.Initialize(wide_schema, 1024);
+      }
+    }
+    if (!batch.Empty()) {
+      ASSERT_SUCCESS(TestConsumeChunk(sink8, &pctx, 0, batch));
+    }
+    ASSERT_SUCCESS(sink8.Combine(&pctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                          sink8.Finalize(&pctx));
+    (void)out;
+
+    EXPECT_FALSE(join8->spilled);
+    EXPECT_GT(pctx.grant.GrantedBytes(), granted_before);
+    EXPECT_LE(pctx.grant.GrantedBytes() - granted_before, kHeadroomCap);
+    ASSERT_TRUE(join8->resident_guard.has_value());
+    EXPECT_TRUE(join8->resident_guard->IsResident());
+    EXPECT_EQ(pctx.grant.FixedResidentBytes(),
+              expected_fixed + join8->resident_grant_cache->HeldBytes());
+
+    join8->ReleaseResidentMemory();
+    EXPECT_EQ(pctx.grant.FixedResidentBytes(), expected_fixed);
+    for (auto& jc : resident_joins) {
+      jc->ReleaseResidentMemory();
+    }
+    EXPECT_EQ(pctx.grant.FixedResidentBytes(), 0U);
+    EXPECT_EQ(pctx.grant.ActiveConsumerCount(), 0U);
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+  }
+}
+
+TEST(PipelineP3aTest,
+     OocGroupAggSinkGrowsFromReclaimedColumnarUnderSoftLimitPressure) {
+  auto run_case = [](bool pin_columnar, bool always_spill) {
+    SCOPED_TRACE(testing::Message()
+                 << "pin=" << pin_columnar << " always_spill=" << always_spill);
+    auto& budget = ProcessMemoryBudget::Global();
+    budget.ResetForTest(size_t{4} << 20, 0, 0, false);
+    const ScopeExit restore(RestoreProcessBudget);
+    budget.SetTestAlwaysSpill(always_spill);
+    const ScopeExit restore_spill([&] { budget.SetTestAlwaysSpill(false); });
+
+    QueryMemoryCoordinator coordinator(&budget);
+    constexpr size_t kInitialGrant = size_t{64} << 10;
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coordinator.AcquireGrant(kInitialGrant, kInitialGrant));
+    grant.EnableAutoGrow(true);
+    PipelineContext pctx(nullptr, std::move(grant), 1);
+
+    ProcessMemoryCharge col_charge(MemoryPoolKind::kColumnar, size_t{2} << 20);
+    ASSERT_TRUE(col_charge.Ok());
+    std::atomic<size_t> reclaim_calls{0};
+    ScopedReclaimHook hook(ReclaimStage::kColumnar, [&](size_t target) {
+      reclaim_calls.fetch_add(1, std::memory_order_relaxed);
+      if (pin_columnar) {
+        return size_t{0};
+      }
+      const size_t drop = std::min(target, col_charge.Bytes());
+      col_charge.Release(drop);
+      return drop;
+    });
+
+    const size_t fill = budget.SoftLimit() - budget.TotalUsed();
+    ProcessMemoryCharge pressure(MemoryPoolKind::kStorage, fill);
+    ASSERT_TRUE(pressure.Ok());
+    ASSERT_TRUE(pctx.grant.IsBudgetUnderPressure());
+
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics, &pctx.grant);
+    const Schema in_schema("t", {Column("k", ValueType::kVarChar),
+                                 Column("v", ValueType::kInt64)});
+    const Schema out_schema("o", {Column("k", ValueType::kVarChar),
+                                  Column("s", ValueType::kInt64)});
+    std::vector<Expression> groups{ColumnValueExp("k")};
+    std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))};
+    OocGroupAggSink sink(in_schema, groups, aggs, out_schema);
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+    DataChunk batch;
+    batch.Initialize(in_schema, 1024);
+    for (int64_t i = 0; i < 2000; ++i) {
+      batch.Append(Row({Value("grp_" + std::to_string(i)), Value(i)}));
+      if (batch.Size() == 1024) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, batch));
+        batch.Initialize(in_schema, 1024);
+      }
+    }
+    if (!batch.Empty()) {
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, batch));
+    }
+    ASSERT_SUCCESS(sink.Combine(&pctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&pctx));
+    ASSERT_SUCCESS(src->Open(&pctx));
+    size_t out_rows = 0;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &pctx, &out));
+      if (!more) {
+        break;
+      }
+      out_rows += out.Size();
+    }
+
+    EXPECT_EQ(out_rows, 2000U);
+    if (!pin_columnar && !always_spill) {
+      EXPECT_GT(reclaim_calls.load(), 0U);
+      EXPECT_GT(pctx.grant.GrantedBytes(), kInitialGrant);
+      EXPECT_EQ(metrics.spill_bytes.load(), 0U);
+    } else if (pin_columnar) {
+      EXPECT_GT(reclaim_calls.load(), 0U);
+      EXPECT_GT(metrics.spill_bytes.load(), 0U);
+    } else {
+      // Cold JIT compilation can independently reclaim kColumnar; verify the
+      // sink never grew its grant under AlwaysSpill and spilled instead.
+      EXPECT_EQ(pctx.grant.GrantedBytes(), kInitialGrant);
+      EXPECT_GT(metrics.spill_bytes.load(), 0U);
+    }
+  };
+
+  run_case(/*pin_columnar=*/false, /*always_spill=*/false);
+  run_case(/*pin_columnar=*/true, /*always_spill=*/false);
+  run_case(/*pin_columnar=*/false, /*always_spill=*/true);
+}
+
+TEST(PipelineP3aTest,
+     OocHashBuildSinkFinalizeGrowsFromReclaimedColumnarAndTracksResidentBytes) {
+  auto run_case = [](bool pin_columnar, bool always_spill) {
+    SCOPED_TRACE(testing::Message()
+                 << "pin=" << pin_columnar << " always_spill=" << always_spill);
+    auto& budget = ProcessMemoryBudget::Global();
+    budget.ResetForTest(size_t{4} << 20, 0, 0, false);
+    const ScopeExit restore(RestoreProcessBudget);
+    const ScopeExit restore_spill([&] { budget.SetTestAlwaysSpill(false); });
+
+    QueryMemoryCoordinator coordinator(&budget);
+    constexpr size_t kInitialGrant = size_t{192} << 10;
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coordinator.AcquireGrant(kInitialGrant, kInitialGrant));
+    grant.EnableAutoGrow(false);
+    PipelineContext pctx(nullptr, std::move(grant), 1);
+
+    ProcessMemoryCharge col_charge(MemoryPoolKind::kColumnar, size_t{2} << 20);
+    ASSERT_TRUE(col_charge.Ok());
+    std::atomic<size_t> reclaim_calls{0};
+    ScopedReclaimHook hook(ReclaimStage::kColumnar, [&](size_t target) {
+      reclaim_calls.fetch_add(1, std::memory_order_relaxed);
+      if (pin_columnar) {
+        return size_t{0};
+      }
+      const size_t drop = std::min(target, col_charge.Bytes());
+      col_charge.Release(drop);
+      return drop;
+    });
+
+    const size_t fill = budget.SoftLimit() - budget.TotalUsed();
+    ProcessMemoryCharge pressure(MemoryPoolKind::kStorage, fill);
+    ASSERT_TRUE(pressure.Ok());
+    ASSERT_TRUE(pctx.grant.IsBudgetUnderPressure());
+
+    const Schema schema(
+        "b", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    DataChunk input;
+    input.Initialize(schema, 2048);
+    for (int64_t i = 0; i < 2048; ++i) {
+      input.Append(Row({Value(i), Value(i * 3)}));
+    }
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = schema;
+    spec.kind = JoinKind::kInner;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink sink(jc, "BuildFinalizeGrow");
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, input));
+    ASSERT_SUCCESS(sink.Combine(&pctx));
+    ASSERT_FALSE(jc->spilled);
+
+    // Simulate a sibling consumer holding the remaining grant slack so
+    // Finalize's BuildIndexBytes reservation must grow by reclaiming kColumnar
+    // under SoftLimit pressure instead of spilling.
+    ASSERT_NE(jc->resident_grant_cache, nullptr);
+    jc->resident_grant_cache->FlushUnusedCache();
+    const size_t avail = pctx.grant.GrantedBytes() - pctx.grant.UsedBytes();
+    ASSERT_GT(avail, size_t{4096});
+    const size_t sibling_held = avail - size_t{4096};
+    ASSERT_TRUE(pctx.grant.TryConsume(sibling_held));
+    const ScopeExit release_sibling(
+        [&] { pctx.grant.ReleaseConsumed(sibling_held); });
+
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics, &pctx.grant);
+    pctx.grant.EnableAutoGrow(true);
+    budget.SetTestAlwaysSpill(always_spill);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                          sink.Finalize(&pctx));
+    (void)out;
+
+    if (!pin_columnar && !always_spill) {
+      EXPECT_FALSE(jc->spilled);
+      EXPECT_GT(reclaim_calls.load(), 0U);
+      EXPECT_GT(pctx.grant.GrantedBytes(), kInitialGrant);
+      EXPECT_EQ(metrics.spill_bytes.load(), 0U);
+      ASSERT_TRUE(jc->resident_guard.has_value());
+      EXPECT_TRUE(jc->resident_guard->IsResident());
+      EXPECT_GT(pctx.grant.FixedResidentBytes(), 0U);
+      EXPECT_EQ(pctx.grant.FixedResidentBytes(),
+                jc->resident_grant_cache->HeldBytes());
+      EXPECT_EQ(pctx.grant.UsedBytes(),
+                pctx.grant.FixedResidentBytes() + sibling_held);
+
+      jc->ReleaseResidentMemory();
+      EXPECT_FALSE(jc->resident_guard.has_value());
+      EXPECT_EQ(pctx.grant.FixedResidentBytes(), 0U);
+      EXPECT_EQ(pctx.grant.ActiveConsumerCount(), 0U);
+      EXPECT_EQ(pctx.grant.UsedBytes(), sibling_held);
+    } else if (pin_columnar) {
+      EXPECT_TRUE(jc->spilled);
+      EXPECT_GT(reclaim_calls.load(), 0U);
+      EXPECT_GT(metrics.spill_bytes.load(), 0U);
+      EXPECT_EQ(pctx.grant.FixedResidentBytes(), 0U);
+    } else {
+      EXPECT_TRUE(jc->spilled);
+      EXPECT_EQ(reclaim_calls.load(), 0U);
+      EXPECT_GT(metrics.spill_bytes.load(), 0U);
+      EXPECT_EQ(pctx.grant.FixedResidentBytes(), 0U);
+    }
+  };
+
+  run_case(/*pin_columnar=*/false, /*always_spill=*/false);
+  run_case(/*pin_columnar=*/true, /*always_spill=*/false);
+  run_case(/*pin_columnar=*/false, /*always_spill=*/true);
+}
+
+TEST(PipelineP3aTest,
+     HybridGraceP0ReleaseDemotesResidentGuardAndTracksGraceBloom) {
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.SetTestOpMemoryBytes(size_t{2} << 20);
+  const ScopeExit restore_op([&] { budget.SetTestOpMemoryBytes(0); });
+
+  const Schema build_schema("b", {Column("k", ValueType::kInt64),
+                                  Column("pad", ValueType::kVarChar)});
+  const Schema probe_schema("p", {Column("k", ValueType::kInt64)});
+  OocHashJoinSpec spec;
+  spec.left_cols = spec.right_cols = {0};
+  spec.left_schema = build_schema;
+  spec.right_schema = probe_schema;
+  spec.kind = JoinKind::kInner;
+  spec.build_left = true;
+  spec.dynamic_filter = true;
+  spec.estimated_build_bytes = 1;
+  auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(size_t{8} << 20, 0));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+
+  OocHashBuildSink build(jc, "HybridBloomBuild");
+  ASSERT_SUCCESS(build.Init(&ctx, 1));
+  DataChunk input;
+  input.Initialize(build_schema, 1024);
+  const Value pad(std::string(3000, 'x'));
+  std::vector<Row> probe;
+  for (int64_t i = 0; i < 512; ++i) {
+    input.Append(Row({Value(i), pad}));
+    input.Append(Row({Value(i), pad}));
+    probe.emplace_back(Row({Value(i)}));
+  }
+  ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, input));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, build_out,
+                        build.Finalize(&ctx));
+  (void)build_out;
+
+  ASSERT_TRUE(jc->spilled);
+  ASSERT_TRUE(jc->hybrid_p0_resident);
+  ASSERT_TRUE(jc->resident_guard.has_value());
+  EXPECT_TRUE(jc->resident_guard->IsResident());
+  ASSERT_NE(jc->resident_grant_cache, nullptr);
+  const size_t bloom_bytes = jc->grace_bloom.charge.has_value()
+                                 ? jc->grace_bloom.charge->HeldBytes()
+                                 : 0U;
+  EXPECT_GT(bloom_bytes, 0U);
+  EXPECT_EQ(ctx.grant.FixedResidentBytes(),
+            jc->resident_grant_cache->HeldBytes() + bloom_bytes);
+  EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 1U);
+  EXPECT_EQ(ctx.grant.GrowingConsumerCount(), 0U);
+
+  OocAdaptiveHashProbeSource source(
+      jc, std::make_shared<RowVectorSource>(std::move(probe)), {});
+  ASSERT_SUCCESS(source.Open(&ctx));
+
+  bool saw_demoted_mid_stream = false;
+  size_t out_rows = 0;
+  DataChunk out;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(source, &ctx, &out, 64));
+    if (!more) {
+      break;
+    }
+    out_rows += out.Size();
+    if (!jc->hybrid_p0_resident && !saw_demoted_mid_stream) {
+      saw_demoted_mid_stream = true;
+      EXPECT_EQ(ctx.grant.FixedResidentBytes(), 0U);
+      EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 1U);
+      EXPECT_EQ(ctx.grant.GrowingConsumerCount(), 1U);
+    }
+  }
+
+  EXPECT_TRUE(saw_demoted_mid_stream);
+  EXPECT_EQ(out_rows, 1024U);
+  EXPECT_EQ(ctx.grant.FixedResidentBytes(), 0U);
+  EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3aTest,
+     EmitBuildRowIdsPreservesResidentGuardUntilReleaseResidentMemory) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  DataChunk build_chunk;
+  build_chunk.Initialize(schema, 16);
+  std::vector<Row> probe_rows;
+  for (int64_t i = 0; i < 16; ++i) {
+    build_chunk.Append(Row({Value(i), Value(i * 10)}));
+    probe_rows.emplace_back(Row({Value(i), Value(i)}));
+  }
+
+  OocHashJoinSpec spec;
+  spec.left_schema = spec.right_schema = schema;
+  spec.kind = JoinKind::kInner;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(size_t{256} << 10, 0));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+
+  OocHashBuildSink build(jc, "EmitRowIdsBuild");
+  ASSERT_SUCCESS(build.Init(&ctx, 1));
+  ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, build_chunk));
+  ASSERT_SUCCESS(build.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, build_out,
+                        build.Finalize(&ctx));
+  (void)build_out;
+
+  ASSERT_FALSE(jc->spilled);
+  ASSERT_NE(jc->resident_grant_cache, nullptr);
+  const size_t expected_fixed = jc->resident_grant_cache->HeldBytes();
+  ASSERT_GT(expected_fixed, 0U);
+  EXPECT_EQ(ctx.grant.FixedResidentBytes(), expected_fixed);
+
+  size_t out_rows = 0;
+  {
+    OocAdaptiveHashProbeSource source(
+        jc, std::make_shared<RowVectorSource>(std::move(probe_rows)), {});
+    source.EnableBuildRowIdEmission(true);
+    ASSERT_SUCCESS(source.Open(&ctx));
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(source, &ctx, &out, 8));
+      if (!more) {
+        break;
+      }
+      out_rows += out.Size();
+    }
+    EXPECT_EQ(out_rows, 16U);
+    ASSERT_TRUE(jc->resident_guard.has_value());
+    EXPECT_TRUE(jc->resident_guard->IsResident());
+    EXPECT_EQ(ctx.grant.FixedResidentBytes(), expected_fixed);
+    EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 1U);
+  }
+
+  ASSERT_TRUE(jc->resident_guard.has_value());
+  EXPECT_TRUE(jc->resident_guard->IsResident());
+  EXPECT_EQ(ctx.grant.FixedResidentBytes(), expected_fixed);
+  EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 1U);
+
+  jc->ReleaseResidentMemory();
+  EXPECT_FALSE(jc->resident_guard.has_value());
+  EXPECT_EQ(ctx.grant.FixedResidentBytes(), 0U);
+  EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

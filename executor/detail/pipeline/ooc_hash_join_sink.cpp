@@ -10864,9 +10864,53 @@ void MaybeBuildSurrogateDimTable(PipelineContext* ctx, OocHashJoinContext& jc) {
       }
       table->ids_u32 = std::move(raw_ids);
     }
+    if (table->grant_cache.has_value()) {
+      table->grant_cache->FlushUnusedCache();
+    }
     jc.surrogate_dim = std::move(table);
   } catch (const std::bad_alloc&) {
     jc.surrogate_dim.reset();
+  }
+}
+
+size_t ResidentGrantBytes(const JoinCtx& jc) noexcept {
+  size_t bytes = jc.resident_grant_cache != nullptr
+                     ? jc.resident_grant_cache->HeldBytes()
+                     : 0;
+  if (jc.surrogate_dim != nullptr &&
+      jc.surrogate_dim->grant_cache.has_value()) {
+    const size_t dim_bytes = jc.surrogate_dim->grant_cache->HeldBytes();
+    bytes = bytes > SIZE_MAX - dim_bytes ? SIZE_MAX : (bytes + dim_bytes);
+  }
+  if (jc.grace_bloom.charge.has_value()) {
+    const size_t bloom_bytes = jc.grace_bloom.charge->HeldBytes();
+    bytes = bytes > SIZE_MAX - bloom_bytes ? SIZE_MAX : (bytes + bloom_bytes);
+  }
+  return bytes;
+}
+
+void FinalizeResidentGuard(JoinCtx& jc,
+                           std::optional<ConsumerGuard>& src_guard) {
+  FlushUnusedCache(jc.resident_grant_cache.get());
+  FlushUnusedCache(CachePtr(jc.grace_bloom.charge));
+  jc.resident_guard = std::exchange(src_guard, std::nullopt);
+  if (jc.resident_guard.has_value()) {
+    jc.resident_guard->MarkResident(ResidentGrantBytes(jc));
+  }
+}
+
+void DemoteResidentGuard(PipelineContext* ctx,
+                         std::optional<ConsumerGuard>& guard) {
+  if (!guard.has_value() || !guard->IsResident()) {
+    return;
+  }
+  if (ctx != nullptr) {
+    // Construct the replacement before overwriting so active_consumers_ never
+    // transiently dips to 0.
+    ConsumerGuard fresh(&ctx->grant);
+    guard = std::move(fresh);
+  } else {
+    guard.reset();
   }
 }
 
@@ -11480,8 +11524,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
       }
     }
     if (merged_bytes > 0) {
+      FlushUnusedCache(CachePtr(merged_cache));
       jc.semi_domain_grant_cache = std::move(merged_cache);
-      jc.semi_domain_guard = std::move(consumer_guard_);
+      jc.semi_domain_guard = std::exchange(consumer_guard_, std::nullopt);
+      if (jc.semi_domain_guard.has_value()) {
+        jc.semi_domain_guard->MarkResident(
+            jc.semi_domain_grant_cache.has_value()
+                ? jc.semi_domain_grant_cache->HeldBytes()
+                : 0);
+      }
     }
   }
   jc.semi_intake_completed = true;
@@ -13175,29 +13226,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
           gb.FinishBuckets(ctx, spill_grant_cache_.get(), &jc.build_buckets));
     }
     ResetCache(spill_grant_cache_);
-    if (keep_p0) {
-      ASSIGN_OR_RETURN(
-          bool, unused_same,
-          DetectInt64KeyMode(ctx, jc.build_rows, bcols, jc.any_null_safe,
-                             &jc.key_mode, &jc.int_key_type));
-      (void)unused_same;
-      RETURN_IF_FAIL(
-          BuildHashIndexFromRows(ctx, SideOf(jc), &key_scratch_, 1023U));
-      if (KeepBuildUnmatched(spec)) {
-        jc.build_matched.assign(jc.build_rows.size(), 0);
-      }
-      jc.used_hybrid_p0 = true;
-      jc.resident_guard = std::move(consumer_guard_);
-    } else {
-      ReleaseCache(jc.resident_grant_cache.get());
-    }
-    jc.hybrid_p0_resident = keep_p0;
-    consumer_guard_.reset();
-    // Record root builds here, after Combine has merged all worker segments.
-    // A resident hybrid bucket has no spill bytes.
-    for (const auto& bucket : jc.build_buckets)
-      OocQueryScope::RecordSpillPartition(bucket.encoded_bytes);
-    jc.spilled = jc.finalized = true;
     if (spec.dynamic_filter && !spec.bypass_optional_rf) {
       auto& bloom = jc.grace_bloom;
       if (bloom.words) {
@@ -13213,6 +13241,29 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     } else if (spec.bypass_optional_rf) {
       jc.dynamic_filter_description = "bypassed=l1a";
     }
+    if (keep_p0) {
+      ASSIGN_OR_RETURN(
+          bool, unused_same,
+          DetectInt64KeyMode(ctx, jc.build_rows, bcols, jc.any_null_safe,
+                             &jc.key_mode, &jc.int_key_type));
+      (void)unused_same;
+      RETURN_IF_FAIL(
+          BuildHashIndexFromRows(ctx, SideOf(jc), &key_scratch_, 1023U));
+      if (KeepBuildUnmatched(spec)) {
+        jc.build_matched.assign(jc.build_rows.size(), 0);
+      }
+      jc.used_hybrid_p0 = true;
+      FinalizeResidentGuard(jc, consumer_guard_);
+    } else {
+      ReleaseCache(jc.resident_grant_cache.get());
+    }
+    jc.hybrid_p0_resident = keep_p0;
+    consumer_guard_.reset();
+    // Record root builds here, after Combine has merged all worker segments.
+    // A resident hybrid bucket has no spill bytes.
+    for (const auto& bucket : jc.build_buckets)
+      OocQueryScope::RecordSpillPartition(bucket.encoded_bytes);
+    jc.spilled = jc.finalized = true;
     return EmptySource("BuildSpilled");
   }
 
@@ -13246,8 +13297,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                                             final_budget));
       RETURN_IF_FAIL(
           BuildCompositeDictIndex(ctx, jc, &mem_bytes_, final_budget));
-      jc.resident_guard = std::move(consumer_guard_);
       MaybeBuildSurrogateDimTable(ctx, jc);
+      FinalizeResidentGuard(jc, consumer_guard_);
       return EmptySource("BuildComplete");
     }
     RETURN_IF_FAIL(EnsureBuildRowsMaterialized(jc));
@@ -13287,8 +13338,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     if (KeepBuildUnmatched(spec)) {
       jc.build_matched.assign(bn, 0);
     }
-    jc.resident_guard = std::move(consumer_guard_);
     MaybeBuildSurrogateDimTable(ctx, jc);
+    FinalizeResidentGuard(jc, consumer_guard_);
     return EmptySource("BuildComplete");
   }
   Vt first_t = Vt::kNull;
@@ -13366,8 +13417,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   RETURN_IF_FAIL(
       BuildDictCodeJoinIndex(ctx, jc, &build_dict_, &mem_bytes_, final_budget));
   RETURN_IF_FAIL(BuildCompositeDictIndex(ctx, jc, &mem_bytes_, final_budget));
-  jc.resident_guard = std::move(consumer_guard_);
   MaybeBuildSurrogateDimTable(ctx, jc);
+  FinalizeResidentGuard(jc, consumer_guard_);
   return EmptySource("BuildComplete");
 }
 
@@ -15730,9 +15781,21 @@ OocAdaptiveHashProbeSource::~OocAdaptiveHashProbeSource() {
   hybrid_state_.reset();
   for (auto& worker : parallel_workers_) CleanupGracePairs(worker->grace);
   CleanupGracePairs(grace_);
-  consumer_guard_.reset();
-  if (join_ctx_ != nullptr && !emit_build_row_ids_) {
-    join_ctx_->ReleaseResidentMemory();
+  if (join_ctx_ != nullptr && emit_build_row_ids_) {
+    // Keep the resident guard tied to join_ctx_ while OocGroupAggSink still
+    // owns the build table (released by ReleaseResidentMemory or dtor).
+    if (consumer_guard_.has_value() &&
+        (join_ctx_->resident_grant_cache != nullptr ||
+         join_ctx_->surrogate_dim != nullptr) &&
+        !join_ctx_->resident_guard.has_value()) {
+      join_ctx_->resident_guard = std::exchange(consumer_guard_, std::nullopt);
+    }
+    consumer_guard_.reset();
+  } else {
+    consumer_guard_.reset();
+    if (join_ctx_ != nullptr) {
+      join_ctx_->ReleaseResidentMemory();
+    }
   }
 }
 
@@ -15820,6 +15883,7 @@ Status OocAdaptiveHashProbeSource::FinishHybridGracePartitioning(
   ReleaseCache(cache);
   // Free partition 0's resident memory BEFORE Grace partitions 1..F-1 load.
   join_ctx_->ReleaseResidentMemory();
+  DemoteResidentGuard(ctx, consumer_guard_);
   return Status::kSuccess;
 }
 
@@ -15927,6 +15991,9 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   RETURN_IF_FAIL(FinishProbeBuckets(ctx, jc, gb.Ref(), cache, 0,
                                     /*keep_build_only=*/true, &grace_.pending));
   jc.grace_bloom = {};
+  if (consumer_guard_.has_value()) {
+    consumer_guard_->UpdateResidentBytes(ResidentGrantBytes(jc));
+  }
   return Status::kSuccess;
 }
 
@@ -15992,6 +16059,7 @@ Status OocAdaptiveHashProbeSource::PrepareOrderedGraceOutput(
   CleanupGracePairs(grace_);
   grace_.cache.reset();
   jc.ReleaseResidentMemory();
+  DemoteResidentGuard(ctx, consumer_guard_);
   ResetWireTile(ctx, active_probe_arena_, active_probe_tile_,
                 /*release=*/true);
   RETURN_IF_FAIL(probe_order_sorter_->Finish());
@@ -16877,6 +16945,13 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PrepareMultiplicity(
   RETURN_IF_FAIL(RunAllocSafeWithRollback(
       [&] { jc.match_counts.assign(n, 0); },
       [&] { jc.resident_grant_cache->Release(bytes); }));
+  FlushUnusedCache(jc.resident_grant_cache.get());
+  const size_t resident_bytes = ResidentGrantBytes(jc);
+  if (consumer_guard_.has_value()) {
+    consumer_guard_->UpdateResidentBytes(resident_bytes);
+  } else if (jc.resident_guard.has_value()) {
+    jc.resident_guard->UpdateResidentBytes(resident_bytes);
+  }
   size_t visits = 0;
   auto seal = [&](auto heads, auto nil, auto next, auto identical) -> Status {
     size_t i = 0;
@@ -17882,8 +17957,15 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
     out_b.Discard();
     if (!emit_build_row_ids_) {
       jc.ReleaseResidentMemory();
+      consumer_guard_.reset();
+    } else {
+      if (consumer_guard_.has_value() &&
+          (jc.resident_grant_cache != nullptr || jc.surrogate_dim != nullptr) &&
+          !jc.resident_guard.has_value()) {
+        jc.resident_guard = std::exchange(consumer_guard_, std::nullopt);
+      }
+      consumer_guard_.reset();
     }
-    consumer_guard_.reset();
     ResetWireTile(ctx, active_probe_arena_, active_probe_tile_,
                   /*release=*/true);
     return false;
