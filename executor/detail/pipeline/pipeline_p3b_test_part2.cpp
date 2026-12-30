@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -28521,6 +28522,706 @@ TEST(PipelineP3bTest, CompactStringKeyTwelveByteKeysStayOutOfTheArena) {
   const size_t descriptors = static_cast<size_t>(kGroups) * 16;
   EXPECT_GE(used_is + kSlack, used_ij + descriptors);
   EXPECT_LE(used_is, used_ij + descriptors + kSlack);
+}
+
+struct RetainedKeyAggRun {
+  std::vector<Row> rows;
+  size_t used_after_consume{0};
+  // Grant bytes once the sink and its source are destroyed while every
+  // output tile is still held (only retained key arenas stay charged).
+  size_t used_while_held{SIZE_MAX};
+  size_t used_after_release{SIZE_MAX};
+  uint64_t spill_bytes{0};
+  // Output tiles the source built in the caller's arena (a streaming
+  // CompactStateSource; materialized tiles are handed over as built).
+  size_t tiles_in_caller_arena{0};
+  uint64_t retained_key_arenas{0};
+  // Held output tile bytes (EstimateTileMemoryBytes) without the
+  // out-of-line bytes of their VARCHAR key columns, which zero-copy tiles
+  // borrow.
+  size_t owned_output_bytes{0};
+};
+
+struct RetainedKeyAggOptions {
+  size_t workers{4};
+  size_t grant_bytes{size_t{64} << 20};
+  size_t op_budget{0};
+  bool always_spill{false};
+  bool spill_before_combine{false};
+  std::function<void(OocGroupAggSink&)> configure{};
+};
+
+// Like RunStrKeyGroupAgg, but holds every output TileView past the
+// destruction of the sink and its source, then reads the rows from them.
+RetainedKeyAggRun RunRetainedKeyAgg(
+    const Schema& in_schema, const Schema& out_schema,
+    const std::vector<std::string>& key_cols,
+    const std::vector<const AggregateExpression*>& aggs,
+    const std::vector<DataChunk>& chunks, const RetainedKeyAggOptions& opt) {
+  RetainedKeyAggRun run;
+  const TestKnobsGuard knobs(opt.op_budget, opt.always_spill);
+  auto grant =
+      QueryMemoryCoordinator::Global().AcquireGrant(opt.grant_bytes, 0);
+  EXPECT_TRUE(grant.HasValue());
+  if (!grant.HasValue()) return run;
+  PipelineContext ctx(nullptr, grant.MoveValue(), opt.workers);
+  std::vector<TileView> held;
+  {
+    std::vector<Expression> keys;
+    keys.reserve(key_cols.size());
+    for (const std::string& c : key_cols) keys.push_back(ColumnValueExp(c));
+    OocGroupAggSink sink(in_schema, keys, aggs, out_schema);
+    if (opt.configure) opt.configure(sink);
+    EXPECT_SUCCESS(sink.Init(&ctx, opt.workers));
+    EXPECT_TRUE(sink.CompactCapableForTest());
+    for (size_t i = 0; i < chunks.size(); ++i) {
+      EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, i % opt.workers, chunks[i]));
+    }
+    run.used_after_consume = ctx.grant.UsedBytes();
+    if (opt.spill_before_combine) EXPECT_SUCCESS(sink.OnSpillRequested(&ctx));
+    EXPECT_SUCCESS(sink.Combine(&ctx));
+    auto src_or = sink.Finalize(&ctx);
+    EXPECT_TRUE(src_or.HasValue()) << src_or.GetStatus();
+    run.retained_key_arenas = sink.RetainedKeyArenas();
+    if (src_or.HasValue()) {
+      std::shared_ptr<PipelineSource> src = src_or.MoveValue();
+      EXPECT_SUCCESS(src->Open(&ctx));
+      for (;;) {
+        auto arena = std::make_shared<TileArena>(
+            nullptr, TileArenaBilling::kExternallyAccounted);
+        TileView tile;
+        const TileArena::Watermark before = arena->Mark();
+        auto more = src->NextTile(&ctx, *arena, &tile, kDefaultVectorSize);
+        EXPECT_SUCCESS(more.GetStatus());
+        if (!more.HasValue() || !more.Value()) break;
+        if (arena->Mark() != before) ++run.tiles_in_caller_arena;
+        tile.AddPin(BufferPin::Wrap(arena));
+        held.push_back(std::move(tile));
+      }
+    }
+    run.spill_bytes = ctx.spill_store.Stats().bytes_written;
+  }
+  run.used_while_held = ctx.grant.UsedBytes();
+  for (const TileView& t : held) {
+    size_t borrowed = 0;
+    for (size_t c = 0; c < key_cols.size() && c < t.ColumnCount(); ++c) {
+      const TileColumnView& col = t.Col(c);
+      if (col.phys_type.kind != PhysTypeKind::kSlice16 ||
+          col.encoding != TileEncoding::kFlat || col.data == nullptr) {
+        continue;
+      }
+      const auto* slices = static_cast<const StringSlice*>(col.data);
+      for (uint32_t r = 0; r < col.phys_rows; ++r) {
+        if (!slices[r].IsInlined() && !col.IsNullPhysical(r)) {
+          borrowed += slices[r].length;
+        }
+      }
+    }
+    run.owned_output_bytes += EstimateTileMemoryBytes(t) - borrowed;
+    for (uint32_t r = 0; r < t.Size(); ++r) run.rows.push_back(t.RowAt(r));
+  }
+  held.clear();
+  run.used_after_release = ctx.grant.UsedBytes();
+  return run;
+}
+
+// Group key shapes for zero-copy retention: <= 12 bytes, 13/32/64 bytes
+// (some sharing the "http" prefix or holding embedded NULs), 5000 bytes for
+// a few ids, plus one NULL and one empty group.
+Value RetainedKeyOf(int64_t id) {
+  if (id % 97 == 0) return {};
+  if (id % 89 == 0) return Value(std::string());
+  switch (id % 7) {
+    case 0:
+      return Value(PaddedKey(id, 8));
+    case 1:
+      return Value(PaddedKey(id, 12));
+    case 2:
+      return Value("http" + PaddedKey(id, 9));
+    case 3:
+      return Value("http" + PaddedKey(id, 28));
+    case 4: {
+      std::string s = PaddedKey(id, 64);
+      s[20] = '\0';
+      return Value(std::move(s));
+    }
+    case 5:
+      return Value(std::string("http\0\0\0\0", 8) + PaddedKey(id, 24));
+    default:
+      return Value(PaddedKey(id, id % 1499 == 6 ? 5000 : 13));
+  }
+}
+
+// Exact bytes the long (> 12-byte) VARCHAR keys occupy in the worker key
+// arenas when chunk `i` goes to worker `i % workers`: every distinct group
+// of a worker interns each of its long key slots once.
+size_t ExpectedWorkerArenaBytes(const std::vector<DataChunk>& chunks,
+                                const std::vector<size_t>& key_idx,
+                                size_t workers) {
+  std::vector<std::set<std::string>> seen(workers);
+  size_t total = 0;
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    for (size_t r = 0; r < chunks[i].Size(); ++r) {
+      const Row row = chunks[i].RowAt(r);
+      std::string group;
+      size_t long_bytes = 0;
+      for (const size_t k : key_idx) {
+        group += CanonicalKeyCell(row[k]);
+        if (!row[k].IsNull() && row[k].type == ValueType::kVarChar &&
+            row[k].value.varchar_value.size() > StringSlice::kInlineLimit) {
+          long_bytes += row[k].value.varchar_value.size();
+        }
+      }
+      if (seen[i % workers].insert(group).second) total += long_bytes;
+    }
+  }
+  return total;
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeRetainsLongKeyArenasZeroCopy) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  constexpr int64_t kIds = 12000;
+  std::vector<Row> rows;
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  // Every even id appears again in a later chunk (usually another worker),
+  // so the radix merge folds cross-worker duplicates.
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < kIds; ++id) {
+      if (round == 1 && id % 2 != 0) continue;
+      const int64_t v = (id * 3) + round;
+      Value key = RetainedKeyOf(id);
+      auto& [c, s] = expected[CanonicalKeyCell(key)];
+      ++c;
+      s += v;
+      rows.push_back(Row({std::move(key), Value(v)}));
+    }
+  }
+  ASSERT_GT(expected.size(), size_t{8192});
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+  auto check_rows = [&](const RetainedKeyAggRun& run) {
+    ASSERT_EQ(run.rows.size(), expected.size());
+    std::set<std::string> seen;
+    for (const Row& r : run.rows) {
+      const std::string k = CanonicalKeyCell(r[0]);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+  };
+
+  for (size_t workers : {size_t{4}, size_t{8}}) {
+    for (bool spill : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "workers=" << workers << " spill=" << spill);
+      const RetainedKeyAggRun run =
+          RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks,
+                            {.workers = workers,
+                             .op_budget = spill ? (size_t{64} << 10) : 0,
+                             .always_spill = spill});
+
+      check_rows(run);
+      // Zero-copy output tiles keep exactly the frozen worker key arenas
+      // (and their grant charge) alive after the sink is gone; the spilled
+      // run copies keys out instead.
+      EXPECT_EQ(run.used_while_held,
+                spill ? 0U : ExpectedWorkerArenaBytes(chunks, {0}, workers));
+      EXPECT_EQ(run.retained_key_arenas, spill ? 0U : workers);
+      if (spill) EXPECT_GT(run.spill_bytes, 0U);
+      EXPECT_EQ(run.used_after_release, 0U);
+    }
+  }
+
+  // Tight grants push the merge through streaming output, the serial merge
+  // fallback over frozen arenas, and worker spills; an explicit spill
+  // request before Combine partitions every worker table.
+  const RetainedKeyAggRun base = RunRetainedKeyAgg(
+      in_schema, out_schema, {"s"}, aggs, chunks, {.workers = 4});
+  check_rows(base);
+  for (size_t extra :
+       {size_t{0}, size_t{16} << 10, size_t{32} << 10, size_t{64} << 10,
+        size_t{96} << 10, size_t{128} << 10, size_t{192} << 10,
+        size_t{256} << 10, size_t{384} << 10, size_t{512} << 10,
+        size_t{768} << 10, size_t{1} << 20, size_t{4} << 20}) {
+    SCOPED_TRACE(testing::Message() << "grant extra=" << extra);
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4, .grant_bytes = base.used_after_consume + extra});
+
+    check_rows(run);
+    EXPECT_LE(run.used_while_held,
+              ExpectedWorkerArenaBytes(chunks, {0}, size_t{4}));
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    const RetainedKeyAggRun run =
+        RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks,
+                          {.workers = 4, .spill_before_combine = true});
+
+    check_rows(run);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeRetainsCompositeLongKeyArenas) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("t", ValueType::kVarChar),
+            Column("i", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  constexpr int64_t kIds = 12000;
+  std::vector<Row> rows;
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < kIds; ++id) {
+      if (round == 1 && id % 4 == 0) continue;
+      // A long `s` is shared by four groups; `t` is <= 12 bytes or NULL.
+      Value s = id % 101 == 0
+                    ? Value()
+                    : Value("http" + PaddedKey(id % 3001, 20 + (id % 3)));
+      Value t = id % 13 == 0 ? Value() : Value(PaddedKey(id % 5, 4 + (id % 9)));
+      rows.push_back(Row(
+          {std::move(s), std::move(t), Value(id / 3001), Value(id + round)}));
+    }
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 512);
+
+  struct Shape {
+    std::vector<std::string> keys;
+    std::vector<size_t> idx;
+  };
+  for (const Shape& shape :
+       {Shape{{"s", "i"}, {0, 2}}, Shape{{"t", "s"}, {1, 0}}}) {
+    std::vector<Column> out_cols;
+    for (const std::string& k : shape.keys) {
+      out_cols.emplace_back(k,
+                            k == "i" ? ValueType::kInt64 : ValueType::kVarChar);
+    }
+    out_cols.emplace_back("cnt", ValueType::kInt64);
+    out_cols.emplace_back("sm", ValueType::kInt64);
+    const Schema out_schema("o", out_cols);
+    std::map<std::string, std::pair<int64_t, int64_t>> expected;
+    for (const Row& r : rows) {
+      std::string k;
+      for (const size_t i : shape.idx) k += CanonicalKeyCell(r[i]);
+      auto& [c, s] = expected[k];
+      ++c;
+      s += r[3].AsInt64();
+    }
+    ASSERT_GT(expected.size(), size_t{4096});
+    for (size_t workers : {size_t{4}, size_t{8}}) {
+      SCOPED_TRACE(testing::Message()
+                   << "keys=" << shape.keys[0] << "," << shape.keys[1]
+                   << " workers=" << workers);
+      const RetainedKeyAggRun run =
+          RunRetainedKeyAgg(in_schema, out_schema, shape.keys, aggs, chunks,
+                            {.workers = workers});
+
+      ASSERT_EQ(run.rows.size(), expected.size());
+      std::set<std::string> seen;
+      for (const Row& r : run.rows) {
+        const std::string k = CanonicalKeyOf(r, 2);
+        ASSERT_TRUE(expected.contains(k)) << k;
+        EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+        EXPECT_EQ(r[2].AsInt64(), expected.at(k).first) << k;
+        EXPECT_EQ(r[3].AsInt64(), expected.at(k).second) << k;
+      }
+      EXPECT_EQ(run.used_while_held,
+                ExpectedWorkerArenaBytes(chunks, shape.idx, workers));
+      EXPECT_EQ(run.retained_key_arenas, workers);
+      EXPECT_EQ(run.used_after_release, 0U);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeCopiesLongKeysWithAnyValueStrings) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("a", ValueType::kVarChar),
+            Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("av", ValueType::kVarChar)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto any = std::make_shared<AggregateExpression>(AggregationType::kAnyValue,
+                                                   ColumnValueExp("a"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), any.get()};
+  constexpr int64_t kIds = 9000;
+  std::vector<Row> rows;
+  std::map<std::string, int64_t> expected;
+  std::map<std::string, std::set<std::string>> expected_any;
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < kIds; ++id) {
+      Value key = RetainedKeyOf(id);
+      // ANY_VALUE strings of 5, 10 (> 7, arena-backed) and 30 bytes.
+      const std::array<size_t, 3> lens = {5, 10, 30};
+      Value a(PaddedKey(id, lens[static_cast<size_t>((id + round) % 3)]));
+      const std::string k = CanonicalKeyCell(key);
+      ++expected[k];
+      expected_any[k].insert(std::string(a.value.varchar_value));
+      rows.push_back(Row({std::move(key), std::move(a), Value(id)}));
+    }
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+
+  for (size_t workers : {size_t{4}, size_t{8}}) {
+    SCOPED_TRACE(testing::Message() << "workers=" << workers);
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks, {.workers = workers});
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    std::set<std::string> seen;
+    for (const Row& r : run.rows) {
+      const std::string k = CanonicalKeyCell(r[0]);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k)) << k;
+      ASSERT_FALSE(r[2].IsNull()) << k;
+      EXPECT_TRUE(
+          expected_any.at(k).contains(std::string(r[2].value.varchar_value)))
+          << k;
+    }
+    // ANY_VALUE strings share the worker arenas, so keys are copied.
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeSkipsRetentionForDuplicateHeavyKeys) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  constexpr size_t kWorkers = 8;
+  auto run_case = [&](const std::vector<std::string>& keys) {
+    // Round r sends block (j + r) % blocks to worker j, so every worker
+    // sees every key: retaining all worker arenas would pin 8 copies.
+    const size_t blocks = kWorkers;
+    const size_t block = (keys.size() + blocks - 1) / blocks;
+    std::vector<DataChunk> chunks;
+    std::map<std::string, std::pair<int64_t, int64_t>> expected;
+    for (size_t r = 0; r < kWorkers; ++r) {
+      for (size_t j = 0; j < kWorkers; ++j) {
+        const size_t b = (j + r) % blocks;
+        std::vector<Row> part;
+        for (size_t i = b * block; i < std::min(keys.size(), (b + 1) * block);
+             ++i) {
+          const auto v = static_cast<int64_t>((i * 10) + r);
+          auto& [c, s] = expected[keys[i]];
+          ++c;
+          s += v;
+          part.push_back(Row({Value(std::string(keys[i])), Value(v)}));
+        }
+        DataChunk ch(in_schema, part.size());
+        for (const Row& row : part) ch.Append(row);
+        chunks.push_back(std::move(ch));
+      }
+    }
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks, {.workers = kWorkers});
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    for (const Row& r : run.rows) {
+      const std::string k(r[0].value.varchar_value);
+      ASSERT_TRUE(expected.contains(k));
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first);
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second);
+    }
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  };
+  {
+    SCOPED_TRACE("8192 keys of 40 bytes in every worker");
+    std::vector<std::string> keys;
+    for (int64_t id = 0; id < 8192; ++id) keys.push_back(PaddedKey(id, 40));
+    run_case(keys);
+  }
+  {
+    SCOPED_TRACE("16 keys of 4 KiB in every worker");
+    std::vector<std::string> keys;
+    for (int64_t id = 0; id < 16; ++id) keys.push_back(PaddedKey(id, 4096));
+    run_case(keys);
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeStreamsRetainedLongKeysZeroCopy) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  std::vector<Row> rows;
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  for (int64_t id = 0; id < 16000; ++id) {
+    Value key = RetainedKeyOf(id);
+    auto& [c, s] = expected[CanonicalKeyCell(key)];
+    ++c;
+    s += id;
+    rows.push_back(Row({std::move(key), Value(id)}));
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+  const size_t arena_bytes = ExpectedWorkerArenaBytes(chunks, {0}, 4);
+  const RetainedKeyAggRun base = RunRetainedKeyAgg(
+      in_schema, out_schema, {"s"}, aggs, chunks, {.workers = 4});
+  ASSERT_GT(base.used_after_consume, size_t{512} << 10);
+
+  // Below the consume peak the worker hash indexes released before the
+  // merge leave room for the permutation but not the materialized output,
+  // so Combine streams worker slices through a CompactStateSource.
+  size_t streamed_runs = 0;
+  for (size_t below = 0; below <= (size_t{320} << 10); below += 32 << 10) {
+    SCOPED_TRACE(testing::Message() << "grant below peak=" << below);
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4, .grant_bytes = base.used_after_consume - below});
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    std::set<std::string> seen;
+    for (const Row& r : run.rows) {
+      const std::string k = CanonicalKeyCell(r[0]);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+    // Either every frozen worker arena is still pinned by the held tiles
+    // (zero-copy) or the keys were copied out (no retention, or spilled
+    // worker tables that never reach the radix merge).
+    EXPECT_TRUE(run.used_while_held == 0 || run.used_while_held == arena_bytes)
+        << run.used_while_held;
+    // Streamed tiles reference the frozen worker arenas instead of copying
+    // into the caller arena.
+    if (run.tiles_in_caller_arena > 0 && run.used_while_held == arena_bytes) {
+      ++streamed_runs;
+    }
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  EXPECT_GT(streamed_runs, 0U);
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeRetainsOnlyForZeroCopyFullOutputs) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  constexpr int64_t kIds = 12000;
+  std::vector<Row> rows;
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < kIds; ++id) {
+      if (round == 1 && id % 2 != 0) continue;
+      const int64_t v = (id * 3) + round;
+      Value key = RetainedKeyOf(id);
+      auto& [c, s] = expected[CanonicalKeyCell(key)];
+      ++c;
+      s += v;
+      rows.push_back(Row({std::move(key), Value(v)}));
+    }
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+  auto check_subset = [&](const RetainedKeyAggRun& run) {
+    std::set<std::string> seen;
+    for (const Row& r : run.rows) {
+      const std::string k = CanonicalKeyCell(r[0]);
+      if (!expected.contains(k)) {
+        ADD_FAILURE() << "unexpected group " << k;
+        continue;
+      }
+      EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+    return seen;
+  };
+  {
+    SCOPED_TRACE("full output retains");
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks, {.workers = 4});
+
+    EXPECT_EQ(check_subset(run).size(), expected.size());
+    EXPECT_EQ(run.retained_key_arenas, 4U);
+    EXPECT_GT(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    // A one-row output must not pin every worker arena.
+    SCOPED_TRACE("LIMIT 1");
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4,
+         .configure = [](OocGroupAggSink& sink) { sink.SetOutputLimit(1); }});
+
+    EXPECT_EQ(check_subset(run).size(), 1U);
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    SCOPED_TRACE("HAVING cnt > 1");
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4, .configure = [](OocGroupAggSink& sink) {
+           sink.SetHavingPredicate(BinaryExpressionExp(
+               ColumnValueExp("cnt"), BinaryOperation::kGreaterThan,
+               ConstantValueExp(Value(int64_t{1}))));
+         }});
+
+    size_t want = 0;
+    for (const auto& [k, cs] : expected) want += cs.first > 1 ? 1 : 0;
+    const std::set<std::string> got = check_subset(run);
+    EXPECT_EQ(got.size(), want);
+    for (const std::string& k : got) EXPECT_GT(expected.at(k).first, 1) << k;
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    SCOPED_TRACE("TopK hint");
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4, .configure = [](OocGroupAggSink& sink) {
+           sink.SetTopKHint(
+               {.keys = {{.agg_output_slot = 2, .ascending = false}},
+                .keep_count = 10});
+         }});
+
+    const std::set<std::string> got = check_subset(run);
+    std::vector<std::pair<int64_t, std::string>> by_sum;
+    for (const auto& [k, cs] : expected) by_sum.emplace_back(cs.second, k);
+    std::ranges::sort(by_sum, std::greater<>());
+    for (size_t i = 0; i < 10; ++i) {
+      EXPECT_TRUE(got.contains(by_sum[i].second)) << by_sum[i].second;
+    }
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    // A collated output column copies binary-grouped keys on emission.
+    SCOPED_TRACE("und:ci output key column");
+    const auto kCi = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(kCi);
+    const Schema ci_in("t", {Column("s", ValueType::kVarChar),
+                             Column("v", ValueType::kInt64)});
+    const Schema ci_out("o", {ci_col, Column("cnt", ValueType::kInt64),
+                              Column("sm", ValueType::kInt64)});
+    std::vector<Row> ci_rows;
+    std::map<std::string, std::pair<int64_t, int64_t>> ci_expected;
+    for (int64_t id = 0; id < kIds; ++id) {
+      std::string s = "url-" + PaddedKey(id, 20 + (id % 3));
+      auto& [c, sm] = ci_expected[s];
+      ++c;
+      sm += id;
+      ci_rows.push_back(Row({Value(std::move(s)), Value(id)}));
+    }
+    const RetainedKeyAggRun run =
+        RunRetainedKeyAgg(ci_in, ci_out, {"s"}, aggs,
+                          ChunkRows(ci_in, ci_rows, 256), {.workers = 4});
+
+    ASSERT_EQ(run.rows.size(), ci_expected.size());
+    for (const Row& r : run.rows) {
+      const std::string k(r[0].value.varchar_value);
+      ASSERT_TRUE(ci_expected.contains(k)) << k;
+      EXPECT_EQ(r[1].AsInt64(), ci_expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), ci_expected.at(k).second) << k;
+    }
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeChargesRetainedArenasToOperatorBudget) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  // Long keys dominate the worker tables.
+  std::vector<Row> rows;
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < 8000; ++id) {
+      if (round == 1 && id % 2 != 0) continue;
+      std::string key = "https://" + PaddedKey(id, 120 + (id % 64));
+      auto& [c, s] = expected[key];
+      ++c;
+      s += id + round;
+      rows.push_back(Row({Value(std::move(key)), Value(id + round)}));
+    }
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+
+  const RetainedKeyAggRun base = RunRetainedKeyAgg(
+      in_schema, out_schema, {"s"}, aggs, chunks, {.workers = 4});
+  ASSERT_EQ(base.rows.size(), expected.size());
+
+  // Operator budgets around the consume peak: worker tables fit, while the
+  // radix merge, the serial fallback and the output publication must count
+  // the retained arenas still resident behind zero-copy tiles. A
+  // materialized zero-copy output keeps arenas plus its own tile bytes
+  // within the budget.
+  size_t retained_runs = 0;
+  for (size_t step = 24; step <= 56; ++step) {
+    const size_t budget = base.used_after_consume / 32 * step;
+    SCOPED_TRACE(testing::Message() << "op budget=" << budget);
+    const RetainedKeyAggRun run =
+        RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks,
+                          {.workers = 4, .op_budget = budget});
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    for (const Row& r : run.rows) {
+      const std::string k(r[0].value.varchar_value);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+    if (run.retained_key_arenas > 0) {
+      ++retained_runs;
+      if (run.tiles_in_caller_arena == 0 && run.used_while_held > 0) {
+        EXPECT_LE(run.used_while_held + run.owned_output_bytes, budget);
+      }
+    }
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  EXPECT_GT(retained_runs, 0U);
 }
 
 TEST(PipelineP3bTest, CompactKeyCacheParityAcrossPrefetchMissSplitAndSpill) {

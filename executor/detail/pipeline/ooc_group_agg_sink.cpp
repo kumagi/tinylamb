@@ -440,6 +440,38 @@ Status FilterChunksByHaving(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
+// Out-of-line flat VARCHAR bytes of `tile` that point into one of `ranges`
+// (sorted, disjoint `[begin, end)` addresses): bytes another owner already
+// charges, which `EstimateTileMemoryBytes` counts again. Consecutive slices
+// usually share a range, so the last hit is checked before searching.
+size_t BorrowedSliceBytes(
+    const TileView& tile,
+    std::span<const std::pair<uintptr_t, uintptr_t>> ranges) noexcept {
+  if (ranges.empty()) return 0;
+  size_t total = 0;
+  std::pair<uintptr_t, uintptr_t> last{0, 0};
+  for (const TileColumnView& col : tile.Columns()) {
+    if (col.phys_type.kind != PhysTypeKind::kSlice16 ||
+        col.encoding != TileEncoding::kFlat || col.data == nullptr) {
+      continue;
+    }
+    const auto* slices = static_cast<const StringSlice*>(col.data);
+    for (uint32_t r = 0; r < col.phys_rows; ++r) {
+      if (slices[r].IsInlined() || col.IsNullPhysical(r)) continue;
+      const auto p = reinterpret_cast<uintptr_t>(slices[r].tail.ptr);
+      if (p < last.first || p >= last.second) {
+        const auto it = std::ranges::upper_bound(
+            ranges, p, {}, &std::pair<uintptr_t, uintptr_t>::first);
+        if (it == ranges.begin() || p >= std::prev(it)->second) continue;
+        last = *std::prev(it);
+      }
+      const size_t len = slices[r].length;
+      total = total > SIZE_MAX - len ? SIZE_MAX : total + len;
+    }
+  }
+  return total;
+}
+
 uint32_t ClampAggTileRows(size_t max_rows) noexcept {
   return static_cast<uint32_t>(
       std::min<size_t>(max_rows, TileBuilder::kMaxRows));
@@ -6509,7 +6541,8 @@ struct OocGroupAggSink::CompactState {
   // Stored VARCHAR group key, laid out like `StringSlice`: <= 12 bytes live
   // zero-padded in `prefix` + `tail_or_off`, longer keys keep a 4-byte
   // prefix and a byte offset into `str_arena` (never a pointer, because the
-  // arena reallocates as it grows).
+  // arena reallocates as it grows), or a tagged reference into an immutable
+  // `retained_arenas` entry (see `kRetainedKeyFlag`).
   struct CompactStringKey {
     static constexpr size_t kInlineLimit = 12;
     uint32_t length{0};
@@ -7445,6 +7478,26 @@ struct OocGroupAggSink::CompactState {
   static constexpr size_t kMaxInlineKeyStrLen = CompactStringKey::kInlineLimit;
   static constexpr size_t kMaxArenaStrLen = (size_t{1} << 23) - 1;
   static constexpr uint64_t kArenaOffsetMask = (uint64_t{1} << 40) - 1;
+  // `tail_or_off` of a long key: bit 63 clear is a byte offset into
+  // `str_arena`; bit 63 set is `kRetainedKeyFlag | idx << 40 | offset`, the
+  // bytes at `offset` of `retained_arenas[idx]` (< 2^23 arenas of < 2^40
+  // bytes each). Inline keys keep string bytes there, so check the length
+  // first.
+  static constexpr uint64_t kRetainedKeyFlag = uint64_t{1} << 63;
+  static constexpr unsigned kRetainedIdxShift = 40;
+  static constexpr size_t kMaxRetainedArenas = size_t{1} << 23;
+  static constexpr uint32_t kNoRetainedIdx =
+      std::numeric_limits<uint32_t>::max();
+  static constexpr size_t kMaxCompactKeys = 16;
+
+  // Immutable long VARCHAR key bytes frozen out of a worker's `str_arena` at
+  // Combine (`FreezeKeyArena`), shared by every table and output tile that
+  // references them. `charge` holds exactly `data.size()` grant bytes and is
+  // declared first so `data` is freed before they return.
+  struct RetainedArena {
+    std::optional<QueryMemoryGrant::LocalBatchCache> charge;
+    std::string data;
+  };
 
   [[nodiscard]] static int64_t PackInlineString(std::string_view sv) noexcept {
     const size_t n = sv.size();
@@ -7499,12 +7552,42 @@ struct OocGroupAggSink::CompactState {
     return len > kMaxInlineKeyStrLen ? len : 0;
   }
 
-  [[nodiscard]] static std::string_view StoredKeyStringView(
-      const CompactStringKey& sk, const std::string& arena) noexcept {
+  [[nodiscard]] static bool IsRetainedKey(const CompactStringKey& sk) noexcept {
+    return !sk.IsInlined() && (sk.tail_or_off & kRetainedKeyFlag) != 0;
+  }
+
+  // Resident bytes of the arenas retained keys reference.
+  [[nodiscard]] size_t RetainedArenaBytes() const noexcept {
+    size_t total = 0;
+    for (const auto& a : retained_arenas) {
+      total = SaturatingAddBytes(total, a->data.size());
+    }
+    return total;
+  }
+
+  // First byte of a long (non-inline) key.
+  [[nodiscard]] const char* LongKeyData(
+      const CompactStringKey& sk) const noexcept {
+    assert(!sk.IsInlined());
+    const uint64_t w = sk.tail_or_off;
+    if ((w & kRetainedKeyFlag) == 0) {
+      return str_arena.data() + w;
+    }
+    const auto idx =
+        static_cast<size_t>((w & ~kRetainedKeyFlag) >> kRetainedIdxShift);
+    assert(idx < retained_arenas.size());
+    assert((w & kArenaOffsetMask) <= retained_arenas[idx]->data.size() &&
+           sk.length <=
+               retained_arenas[idx]->data.size() - (w & kArenaOffsetMask));
+    return retained_arenas[idx]->data.data() + (w & kArenaOffsetMask);
+  }
+
+  [[nodiscard]] std::string_view StoredKeyView(
+      const CompactStringKey& sk) const noexcept {
     if (sk.IsInlined()) {
       return {sk.prefix, sk.length};
     }
-    return {arena.data() + sk.tail_or_off, sk.length};
+    return {LongKeyData(sk), sk.length};
   }
 
   [[nodiscard]] const CompactStringKey& StrKeyAt(size_t g,
@@ -7517,7 +7600,7 @@ struct OocGroupAggSink::CompactState {
   // `str_keys` / `str_arena` stay valid until the next insertion.
   [[nodiscard]] std::string_view StoredKeyStr(size_t g,
                                               size_t k) const noexcept {
-    return StoredKeyStringView(StrKeyAt(g, k), str_arena);
+    return StoredKeyView(StrKeyAt(g, k));
   }
 
   [[nodiscard]] bool StrKeyEquals(const CompactStringKey& sk,
@@ -7529,9 +7612,102 @@ struct OocGroupAggSink::CompactState {
       return sk.InlineEquals(CompactStringKey::MakeInline(sv));
     }
     return std::memcmp(sk.prefix, sv.data(), sizeof(sk.prefix)) == 0 &&
-           std::memcmp(str_arena.data() + sk.tail_or_off + sizeof(sk.prefix),
+           std::memcmp(LongKeyData(sk) + sizeof(sk.prefix),
                        sv.data() + sizeof(sk.prefix),
                        sv.size() - sizeof(sk.prefix)) == 0;
+  }
+
+  // Index of `arena` in `retained_arenas`, or kNoRetainedIdx.
+  [[nodiscard]] uint32_t FindRetainedArena(
+      const RetainedArena* arena) noexcept {
+    if (arena == last_retained_arena_) return last_retained_idx_;
+    for (size_t idx = 0; idx < retained_arenas.size(); ++idx) {
+      if (retained_arenas[idx].get() == arena) {
+        last_retained_arena_ = arena;
+        last_retained_idx_ = static_cast<uint32_t>(idx);
+        return last_retained_idx_;
+      }
+    }
+    return kNoRetainedIdx;
+  }
+
+  // Retained keys of one group being merged in, and the arenas they add to
+  // `retained_arenas` (appended only once the group's reservation succeeds,
+  // so a refusal leaves this table unchanged).
+  struct RetagPlan {
+    std::array<CompactStringKey, kMaxCompactKeys> keys{};
+    std::array<const std::shared_ptr<const RetainedArena>*, kMaxCompactKeys>
+        adopt{};
+    size_t num_adopt{0};
+    bool any{false};
+  };
+
+  // Plans key slot `c` as `other`'s retained long key re-tagged into this
+  // table's retained index space, without copying its bytes. False when it
+  // must be copied instead.
+  [[nodiscard]] bool RetagRetainedKey(const CompactState& other,
+                                      const CompactStringKey& src, size_t c,
+                                      RetagPlan* plan) noexcept {
+    if (!IsRetainedKey(src)) return false;
+    const auto src_idx = static_cast<size_t>(
+        (src.tail_or_off & ~kRetainedKeyFlag) >> kRetainedIdxShift);
+    const std::shared_ptr<const RetainedArena>& arena =
+        other.retained_arenas[src_idx];
+    uint32_t idx = FindRetainedArena(arena.get());
+    if (idx == kNoRetainedIdx) {
+      size_t a = 0;
+      while (a < plan->num_adopt && plan->adopt[a]->get() != arena.get()) {
+        ++a;
+      }
+      if (retained_arenas.size() + a >= kMaxRetainedArenas) return false;
+      if (a == plan->num_adopt) plan->adopt[plan->num_adopt++] = &arena;
+      idx = static_cast<uint32_t>(retained_arenas.size() + a);
+    }
+    CompactStringKey& out = plan->keys[c];
+    out = src;
+    out.tail_or_off = kRetainedKeyFlag | (uint64_t{idx} << kRetainedIdxShift) |
+                      (src.tail_or_off & kArenaOffsetMask);
+    plan->any = true;
+    return true;
+  }
+
+  // Moves `str_arena` into `arena` (charged by the caller) as retained index
+  // 0, so the bytes outlive this table and its merges reference them in
+  // place. Later insertions use a fresh `str_arena`. This is O(1): the long
+  // keys keep their plain offsets until `TagFrozenKeys()`, which must run
+  // before the table is read or modified again. Requires no `ANY_VALUE`
+  // arena strings and no retained arenas yet; on failure nothing changes.
+  Status FreezeKeyArena(std::shared_ptr<RetainedArena> arena) {
+    if (has_varchar_agg || agg_str_arena_bytes > 0 ||
+        !retained_arenas.empty() || str_arena.size() > kArenaOffsetMask) {
+      return StatusError(SC::kInvalidArgument,
+                         "compact key arena cannot be retained");
+    }
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          retained_arenas.push_back(arena);
+          return Status::kSuccess;
+        },
+        "compact key arena retention out of memory", SC::kMemoryLimitExceeded));
+    arena->data.swap(str_arena);
+    last_retained_arena_ = nullptr;
+    return Status::kSuccess;
+  }
+
+  // Re-tags every long key of a table `FreezeKeyArena` froze as an offset
+  // into retained index 0. Idempotent, and safe on any thread while nothing
+  // else touches this table.
+  void TagFrozenKeys() noexcept {
+    assert(retained_arenas.size() == 1 && str_arena.empty());
+    for (CompactStringKey& sk : str_keys) {
+      if (!sk.IsInlined()) {
+        assert((sk.tail_or_off & kArenaOffsetMask) <=
+                   retained_arenas[0]->data.size() &&
+               sk.length <= retained_arenas[0]->data.size() -
+                                (sk.tail_or_off & kArenaOffsetMask));
+        sk.tail_or_off |= kRetainedKeyFlag;
+      }
+    }
   }
 
   // Requires `sv` not to alias `str_arena`.
@@ -7709,6 +7885,8 @@ struct OocGroupAggSink::CompactState {
     std::ranges::fill(initialized_sums, 0);
     std::vector<BucketEntry>().swap(buckets);
     std::string().swap(str_arena);
+    std::vector<std::shared_ptr<const RetainedArena>>().swap(retained_arenas);
+    last_retained_arena_ = nullptr;
     std::fill(key_types.begin(), key_types.end(), VT::kNull);
     std::fill(agg_expected_types.begin(), agg_expected_types.end(), VT::kNull);
   }
@@ -8268,7 +8446,8 @@ struct OocGroupAggSink::CompactState {
   // growth or a partition flush (which clears buckets) invalidates the
   // vacant position. After either, the key is still known to be absent.
   uint32_t InsertMissing(size_t idx, const int64_t* kvals, uint16_t null_mask,
-                         uint64_t hash, const std::string_view* strs) {
+                         uint64_t hash, const std::string_view* strs,
+                         const CompactStringKey* retagged = nullptr) {
     // Consume drains a full prefix and Finalize bounds all worker inputs.
     assert(PipelineGroupTable::FitsGroupIds(num_groups, 1));
     if ((num_groups + 1) * 10 >= buckets.size() * 7) {
@@ -8293,7 +8472,9 @@ struct OocGroupAggSink::CompactState {
               CompactStringKey::MakeInline(UnpackInlineString(kvals[i], &buf));
         } else {
           has_long_str_key = true;
-          str_keys[base + ord] = InternKeyString(strs[i]);
+          str_keys[base + ord] = retagged != nullptr && retagged[i].length != 0
+                                     ? retagged[i]
+                                     : InternKeyString(strs[i]);
         }
       }
     }
@@ -8932,8 +9113,6 @@ struct OocGroupAggSink::CompactState {
     }
   }
 
-  static constexpr size_t kMaxCompactKeys = 16;
-
   void ExtractOtherStrings(
       const CompactState& other, size_t src_gid,
       std::array<std::string_view, kMaxCompactKeys>* out_strs) const noexcept {
@@ -8950,7 +9129,8 @@ struct OocGroupAggSink::CompactState {
     }
   }
 
-  // `str_arena` bytes the VARCHAR keys of group `g` occupy.
+  // `str_arena` bytes the VARCHAR keys of group `g` occupy (retained keys
+  // occupy none).
   [[nodiscard]] size_t GroupKeyArenaBytes(size_t g) const noexcept {
     if (!has_varchar_key || str_arena.empty()) {
       return 0;
@@ -8958,7 +9138,9 @@ struct OocGroupAggSink::CompactState {
     size_t total = 0;
     const CompactStringKey* sk = str_keys.data() + (g * num_str_keys);
     for (size_t o = 0; o < num_str_keys; ++o) {
-      total = SaturatingAddBytes(total, KeyArenaBytes(sk[o].length));
+      if (!IsRetainedKey(sk[o])) {
+        total = SaturatingAddBytes(total, KeyArenaBytes(sk[o].length));
+      }
     }
     return total;
   }
@@ -8994,12 +9176,38 @@ struct OocGroupAggSink::CompactState {
       size_t growth =
           demote ? HashCapacityForGroups(num_groups + 1) * kBucketEntryBytes
                  : NextRehashDeltaBytes();
-      if (strings)
-        for (size_t c = 0; c < ng; ++c)
+      // Long keys `other` holds in a retained arena are re-tagged in place;
+      // only the rest are copied into `str_arena`. The plan is built only
+      // when `other` has retained arenas.
+      std::optional<RetagPlan> retag;
+      if (strings) {
+        if (!other.retained_arenas.empty()) retag.emplace();
+        for (size_t c = 0; c < ng; ++c) {
+          if (strings[c].size() <= kMaxInlineKeyStrLen) continue;
+          if (retag.has_value() &&
+              RetagRetainedKey(other, other.StrKeyAt(src_gid, c), c, &*retag)) {
+            continue;
+          }
           growth += KeyArenaBytes(strings[c].size());
+        }
+        // Make room now so adopting the arenas after the reservation cannot
+        // fail; capacity alone leaves the table unchanged on refusal.
+        if (retag.has_value() && retag->num_adopt > 0) {
+          try {
+            ReserveGeometric(retained_arenas, retag->num_adopt);
+          } catch (const std::exception&) {
+            return false;
+          }
+        }
+      }
       growth += (num_groups + 1) * missing_str_slots * sizeof(CompactStringKey);
       const size_t released = dense_gids.size() * kDenseSlotBytes;
       if (!reserve(growth, demote ? released : 0)) return false;
+      if (retag.has_value()) {
+        for (size_t a = 0; a < retag->num_adopt; ++a) {
+          retained_arenas.push_back(*retag->adopt[a]);  // capacity reserved
+        }
+      }
       if (missing_str_slots > 0) {
         RETURN_IF_FAIL(SyncStrKeyLayout(&other));
       }
@@ -9011,7 +9219,9 @@ struct OocGroupAggSink::CompactState {
           DemoteDenseToHash(1);
           bucket = ProbeBucketIndex(key, mask, hash, strings);
         }
-        dst = InsertMissing(bucket, key, mask, hash, strings);
+        dst = InsertMissing(
+            bucket, key, mask, hash, strings,
+            retag.has_value() && retag->any ? retag->keys.data() : nullptr);
       }
     }
     RETURN_IF_FAIL(MergeGroupSlots(other, src_gid, dst, aggs));
@@ -9928,6 +10138,9 @@ struct OocGroupAggSink::CompactState {
     std::array<double, kDefaultVectorSize> dbl_buf{};
     std::array<uint8_t, kDefaultVectorSize> null_buf{};
     const size_t ncols = ng + na;
+    // Retained arenas the current chunk's zero-copy keys reference.
+    uint64_t used_retained_lo = 0;
+    std::vector<uint32_t> used_retained_hi;
 
     for (size_t base = 0; base < total; base += kDefaultVectorSize) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -9945,9 +10158,9 @@ struct OocGroupAggSink::CompactState {
           for (uint32_t i = 0; i < count; ++i) {
             const size_t g = gids[base + i];
             if ((key_nulls[g] & mask) != 0U) continue;
-            const size_t len = StrKeyAt(g, k).length;
-            if (len > StringSlice::kInlineLimit) {
-              est_bytes = SaturatingAddBytes(est_bytes, len);
+            const CompactStringKey& sk = StrKeyAt(g, k);
+            if (sk.length > StringSlice::kInlineLimit && !IsRetainedKey(sk)) {
+              est_bytes = SaturatingAddBytes(est_bytes, sk.length);
             }
           }
         }
@@ -10010,10 +10223,28 @@ struct OocGroupAggSink::CompactState {
                   if (sk.IsInlined()) {
                     // Same zero-padded 16-byte layout as an inline slice.
                     std::memcpy(&slices[i], &sk, sizeof(StringSlice));
+                  } else if (IsRetainedKey(sk)) {
+                    // Zero-copy: the tile pins the retained arena below.
+                    const auto idx = static_cast<uint32_t>(
+                        (sk.tail_or_off & ~kRetainedKeyFlag) >>
+                        kRetainedIdxShift);
+                    if (idx < 64) {
+                      used_retained_lo |= uint64_t{1} << idx;
+                    } else if (used_retained_hi.empty() ||
+                               used_retained_hi.back() != idx) {
+                      RETURN_IF_FAIL(RunAllocSafe(
+                          [&]() -> Status {
+                            used_retained_hi.push_back(idx);
+                            return Status::kSuccess;
+                          },
+                          "compact retained key pin out of memory",
+                          SC::kMemoryLimitExceeded));
+                    }
+                    slices[i] =
+                        StringSlice::MakePointer(LongKeyData(sk), sk.length);
                   } else {
-                    ASSIGN_OR_RETURN(
-                        StringSlice, sl,
-                        arena.StoreSlice(StoredKeyStringView(sk, str_arena)));
+                    ASSIGN_OR_RETURN(StringSlice, sl,
+                                     arena.StoreSlice(StoredKeyView(sk)));
                     slices[i] = sl;
                   }
                 }
@@ -10424,9 +10655,36 @@ struct OocGroupAggSink::CompactState {
           tile.AddPin(std::move(pin));
         }
       }
+      if (used_retained_lo != 0 || !used_retained_hi.empty()) {
+        RETURN_IF_FAIL(
+            PinRetainedArenas(used_retained_lo, &used_retained_hi, &tile));
+        used_retained_lo = 0;
+        used_retained_hi.clear();
+      }
       out_chunks->push_back(std::move(tile));
     }
     return Status::kSuccess;
+  }
+
+  // Pins every retained arena a tile's zero-copy keys reference: indices
+  // < 64 are bits of `lo`, the rest are listed in `hi`.
+  Status PinRetainedArenas(uint64_t lo, std::vector<uint32_t>* hi,
+                           TileView* tile) const {
+    return RunAllocSafe(
+        [&]() -> Status {
+          for (; lo != 0; lo &= lo - 1) {
+            tile->AddPin(BufferPin::Wrap(
+                retained_arenas[static_cast<size_t>(std::countr_zero(lo))]));
+          }
+          std::ranges::sort(*hi);
+          const auto dup = std::ranges::unique(*hi);
+          hi->erase(dup.begin(), dup.end());
+          for (const uint32_t idx : *hi) {
+            tile->AddPin(BufferPin::Wrap(retained_arenas[idx]));
+          }
+          return Status::kSuccess;
+        },
+        "compact retained key pin out of memory", SC::kMemoryLimitExceeded);
   }
 
   [[nodiscard]] Status CheckGroupSumOverflowSlow(const uint8_t* rec,
@@ -11517,6 +11775,11 @@ struct OocGroupAggSink::CompactState {
   uint32_t miss_split_skip_tiles{0};
   uint32_t preagg_bypass_tiles_left{0};
   std::string str_arena;
+  // Arenas referenced by retained long keys (see `kRetainedKeyFlag`); the
+  // last `AdoptRetainedArena` lookup is cached.
+  std::vector<std::shared_ptr<const RetainedArena>> retained_arenas;
+  const RetainedArena* last_retained_arena_{nullptr};
+  uint32_t last_retained_idx_{0};
   std::vector<ValueType> key_types;
   std::vector<ValueType> agg_expected_types;
   std::vector<size_t> initialized_sums;
@@ -24447,6 +24710,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     PipelineContext* ctx) {
   l16_fused_topn_groups_ = 0;
   r16_pruned_groups_ = 0;
+  retained_key_arenas_ = 0;
   child_batch_.reset();
   ReleaseCompactKeyCache();
   RETURN_IF_FAIL(DecodeStarDimKeys());
@@ -24943,8 +25207,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 std::ranges::any_of(
                     src.sums,
                     [](const ExactF64Sum& s) noexcept { return s.IsWide(); });
-            const bool need_extra_meta =
-                !src.str_arena.empty() || has_wide_sums;
+            // Keys <= 12 bytes live inline in `str_keys` (charged by
+            // GroupCostBytes) and retained keys are referenced in place;
+            // only the remaining long keys (and ANY_VALUE strings) re-intern
+            // into the destination arena.
+            const bool need_arena_bytes = !src.str_arena.empty();
+            auto add_arena_bytes = [&](size_t p, size_t g) noexcept {
+              dst.arena_bytes[p] += src.GroupKeyArenaBytes(g);
+              if (src.has_varchar_agg) {
+                dst.arena_bytes[p] += src.GroupAggArenaBytes(g, aggregates_);
+              }
+            };
             auto try_jit_scatter = [&](bool compute_offsets) -> bool {
               // Level offset is 0, so `part_bits` lies inside K14's 16-bit
               // radix slice [48..63] without `MixHashWithDepth` remixing.
@@ -25008,12 +25281,23 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
               return true;
             };
-            if (all_non_unique && !need_extra_meta && swc_jit_enabled &&
+            // The 1-pass scatter reads only `key_hashes`; arena bytes are
+            // then summed in group order (a sequential pass, unlike a
+            // gather over the scattered slices).
+            if (all_non_unique && !has_wide_sums && swc_jit_enabled &&
                 swc_fanout_ok && n >= ooc::kSwcRadixMinRows) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
               dst.gids = std::make_unique_for_overwrite<uint32_t[]>(n);
               if (try_jit_scatter(/*compute_offsets=*/true)) {
                 RETURN_IF_FAIL(CheckOocCancel(ctx));
+                if (need_arena_bytes) {
+                  for (size_t g = 0; g < n; ++g) {
+                    if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                    const auto p = part(g);
+                    assert(p < num_parts);  // all_non_unique
+                    add_arena_bytes(p, g);
+                  }
+                }
                 return Status::kSuccess;
               }
             }
@@ -25021,13 +25305,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
               const auto p = part(g);
               ++dst.offsets[p + 1];
-              if (!src.str_arena.empty() && p < num_parts) {
-                // Keys <= 12 bytes live inline in `str_keys` (charged by
-                // GroupCostBytes); only longer keys re-intern into the arena.
-                dst.arena_bytes[p] += src.GroupKeyArenaBytes(g);
-                if (src.has_varchar_agg) {
-                  dst.arena_bytes[p] += src.GroupAggArenaBytes(g, aggregates_);
-                }
+              if (need_arena_bytes && p < num_parts) {
+                add_arena_bytes(p, g);
               }
               if (has_wide_sums && p < num_parts) {
                 const uint8_t* rec = src.GroupPtr(g);
@@ -25323,6 +25602,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   Wide{base_bytes} +
                   Wide{static_cast<size_t>(std::popcount(part_str_mask[p]))} *
                       sizeof(CompactState::CompactStringKey);
+              // `arena_bytes` counts only long keys copied into the
+              // destination arena (zero for retained worker arenas, whose
+              // bytes stay charged by their RetainedArena).
               costs[p] +=
                   Wide{n} * bytes + Wide{3} * buckets[ai].arena_bytes[p];
               wide_costs[p] += Wide{buckets[ai].wide_sums[p]} * wide_sum_bytes;
@@ -25477,6 +25759,204 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           }
           return false;
         };
+        // Zero-copy long VARCHAR keys. Each worker's key arena is frozen into
+        // an immutable RetainedArena that takes over exactly its `size()`
+        // bytes of the worker's grant charge (the bytes ConsumeTile charged).
+        // Merged tables then reference long keys in place instead of copying
+        // them into their own arena, and output tiles pin the arenas instead
+        // of copying again; the arenas live until the last tile drops. The
+        // bytes stay in `total_partial_bytes` while they are resident.
+        //
+        // A retained arena keeps its duplicate keys alive too, so retention
+        // requires sum(worker arena bytes) <= 2 * (distinct long-key bytes),
+        // estimated from a consistent 1-in-`stride` sample of the group key
+        // hashes (a key sampled in one worker is sampled in all of them).
+        // ANY_VALUE arena strings, a spill request, or a charge that cannot
+        // move keep the copying path; a worker that fails to freeze keeps its
+        // own arena and still merges correctly.
+        //
+        // Only an output that emits every group as a full chunk retains:
+        // LIMIT, HAVING, a TopK hint or a direct TopN consumer would pin whole
+        // arenas behind a few surviving rows, and a VARCHAR key whose output
+        // column is collated, a vector, or not VARCHAR is copied on emission
+        // (as are row outputs), which the merge reservation would then miss.
+        // Retention also needs the merge budget `prepare_merge` checks.
+        std::vector<std::shared_ptr<const CompactState::RetainedArena>>
+            retained_key_arenas;
+        size_t retained_key_bytes = 0;
+        auto zero_copy_key_columns = [&]() noexcept {
+          for (size_t k = 0; k < group_keys_.size(); ++k) {
+            const bool varchar =
+                std::ranges::any_of(active_indices, [&](size_t wi) noexcept {
+                  return workers_[wi]->compact_->key_types[k] == VT::kVarChar;
+                });
+            if (!varchar) continue;
+            const Column& sc = output_schema_.GetColumn(k);
+            if ((sc.Type() != VT::kVarChar && sc.Type() != VT::kNull) ||
+                sc.IsVector() || sc.GetCollation() != 0) {
+              return false;
+            }
+          }
+          return true;
+        };
+        auto retain_worker_key_arenas = [&]() -> Status {
+          if (ctx == nullptr || ctx->grant.SpillRequested() ||
+              !can_stream_compact || !can_parallel_radix_merge(false) ||
+              (merge_budget > 0 && total_partial_bytes > merge_budget &&
+               !can_grow_merge_budget()) ||
+              active_indices.size() >= CompactState::kMaxRetainedArenas ||
+              !zero_copy_key_columns()) {
+            return Status::kSuccess;
+          }
+          size_t total_arena = 0;
+          for (const size_t wi : active_indices) {
+            const OocGroupAggSink& w = *workers_[wi];
+            const CompactState& cs = *w.compact_;
+            if (cs.has_varchar_agg || cs.agg_str_arena_bytes > 0 ||
+                !cs.retained_arenas.empty() ||
+                cs.key_hashes.size() < cs.Size()) {
+              return Status::kSuccess;
+            }
+            const size_t n = cs.str_arena.size();
+            if (n == 0) continue;
+            if (n > CompactState::kArenaOffsetMask ||
+                !w.grant_cache_.has_value() ||
+                w.grant_cache_->HeldBytes() < n || w.mem_bytes_ < n) {
+              return Status::kSuccess;
+            }
+            total_arena = SaturatingAddBytes(total_arena, n);
+          }
+          if (total_arena == 0) return Status::kSuccess;
+          constexpr size_t kSampleTarget = 4096;
+          constexpr size_t kMaxSamples = 4 * kSampleTarget;
+          const uint64_t sample_mask =
+              std::bit_ceil(
+                  std::max<size_t>(1, total_partial_groups / kSampleTarget)) -
+              1;
+          using Sample = std::pair<uint64_t, size_t>;
+          QueryMemoryGrant::LocalBatchCache sample_charge(&ctx->grant, 0);
+          if (!sample_charge.Reserve(kMaxSamples * sizeof(Sample) +
+                                     (num_active + 1) * sizeof(size_t))) {
+            return Status::kSuccess;
+          }
+          std::vector<Sample> sample;
+          std::vector<size_t> sample_offsets;
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                sample.reserve(kMaxSamples);
+                sample_offsets.assign(num_active + 1, 0);
+                return Status::kSuccess;
+              },
+              "compact key arena sample out of memory",
+              SC::kMemoryLimitExceeded));
+          // Long-key bytes of group `g` if its hash is sampled, else 0.
+          auto sampled_bytes = [&](const CompactState& cs,
+                                   size_t g) noexcept -> size_t {
+            if (((cs.key_hashes[g] >> 24) & sample_mask) != 0) return 0;
+            return cs.GroupKeyArenaBytes(g);
+          };
+          // One task per worker counts its samples, then a second fills them
+          // in at per-worker offsets.
+          RETURN_IF_FAIL(
+              RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                const CompactState& cs =
+                    *workers_[active_indices[ai]]->compact_;
+                if (cs.str_arena.empty()) return Status::kSuccess;
+                size_t count = 0;
+                for (size_t g = 0; g < cs.Size() && count <= kMaxSamples; ++g) {
+                  if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  if (sampled_bytes(cs, g) > 0) ++count;
+                }
+                sample_offsets[ai + 1] = count;
+                return Status::kSuccess;
+              }));
+          for (size_t ai = 0; ai < num_active; ++ai) {
+            sample_offsets[ai + 1] += sample_offsets[ai];
+          }
+          // A truncated sample would hide later workers' duplicates.
+          if (sample_offsets[num_active] > kMaxSamples) {
+            return Status::kSuccess;
+          }
+          sample.resize(sample_offsets[num_active]);  // capacity reserved
+          RETURN_IF_FAIL(
+              RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                const CompactState& cs =
+                    *workers_[active_indices[ai]]->compact_;
+                const size_t end = sample_offsets[ai + 1];
+                size_t out = sample_offsets[ai];
+                for (size_t g = 0; g < cs.Size() && out < end; ++g) {
+                  if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  if (const size_t b = sampled_bytes(cs, g); b > 0) {
+                    sample[out++] = Sample{cs.key_hashes[g], b};
+                  }
+                }
+                return Status::kSuccess;
+              }));
+          std::ranges::sort(sample);
+          size_t sampled = 0;
+          size_t distinct = 0;
+          for (size_t i = 0; i < sample.size(); ++i) {
+            sampled = SaturatingAddBytes(sampled, sample[i].second);
+            if (i == 0 || sample[i].first != sample[i - 1].first) {
+              distinct = SaturatingAddBytes(distinct, sample[i].second);
+            }
+          }
+          if (sampled == 0 || sampled / 2 > distinct) {
+            return Status::kSuccess;
+          }
+          std::vector<Sample>().swap(sample);
+          std::vector<size_t>().swap(sample_offsets);
+          sample_charge.ReleaseAll();
+          std::vector<size_t> frozen;
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                retained_key_arenas.reserve(active_indices.size());
+                frozen.reserve(active_indices.size());
+                return Status::kSuccess;
+              },
+              "compact key arena retention out of memory",
+              SC::kMemoryLimitExceeded));
+          for (const size_t wi : active_indices) {
+            OocGroupAggSink& w = *workers_[wi];
+            const size_t n = w.compact_->str_arena.size();
+            if (n == 0) continue;
+            std::shared_ptr<CompactState::RetainedArena> arena;
+            if (!RunAllocSafe([&]() -> Status {
+                   arena = std::make_shared<CompactState::RetainedArena>();
+                   return Status::kSuccess;
+                 }).ok()) {
+              continue;
+            }
+            // Reserve before releasing so the bytes are never uncharged; at
+            // most one worker arena is transiently charged twice.
+            arena->charge.emplace(&ctx->grant, 0);
+            if (!arena->charge->Reserve(n)) continue;
+            if (!w.compact_->FreezeKeyArena(arena).ok()) continue;
+            w.grant_cache_->Release(n);
+            w.grant_cache_->FlushUnusedCache();
+            w.ReleaseMemBytes(n);
+            retained_key_bytes = SaturatingAddBytes(retained_key_bytes, n);
+            retained_key_arenas.push_back(std::move(arena));
+            frozen.push_back(wi);  // capacity reserved
+          }
+          retained_key_arenas_ = retained_key_arenas.size();
+          // The serial loop above only moved the arenas (and their charge);
+          // re-tag the frozen tables' long keys in parallel before anything
+          // reads them. Re-tagging is idempotent, so a failed parallel pass
+          // falls back to finishing it here.
+          const Status tagged =
+              RunParallelScoped(ctx, frozen.size(), [&](size_t i) -> Status {
+                workers_[frozen[i]]->compact_->TagFrozenKeys();
+                return Status::kSuccess;
+              });
+          if (!tagged.ok()) {
+            for (const size_t wi : frozen) {
+              workers_[wi]->compact_->TagFrozenKeys();
+            }
+          }
+          return tagged;
+        };
+        RETURN_IF_FAIL(retain_worker_key_arenas());
         ASSIGN_OR_RETURN(bool, admitted, prepare_merge());
         if (admitted) {
           compact_merge_width_ = static_cast<uint8_t>(merge_width);
@@ -25731,7 +26211,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             }
             const auto out_est = CompactState::ChunkOutputBytes(
                                      output_schema_, total_out_groups, 1) +
-                                 arena_bytes;
+                                 arena_bytes + retained_key_bytes;
             const uint64_t observed = std::max<uint64_t>(
                 SaturatingAddBytes(retained_worker_bytes, target_held),
                 static_cast<uint64_t>(std::min<platform::UInt128>(
@@ -26015,14 +26495,57 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   &all_chunks, &total_out_groups));
             }
             // Keep the output continuously charged through publication.
-            size_t actual = 0;
-            for (const auto& chunk : all_chunks) {
-              RETURN_IF_FAIL(CheckOocCancel(ctx));
-              actual =
-                  SaturatingAddBytes(actual, EstimateTileMemoryBytes(chunk));
+            // Zero-copy keys stay charged by their retained arenas.
+            std::vector<std::pair<uintptr_t, uintptr_t>> retained_ranges;
+            RETURN_IF_FAIL(RunAllocSafe(
+                [&]() -> Status {
+                  retained_ranges.reserve(retained_key_arenas.size());
+                  return Status::kSuccess;
+                },
+                "compact retained key ranges out of memory",
+                SC::kMemoryLimitExceeded));
+            for (const auto& ra : retained_key_arenas) {
+              const auto b = reinterpret_cast<uintptr_t>(ra->data.data());
+              retained_ranges.emplace_back(b, b + ra->data.size());
             }
+            std::ranges::sort(retained_ranges);
+            // Summing the owned bytes walks every out-of-line slice, so it
+            // runs one task per block of chunks.
+            constexpr size_t kChunksPerTask = 16;
+            const size_t size_tasks =
+                (all_chunks.size() + kChunksPerTask - 1) / kChunksPerTask;
+            std::vector<size_t> task_bytes;
+            RETURN_IF_FAIL(RunAllocSafe(
+                [&]() -> Status {
+                  task_bytes.assign(size_tasks, 0);
+                  return Status::kSuccess;
+                },
+                "compact output size out of memory", SC::kMemoryLimitExceeded));
+            RETURN_IF_FAIL(
+                RunParallelScoped(ctx, size_tasks, [&](size_t t) -> Status {
+                  RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  const size_t end =
+                      std::min(all_chunks.size(), (t + 1) * kChunksPerTask);
+                  size_t bytes = 0;
+                  for (size_t i = t * kChunksPerTask; i < end; ++i) {
+                    const size_t est = EstimateTileMemoryBytes(all_chunks[i]);
+                    bytes = SaturatingAddBytes(
+                        bytes, est - std::min(est, BorrowedSliceBytes(
+                                                       all_chunks[i],
+                                                       retained_ranges)));
+                  }
+                  task_bytes[t] = bytes;
+                  return Status::kSuccess;
+                }));
+            size_t actual = 0;
+            for (const size_t bytes : task_bytes) {
+              actual = SaturatingAddBytes(actual, bytes);
+            }
+            // The retained arenas stay resident behind the output tiles.
             if (!ctx->grant.SpillRequested() &&
-                (merge_budget == 0 || actual <= merge_budget) &&
+                (merge_budget == 0 ||
+                 SaturatingAddBytes(actual, retained_key_bytes) <=
+                     merge_budget) &&
                 (actual <= output_reservation ||
                  scratch.Reserve(actual - output_reservation))) {
               if (actual < output_reservation)
@@ -26956,13 +27479,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                        : (use_topk_hint ? std::min(compact_->Size(),
                                                    topk_hint_->keep_count)
                                         : compact_->Size()));
+        const size_t retained_bytes = compact_->RetainedArenaBytes();
         const auto output =
             CompactState::ChunkOutputBytes(output_schema_, total_out, 1) +
             compact_->str_arena.size();
+        // Retained key arenas stay resident behind the output tiles.
         const bool grant_ok =
             output <= SIZE_MAX &&
-            !WillAddExceed(mem_bytes_, static_cast<size_t>(output),
-                           budget_bytes_) &&
+            !WillAddExceed(SaturatingAddBytes(mem_bytes_, retained_bytes),
+                           static_cast<size_t>(output), budget_bytes_) &&
             (!grant_cache_ ||
              grant_cache_->Reserve(static_cast<size_t>(output)));
         if (grant_ok) {
@@ -27097,7 +27622,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         const bool spill_requested =
             ctx != nullptr && ctx->grant.SpillRequested();
         if (!spill_requested && !having_predicate_ &&
-            (budget_bytes_ == 0 || mem_bytes_ <= budget_bytes_)) {
+            (budget_bytes_ == 0 ||
+             SaturatingAddBytes(mem_bytes_, retained_bytes) <= budget_bytes_)) {
           const size_t total_stream =
               output_limit_.has_value()
                   ? std::min(compact_->Size(), *output_limit_)
@@ -27105,7 +27631,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           RETURN_IF_FAIL(compact_->CheckAllGroupSumOverflows(ctx, aggregates_));
           const auto stream_out_bytes =
               CompactState::ChunkOutputBytes(output_schema_, total_stream, 1) +
-              compact_->str_arena.size();
+              compact_->str_arena.size() + retained_bytes;
           const uint64_t observed = std::max<uint64_t>(
               mem_bytes_,
               static_cast<uint64_t>(std::min<platform::UInt128>(
