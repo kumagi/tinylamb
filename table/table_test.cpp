@@ -3251,7 +3251,7 @@ TEST_F(TableTest, PaxNativeEncodingChargesExactlyTheEncodedBytes) {
     EXPECT_NE(store, nullptr);
     if (store != nullptr) {
       out.charge = store->memory_charge->Bytes();
-      EXPECT_EQ(budget.ColumnarUsed() - baseline, out.charge);
+      EXPECT_EQ(budget.ColumnarUsed(), baseline + out.charge);
       for (const LSTablePageBlock& blk : store->blocks) {
         for (slot_t c = 0; c < 3; ++c) {
           if (blk.columns.Contains(c) && blk.columns[c].pax_native) {
@@ -3286,6 +3286,100 @@ TEST_F(TableTest, PaxNativeEncodingChargesExactlyTheEncodedBytes) {
   EXPECT_EQ(pax.charge, plain.charge + pax.pax_bytes);
   EXPECT_EQ(tight.pax_blocks, pax.pax_blocks);
   EXPECT_EQ(tight.charge, pax.charge);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST_F(TableTest, PaxNativeEncodingClampsOversizedSlabCredit) {
+  {
+    auto setup = rs_->BeginContext();
+    Schema schema("pax_clamp_tbl", {Column("payload", ValueType::kVarChar)});
+    ASSERT_SUCCESS(rs_->CreateTable(setup, schema).GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  // Inline rows (> 254 distinct so StreamVarCharDict stays off) with a ~1 KiB
+  // incompressible prefix and a ~2 KiB compressible tail: each 32 KiB RowPage
+  // block encodes ~30 KiB down to ~10 KiB. After ~23 blocks the slab credit
+  // dips below est_bytes, refills to kPaxEncodeChargeSlabBytes (256 KiB), and
+  // adding est_bytes - actual_bytes (~20 KiB) pushes credit over 256 KiB so
+  // the in-loop clamp releases the excess before the end-of-column release.
+  constexpr int64_t kRows = 400;
+  uint64_t rng = 0x9E3779B97F4A7C15ULL;
+  auto next_byte = [&] {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return static_cast<char>(' ' + (rng % 95));
+  };
+  const std::string tail(2000, 'a');
+  {
+    auto w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          w.GetTable("pax_clamp_tbl"));
+    for (int64_t i = 0; i < kRows; ++i) {
+      std::string prefix(1000, '\0');
+      for (char& ch : prefix) {
+        ch = next_byte();
+      }
+      ASSERT_SUCCESS(
+          tbl->Insert(w.txn_, Row({Value(prefix + tail)})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t baseline = budget.ColumnarUsed();
+  auto ro = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                        ro.GetTable("pax_clamp_tbl"));
+  struct Built {
+    size_t charge = 0;
+    size_t pax_bytes = 0;
+    size_t pax_blocks = 0;
+    size_t inline_varchar_blocks = 0;
+    uint64_t epoch_delta = 0;
+  };
+  auto build = [&] {
+    Built out;
+    const uint64_t epoch_before = budget.ColumnarReleaseEpoch();
+    std::shared_ptr<const LSTableStore> store =
+        BuildLSTableStore(ro.txn_, *tbl);
+    out.epoch_delta = budget.ColumnarReleaseEpoch() - epoch_before;
+    EXPECT_NE(store, nullptr);
+    if (store != nullptr) {
+      out.charge = store->memory_charge->Bytes();
+      EXPECT_EQ(budget.ColumnarUsed(), baseline + out.charge);
+      for (const LSTablePageBlock& blk : store->blocks) {
+        if (blk.columns.Contains(0) && blk.columns[0].pax_native) {
+          const LSTableColumnBlock& col = blk.columns[0];
+          out.pax_bytes += col.pax_native->EncodedBytes();
+          ++out.pax_blocks;
+          if (col.VarcharEnds().size() == blk.row_count) {
+            ++out.inline_varchar_blocks;
+          }
+        }
+      }
+    }
+    store.reset();
+    tbl->SetLSTableStore(nullptr);
+    tbl->SetProjectedLSTableStore(nullptr);
+    static_cast<void>(tbl->EvictIdleColumnarHeadroom(size_t{1} << 30));
+    EXPECT_EQ(budget.ColumnarUsed(), baseline);
+    return out;
+  };
+  Built plain;
+  {
+    ScopedEnvVar no_pax("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING", "1");
+    plain = build();
+  }
+
+  const Built pax = build();
+
+  EXPECT_EQ(plain.pax_blocks, 0U);
+  ASSERT_GE(pax.inline_varchar_blocks, 30U);
+  ASSERT_EQ(pax.charge, plain.charge + pax.pax_bytes);
+  // Without the in-loop clamp, encoding releases credit only once at the end
+  // of the column (+1). With the clamp, refilling a depleted slab and adding
+  // est_bytes - actual_bytes triggers at least one extra in-loop Release().
+  EXPECT_GE(pax.epoch_delta, plain.epoch_delta + 2);
   ASSERT_SUCCESS(ro.PreCommit());
 }
 

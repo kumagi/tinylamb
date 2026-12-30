@@ -1527,10 +1527,11 @@ void PopulatePaxNativeBlocks(LSTableStore* store, slot_t col_count) {
       std::vector<uint8_t> tmp_bytes;
       std::vector<uint32_t> tmp_ends;
       PaxColumnSchemeHint pax_hint;
-      // Bytes reserved in col_charge but not backing a block yet: below
-      // one slab plus one block estimate, released after the last block.
-      // A slab covers at most the estimates of the blocks still ahead and
-      // never runs reclaim hooks; only the exact shortfall does.
+      // Bytes reserved in col_charge but not backing a block yet: capped at
+      // kPaxEncodeChargeSlabBytes after each block, then released after the
+      // last block. `ahead` extrapolates from the current block's
+      // `est_bytes * left`, capped at kPaxEncodeChargeSlabBytes, and never runs
+      // reclaim hooks; only the exact shortfall does.
       size_t credit = 0;
       auto charge = [&](size_t bytes, size_t ahead) {
         if (bytes <= credit) {
@@ -1539,7 +1540,9 @@ void PopulatePaxNativeBlocks(LSTableStore* store, slot_t col_count) {
         }
         const size_t need = bytes - credit;
         const size_t slab =
-            std::max(need, std::min(kPaxEncodeChargeSlabBytes, need + ahead));
+            need > kPaxEncodeChargeSlabBytes
+                ? need
+                : std::min(kPaxEncodeChargeSlabBytes, need + ahead);
         if (slab > need && col_charge.TryAdd(slab)) {
           credit = slab - need;
           return true;
@@ -1613,6 +1616,10 @@ void PopulatePaxNativeBlocks(LSTableStore* store, slot_t col_count) {
         }
         if (est_bytes > actual_bytes) {
           credit += est_bytes - actual_bytes;
+          if (credit > kPaxEncodeChargeSlabBytes) {
+            col_charge.Release(credit - kPaxEncodeChargeSlabBytes);
+            credit = kPaxEncodeChargeSlabBytes;
+          }
         }
         col_blocks[bi] =
             std::make_shared<const PaxNativeBlock>(std::move(pax_blk));
