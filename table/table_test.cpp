@@ -3211,6 +3211,84 @@ TEST_F(TableTest, LstableBridgeTracksColumnarBudgetAndHandlesTightLimit) {
   ASSERT_SUCCESS(ro.PreCommit());
 }
 
+TEST_F(TableTest, PaxNativeEncodingChargesExactlyTheEncodedBytes) {
+  {
+    auto setup = rs_->BeginContext();
+    Schema schema("pax_charge_tbl", {Column("id", ValueType::kInt64),
+                                     Column("v", ValueType::kInt64),
+                                     Column("tag", ValueType::kVarChar)});
+    ASSERT_SUCCESS(rs_->CreateTable(setup, schema).GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  // Below 4096 rows the columns encode one after another.
+  constexpr int64_t kRows = 3000;
+  {
+    auto w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          w.GetTable("pax_charge_tbl"));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl->Insert(w.txn_, Row({Value(i), Value((i * 7) % 1000),
+                                   Value("tag_" + std::to_string(i % 50))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t baseline = budget.ColumnarUsed();
+  auto ro = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                        ro.GetTable("pax_charge_tbl"));
+  struct Built {
+    size_t charge = 0;
+    size_t pax_bytes = 0;
+    size_t pax_blocks = 0;
+  };
+  auto build = [&] {
+    Built out;
+    std::shared_ptr<const LSTableStore> store =
+        BuildLSTableStore(ro.txn_, *tbl);
+    EXPECT_NE(store, nullptr);
+    if (store != nullptr) {
+      out.charge = store->memory_charge->Bytes();
+      EXPECT_EQ(budget.ColumnarUsed() - baseline, out.charge);
+      for (const LSTablePageBlock& blk : store->blocks) {
+        for (slot_t c = 0; c < 3; ++c) {
+          if (blk.columns.Contains(c) && blk.columns[c].pax_native) {
+            out.pax_bytes += blk.columns[c].pax_native->EncodedBytes();
+            ++out.pax_blocks;
+          }
+        }
+      }
+    }
+    store.reset();
+    tbl->SetLSTableStore(nullptr);
+    tbl->SetProjectedLSTableStore(nullptr);
+    static_cast<void>(tbl->EvictIdleColumnarHeadroom(size_t{1} << 30));
+    EXPECT_EQ(budget.ColumnarUsed(), baseline);
+    return out;
+  };
+  Built plain;
+  {
+    ScopedEnvVar no_pax("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING", "1");
+    plain = build();
+  }
+
+  const Built pax = build();
+  Built tight;
+  {
+    ScopedColumnarLimit limit(baseline + pax.charge + (size_t{16} << 10));
+    tight = build();
+  }
+
+  EXPECT_EQ(plain.pax_blocks, 0U);
+  EXPECT_GT(pax.pax_blocks, 0U);
+  EXPECT_EQ(pax.charge, plain.charge + pax.pax_bytes);
+  EXPECT_EQ(tight.pax_blocks, pax.pax_blocks);
+  EXPECT_EQ(tight.charge, pax.charge);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
 TEST_F(TableTest, CollectSearchCandidatesRespectsTightStorageMemoryBudget) {
   const Schema schema(
       "search_budget_tbl",
