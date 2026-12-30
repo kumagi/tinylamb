@@ -28523,6 +28523,83 @@ TEST(PipelineP3bTest, CompactStringKeyTwelveByteKeysStayOutOfTheArena) {
   EXPECT_LE(used_is, used_ij + descriptors + kSlack);
 }
 
+TEST(PipelineP3bTest, CompactKeyCacheParityAcrossPrefetchMissSplitAndSpill) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("i", ValueType::kInt64),
+            Column("j", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  // > 16384 hash buckets turn on the pre-hash pass and staged prefetch; the
+  // three rounds mix probe hits and misses within each tile.
+  constexpr int64_t kGroups = 24000;
+  constexpr std::array<size_t, 5> kLens = {4, 9, 12, 13, 40};
+  std::vector<Row> rows;
+  for (int64_t round = 0; round < 3; ++round) {
+    for (int64_t g = 0; g < kGroups; ++g) {
+      const int64_t id = round == 0   ? g
+                         : round == 1 ? kGroups - 1 - g
+                                      : (g * 7919) % kGroups;
+      Value s =
+          id % 17 == 0 ? Value() : Value(PaddedKey(id % 9001, kLens[id % 5]));
+      rows.push_back(Row({std::move(s), Value(id / 9001), Value(id * 1000003),
+                          Value((id * 4) + round)}));
+    }
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 1024);
+
+  for (const std::vector<std::string>& keys :
+       {std::vector<std::string>{"s", "i"},
+        std::vector<std::string>{"i", "j"}}) {
+    const bool varchar = keys[0] == "s";
+    const Schema out_schema("o", {varchar ? Column("s", ValueType::kVarChar)
+                                          : Column("i", ValueType::kInt64),
+                                  varchar ? Column("i", ValueType::kInt64)
+                                          : Column("j", ValueType::kInt64),
+                                  Column("cnt", ValueType::kInt64),
+                                  Column("sm", ValueType::kInt64)});
+    std::map<std::string, std::pair<int64_t, int64_t>> expected;
+    for (const Row& r : rows) {
+      const std::string k =
+          varchar ? CanonicalKeyCell(r[0]) + CanonicalKeyCell(r[1])
+                  : CanonicalKeyCell(r[1]) + CanonicalKeyCell(r[2]);
+      auto& [c, s] = expected[k];
+      ++c;
+      s += r[3].AsInt64();
+    }
+    // NULL `s` folds ids that share `i`.
+    ASSERT_GT(expected.size(), size_t{20000});
+    for (size_t workers : {size_t{1}, size_t{3}}) {
+      for (int mode = 0; mode < 3; ++mode) {
+        SCOPED_TRACE(testing::Message() << "varchar=" << varchar << " workers="
+                                        << workers << " mode=" << mode);
+        const size_t budget = mode == 0 ? 0 : (size_t{512} << 10);
+        const StrKeyAggRun run =
+            RunStrKeyGroupAgg(in_schema, out_schema, keys, aggs, chunks,
+                              workers, budget, /*always_spill=*/mode == 2);
+
+        ASSERT_EQ(run.rows.size(), expected.size());
+        std::set<std::string> seen;
+        for (const Row& r : run.rows) {
+          const std::string k = CanonicalKeyOf(r, 2);
+          ASSERT_TRUE(expected.contains(k)) << k;
+          EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+          EXPECT_EQ(r[2].AsInt64(), expected.at(k).first) << k;
+          EXPECT_EQ(r[3].AsInt64(), expected.at(k).second) << k;
+        }
+        if (mode == 0) {
+          EXPECT_EQ(run.spill_bytes, 0U);
+        } else {
+          EXPECT_GT(run.spill_bytes, 0U);
+        }
+        EXPECT_EQ(run.used_after_teardown, 0U);
+      }
+    }
+  }
+}
+
 TEST(PipelineP3bTest, CountDistinctDoubleUnboxedCanonicalMergeSpillAndBatch) {
   using relational_detail::AggregateAccumulator;
   AggregateExpression agg(AggregationType::kCount, ColumnValueExp("x"),

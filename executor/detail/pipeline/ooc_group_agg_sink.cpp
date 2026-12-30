@@ -21475,6 +21475,87 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       key_ptrs[0] != nullptr && key_dbl_ptrs[0] == nullptr &&
       !group_limit_stop && !always_spill && !partition_.Partitioned() &&
       active_rows <= kDefaultVectorSize;
+  // Per-tile decoded-key cache: the pre-hash pass, the L11 probe, the miss
+  // insert, and the single-pass probe would otherwise decode a row's keys up
+  // to three times. Entries depend only on the tile: string views point into
+  // tile slices, dictionaries, or the tile's evaluated key columns, and
+  // compact VARCHAR keys are never collated, so no view refers to a folded
+  // temporary. They therefore stay valid across mid-tile flushes. The buffer
+  // spans at most one tile, is allocated on first use, and is billed to the
+  // query grant through a local batch cache that sink flushes do not touch.
+  struct KeyCacheMeta {
+    size_t extra_str_bytes{0};
+    uint16_t null_mask{0};
+    bool long_str{false};
+    bool filled{false};
+  };
+  bool key_cache_ok = ng > 0 && (use_varchar_keys || ng > 1) &&
+                      active_rows <= kDefaultVectorSize;
+  std::optional<QueryMemoryGrant::LocalBatchCache> key_cache_grant;
+  std::unique_ptr<int64_t[]> key_cache_vals;
+  std::unique_ptr<std::string_view[]> key_cache_strs;
+  std::unique_ptr<KeyCacheMeta[]> key_cache_meta;
+  auto key_cache_ready = [&]() -> bool {
+    if (key_cache_meta != nullptr) return true;
+    if (!key_cache_ok) return false;
+    key_cache_ok = false;
+    const size_t str_slots = use_varchar_keys ? active_rows * ng : 0;
+    const size_t bytes = (active_rows * ng * sizeof(int64_t)) +
+                         (str_slots * sizeof(std::string_view)) +
+                         (active_rows * sizeof(KeyCacheMeta));
+    if (ctx != nullptr) {
+      key_cache_grant.emplace(&ctx->grant, 0);
+      if (!key_cache_grant->Reserve(bytes)) return false;
+    }
+    const Status st = RunAllocSafe(
+        [&]() -> Status {
+          key_cache_vals =
+              std::make_unique_for_overwrite<int64_t[]>(active_rows * ng);
+          if (str_slots > 0) {
+            key_cache_strs =
+                std::make_unique_for_overwrite<std::string_view[]>(str_slots);
+          }
+          key_cache_meta = std::make_unique<KeyCacheMeta[]>(active_rows);
+          return Status::kSuccess;
+        },
+        "compact key cache out of memory", SC::kMemoryLimitExceeded);
+    if (!st.ok()) {
+      key_cache_vals.reset();
+      key_cache_strs.reset();
+      key_cache_meta.reset();
+      if (key_cache_grant.has_value()) key_cache_grant->ReleaseAll();
+      return false;
+    }
+    key_cache_ok = true;
+    return true;
+  };
+  // Records the keys `load_key` just decoded for logical row `idx`.
+  auto key_cache_store = [&](size_t idx, uint16_t null_mask,
+                             size_t extra_str_bytes) {
+    if (!key_cache_ready() || key_cache_meta[idx].filled) return;
+    std::copy_n(kvals.data(), ng, &key_cache_vals[idx * ng]);
+    if (key_cache_strs != nullptr) {
+      std::copy_n(kstrs.data(), ng, &key_cache_strs[idx * ng]);
+    }
+    key_cache_meta[idx] = KeyCacheMeta{extra_str_bytes, null_mask,
+                                       key_has_long_str, /*filled=*/true};
+  };
+  // `load_key(rows[idx], ...)`, served from the cache when present.
+  auto load_key_at = [&](size_t idx, uint16_t* null_mask_out,
+                         size_t* extra_str_bytes_out) {
+    if (key_cache_meta != nullptr && key_cache_meta[idx].filled) {
+      const KeyCacheMeta& m = key_cache_meta[idx];
+      std::copy_n(&key_cache_vals[idx * ng], ng, kvals.data());
+      if (key_cache_strs != nullptr) {
+        std::copy_n(&key_cache_strs[idx * ng], ng, kstrs.data());
+      }
+      key_has_long_str = m.long_str;
+      *null_mask_out = m.null_mask;
+      *extra_str_bytes_out = m.extra_str_bytes;
+      return;
+    }
+    load_key(rows[idx], null_mask_out, extra_str_bytes_out);
+  };
   bool compact_hashes_ready = false;
   auto ensure_single_int_prefetch_hashes = [&]() {
     if (!use_prefetch || compact_hashes_ready) return;
@@ -21500,6 +21581,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         uint16_t nm = 0;
         size_t es = 0;
         load_key(rows[i], &nm, &es);
+        key_cache_store(i, nm, es);
         compact_hashes_[i] = key_has_long_str
                                  ? CompactState::MixKeyWithStrings(
                                        kvals.data(), kstrs.data(), nm, ng,
@@ -21509,25 +21591,47 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       compact_hashes_ready = true;
     }
   }
+  // Staged software prefetch, by distance ahead in probe order: +8 the home
+  // bucket, +4 that bucket's group (NULL mask, key words, CompactStringKeys,
+  // state record), +2 the arena bytes of its > 12-byte stored keys.
   auto prefetch_ahead = [&](size_t cur_i, size_t limit_i,
                             auto&& index_at) noexcept {
     if (!use_prefetch || compact_->buckets.empty()) return;
-    const size_t bmask = compact_->buckets.size() - 1;
+    const CompactState& cs = *compact_;
+    const size_t bmask = cs.buckets.size() - 1;
+    const auto home_gid = [&](size_t i) noexcept -> uint32_t {
+      const uint32_t gid =
+          cs.buckets[HashSpec::Bucket(compact_hashes_[index_at(i)], bmask)].gid;
+      return gid < cs.num_groups ? gid : CompactState::kEmptyBucket;
+    };
     if (cur_i + 8 < limit_i) {
-      __builtin_prefetch(&compact_->buckets[HashSpec::Bucket(
+      __builtin_prefetch(&cs.buckets[HashSpec::Bucket(
                              compact_hashes_[index_at(cur_i + 8)], bmask)],
                          0, 1);
     }
     if (cur_i + 4 < limit_i) {
-      const uint32_t pgid =
-          compact_
-              ->buckets[HashSpec::Bucket(compact_hashes_[index_at(cur_i + 4)],
-                                         bmask)]
-              .gid;
-      if (pgid != CompactState::kEmptyBucket) {
-        __builtin_prefetch(&compact_->keys[static_cast<size_t>(pgid) * ng], 0,
-                           1);
-        __builtin_prefetch(compact_->GroupPtr(pgid), 0, 1);
+      if (const uint32_t pgid = home_gid(cur_i + 4);
+          pgid != CompactState::kEmptyBucket) {
+        const size_t g = pgid;
+        __builtin_prefetch(&cs.key_nulls[g], 0, 1);
+        __builtin_prefetch(&cs.keys[g * ng], 0, 1);
+        if (cs.num_str_keys > 0) {
+          __builtin_prefetch(&cs.str_keys[g * cs.num_str_keys], 0, 1);
+        }
+        __builtin_prefetch(cs.GroupPtr(g), 0, 1);
+      }
+    }
+    if (use_varchar_keys && cs.num_str_keys > 0 && !cs.str_arena.empty() &&
+        cur_i + 2 < limit_i) {
+      if (const uint32_t pgid = home_gid(cur_i + 2);
+          pgid != CompactState::kEmptyBucket) {
+        const CompactState::CompactStringKey* sk =
+            &cs.str_keys[static_cast<size_t>(pgid) * cs.num_str_keys];
+        for (size_t o = 0; o < cs.num_str_keys; ++o) {
+          if (!sk[o].IsInlined() && sk[o].tail_or_off < cs.str_arena.size()) {
+            __builtin_prefetch(cs.str_arena.data() + sk[o].tail_or_off, 0, 1);
+          }
+        }
       }
     }
   };
@@ -22499,7 +22603,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
         uint16_t null_mask = 0;
         size_t extra_str_bytes = 0;
-        load_key(phys_r, &null_mask, &extra_str_bytes);
+        load_key_at(idx, &null_mask, &extra_str_bytes);
         if (!use_varchar_keys && ng == 1 && has_last_i64_key &&
             null_mask == last_i64_null && kvals[0] == last_i64_key) {
           compact_gids_[idx] = last_i64_gid;
@@ -22532,6 +22636,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         compact_gids_[idx] = gid;
         if (gid == CompactState::kEmptyBucket) {
           compact_miss_buf_.push_back(static_cast<uint16_t>(idx));
+          key_cache_store(idx, null_mask, extra_str_bytes);
         } else if (!use_varchar_keys && ng == 1) {
           has_last_i64_key = true;
           last_i64_key = kvals[0];
@@ -22565,7 +22670,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                        [&](size_t i) { return compact_miss_buf_[i]; });
         uint16_t null_mask = 0;
         size_t extra_str_bytes = 0;
-        load_key(rows[idx], &null_mask, &extra_str_bytes);
+        load_key_at(idx, &null_mask, &extra_str_bytes);
         bool flushed_this_row = false;
         RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
                                           &flushed_this_row));
@@ -22591,7 +22696,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
         uint16_t null_mask = 0;
         size_t extra_str_bytes = 0;
-        load_key(phys_r, &null_mask, &extra_str_bytes);
+        load_key_at(idx, &null_mask, &extra_str_bytes);
         if (!large_any_str_tile && !use_varchar_keys && ng == 1 &&
             has_last_i64_key && null_mask == last_i64_null &&
             kvals[0] == last_i64_key) {
