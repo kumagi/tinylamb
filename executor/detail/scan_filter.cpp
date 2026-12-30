@@ -1515,18 +1515,19 @@ CompiledScanFilter CompileScanFilter(const Exprs& predicates,
     ScopedReclaimHook reclaim_hook;
 
     ScanFilterCache()
-        : reclaim_hook(ReclaimStage::kColumnar, [this](size_t) -> size_t {
-            size_t total_freed = 0;
-            for (CacheShard& shard : shards) {
-              std::unique_lock<std::mutex> lk(shard.mu, std::try_to_lock);
-              if (!lk.owns_lock() || shard.entries.empty()) {
-                continue;
-              }
-              total_freed += shard.charge.Bytes();
-              shard.Clear(total_charged);
-            }
-            return total_freed;
-          }) {}
+        : reclaim_hook(
+              ReclaimStage::kQueryMetadataCache, [this](size_t) -> size_t {
+                size_t total_freed = 0;
+                for (CacheShard& shard : shards) {
+                  std::unique_lock<std::mutex> lk(shard.mu, std::try_to_lock);
+                  if (!lk.owns_lock() || shard.entries.empty()) {
+                    continue;
+                  }
+                  total_freed += shard.charge.Bytes();
+                  shard.Clear(total_charged);
+                }
+                return total_freed;
+              }) {}
   };
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   static auto* const cache = new ScanFilterCache();

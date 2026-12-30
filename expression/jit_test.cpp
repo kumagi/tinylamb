@@ -3673,8 +3673,9 @@ TEST(JitTest, PoolPressureSkipsPinnedCodeAndReclaimsNextKernel) {
     ASSERT_GT(both, pinned);
     budget.SetColumnarPoolLimitForTest(both);
 
-    ASSERT_TRUE(budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1));
-    budget.Release(MemoryPoolKind::kColumnar, 1);
+    ASSERT_TRUE(budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1,
+                                             MemoryReservePriority::kHigh));
+    budget.Release(MemoryPoolKind::kColumnar, 1, MemoryReservePriority::kHigh);
 
     EXPECT_EQ(budget.ColumnarUsed(), pinned);
     EXPECT_EQ(cache.TotalCachedBytes() - cache.IdlePoolBytes(),
@@ -34372,6 +34373,165 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
                                    std::span(&bnd_mm_all, 1)));
     }
   }
+}
+
+TEST(JitTest, HighPriorityJitCompilesWhenNormalColumnarPinFillsHeadroom) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  const size_t saved_col_limit = budget.ColumnarPoolLimit();
+  const size_t saved_high_reserve = budget.ColumnarHighPriorityReserve();
+  bool override_high = false;
+  const ScopeExit restore([&] {
+    DrainBackgroundTasksForTest();
+    (void)cache.Reclaim(SIZE_MAX);
+    budget.SetColumnarPoolLimitForTest(saved_col_limit);
+    if (override_high) {
+      budget.SetColumnarHighPriorityReserveForTest(saved_high_reserve);
+    }
+  });
+  const size_t baseline_col = budget.ColumnarUsed();
+  const size_t baseline_high = budget.ColumnarHighPriorityUsed();
+  const size_t col_cap = baseline_col + (size_t{24} << 20);
+  budget.SetColumnarPoolLimitForTest(col_cap);
+  size_t high_reserve = budget.ColumnarHighPriorityReserve();
+  if (high_reserve < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes ||
+      high_reserve >= col_cap - baseline_col) {
+    override_high = true;
+    high_reserve = size_t{6} << 20;
+    budget.SetColumnarHighPriorityReserveForTest(high_reserve);
+  }
+  ASSERT_GT(col_cap - baseline_col, high_reserve);
+  const size_t pin_bytes = (col_cap - high_reserve) - baseline_col;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, pin_bytes,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kNormal));
+  const ScopeExit unpin([&] {
+    budget.Release(MemoryPoolKind::kColumnar, pin_bytes,
+                   MemoryReservePriority::kNormal);
+  });
+  ASSERT_FALSE(budget.TryReserve(MemoryPoolKind::kColumnar, 1,
+                                 /*respect_soft_limit=*/true,
+                                 MemoryReservePriority::kNormal));
+
+  {
+    auto kernel = JitInt64Kernels::CompileStage(AffineStage());
+    ASSERT_TRUE(WarmStage(kernel));
+    EXPECT_GT(budget.ColumnarHighPriorityUsed(), baseline_high);
+    const int64_t in_val = 5;
+    const LambScalar::Input in{&in_val, nullptr};
+    const int64_t lits[] = {3, 2};
+    int64_t out_val = 0;
+    uint64_t out_null = 1;
+    ASSERT_EQ(kernel->RunStage(&in, lits, nullptr, 1, &out_val, &out_null), 1U);
+    EXPECT_EQ(out_null, 0U);
+    EXPECT_EQ(out_val, 17);
+  }
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+
+  EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_col + pin_bytes);
+}
+
+TEST(JitTest, ColumnarReclaimOrderProtectsJitFromNormalAndEvictsCachesFirst) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  const size_t saved_col_limit = budget.ColumnarPoolLimit();
+  const size_t saved_high_reserve = budget.ColumnarHighPriorityReserve();
+  bool override_high = false;
+  size_t col_held = 0;
+  size_t meta_held = 0;
+  const ScopeExit restore([&] {
+    DrainBackgroundTasksForTest();
+    if (col_held > 0) {
+      budget.Release(MemoryPoolKind::kColumnar, col_held,
+                     MemoryReservePriority::kNormal);
+    }
+    if (meta_held > 0) {
+      budget.Release(MemoryPoolKind::kColumnar, meta_held,
+                     MemoryReservePriority::kNormal);
+    }
+    (void)cache.Reclaim(SIZE_MAX);
+    budget.SetColumnarPoolLimitForTest(saved_col_limit);
+    if (override_high) {
+      budget.SetColumnarHighPriorityReserveForTest(saved_high_reserve);
+    }
+  });
+  const size_t baseline_col = budget.ColumnarUsed();
+  const size_t baseline_high = budget.ColumnarHighPriorityUsed();
+  const auto stage = PredicateStage(BinaryOperation::kNotEquals);
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
+  const size_t jit_bytes = budget.ColumnarUsed() - baseline_col;
+  ASSERT_GT(jit_bytes, 0U);
+  ASSERT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high + jit_bytes);
+
+  constexpr size_t kChunk = size_t{64} << 10;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, kChunk,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kNormal));
+  col_held = kChunk;
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, kChunk,
+                                /*respect_soft_limit=*/true,
+                                MemoryReservePriority::kNormal));
+  meta_held = kChunk;
+  std::vector<const char*> order;
+  const ScopedReclaimHook col_hook(ReclaimStage::kColumnar, [&](size_t) {
+    order.push_back("columnar");
+    const size_t freed = std::exchange(col_held, 0);
+    if (freed > 0) {
+      budget.Release(MemoryPoolKind::kColumnar, freed,
+                     MemoryReservePriority::kNormal);
+    }
+    return freed;
+  });
+  const ScopedReclaimHook meta_hook(
+      ReclaimStage::kQueryMetadataCache, [&](size_t) {
+        order.push_back("metadata");
+        const size_t freed = std::exchange(meta_held, 0);
+        if (freed > 0) {
+          budget.Release(MemoryPoolKind::kColumnar, freed,
+                         MemoryReservePriority::kNormal);
+        }
+        return freed;
+      });
+  budget.SetColumnarPoolLimitForTest(budget.ColumnarUsed());
+  if (budget.ColumnarHighPriorityReserve() != 0) {
+    override_high = true;
+    budget.SetColumnarHighPriorityReserveForTest(0);
+  }
+  const size_t req = (2 * kChunk) + 1;
+
+  EXPECT_FALSE(budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, req,
+                                            MemoryReservePriority::kNormal));
+  EXPECT_EQ(order, (std::vector<const char*>{"columnar", "metadata"}));
+  EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
+
+  order.clear();
+  budget.ReserveForced(MemoryPoolKind::kColumnar, kChunk,
+                       MemoryReservePriority::kNormal);
+  col_held = kChunk;
+  budget.ReserveForced(MemoryPoolKind::kColumnar, kChunk,
+                       MemoryReservePriority::kNormal);
+  meta_held = kChunk;
+  budget.SetColumnarPoolLimitForTest(budget.ColumnarUsed());
+  const bool high_ok = budget.TryReserveWithReclaim(
+      MemoryPoolKind::kColumnar, req, MemoryReservePriority::kHigh);
+  if (high_ok) {
+    budget.Release(MemoryPoolKind::kColumnar, req,
+                   MemoryReservePriority::kHigh);
+  }
+
+  EXPECT_TRUE(high_ok);
+  EXPECT_EQ(order, (std::vector<const char*>{"columnar", "metadata"}));
+  EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
+  EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_col);
 }
 
 }  // namespace tinylamb

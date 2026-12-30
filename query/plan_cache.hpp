@@ -1761,7 +1761,7 @@ class PreparedPlanCache {
   };
 
   PreparedPlanCache()
-      : reclaim_hook_(ReclaimStage::kColumnar,
+      : reclaim_hook_(ReclaimStage::kQueryMetadataCache,
                       [this](size_t n) { return Reclaim(n); }) {}
   ~PreparedPlanCache() {
     reclaim_hook_.Reset();

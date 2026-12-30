@@ -997,7 +997,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   bool is_stage{};
   LambScalar::Bindings filter_bindings{};
   bool needs_arena{};
-  ProcessMemoryCharge output_charge{MemoryPoolKind::kColumnar};
+  ProcessMemoryCharge output_charge{MemoryPoolKind::kColumnar, 0, false,
+                                    MemoryReservePriority::kHigh};
   vector<LambScalar::Bindings> output_bindings;
   vector<LambScalar::DecimalInput> decimal_outputs;
   StageDiagFrame diag_filter;
