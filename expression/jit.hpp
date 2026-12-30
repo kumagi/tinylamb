@@ -554,19 +554,24 @@ class JitHtProbeStage {
   //    `mixed == 0`, every record on the chain carries `salt16`, so a salt
   //    mismatch is a miss without touching the slab.
   //  - record `rid` at `slab + rid * stride`: `[u32 next | u16 salt | u16 0 |
-  //    u64 key[0 .. key_words)]`. Only raw 8 B INT64/DATE/TIME keys are packed
-  //    densely inline (in key order), so the compiled probes compare inline
-  //    keys without dereferencing the build tuple; other key types allocate no
-  //    slab word and compare through the tuple row or `build_codes`.
-  // A probe requires `key_words` to equal the count of inline
-  // (`code_bytes == 8` / INT64/DATE/TIME) keys and
-  // `stride == TupleRecordStride(key_words)`.
+  //    u64 key[0 .. key_words) | slice words]`. Raw 8 B INT64/DATE/TIME keys
+  //    are packed densely first (in key order), so the compiled probes compare
+  //    inline keys without dereferencing the build tuple. P3-1a binary
+  //    (`Collation::kNone`) VARCHAR keys then follow as 16 B zero-padded
+  //    `StringSlice`s (2 words each, in key order; `len > 12` slices point
+  //    into the build tuple arena). Other key types allocate no slab word and
+  //    compare through the tuple row or `build_codes`.
+  // `key_words` counts the leading INT64 words and `slice_words` the trailing
+  // slice words; every probe requires
+  // `stride == TupleRecordStride(key_words + slice_words)`, and the integer
+  // kernels also require `key_words` to equal their `code_bytes == 8` keys.
   struct TupleTable {
     const uint64_t* dir{nullptr};
     const uint8_t* slab{nullptr};
     uint64_t mask{0};
     uint64_t stride{0};
     uint64_t key_words{0};
+    uint64_t slice_words{0};
   };
   static constexpr uint32_t kTupleNil = UINT32_MAX;
   static constexpr uint64_t kTupleDirEmpty = kTupleNil;

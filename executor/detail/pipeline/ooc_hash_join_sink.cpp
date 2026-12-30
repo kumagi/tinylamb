@@ -2026,12 +2026,53 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
 constexpr uint32_t kTupleNil = JitHtProbeStage::kTupleNil;
 using TupleHashTable = OocHashJoinContext::TupleHashTable;
 
+// P3-1a: whether build key `k` (a binary VARCHAR equi-key) may be packed into
+// the K18a slab as a zero-padded 16 B `StringSlice`. Requires both key
+// columns to be untagged binary text and no case-insensitive promotion at
+// probe time, so slice equality matches `TupleRowKeysEqual`.
+bool TupleSliceKeyEligible(const OocHashJoinContext& jc,
+                           const ooc::TupleRowLayout& layout, size_t k) {
+  const Spec& spec = jc.spec;
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  if (k >= bcols.size() || k >= pcols.size() ||
+      bcols.size() > JitHtProbeStage::kMaxCompositeKeys ||
+      jc.probe_may_promote_ci || jc.any_null_safe ||
+      bcols[k] >= layout.ColumnCount() ||
+      layout.TypeAt(bcols[k]) != ValueType::kVarChar) {
+    return false;
+  }
+  if (k < jc.build_key_ci.size() && jc.build_key_ci[k] != 0) return false;
+  const Schema& bschema = BuildSchema(spec);
+  const Schema& pschema = ProbeSchema(spec);
+  if (bcols[k] >= bschema.ColumnCount() || pcols[k] >= pschema.ColumnCount()) {
+    return false;
+  }
+  const Column& bc = bschema.GetColumn(bcols[k]);
+  const Column& pc = pschema.GetColumn(pcols[k]);
+  return bc.Type() == ValueType::kVarChar && pc.Type() == ValueType::kVarChar &&
+         CollationOf(bc.GetCollation()) == Collation::kNone &&
+         CollationOf(pc.GetCollation()) == Collation::kNone;
+}
+
+// Count of P3-1a slab-inlined slice keys for `layout` (0 for pure-INT64 keys).
+size_t TupleSliceKeyCount(const OocHashJoinContext& jc,
+                          const ooc::TupleRowLayout& layout) {
+  size_t n = 0;
+  for (size_t k = 0; k < BuildCols(jc.spec).size(); ++k) {
+    if (TupleSliceKeyEligible(jc, layout, k)) ++n;
+  }
+  return n;
+}
+
 // K18a: builds the colocated salted block table (`jc.tuple_table`) over the
 // tuple collection. `prepaid_index_bytes` is the index reservation the caller
 // already holds for this build (Finalize's `BuildIndexBytes` when the table
-// replaces the row index); only the excess is reserved here. A denied
-// reservation or a failed table allocation keeps the collection without an
-// index so the caller takes the row path.
+// replaces the row index); only the excess is reserved here. P3-1a slice
+// words are reserved with the table; a denied slice reservation (or slab
+// allocation) retries the INT64-only layout. A denied reservation or a failed
+// table allocation of that layout keeps the collection without an index so
+// the caller takes the row path.
 Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
                                          ooc::TupleDataCollection collection,
                                          size_t parallel_dop = 1,
@@ -2063,49 +2104,98 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
     std::vector<size_t> key_ordinals(bkey_cols.size());
     std::iota(key_ordinals.begin(), key_ordinals.end(), size_t{0});
     const auto& tlayout = collection.Layout();
+    // Leading INT64/DATE/TIME words (key order), then 2-word slices.
     std::array<size_t, JitHtProbeStage::kMaxCompositeKeys> inline_off{};
-    uint32_t key_words = 0;
-    if (bkey_cols.size() <= JitHtProbeStage::kMaxCompositeKeys) {
-      for (const size_t bc : bkey_cols) {
-        const ValueType t = tlayout.TypeAt(bc);
+    std::array<size_t, JitHtProbeStage::kMaxCompositeKeys> slice_off{};
+    uint32_t int_words = 0;
+    uint32_t slice_keys = 0;
+    std::array<TupleHashTable::KeyKind, JitHtProbeStage::kMaxCompositeKeys>
+        key_kind{};
+    std::array<uint8_t, JitHtProbeStage::kMaxCompositeKeys> key_word{};
+    std::array<bool, JitHtProbeStage::kMaxCompositeKeys> slice_ok{};
+    const bool fits_keys =
+        bkey_cols.size() <= JitHtProbeStage::kMaxCompositeKeys;
+    if (fits_keys) {
+      for (size_t k = 0; k < bkey_cols.size(); ++k) {
+        const ValueType t = tlayout.TypeAt(bkey_cols[k]);
         if (t == ValueType::kInt64 || t == ValueType::kDate ||
             t == ValueType::kTime) {
-          inline_off[key_words++] = tlayout.OffsetAt(bc);
+          key_kind[k] = TupleHashTable::KeyKind::kInt64;
+          key_word[k] = static_cast<uint8_t>(int_words);
+          inline_off[int_words++] = tlayout.OffsetAt(bkey_cols[k]);
+        } else {
+          slice_ok[k] = TupleSliceKeyEligible(jc, tlayout, k);
+          if (slice_ok[k]) ++slice_keys;
         }
       }
     }
-    const uint32_t stride = JitHtProbeStage::TupleRecordStride(key_words);
-    const size_t table_bytes = TupleHashTable::Bytes(nbuckets, bn, stride);
-    const size_t charge = table_bytes > prepaid_index_bytes
-                              ? table_bytes - prepaid_index_bytes
-                              : 0U;
     BatchCache* const grant = jc.resident_grant_cache.get();
-    if (grant != nullptr && charge > 0U && !grant->Reserve(charge)) {
+    TupleHashTable table;
+    size_t charge = 0;
+    uint32_t key_words = 0;
+    uint32_t stride = 0;
+    // Lays out the record (`with_slices`), reserves its excess over the
+    // prepaid index and allocates `table`; false (nothing held) on a denied
+    // reservation or a failed allocation.
+    auto try_layout = [&](bool with_slices) -> bool {
+      key_words = int_words + (with_slices ? 2U * slice_keys : 0U);
+      stride = JitHtProbeStage::TupleRecordStride(key_words);
+      const size_t table_bytes = TupleHashTable::Bytes(nbuckets, bn, stride);
+      charge = table_bytes > prepaid_index_bytes
+                   ? table_bytes - prepaid_index_bytes
+                   : 0U;
+      if (grant != nullptr && charge > 0U && !grant->Reserve(charge)) {
+        return false;
+      }
+      const size_t lines = (bn * stride + sizeof(TupleHashTable::Line) - 1) /
+                           sizeof(TupleHashTable::Line);
+      table = {};
+      const Status alloc_st = RunAllocSafe([&]() {
+        table.dir = std::make_unique_for_overwrite<uint64_t[]>(nbuckets);
+        table.slab =
+            std::make_unique_for_overwrite<TupleHashTable::Line[]>(lines);
+      });
+      if (!alloc_st.ok()) {
+        table = {};
+        if (grant != nullptr && charge > 0U) grant->Release(charge);
+        return false;
+      }
+      table.key_kind = key_kind;
+      table.key_word = key_word;
+      table.all_keys_inline = fits_keys && !bkey_cols.empty();
+      uint32_t s = 0;
+      for (size_t k = 0; k < bkey_cols.size() && fits_keys; ++k) {
+        if (key_kind[k] == TupleHashTable::KeyKind::kInt64) continue;
+        if (!with_slices || !slice_ok[k]) {
+          table.all_keys_inline = false;
+          continue;
+        }
+        table.key_kind[k] = TupleHashTable::KeyKind::kSlice;
+        table.key_word[k] = static_cast<uint8_t>(int_words + 2U * s);
+        slice_off[s++] = tlayout.OffsetAt(bkey_cols[k]);
+      }
+      return true;
+    };
+    const bool laid_out =
+        (slice_keys > 0U && try_layout(/*with_slices=*/true)) ||
+        try_layout(/*with_slices=*/false);
+    if (!laid_out) {
       jc.build_tuples.emplace(std::move(collection));
       return Status::kSuccess;
     }
+    const uint32_t slice_words = key_words - int_words;
     ScopeExit unreserve([&]() {
       if (grant != nullptr && charge > 0U) grant->Release(charge);
     });
-    TupleHashTable table;
-    const size_t lines = (bn * stride + sizeof(TupleHashTable::Line) - 1) /
-                         sizeof(TupleHashTable::Line);
-    const Status alloc_st = RunAllocSafe([&]() {
-      table.dir = std::make_unique_for_overwrite<uint64_t[]>(nbuckets);
-      table.slab =
-          std::make_unique_for_overwrite<TupleHashTable::Line[]>(lines);
-    });
-    if (!alloc_st.ok()) {
-      jc.build_tuples.emplace(std::move(collection));
-      return Status::kSuccess;
-    }
     table.buckets = nbuckets;
     table.rows = bn;
     table.stride = stride;
     table.key_words = key_words;
+    table.int_words = int_words;
     std::fill_n(table.dir.get(), nbuckets, JitHtProbeStage::kTupleDirEmpty);
     // Writes every field of record `rid` (padding included); NULL-key rows
-    // are never linked and keep zero keys.
+    // are never linked and keep zero keys. Inline (`len <= 12`) slices are
+    // re-zero-padded so 2-word equality matches `StringSlice::Equals`.
     auto stamp = [&](uint32_t rid, uint16_t salt, bool null_key) noexcept {
       uint8_t* rec = table.Rec(rid);
       std::memset(rec, 0, stride);
@@ -2113,9 +2203,17 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
                   sizeof(kTupleNil));
       std::memcpy(rec + JitHtProbeStage::kTupleRecSaltOff, &salt, sizeof(salt));
       if (null_key) return;
-      for (uint32_t k = 0; k < key_words; ++k) {
+      for (uint32_t k = 0; k < int_words; ++k) {
         std::memcpy(rec + JitHtProbeStage::kTupleRecKeyOff + 8U * k,
                     ptrs[rid] + inline_off[k], sizeof(uint64_t));
+      }
+      for (uint32_t s = 0; 2U * s < slice_words; ++s) {
+        StringSlice sl;
+        std::memcpy(&sl, ptrs[rid] + slice_off[s], sizeof(sl));
+        if (sl.IsInlined()) sl = StringSlice::MakeInline(sl.View());
+        std::memcpy(
+            rec + JitHtProbeStage::kTupleRecKeyOff + 8U * (int_words + 2U * s),
+            &sl, sizeof(sl));
       }
     };
     auto link = [&](size_t bucket, uint32_t rid) noexcept {
@@ -2539,6 +2637,92 @@ bool CanProbeTupleBatch(const JoinCtx& jc,
   return CanProbeTupleBatchWithKeys(jc, probe_tile, jc.tuple_probe_keys);
 }
 
+// P3-1a: whether every probe key of `probe_tile` can be compared against the
+// inline slab record alone (all keys inline, binary untagged probe text).
+// Callers fall back to `TupleRowKeysEqual` otherwise.
+bool CanCompareTupleInline(const JoinCtx& jc,
+                           const TileView& probe_tile) noexcept {
+  const auto& tt = jc.tuple_table;
+  const size_t nk = jc.tuple_probe_keys.size();
+  if (!tt.all_keys_inline || nk == 0 ||
+      nk > JitHtProbeStage::kMaxCompositeKeys ||
+      nk != jc.tuple_build_keys.size()) {
+    return false;
+  }
+  for (size_t k = 0; k < nk; ++k) {
+    const size_t pc = jc.tuple_probe_keys[k];
+    if (pc >= probe_tile.ColumnCount()) return false;
+    const TileColumnView& col = probe_tile.Col(pc);
+    if (col.encoding == TileEncoding::kRowRef || col.is_heterogeneous ||
+        col.has_mixed_collation || col.is_json ||
+        col.collation != Collation::kNone) {
+      return false;
+    }
+    switch (tt.key_kind[k]) {
+      case TupleHashTable::KeyKind::kInt64:
+        if ((col.logical_type != ValueType::kInt64 &&
+             col.logical_type != ValueType::kDate &&
+             col.logical_type != ValueType::kTime) ||
+            col.phys_type.kind == PhysTypeKind::kBoxedValue ||
+            col.phys_type.kind == PhysTypeKind::kNull) {
+          return false;
+        }
+        break;
+      case TupleHashTable::KeyKind::kSlice:
+        if (col.logical_type != ValueType::kVarChar ||
+            col.phys_type.kind != PhysTypeKind::kSlice16) {
+          return false;
+        }
+        break;
+      case TupleHashTable::KeyKind::kNone:
+        return false;
+    }
+  }
+  return true;
+}
+
+// P3-1a: SQL `=` of probe row `pr` (physical) against slab record `rec`
+// without touching the build tuple: INT64 words compare directly, `len <= 12`
+// slices compare their two zero-padded words and `len > 12` slices reject on
+// length + 4 B prefix before reading the tail. Requires
+// `CanCompareTupleInline`. Bit-identical to `TupleRowKeysEqual` there.
+bool TupleInlineKeysEqual(const TupleHashTable& tt, const uint8_t* rec,
+                          const TileView& probe, uint32_t pr,
+                          std::span<const size_t> probe_keys) noexcept {
+  if (pr == kNullRowIndex) return false;
+  const uint8_t* keys = rec + JitHtProbeStage::kTupleRecKeyOff;
+  for (size_t k = 0; k < probe_keys.size(); ++k) {
+    const TileColumnView& pcol = probe.Col(probe_keys[k]);
+    if (pcol.IsNullPhysical(pr)) return false;
+    const uint8_t* w = keys + 8U * tt.key_word[k];
+    if (tt.key_kind[k] == TupleHashTable::KeyKind::kInt64) {
+      int64_t bv = 0;
+      std::memcpy(&bv, w, sizeof(bv));
+      if (bv != tile_detail::ReadIntPhysical(pcol, pr)) return false;
+      continue;
+    }
+    StringSlice ps = tile_detail::ReadSlicePhysical(pcol, pr);
+    if (ps.IsInlined() && !pcol.repr.slice_zero_padded) {
+      ps = StringSlice::MakeInline(ps.View());
+    }
+    std::array<uint64_t, 2> bw{};
+    std::array<uint64_t, 2> pw{};
+    std::memcpy(bw.data(), w, sizeof(bw));
+    std::memcpy(pw.data(), &ps, sizeof(pw));
+    if (bw[0] != pw[0]) return false;
+    if (ps.IsInlined()) {
+      if (bw[1] != pw[1]) return false;
+      continue;
+    }
+    StringSlice bs;
+    std::memcpy(&bs, w, sizeof(bs));
+    if (std::memcmp(bs.tail.ptr + 4, ps.tail.ptr + 4, ps.length - 4U) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Encode repeated physical rows once, preserving the exact ordered bag
 // as a selection. The source may already have a selection of its own.
 // Reuse the match scratch after match accounting; never retain input pages.
@@ -2821,10 +3005,23 @@ Status ProbeTupleBatch(
     }
   }
   if (all_int) use_comp_dict = false;
-  if (tt.key_words != inline_key_words) {
+  // Integer kernels compare only the leading INT64 words; P3-1a slice words
+  // trail them (pure-INT64 tables have none).
+  if (tt.int_words != inline_key_words) {
     all_int = false;
     use_comp_dict = false;
   }
+  if (all_int && tt.SliceWords() != 0U) all_int = false;
+  const bool inline_cmp = CanCompareTupleInline(jc, probe_chunk);
+  // Build entry `e` matches logical probe row `lr` under SQL `=`.
+  auto keys_equal = [&](uint32_t e, uint32_t lr) noexcept {
+    if (inline_cmp) {
+      return TupleInlineKeysEqual(tt, tt.Rec(e), probe_chunk,
+                                  probe_chunk.MapRow(lr), jc.tuple_probe_keys);
+    }
+    return ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[e], probe_chunk, lr,
+                                  jc.tuple_build_keys, jc.tuple_probe_keys);
+  };
   bool jit_done = false;
   if (all_int || use_comp_dict) {
     static_assert(kPaxDictCodeMiss == std::numeric_limits<uint32_t>::max());
@@ -3172,10 +3369,7 @@ Status ProbeTupleBatch(
                 // stored salt equals `HashSpec::Salt16(hash(pr))`.
                 const uint16_t ws = tt.Salt(e0);
                 while (ce != kTupleNil && psel->size() < cap) {
-                  if (tt.Salt(ce) == ws &&
-                      ooc::TupleRowKeysEqual(bl, bptrs_p[ce], probe_chunk, pr,
-                                             jc.tuple_build_keys,
-                                             jc.tuple_probe_keys)) {
+                  if (tt.Salt(ce) == ws && keys_equal(ce, pr)) {
                     psel->push_back(pr);
                     bptrs_out->push_back(bptrs_p[ce]);
                     if (emit_ids) bsel_out->push_back(ce);
@@ -3244,9 +3438,7 @@ Status ProbeTupleBatch(
       bool found = false;
       while (cur_entry != kTupleNil) {
         if (tt.Salt(cur_entry) == salt &&
-            ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
-                                   probe_chunk, static_cast<uint32_t>(r),
-                                   jc.tuple_build_keys, jc.tuple_probe_keys)) {
+            keys_equal(cur_entry, static_cast<uint32_t>(r))) {
           found = true;
           break;
         }
@@ -3264,9 +3456,7 @@ Status ProbeTupleBatch(
     // Only a proven identical bucket permits skipping its links.
     if (encode && cur_entry != kTupleNil && jc.match_counts[cur_entry]) {
       if (tt.Salt(cur_entry) == salt &&
-          ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
-                                 probe_chunk, static_cast<uint32_t>(r),
-                                 jc.tuple_build_keys, jc.tuple_probe_keys)) {
+          keys_equal(cur_entry, static_cast<uint32_t>(r))) {
         const auto count = jc.match_counts[cur_entry];
         weights->values[psel->size()] = count;
         matched_count += count;
@@ -3280,9 +3470,7 @@ Status ProbeTupleBatch(
     bool matched = resumed;
     while (cur_entry != kTupleNil && psel->size() < cap) {
       if (tt.Salt(cur_entry) == salt &&
-          ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
-                                 probe_chunk, static_cast<uint32_t>(r),
-                                 jc.tuple_build_keys, jc.tuple_probe_keys)) {
+          keys_equal(cur_entry, static_cast<uint32_t>(r))) {
         psel->push_back(static_cast<uint32_t>(r));
         if (encode)
           weights->values[psel->size() - 1] = 1;
@@ -13292,6 +13480,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                                ? PipelineJoinHashIndex::EstimateFixedBytes(
                                      merged.RowCount(), KeyMode::kBytes)
                                : 0U;
+    // P3-1a slice words (16 B per build row and binary VARCHAR key) are
+    // charged with the table; offer the budget that growth first. A denied
+    // reservation still falls back to the INT64-only slab layout.
+    if (const size_t nslice = TupleSliceKeyCount(jc, merged.Layout());
+        ctx != nullptr && jc.resident_grant_cache != nullptr && nslice > 0U &&
+        merged.RowCount() <= SIZE_MAX / (32U * nslice)) {
+      const size_t extra = merged.RowCount() * 16U * nslice;
+      const size_t base =
+          mem_bytes_ > SIZE_MAX - prepaid ? SIZE_MAX : mem_bytes_ + prepaid;
+      TryGrowBudget(ctx, base > SIZE_MAX - extra ? SIZE_MAX : base + extra,
+                    extra);
+    }
     RETURN_IF_FAIL(BuildTupleJoinIndexFromCollection(ctx, jc, std::move(merged),
                                                      tuple_dop, prepaid));
     if (jc.tuple_index_ready) {

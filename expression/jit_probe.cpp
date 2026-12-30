@@ -3183,12 +3183,20 @@ std::pair<HtTupleHotCommon, HtTupleColdCtx> MakeTupleDescPair(
 }
 
 // A table is well-formed for a probe iff its records carry exactly `key_words`
-// packed inline key words. `slab` may be null only for a table without records
-// (every directory slot empty); it is never dereferenced then.
-bool TupleTableMatches(const JitHtProbeStage::TupleTable& t,
-                       uint32_t key_words) noexcept {
+// packed inline INT64 key words (plus, when `allow_slices`, an even number of
+// trailing P3-1a `StringSlice` words the probe never reads). `slab` may be
+// null only for a table without records (every directory slot empty); it is
+// never dereferenced then.
+bool TupleTableMatches(const JitHtProbeStage::TupleTable& t, uint32_t key_words,
+                       bool allow_slices = false) noexcept {
+  if (t.slice_words != 0U &&
+      (!allow_slices || (t.slice_words & 1U) != 0U ||
+       t.slice_words > 2U * JitHtProbeStage::kMaxCompositeKeys)) {
+    return false;
+  }
   return t.dir != nullptr && t.key_words == key_words &&
-         t.stride == JitHtProbeStage::TupleRecordStride(key_words);
+         t.stride == JitHtProbeStage::TupleRecordStride(
+                         key_words + static_cast<uint32_t>(t.slice_words));
 }
 
 // Inline key word `k` of a K18a tuple record.
@@ -3750,7 +3758,9 @@ size_t JitHtProbeStage::ProbeTupleComposite(
     if (cb != 1 && cb != 2 && cb != 4 && cb != 8) return SIZE_MAX;
     if (cb == 8) ++inline_key_words;
   }
-  if (!TupleTableMatches(table, inline_key_words)) return SIZE_MAX;
+  if (!TupleTableMatches(table, inline_key_words, /*allow_slices=*/true)) {
+    return SIZE_MAX;
+  }
   array<uint64_t, kMaxCompositeKeys> scratch{};
   uint64_t ccnt = 0;
   const auto [c, cold] =
@@ -3760,7 +3770,10 @@ size_t JitHtProbeStage::ProbeTupleComposite(
   if (fn_ != nullptr && kernel_ == Kernel::kTupleComposite) {
     CompiledModPtr spec_h;
     void* sfn = nullptr;
-    if (num_keys >= 1U && num_keys <= kMaxSpecializedCompositeKeys) {
+    // K17 specializations fold `TupleRecordStride(inline_key_words)`; tables
+    // with trailing P3-1a slice words run the runtime-stride generic kernel.
+    if (num_keys >= 1U && num_keys <= kMaxSpecializedCompositeKeys &&
+        table.slice_words == 0U) {
       const uint8_t tier_opt = ResolveProbeTierOpt(nullptr);
       const uint64_t spec_key = MakeCompositeSpecKey(
           tier_opt, mode, key_cols, num_keys, sel, out_cont_probe);

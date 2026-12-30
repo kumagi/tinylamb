@@ -3,6 +3,7 @@
 #define TINYLAMB_EXECUTOR_DETAIL_PIPELINE_OOC_SINKS_HPP
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -1471,12 +1472,23 @@ struct OocHashJoinContext {
       unsigned char bytes[64];
     };
     using Jit = JitHtProbeStage;
+    // P3-1a per-key inline slab form (`key_word[k]` is the record word index).
+    enum class KeyKind : uint8_t { kNone = 0, kInt64 = 1, kSlice = 2 };
     std::unique_ptr<uint64_t[]> dir;
     std::unique_ptr<Line[]> slab;
     size_t buckets{0};
     size_t rows{0};
     uint32_t stride{0};
+    // Total inline words: `int_words` leading INT64/DATE/TIME words, then
+    // `2 * slice keys` zero-padded 16 B binary VARCHAR `StringSlice` words.
+    // `stride == TupleRecordStride(key_words)`; pure-INT64 tables carry no
+    // slice words.
     uint32_t key_words{0};
+    uint32_t int_words{0};
+    // Every key column is inline, so probes may compare the record alone.
+    bool all_keys_inline{false};
+    std::array<KeyKind, JitHtProbeStage::kMaxCompositeKeys> key_kind{};
+    std::array<uint8_t, JitHtProbeStage::kMaxCompositeKeys> key_word{};
     size_t charged_bytes{0};
     [[nodiscard]] static size_t Bytes(size_t buckets, size_t rows,
                                       uint32_t stride) noexcept {
@@ -1503,8 +1515,11 @@ struct OocHashJoinContext {
     [[nodiscard]] uint16_t Salt(uint32_t rid) const noexcept {
       return Jit::TupleRecSalt(Rec(rid));
     }
+    [[nodiscard]] uint32_t SliceWords() const noexcept {
+      return key_words - int_words;
+    }
     [[nodiscard]] Jit::TupleTable View() const noexcept {
-      return {dir.get(), Rec(0), Mask(), stride, key_words};
+      return {dir.get(), Rec(0), Mask(), stride, int_words, SliceWords()};
     }
   };
   TupleHashTable tuple_table;
