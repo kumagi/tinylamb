@@ -17305,6 +17305,14 @@ OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
     dict->offsets.reserve(slots);
     dict->offsets.push_back(0);
     size_t bytes_charged = 0;
+    // Upper bound on the grant headroom past `bytes_charged`, learned from
+    // refused speculative steps (SIZE_MAX until one is refused).
+    size_t grant_step_cap = SIZE_MAX;
+    auto consume_cap = [&](size_t bytes) noexcept {
+      if (grant_step_cap != SIZE_MAX) {
+        grant_step_cap -= std::min(grant_step_cap, bytes);
+      }
+    };
     const size_t mask = cap - 1;
     for (size_t r = 0; r < rows; ++r) {
       if (has_nulls && flat.IsNullPhysical(static_cast<uint32_t>(r))) {
@@ -17332,22 +17340,35 @@ OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
           // (`charged` includes the row buffers): a dictionary that fits must
           // not fail on its last doubling. When the grant refuses the step,
           // the exact need plus the largest halved cushion that fits keeps
-          // the regrowth copies logarithmic.
+          // the regrowth copies logarithmic. Every refused step caps later
+          // speculative steps below it (the exact need is always tried, in
+          // case the grant has freed bytes), so the refusals across the
+          // whole build stay logarithmic too.
           const size_t doubled = bytes_charged <= SIZE_MAX / 2
                                      ? 2 * bytes_charged
                                      : std::numeric_limits<size_t>::max();
           const size_t room = max_bytes > charged ? max_bytes - charged : 0;
-          size_t target =
-              std::max(need, std::min(bytes_charged + room, doubled));
-          if (!reserve(target - bytes_charged)) {
-            if (target == need || !reserve(need - bytes_charged)) return none;
+          // `bytes_charged + room <= max_bytes`: no overflow.
+          const size_t step =
+              std::min({room, doubled - bytes_charged, grant_step_cap});
+          size_t target = std::max(need, bytes_charged + step);
+          if (reserve(target - bytes_charged)) {
+            consume_cap(target - bytes_charged);
+          } else {
+            if (target == need) return none;
+            grant_step_cap =
+                std::min(grant_step_cap, target - bytes_charged - 1);
+            if (!reserve(need - bytes_charged)) return none;
+            consume_cap(need - bytes_charged);
             const size_t cushion = target - need;
             target = need;
-            for (size_t extra = cushion / 2; extra >= 256; extra /= 2) {
+            for (size_t extra = cushion / 2; extra > 0; extra /= 2) {
               if (reserve(extra)) {
+                consume_cap(extra);
                 target += extra;
                 break;
               }
+              grant_step_cap = std::min(grant_step_cap, extra - 1);
             }
           }
           bytes_charged = target;
@@ -17359,6 +17380,7 @@ OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
           dict->bytes.swap(grown);
           if (dict->bytes.capacity() > bytes_charged) {
             if (!reserve(dict->bytes.capacity() - bytes_charged)) return none;
+            consume_cap(dict->bytes.capacity() - bytes_charged);
             bytes_charged = dict->bytes.capacity();
           }
         }

@@ -35968,7 +35968,8 @@ TEST(PipelineP3bTest, StarDimVarcharSurrogateDictsWaitForAFusibleBatch) {
 
 // P3-2: a dictionary whose strings need between half and all of the bytes its
 // budget leaves must still build instead of failing on its last doubling,
-// whether `max_bytes` or the query grant bounds it.
+// whether `max_bytes` or the query grant bounds it, and strings arriving once
+// the grant leaves under 256 bytes must not retry refused cushions.
 TEST(PipelineP3bTest, StarDimVarcharSurrogateDictFillsItsBudget) {
   if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
     GTEST_SKIP() << "LLVM fused stage JIT unavailable";
@@ -35984,6 +35985,15 @@ TEST(PipelineP3bTest, StarDimVarcharSurrogateDictFillsItsBudget) {
     int64_t fk_mod;
     size_t op_bytes;
     size_t grant_bytes;
+    // Dim rows from this one on hold distinct 2-byte strings.
+    size_t short_from{kDimRows};
+    // Tiles before this one skip the star path; this one builds the
+    // dictionary.
+    size_t build_tile{0};
+    // When set, the build finds this many bytes of grant headroom past its
+    // row buffers and the long strings.
+    std::optional<size_t> tail_headroom{};
+    uint64_t max_build_denials{4};
   };
   for (const Config cfg : {
            // A 128 KiB dictionary budget: 70400 string bytes fit beside the
@@ -36003,15 +36013,38 @@ TEST(PipelineP3bTest, StarDimVarcharSurrogateDictFillsItsBudget) {
                   .fk_mod = 64,
                   .op_bytes = size_t{64} << 20,
                   .grant_bytes = 2040000},
+           // The 1024 long strings fill exactly the last doubling (1024000
+           // bytes); the 76 short ones (152 bytes) must fit in the 200 bytes
+           // the grant leaves. Each refused step caps the next ones, so the
+           // short strings neither retry a large cushion nor give up on the
+           // sub-256-byte headroom. The first tile's groups (every group)
+           // are in place before, so the build's batch needs no more grant.
+           Config{.name = "grant bound with a short tail",
+                  .str_len = 1000,
+                  .fk_mod = 64,
+                  .op_bytes = size_t{64} << 20,
+                  .grant_bytes = size_t{8} << 20,
+                  .short_from = 1024,
+                  .build_tile = 1,
+                  .tail_headroom = 200,
+                  .max_build_denials = 20},
        }) {
     SCOPED_TRACE(cfg.name);
     mb.SetTestOpMemoryBytes(cfg.op_bytes);
     const Schema dim_schema("d", {Column("id", ValueType::kInt64),
                                   Column("s", ValueType::kVarChar)});
     DataChunk dim(dim_schema, kDimRows);
+    auto dim_str = [&cfg](int64_t r) {
+      if (static_cast<size_t>(r) < cfg.short_from) {
+        return PaddedKey(r, cfg.str_len);
+      }
+      const size_t t = static_cast<size_t>(r) - cfg.short_from;
+      return std::string{static_cast<char>('a' + (t / 26)),
+                         static_cast<char>('a' + (t % 26))};
+    };
     for (size_t r = 0; r < kDimRows; ++r) {
       dim.Append(Row({Value(static_cast<int64_t>(r)),
-                      Value(PaddedKey(static_cast<int64_t>(r), cfg.str_len))}));
+                      Value(dim_str(static_cast<int64_t>(r)))}));
     }
     TileArena dim_arena;
     TileView dim_tile;
@@ -36057,7 +36090,7 @@ TEST(PipelineP3bTest, StarDimVarcharSurrogateDictFillsItsBudget) {
     PipelineContext ctx(nullptr, std::move(grant), 1);
     std::map<std::pair<std::string, int64_t>, std::pair<int64_t, int64_t>> got;
     uint64_t surrogate_batches = 0;
-    uint64_t first_call_denials = 0;
+    uint64_t build_denials = 0;
     {
       OocGroupAggSink sink(
           sink_schema, {ColumnValueExp("s"), ColumnValueExp("yr")},
@@ -36074,7 +36107,7 @@ TEST(PipelineP3bTest, StarDimVarcharSurrogateDictFillsItsBudget) {
           const int64_t fk = (i * 7) % cfg.fk_mod;
           const int64_t yr = 2000 + (i % 3);
           facts.Append(Row({Value(fk), Value(yr), Value(i)}));
-          std::string key = PaddedKey(fk, cfg.str_len);
+          std::string key = dim_str(fk);
           joined.Append(Row({Value(std::string(key)), Value(yr), Value(i)}));
           auto& [sm, cnt] = expected[{std::move(key), yr}];
           sm += i;
@@ -36092,16 +36125,32 @@ TEST(PipelineP3bTest, StarDimVarcharSurrogateDictFillsItsBudget) {
         };
         std::array<uint64_t, 1> hits{};
         std::array<uint64_t, 1> nrej{};
+        QueryMemoryGrant::LocalBatchCache blocker(&ctx.grant, 0);
+        if (t == cfg.build_tile && cfg.tail_headroom.has_value()) {
+          // The build's row buffers, the long strings and the headroom.
+          const size_t slots = kDimRows + 1;
+          const size_t build_bytes =
+              (kDimRows * sizeof(int64_t)) +
+              (std::bit_ceil(2 * slots) * sizeof(uint32_t)) +
+              (slots * sizeof(size_t)) + (cfg.short_from * cfg.str_len) +
+              *cfg.tail_headroom;
+          ASSERT_LT(ctx.grant.UsedBytes() + build_bytes, cfg.grant_bytes);
+          ASSERT_TRUE(blocker.Reserve(cfg.grant_bytes - ctx.grant.UsedBytes() -
+                                      build_bytes));
+        }
         OocQueryMetrics metrics;
         std::optional<size_t> matched;
-        {
+        if (t >= cfg.build_tile) {
           const OocQueryScope scope(&metrics);
           ASSIGN_OR_ASSERT_FAIL(
               std::optional<size_t>, fused,
               sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
           matched = fused;
         }
-        if (t == 0) first_call_denials = metrics.Snapshot().grant_denials;
+        if (t == cfg.build_tile) {
+          build_denials = metrics.Snapshot().grant_denials;
+        }
+        blocker.ReleaseAll();
         if (!matched.has_value()) {
           TileView tile;
           ASSERT_SUCCESS(TileViewFromDataChunk(joined, arena, &tile));
@@ -36127,9 +36176,9 @@ TEST(PipelineP3bTest, StarDimVarcharSurrogateDictFillsItsBudget) {
 
     EXPECT_EQ(got, expected);
     EXPECT_GT(surrogate_batches, 0U);
-    // The first call builds the dictionary: a refused doubling costs one
-    // grant denial and a few halved cushions, not one per later string.
-    EXPECT_LE(first_call_denials, 4U);
+    // A refused doubling costs one grant denial and a few halved cushions,
+    // not one per later string.
+    EXPECT_LE(build_denials, cfg.max_build_denials);
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   }
 }
