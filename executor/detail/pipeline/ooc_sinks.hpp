@@ -571,10 +571,19 @@ class OocGroupAggSink final : public PipelineSink {
     size_t slice_n{0};
   };
   [[nodiscard]] bool CanConsumeStarProbeLeaf() const noexcept;
+  // Dimension-side uncollated VARCHAR group keys are fused through per-column
+  // surrogate codes (see `StarDimStringDict`): `compact_` stores the code
+  // while the fused kernel runs and is decoded back to VARCHAR keys before
+  // any other path reads it.
   [[nodiscard]] StatusOr<std::optional<size_t>> TryConsumeStarProbeLeaf(
       PipelineContext* ctx, size_t worker_id, const StarProbeLeafView& view,
       std::span<const size_t> col_map, std::span<uint64_t> out_step_hits,
       std::span<uint64_t> out_step_null_rej);
+  // Fused star batches committed with dimension VARCHAR surrogate codes
+  // (merged at Combine).
+  [[nodiscard]] uint64_t StarDimSurrogateBatches() const noexcept {
+    return star_dim_surrogate_batches_;
+  }
   [[nodiscard]] bool CompactCapableForTest() const noexcept {
     return compact_capable_;
   }
@@ -763,6 +772,13 @@ class OocGroupAggSink final : public PipelineSink {
   void ReleaseCompactKeyCache() noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
+  struct StarDimStringDict;
+  [[nodiscard]] StatusOr<std::shared_ptr<const StarDimStringDict>>
+  AcquireStarDimDict(PipelineContext* ctx, const TileView& build_tile,
+                     size_t col_idx);
+  [[nodiscard]] bool EncodeStarDimKeys(
+      std::span<const std::shared_ptr<const StarDimStringDict>> dicts);
+  [[nodiscard]] Status DecodeStarDimKeys();
   struct ChildBatch;
   std::unique_ptr<ChildBatch> child_batch_;
   struct CompactKeyCache;
@@ -871,6 +887,10 @@ class OocGroupAggSink final : public PipelineSink {
   uint64_t fused_filter_batches_{0};
   uint64_t fused_map_group_agg_batches_{0};
   uint64_t fused_star_group_agg_batches_{0};
+  uint64_t star_dim_surrogate_batches_{0};
+  // Per group key: the dictionary whose codes `compact_` currently stores in
+  // place of that VARCHAR key. Empty while `compact_` holds VARCHAR keys.
+  std::vector<std::shared_ptr<const StarDimStringDict>> star_dim_dicts_;
   uint8_t fused_map_consecutive_bailouts_{0};
   uint8_t fused_star_consecutive_bailouts_{0};
   bool in_fused_map_drain_{false};

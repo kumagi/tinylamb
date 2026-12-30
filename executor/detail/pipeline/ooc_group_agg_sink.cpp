@@ -5,6 +5,7 @@
 #include <bit>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -6357,6 +6358,77 @@ void OocGroupAggSink::BuildLayout() {
       child_stages_ ? &child_stages_->outputs : nullptr, stage_types);
 }
 
+// Build-side dictionary of one dimension VARCHAR column of a fused star chain
+// (`TryConsumeStarProbeLeaf`). Each distinct byte string gets a dense code in
+// first-occurrence order, so duplicate build rows share one code.
+// `row_to_code` maps every physical build row to its code (0 for NULL rows,
+// which `null_bm` flags) and feeds the fused grouped kernel as an INT64 dim
+// column. The strings are copied into `bytes`, so decoding never reads the
+// build tile. `charge` bills every buffer to the query grant and is declared
+// first so it is released after the buffers.
+struct OocGroupAggSink::StarDimStringDict {
+  static constexpr size_t kMaxBuildRows = size_t{1} << 20;
+  static constexpr size_t kMaxDistinct = size_t{1} << 16;
+  // Identity of the build-tile column a dictionary was built from.
+  struct Source {
+    const TileView* tile{nullptr};
+    size_t col{0};
+    const void* data{nullptr};
+    const uint64_t* null_bm{nullptr};
+    const void* dict_values{nullptr};
+    uint32_t rows{0};
+    TileEncoding encoding{TileEncoding::kFlat};
+
+    [[nodiscard]] static Source Of(const TileView& tile, size_t col) noexcept {
+      const TileColumnView& c = tile.Col(col);
+      return {.tile = &tile,
+              .col = col,
+              .data = c.data,
+              .null_bm = c.null_bm,
+              .dict_values = c.encoding == TileEncoding::kDict
+                                 ? c.meta.dict.values
+                                 : nullptr,
+              .rows = c.phys_rows,
+              .encoding = c.encoding};
+    }
+    bool operator==(const Source&) const = default;
+  };
+
+  std::optional<QueryMemoryGrant::LocalBatchCache> charge;
+  Source src;
+  std::vector<int64_t> row_to_code;
+  std::vector<uint64_t> null_bm;  // empty when no build row is NULL
+  std::vector<size_t> offsets;    // code c spans [offsets[c], offsets[c + 1])
+  std::string bytes;
+  std::vector<uint32_t> index;  // open addressing: code + 1, 0 = empty
+
+  [[nodiscard]] bool Matches(const TileView& tile, size_t col) const noexcept {
+    return col < tile.ColumnCount() && src == Source::Of(tile, col);
+  }
+  [[nodiscard]] size_t Distinct() const noexcept {
+    return offsets.empty() ? 0 : offsets.size() - 1;
+  }
+  [[nodiscard]] std::string_view At(int64_t code) const noexcept {
+    const auto c = static_cast<size_t>(code);
+    assert(c < Distinct());
+    return {bytes.data() + offsets[c], offsets[c + 1] - offsets[c]};
+  }
+  // Code of `sv`, or -1 when absent.
+  [[nodiscard]] int64_t Find(std::string_view sv) const noexcept {
+    const size_t mask = index.size() - 1;
+    for (size_t i = static_cast<size_t>(HashBytes64(sv)) & mask;;
+         i = (i + 1) & mask) {
+      const uint32_t e = index[i];
+      if (e == 0) return -1;
+      if (At(e - 1) == sv) return static_cast<int64_t>(e) - 1;
+    }
+  }
+  // Null result: the column is ineligible (collated, mixed, JSON, too many
+  // rows / distinct values / bytes) or the grant refused the dictionary.
+  [[nodiscard]] static std::shared_ptr<const StarDimStringDict> Build(
+      PipelineContext* ctx, const TileView& tile, size_t col);
+};
+
 struct OocGroupAggSink::FusedMapPlan {
   std::once_flag init_once;
   bool eligible{false};
@@ -6379,6 +6451,32 @@ struct OocGroupAggSink::FusedMapPlan {
   bool lookup_done{false};
   std::shared_ptr<const MultiFrameGuardedKernel> guarded_kernel;
   bool guarded_attempted{false};
+  // Star dim VARCHAR dictionaries shared by the root and every worker clone:
+  // one single-flight build per build-tile column (a null dict caches a
+  // refused build). `star_dim_mu` is a leaf lock guarding only the entry list
+  // and `star_dim_gen`; builds, grant reservations and dictionary destruction
+  // all run outside it. `ReleaseStarDimDicts` bumps the generation so a build
+  // that was in flight is dropped instead of re-cached.
+  static constexpr size_t kMaxStarDimDicts = 16;
+  struct StarDimDictEntry {
+    StarDimStringDict::Source src;
+    std::shared_ptr<const StarDimStringDict> dict;
+    bool building{false};
+  };
+  std::mutex star_dim_mu;
+  std::condition_variable star_dim_cv;
+  uint64_t star_dim_gen{0};
+  std::vector<StarDimDictEntry> star_dim_entries;
+
+  void ReleaseStarDimDicts() noexcept {
+    std::vector<StarDimDictEntry> drop;
+    {
+      std::scoped_lock lk(star_dim_mu);
+      ++star_dim_gen;
+      drop.swap(star_dim_entries);
+    }
+    star_dim_cv.notify_all();
+  }
 };
 
 struct OocGroupAggSink::GuardedReduceCache {
@@ -7943,6 +8041,25 @@ struct OocGroupAggSink::CompactState {
       next[idx] = BucketEntry{gid, HashSalt(h), 0};
     }
     buckets.swap(next);
+  }
+
+  // Recomputes every stored key hash and re-publishes all groups into the
+  // existing (non-dense) bucket array without allocating. Used after the
+  // stored key representation of some slots changes (star dim surrogate
+  // codes <-> VARCHAR keys); group ids are unchanged.
+  void RehashInPlace() noexcept {
+    assert(!dense_active && !buckets.empty());
+    std::ranges::fill(buckets, BucketEntry{});
+    const size_t mask = buckets.size() - 1;
+    for (size_t gid = 0; gid < num_groups; ++gid) {
+      const uint64_t h = MixStoredKey(gid);
+      key_hashes[gid] = h;
+      size_t idx = HashSpec::Bucket(h, mask);
+      while (buckets[idx].gid != kEmptyBucket) {
+        idx = (idx + 1) & mask;
+      }
+      buckets[idx] = BucketEntry{static_cast<uint32_t>(gid), HashSalt(h), 0};
+    }
   }
 
   // Coalesces consecutive equal single integer-like keys in [start_idx,
@@ -14987,6 +15104,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   fused_filter_batches_ = 0;
   fused_map_group_agg_batches_ = 0;
   fused_star_group_agg_batches_ = 0;
+  star_dim_surrogate_batches_ = 0;
+  star_dim_dicts_.clear();
   fused_map_consecutive_bailouts_ = 0;
   fused_star_consecutive_bailouts_ = 0;
   in_fused_map_drain_ = false;
@@ -15154,6 +15273,11 @@ Status OocGroupAggSink::EnsurePartitioner(PipelineContext* ctx) {
 }
 
 Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
+  // Spill partitions hash and serialize the VARCHAR keys. The fused star path
+  // stays off while spilling, so the cached dictionaries are released too
+  // (a worker still holding codes keeps its own references until it decodes).
+  RETURN_IF_FAIL(DecodeStarDimKeys());
+  if (fused_map_plan_) fused_map_plan_->ReleaseStarDimDicts();
   if (!workers_.empty()) {
     for (const auto& worker : workers_) {
       if (worker != nullptr) {
@@ -15208,6 +15332,9 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
   combined_ = true;
   if (child_batch_) child_batch_->Release();
   ReleaseCompactKeyCache();
+  // Every merge / spill / emit path below reads VARCHAR keys, so workers that
+  // last ran the fused star path decode their surrogate codes first.
+  RETURN_IF_FAIL(DecodeStarDimKeys());
   bool any_spilled = false;
   bool any_worker_grew = false;
   size_t total_worker_mem = 0;
@@ -15223,6 +15350,8 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
         SaturatingAddBytes(total_worker_mem, workers_[wi]->mem_bytes_);
     if (workers_[wi]->child_batch_) workers_[wi]->child_batch_->Release();
     workers_[wi]->ReleaseCompactKeyCache();
+    RETURN_IF_FAIL(workers_[wi]->DecodeStarDimKeys());
+    star_dim_surrogate_batches_ += workers_[wi]->star_dim_surrogate_batches_;
     key_jit_batches_ += workers_[wi]->key_jit_batches_;
     child_jit_batches_ += workers_[wi]->child_jit_batches_;
     group_agg_jit_batches_ += workers_[wi]->group_agg_jit_batches_;
@@ -15246,6 +15375,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
       spilled_workers.push_back(wi);
     }
   }
+  if (fused_map_plan_) fused_map_plan_->ReleaseStarDimDicts();
   // Publish once after all local counters are stable. A compact execution
   // profile does not retain the sink for per-operator EXPLAIN.
   if (group_agg_jit_batches_)
@@ -16837,6 +16967,308 @@ void OocGroupAggSink::EnsureFusedMapPlan(FusedMapPlan& plan, size_t ng,
   });
 }
 
+std::shared_ptr<const OocGroupAggSink::StarDimStringDict>
+OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
+                                          const TileView& tile, size_t col) {
+  const std::shared_ptr<const StarDimStringDict> none;
+  if (col >= tile.ColumnCount()) return none;
+  const TileColumnView& raw = tile.Col(col);
+  const size_t rows = raw.phys_rows;
+  // Same admission as an uncollated VARCHAR key in TryConsumeCompactChunk.
+  if (rows == 0 || rows > kMaxBuildRows || raw.logical_type != VT::kVarChar ||
+      raw.phys_type.kind != PhysTypeKind::kSlice16 || raw.is_json ||
+      raw.is_heterogeneous || raw.has_mixed_collation ||
+      raw.collation != Collation::kNone || raw.IsAllNull() ||
+      raw.encoding == TileEncoding::kRowRef) {
+    return none;
+  }
+  try {
+    const size_t max_bytes =
+        ctx != nullptr ? ctx->OperatorBudgetBytes() / 4 : SIZE_MAX;
+    auto dict = std::make_shared<StarDimStringDict>();
+    if (ctx != nullptr) {
+      dict->charge.emplace(&ctx->grant, /*refill_bytes=*/0);
+    }
+    size_t charged = 0;
+    auto reserve = [&](size_t bytes) -> bool {
+      if (bytes == 0) return true;
+      if (WillAddExceed(charged, bytes, max_bytes)) return false;
+      if (dict->charge.has_value() && !dict->charge->Reserve(bytes)) {
+        return false;
+      }
+      charged += bytes;
+      return true;
+    };
+    // Every row-proportional buffer is reserved before anything (including
+    // the flatten scratch, billed to the grant below) is allocated.
+    const bool has_nulls = raw.HasNulls();
+    const size_t words = (rows + 63) / 64;
+    const size_t slots = std::min(rows, kMaxDistinct) + 1;
+    const size_t cap = std::bit_ceil(std::max<size_t>(16, 2 * slots));
+    if (!reserve((rows * sizeof(int64_t)) +
+                 (has_nulls ? words * sizeof(uint64_t) : 0) +
+                 (cap * sizeof(uint32_t)) + (slots * sizeof(size_t)))) {
+      return none;
+    }
+    TileArena flatten_arena =
+        ctx != nullptr
+            ? TileArena(&ctx->grant, TileArenaBilling::kGrantOrGlobal)
+            : MakePipelineWireArena();
+    TileColumnView flat = raw;
+    if (raw.encoding != TileEncoding::kFlat) {
+      auto flattened =
+          TileView::FlattenColumn(raw, nullptr, static_cast<uint32_t>(rows),
+                                  flatten_arena, /*copy_strings=*/false);
+      if (!flattened.HasValue()) return none;
+      flat = flattened.Value();
+    }
+    const auto* slices = flat.As<StringSlice>();
+    if (slices == nullptr || flat.phys_rows != rows ||
+        flat.HasNulls() != has_nulls) {
+      return none;
+    }
+    dict->src = Source::Of(tile, col);
+    dict->row_to_code.resize(rows);
+    if (has_nulls) dict->null_bm.assign(words, 0);
+    dict->index.assign(cap, 0);
+    dict->offsets.reserve(slots);
+    dict->offsets.push_back(0);
+    size_t bytes_charged = 0;
+    const size_t mask = cap - 1;
+    for (size_t r = 0; r < rows; ++r) {
+      if (has_nulls && flat.IsNullPhysical(static_cast<uint32_t>(r))) {
+        dict->null_bm[r >> 6U] |= uint64_t{1} << (r & 63U);
+        dict->row_to_code[r] = 0;
+        continue;
+      }
+      const std::string_view sv = slices[r].View();
+      if (sv.size() > CompactState::kMaxArenaStrLen) return none;
+      size_t i = static_cast<size_t>(HashBytes64(sv)) & mask;
+      int64_t code = -1;
+      while (dict->index[i] != 0) {
+        if (dict->At(dict->index[i] - 1) == sv) {
+          code = static_cast<int64_t>(dict->index[i]) - 1;
+          break;
+        }
+        i = (i + 1) & mask;
+      }
+      if (code < 0) {
+        const size_t d = dict->Distinct();
+        if (d >= kMaxDistinct) return none;
+        const size_t need = dict->bytes.size() + sv.size();
+        if (need > bytes_charged) {
+          const size_t target = std::max(need, 2 * bytes_charged);
+          if (!reserve(target - bytes_charged)) return none;
+          bytes_charged = target;
+          dict->bytes.reserve(target);
+          if (dict->bytes.capacity() > bytes_charged) {
+            if (!reserve(dict->bytes.capacity() - bytes_charged)) return none;
+            bytes_charged = dict->bytes.capacity();
+          }
+        }
+        dict->bytes.append(sv);
+        dict->offsets.push_back(dict->bytes.size());
+        dict->index[i] = static_cast<uint32_t>(d + 1);
+        code = static_cast<int64_t>(d);
+      }
+      dict->row_to_code[r] = code;
+    }
+    return dict;
+  } catch (const std::bad_alloc&) {
+    return none;
+  } catch (const std::length_error&) {
+    return none;
+  }
+}
+
+StatusOr<std::shared_ptr<const OocGroupAggSink::StarDimStringDict>>
+OocGroupAggSink::AcquireStarDimDict(PipelineContext* ctx,
+                                    const TileView& build_tile,
+                                    size_t col_idx) {
+  using Dict = StarDimStringDict;
+  if (!fused_map_plan_ || col_idx >= build_tile.ColumnCount()) {
+    return std::shared_ptr<const Dict>{};
+  }
+  FusedMapPlan& plan = *fused_map_plan_;
+  const Dict::Source src = Dict::Source::Of(build_tile, col_idx);
+  auto find = [&]() noexcept {
+    return std::ranges::find_if(
+        plan.star_dim_entries,
+        [&](const FusedMapPlan::StarDimDictEntry& e) { return e.src == src; });
+  };
+  std::unique_lock lk(plan.star_dim_mu);
+  for (auto it = find(); it != plan.star_dim_entries.end(); it = find()) {
+    if (!it->building) return it->dict;
+    plan.star_dim_cv.wait(lk);
+  }
+  // Single flight: other workers wait for this build instead of racing into
+  // duplicate (transiently charged) builds of the same column.
+  const uint64_t gen = plan.star_dim_gen;
+  bool cached = plan.star_dim_entries.size() < FusedMapPlan::kMaxStarDimDicts;
+  if (cached) {
+    try {
+      plan.star_dim_entries.push_back({.src = src, .building = true});
+    } catch (const std::bad_alloc&) {
+      cached = false;
+    }
+  }
+  lk.unlock();
+  std::shared_ptr<const Dict> dict = Dict::Build(ctx, build_tile, col_idx);
+  std::shared_ptr<const Dict> stale;
+  if (cached) {
+    lk.lock();
+    const auto it = find();
+    if (plan.star_dim_gen == gen && it != plan.star_dim_entries.end() &&
+        it->building) {
+      it->dict = dict;
+      it->building = false;
+    } else {
+      // Released (spill / Combine / Finalize) while building: drop it.
+      stale = std::move(dict);
+    }
+    lk.unlock();
+    plan.star_dim_cv.notify_all();
+  }
+  return dict;
+}
+
+bool OocGroupAggSink::EncodeStarDimKeys(
+    std::span<const std::shared_ptr<const StarDimStringDict>> dicts) {
+  if (!star_dim_dicts_.empty() || compact_ == nullptr) return false;
+  CompactState& cs = *compact_;
+  const size_t ng = cs.ng;
+  if (dicts.size() != ng || cs.Empty() || cs.dense_active ||
+      cs.buckets.empty() || !cs.has_varchar_key || cs.has_varchar_agg) {
+    return false;
+  }
+  size_t n_sur = 0;
+  for (size_t k = 0; k < ng; ++k) {
+    const bool sur = dicts[k] != nullptr;
+    if (sur != (cs.key_types[k] == VT::kVarChar)) return false;
+    if (sur) {
+      if (cs.str_key_ord[k] == CompactState::kNoStrKeyOrd) return false;
+      ++n_sur;
+    }
+  }
+  if (n_sur != cs.num_str_keys) return false;
+  auto is_null = [&](size_t g, size_t k) noexcept {
+    return (cs.key_nulls[g] & (1U << k)) != 0U;
+  };
+  // Every stored key must have a code before anything is rewritten.
+  for (size_t g = 0; g < cs.num_groups; ++g) {
+    for (size_t k = 0; k < ng; ++k) {
+      if (dicts[k] != nullptr && !is_null(g, k) &&
+          dicts[k]->Find(cs.StoredKeyStr(g, k)) < 0) {
+        return false;
+      }
+    }
+  }
+  try {
+    star_dim_dicts_.assign(dicts.begin(), dicts.end());
+  } catch (const std::bad_alloc&) {
+    star_dim_dicts_.clear();
+    return false;
+  }
+  for (size_t g = 0; g < cs.num_groups; ++g) {
+    for (size_t k = 0; k < ng; ++k) {
+      if (dicts[k] == nullptr) continue;
+      cs.keys[(g * ng) + k] =
+          is_null(g, k) ? 0 : dicts[k]->Find(cs.StoredKeyStr(g, k));
+    }
+  }
+  // The released `str_keys` / `str_arena` bytes stay charged: decoding
+  // rebuilds exactly them (same groups, same strings).
+  for (size_t k = 0; k < ng; ++k) {
+    if (dicts[k] == nullptr) continue;
+    cs.key_types[k] = VT::kInt64;
+    cs.str_key_ord[k] = CompactState::kNoStrKeyOrd;
+  }
+  std::vector<CompactState::CompactStringKey>().swap(cs.str_keys);
+  std::string().swap(cs.str_arena);
+  cs.num_str_keys = 0;
+  cs.has_varchar_key = false;
+  cs.has_long_str_key = false;
+  cs.RehashInPlace();
+  return true;
+}
+
+Status OocGroupAggSink::DecodeStarDimKeys() {
+  if (star_dim_dicts_.empty()) return Status::kSuccess;
+  if (compact_ == nullptr) {
+    star_dim_dicts_.clear();
+    return Status::kSuccess;
+  }
+  using CS = CompactState;
+  CS& cs = *compact_;
+  const size_t ng = cs.ng;
+  const size_t groups = cs.num_groups;
+  assert(star_dim_dicts_.size() == ng && !cs.has_varchar_key &&
+         cs.num_str_keys == 0 && cs.str_arena.empty() && !cs.dense_active);
+  std::array<uint8_t, CS::kMaxCompactKeys> ord{};
+  ord.fill(CS::kNoStrKeyOrd);
+  size_t n_sur = 0;
+  for (size_t k = 0; k < ng; ++k) {
+    if (star_dim_dicts_[k] != nullptr) ord[k] = static_cast<uint8_t>(n_sur++);
+  }
+  auto is_null = [&](size_t g, size_t k) noexcept {
+    return (cs.key_nulls[g] & (1U << k)) != 0U;
+  };
+  size_t long_bytes = 0;
+  for (size_t g = 0; g < groups; ++g) {
+    for (size_t k = 0; k < ng; ++k) {
+      if (star_dim_dicts_[k] == nullptr || is_null(g, k)) continue;
+      long_bytes += CS::KeyArenaBytes(
+          star_dim_dicts_[k]->At(cs.keys[(g * ng) + k]).size());
+    }
+  }
+  std::vector<CS::CompactStringKey> str_keys;
+  std::string arena;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() -> Status {
+        str_keys.resize(groups * n_sur);
+        arena.reserve(long_bytes);
+        return Status::kSuccess;
+      },
+      "star dim surrogate key decode out of memory", SC::kMemoryLimitExceeded));
+  // Mirrors `InsertMissing`: the probe word is `StrKeyWord`, <= 12 bytes stay
+  // inline in the descriptor and longer keys live in `str_arena`.
+  bool long_key = false;
+  for (size_t g = 0; g < groups; ++g) {
+    for (size_t k = 0; k < ng; ++k) {
+      if (star_dim_dicts_[k] == nullptr) continue;
+      int64_t& word = cs.keys[(g * ng) + k];
+      if (is_null(g, k)) {
+        word = 0;
+        continue;
+      }
+      const std::string_view sv = star_dim_dicts_[k]->At(word);
+      word = CS::StrKeyWord(sv);
+      long_key |= sv.size() > CS::kMaxInlineAggStrLen;
+      CS::CompactStringKey& sk = str_keys[(g * n_sur) + ord[k]];
+      if (sv.size() <= CS::kMaxInlineKeyStrLen) {
+        sk = CS::CompactStringKey::MakeInline(sv);
+      } else {
+        sk.length = static_cast<uint32_t>(sv.size());
+        std::memcpy(sk.prefix, sv.data(), sizeof(sk.prefix));
+        sk.tail_or_off = arena.size();
+        arena.append(sv);
+      }
+    }
+  }
+  cs.str_keys.swap(str_keys);
+  cs.str_arena.swap(arena);
+  cs.num_str_keys = n_sur;
+  cs.str_key_ord = ord;
+  for (size_t k = 0; k < ng; ++k) {
+    if (star_dim_dicts_[k] != nullptr) cs.key_types[k] = VT::kVarChar;
+  }
+  cs.has_varchar_key = true;
+  cs.has_long_str_key = long_key;
+  if (groups > 0) cs.RehashInPlace();
+  star_dim_dicts_.clear();
+  return Status::kSuccess;
+}
+
 bool OocGroupAggSink::CanConsumeStarProbeLeaf() const noexcept {
   return all_combinable_ && !group_keys_.empty() &&
          group_keys_.size() <= JitInt64Kernels::kMaxFusedGroupKeys &&
@@ -16866,8 +17298,7 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
       partition_.Partitioned() ||
       (ctx != nullptr && ctx->grant.SpillRequested()) || group_join_active_ ||
       !JitInt64Kernels::Available() || batch_threshold_ == SIZE_MAX ||
-      !StageEvalEnabled() || compact_->has_varchar_key ||
-      view.leaf == nullptr || view.slice_n == 0 ||
+      !StageEvalEnabled() || view.leaf == nullptr || view.slice_n == 0 ||
       view.slice_n > kDefaultVectorSize || K == 0 ||
       K > JitInt64Kernels::kMaxFusedStarSteps || out_step_hits.size() < K ||
       out_step_null_rej.size() < K) {
@@ -17092,6 +17523,52 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
   std::array<const int64_t*, JitInt64Kernels::kMaxFusedGroupKeys> dk_vals{};
   std::array<const uint64_t*, JitInt64Kernels::kMaxFusedGroupKeys> dk_nulls{};
   std::array<ValueType, JitInt64Kernels::kMaxFusedGroupKeys> exp_key_types{};
+  // A dimension-side uncollated VARCHAR key groups on its build column's
+  // surrogate codes (`StarDimStringDict::row_to_code`, an INT64 dim column
+  // for the kernel); `compact_` stores the codes only while this path runs.
+  std::array<std::shared_ptr<const StarDimStringDict>,
+             JitInt64Kernels::kMaxFusedGroupKeys>
+      sur_dicts{};
+  bool any_sur = false;
+  enum class DimKey : uint8_t { kOther, kBound, kReject };
+  auto bind_dim_varchar_key =
+      [&](size_t k,
+          const StarProbeLeafView::ColOrigin& orig) -> StatusOr<DimKey> {
+    if (orig.from_leaf || orig.dim_idx >= K) return DimKey::kOther;
+    const auto& st = view.steps[orig.dim_idx];
+    if (st.build_tile == nullptr || st.is_semi || st.is_anti ||
+        orig.col_idx >= st.build_tile->ColumnCount() ||
+        st.build_tile->Col(orig.col_idx).logical_type != VT::kVarChar) {
+      return DimKey::kOther;
+    }
+    const size_t sink_col = *group_key_slots_[k];
+    if (sink_col >= input_schema_.ColumnCount() ||
+        input_schema_.GetColumn(sink_col).GetCollation() != 0) {
+      return DimKey::kReject;
+    }
+    std::shared_ptr<const StarDimStringDict> dict;
+    if (k < star_dim_dicts_.size() && star_dim_dicts_[k] != nullptr &&
+        star_dim_dicts_[k]->Matches(*st.build_tile, orig.col_idx)) {
+      dict = star_dim_dicts_[k];
+    } else {
+      ASSIGN_OR_RETURN(std::shared_ptr<const StarDimStringDict>, acquired,
+                       AcquireStarDimDict(ctx, *st.build_tile, orig.col_idx));
+      dict = std::move(acquired);
+    }
+    if (dict == nullptr) return DimKey::kReject;
+    dk_vals[k] = dict->row_to_code.data();
+    dk_nulls[k] = dict->null_bm.empty() ? nullptr : dict->null_bm.data();
+    key_bindings[k] = {
+        .expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+        .root_index = 0U,
+        .nullable = dk_nulls[k] != nullptr,
+        .is_double = false,
+        .row_source = static_cast<uint8_t>(orig.dim_idx + 1U)};
+    exp_key_types[k] = VT::kInt64;
+    sur_dicts[k] = std::move(dict);
+    any_sur = true;
+    return DimKey::kBound;
+  };
   for (size_t k = 0; k < ng; ++k) {
     if (plan.key_root[k] != SIZE_MAX) {
       uint32_t rid = 0;
@@ -17109,6 +17586,9 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
     }
     const auto* orig = origin_of(*group_key_slots_[k]);
     if (orig == nullptr) return not_fused;
+    ASSIGN_OR_RETURN(DimKey, dim_key, bind_dim_varchar_key(k, *orig));
+    if (dim_key == DimKey::kReject) return not_fused;
+    if (dim_key == DimKey::kBound) continue;
     const TileColumnView* col = nullptr;
     ASSIGN_OR_RETURN(
         bool, cok,
@@ -17145,6 +17625,18 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
     } else {
       return not_fused;
     }
+  }
+  if (!any_sur) {
+    if (!star_dim_dicts_.empty()) {
+      RETURN_IF_FAIL(DecodeStarDimKeys());
+      return not_fused;
+    }
+    if (compact_->has_varchar_key) return not_fused;
+  } else if (!star_dim_dicts_.empty() &&
+             !std::equal(sur_dicts.begin(), sur_dicts.begin() + ng,
+                         star_dim_dicts_.begin(), star_dim_dicts_.end())) {
+    // Another build column now feeds a key: re-encode against it below.
+    RETURN_IF_FAIL(DecodeStarDimKeys());
   }
 
   std::array<StageAggBinding, kMaxReduceStageAggs> agg_bindings{};
@@ -17390,6 +17882,8 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
                                      size_t* out_matched) -> Status {
     *out_matched = 0;
     if (cnt == 0) return Status::kSuccess;
+    // The generic path below reads and inserts VARCHAR keys.
+    RETURN_IF_FAIL(DecodeStarDimKeys());
     std::array<uint32_t, kDefaultVectorSize> cur_phys{};
     for (size_t p = 0; p < cnt; ++p) cur_phys[p] = phys_at(fact_logical[p]);
     std::array<uint16_t, kDefaultVectorSize> active_fact{};
@@ -17547,6 +18041,12 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
     return finish_consumed();
   };
 
+  if (any_sur && star_dim_dicts_.empty() &&
+      (!compact_active_ || compact_ == nullptr || partition_.Partitioned() ||
+       compact_->num_groups > 256U ||
+       !EncodeStarDimKeys(std::span(sur_dicts.data(), ng)))) {
+    return bail_or_drain();
+  }
   if (compact_active_ && compact_ != nullptr && !compact_->Empty() &&
       compact_->dense_active && ng == 2U && compact_->num_groups <= 256U &&
       !compact_->has_varchar_key && !partition_.Partitioned()) {
@@ -17744,6 +18244,7 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
   total_matched += static_cast<size_t>(jit_hits[K - 1U]);
   ++group_agg_jit_batches_;
   ++fused_star_group_agg_batches_;
+  if (!star_dim_dicts_.empty()) ++star_dim_surrogate_batches_;
   if (miss_count > 0) {
     std::array<uint32_t, kDefaultVectorSize> miss_log{};
     for (uint32_t m = 0; m < miss_count; ++m) {
@@ -23018,6 +23519,7 @@ StatusOr<bool> OocGroupAggSink::TryConsumeWeightedTile(
     return workers_[worker_id]->TryConsumeWeightedTile(ctx, 0, raw_input,
                                                        weights);
   }
+  RETURN_IF_FAIL(DecodeStarDimKeys());
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (HasUnresolvedRowRef(raw_input)) {
     return StatusError(SC::kInvalidArgument,
@@ -23094,6 +23596,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   if (raw_input.Empty()) {
     return Status::kSuccess;
   }
+  RETURN_IF_FAIL(DecodeStarDimKeys());
   // Init collapses worker_count_ to 1 when !all_combinable_, while callers
   // may still dispatch concurrent ConsumeTile calls using
   // SupportsParallelConsume(). Serialize the entire non-combinable path
@@ -23946,12 +24449,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   r16_pruned_groups_ = 0;
   child_batch_.reset();
   ReleaseCompactKeyCache();
+  RETURN_IF_FAIL(DecodeStarDimKeys());
   for (auto& worker : workers_) {
     if (worker) {
       worker->child_batch_.reset();
       worker->ReleaseCompactKeyCache();
+      RETURN_IF_FAIL(worker->DecodeStarDimKeys());
     }
   }
+  if (fused_map_plan_) fused_map_plan_->ReleaseStarDimDicts();
   // Merge scalar workers through the accumulator contract. No group keys
   // exist for a hash merge. Empty input also needs the default result row.
   if (group_keys_.empty()) {
@@ -27263,6 +27769,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
           << "]";
     if (fused_star_group_agg_batches_)
       out << " [fused_star_group_agg_batches=" << fused_star_group_agg_batches_
+          << "]";
+    if (star_dim_surrogate_batches_)
+      out << " [star_dim_surrogate_batches=" << star_dim_surrogate_batches_
           << "]";
     if (fused_child_batches_)
       out << " [lamb_agg_fused_batches=" << fused_child_batches_ << " outputs="

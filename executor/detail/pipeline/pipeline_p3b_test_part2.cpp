@@ -34635,5 +34635,541 @@ TEST(PipelineP3bTest, C15bEncodedRfFusionAndActiveMaskParity) {
   }
 }
 
+// P3-2: star-fused GROUP BY over dimension VARCHAR keys (surrogate codes)
+// mixed with a fact INT64 key, driven through `TryConsumeStarProbeLeaf` with
+// a kFlat and a kDict build tile, a raw-fallback worker, and a mid-stream
+// spill request on code-holding workers.
+TEST(PipelineP3bTest, StarDimVarcharSurrogateKeysDirectParity) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "16");
+  using OptStr = std::optional<std::string>;
+  const std::string long_region = "Northern-Territory-X";
+  const std::string long_cat(40, 'c');
+  const std::vector<OptStr> regions{
+      "East",      "West", "East", std::nullopt, "", std::string("e\0st", 4),
+      long_region, "west"};
+  const std::vector<OptStr> cats{
+      long_cat, "books",        "books",         std::nullopt,
+      "",       "abcdefghijkl", "abcdefghijklm", std::string("x\0y", 3),
+      "Books"};
+  const Schema store_schema("st", {Column("id", ValueType::kInt64),
+                                   Column("region", ValueType::kVarChar)});
+  const Schema item_schema("it", {Column("id", ValueType::kInt64),
+                                  Column("category", ValueType::kVarChar)});
+  const Schema leaf_schema("ss", {Column("store_fk", ValueType::kInt64),
+                                  Column("item_fk", ValueType::kInt64),
+                                  Column("yr", ValueType::kInt64),
+                                  Column("amt", ValueType::kInt64)});
+  const Schema sink_schema("in", {Column("region", ValueType::kVarChar),
+                                  Column("category", ValueType::kVarChar),
+                                  Column("yr", ValueType::kInt64),
+                                  Column("amt", ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("region", ValueType::kVarChar),
+       Column("category", ValueType::kVarChar), Column("yr", ValueType::kInt64),
+       Column("s", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+      AggregateExpressionExp(AggregationType::kCount, nullptr)};
+  auto opt_value = [](const OptStr& s) {
+    return s.has_value() ? Value(std::string(*s)) : Value();
+  };
+
+  // Store dim: flat VARCHAR. Item dim: dictionary-encoded VARCHAR (u8 codes).
+  TileArena dim_arena;
+  DataChunk store_chunk(store_schema, regions.size());
+  for (size_t r = 0; r < regions.size(); ++r) {
+    store_chunk.Append(
+        Row({Value(static_cast<int64_t>(r)), opt_value(regions[r])}));
+  }
+  TileView store_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(store_chunk, dim_arena, &store_tile));
+  DataChunk item_ids(Schema("ii", {Column("id", ValueType::kInt64)}),
+                     cats.size());
+  for (size_t r = 0; r < cats.size(); ++r) {
+    item_ids.Append(Row({Value(static_cast<int64_t>(r))}));
+  }
+  TileView item_id_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(item_ids, dim_arena, &item_id_tile));
+  std::vector<std::string> dict_entries;
+  for (const OptStr& c : cats) {
+    if (c.has_value() &&
+        std::ranges::find(dict_entries, *c) == dict_entries.end()) {
+      dict_entries.push_back(*c);
+    }
+  }
+  const auto item_rows = static_cast<uint32_t>(cats.size());
+  ASSIGN_OR_ASSERT_FAIL(
+      StringSlice*, dict_vals,
+      dim_arena.AllocTypedPadded<StringSlice>(dict_entries.size(), false));
+  for (size_t d = 0; d < dict_entries.size(); ++d) {
+    ASSIGN_OR_ASSERT_FAIL(StringSlice, stored,
+                          dim_arena.StoreSlice(dict_entries[d]));
+    dict_vals[d] = stored;
+  }
+  ASSIGN_OR_ASSERT_FAIL(uint8_t*, codes,
+                        dim_arena.AllocTypedPadded<uint8_t>(item_rows, true));
+  ASSIGN_OR_ASSERT_FAIL(uint64_t*, cat_nulls,
+                        dim_arena.AllocNullBitmap(item_rows, true));
+  uint32_t cat_null_count = 0;
+  for (uint32_t r = 0; r < item_rows; ++r) {
+    if (!cats[r].has_value()) {
+      cat_nulls[r >> 6U] |= uint64_t{1} << (r & 63U);
+      ++cat_null_count;
+      continue;
+    }
+    codes[r] = static_cast<uint8_t>(std::ranges::find(dict_entries, *cats[r]) -
+                                    dict_entries.begin());
+  }
+  TileColumnView cat_col;
+  cat_col.data = codes;
+  cat_col.null_bm = cat_nulls;
+  cat_col.null_count = cat_null_count;
+  cat_col.phys_rows = item_rows;
+  cat_col.logical_type = ValueType::kVarChar;
+  cat_col.phys_type = PhysType::FromLogical(ValueType::kVarChar);
+  cat_col.encoding = TileEncoding::kDict;
+  cat_col.repr = {.alignment = kTileAlignBytes,
+                  .tail_padding_bytes = kTileTailPadBytes,
+                  .slice_zero_padded = true};
+  cat_col.meta.dict = {.values = dict_vals,
+                       .dict_size = static_cast<uint32_t>(dict_entries.size()),
+                       .code_bytes = 1,
+                       .ordered = false,
+                       .dict_id = 0x5d1c7,
+                       .gen = 1};
+  TileView item_tile;
+  item_tile.SetColumns(item_rows, {item_id_tile.Col(0), cat_col});
+  ASSERT_EQ(item_tile.Col(1).encoding, TileEncoding::kDict);
+
+  std::vector<uint32_t> store_heads(regions.size());
+  std::vector<uint32_t> item_heads(cats.size());
+  for (size_t i = 0; i < store_heads.size(); ++i) {
+    store_heads[i] = static_cast<uint32_t>(i);
+  }
+  for (size_t i = 0; i < item_heads.size(); ++i) {
+    item_heads[i] = static_cast<uint32_t>(i);
+  }
+  const std::array<OocGroupAggSink::StarProbeLeafView::StepView, 2> steps{{
+      {.layout = StageProgram::HtLayout::kDirectArray,
+       .key_from_leaf = true,
+       .key_dim_idx = 0,
+       .key_col_idx = 0,
+       .table_ptr = store_heads.data(),
+       .param0 = 0,
+       .param1 = static_cast<uint64_t>(store_heads.size() - 1),
+       .entries_ptr = nullptr,
+       .build_tile = &store_tile,
+       .is_semi = false,
+       .is_anti = false},
+      {.layout = StageProgram::HtLayout::kDirectArray,
+       .key_from_leaf = true,
+       .key_dim_idx = 0,
+       .key_col_idx = 1,
+       .table_ptr = item_heads.data(),
+       .param0 = 0,
+       .param1 = static_cast<uint64_t>(item_heads.size() - 1),
+       .entries_ptr = nullptr,
+       .build_tile = &item_tile,
+       .is_semi = false,
+       .is_anti = false},
+  }};
+  const std::array<OocGroupAggSink::StarProbeLeafView::ColOrigin, 4> out_cols{{
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = false, .dim_idx = 1, .col_idx = 1},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 2},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 3},
+  }};
+
+  struct Fact {
+    std::optional<int64_t> store_fk;
+    std::optional<int64_t> item_fk;
+    int64_t yr;
+    int64_t amt;
+  };
+  constexpr size_t kTiles = 24;
+  constexpr size_t kTileRows = 256;
+  std::vector<std::vector<Fact>> tiles(kTiles);
+  using Key = std::tuple<OptStr, OptStr, int64_t>;
+  std::map<Key, std::pair<int64_t, int64_t>> expected;
+  for (size_t t = 0; t < kTiles; ++t) {
+    for (size_t j = 0; j < kTileRows; ++j) {
+      const auto i = static_cast<int64_t>((t * kTileRows) + j);
+      Fact f{.store_fk = (i % 37 == 0) ? std::nullopt
+                                       : std::optional<int64_t>((i * 7) % 10),
+             .item_fk = (i % 41 == 0)
+                            ? std::nullopt
+                            : std::optional<int64_t>(((i * 5) + 3) % 11),
+             .yr = 2011 + (i % 3),
+             .amt = (i % 100) - 20};
+      tiles[t].push_back(f);
+      if (!f.store_fk || !f.item_fk || *f.store_fk >= 8 || *f.item_fk >= 9) {
+        continue;
+      }
+      auto& e = expected[{regions[static_cast<size_t>(*f.store_fk)],
+                          cats[static_cast<size_t>(*f.item_fk)], f.yr}];
+      e.first += f.amt;
+      ++e.second;
+    }
+  }
+  // Duplicate dim strings fold, "" stays apart from NULL, case and embedded
+  // NUL bytes stay distinct.
+  ASSERT_EQ(expected.size(), 7U * 8U * 3U);
+
+  auto make_leaf = [&](const std::vector<Fact>& facts, TileArena& arena,
+                       TileView* out) -> Status {
+    DataChunk chunk(leaf_schema, facts.size());
+    for (const Fact& f : facts) {
+      chunk.Append(Row({f.store_fk ? Value(*f.store_fk) : Value(),
+                        f.item_fk ? Value(*f.item_fk) : Value(), Value(f.yr),
+                        Value(f.amt)}));
+    }
+    return TileViewFromDataChunk(chunk, arena, out);
+  };
+  auto consume_raw = [&](OocGroupAggSink& sink, PipelineContext& ctx,
+                         size_t worker,
+                         const std::vector<Fact>& facts) -> Status {
+    DataChunk joined(sink_schema, facts.size());
+    for (const Fact& f : facts) {
+      if (!f.store_fk || !f.item_fk || *f.store_fk >= 8 || *f.item_fk >= 9) {
+        continue;
+      }
+      joined.Append(Row({opt_value(regions[static_cast<size_t>(*f.store_fk)]),
+                         opt_value(cats[static_cast<size_t>(*f.item_fk)]),
+                         Value(f.yr), Value(f.amt)}));
+    }
+    if (joined.Size() == 0) return Status::kSuccess;
+    TileArena arena;
+    TileView tile;
+    RETURN_IF_FAIL(TileViewFromDataChunk(joined, arena, &tile));
+    return sink.ConsumeTile(&ctx, worker, tile);
+  };
+
+  struct Config {
+    size_t workers;
+    bool raw_worker1;
+    bool spill_mid;
+    // Operator budget small enough that the generic seed of the first fused
+    // tile already spills (the fused path must not encode a spilled table).
+    size_t op_bytes;
+  };
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_op([&mb] { mb.SetTestOpMemoryBytes(0); });
+  for (const Config cfg :
+       {Config{1, false, false, 0}, Config{4, true, false, 0},
+        Config{4, false, true, 0}, Config{1, false, false, size_t{4} << 10}}) {
+    SCOPED_TRACE(::testing::Message() << "workers=" << cfg.workers
+                                      << " raw_worker1=" << cfg.raw_worker1
+                                      << " spill_mid=" << cfg.spill_mid
+                                      << " op_bytes=" << cfg.op_bytes);
+    mb.SetTestOpMemoryBytes(cfg.op_bytes);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{16} << 20, size_t{16} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), cfg.workers);
+    std::map<Key, std::pair<int64_t, int64_t>> got;
+    uint64_t surrogate_batches = 0;
+    std::string strategy;
+    {
+      OocGroupAggSink sink(sink_schema,
+                           {ColumnValueExp("region"),
+                            ColumnValueExp("category"), ColumnValueExp("yr")},
+                           aggs, out_schema);
+      ASSERT_SUCCESS(sink.Init(&ctx, cfg.workers));
+      ASSERT_TRUE(sink.CanConsumeStarProbeLeaf());
+      for (size_t t = 0; t < kTiles; ++t) {
+        const size_t worker = t % cfg.workers;
+        if (cfg.spill_mid && t == kTiles / 2) {
+          for (size_t w = 0; w < cfg.workers; ++w) {
+            ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, w));
+          }
+        }
+        if (cfg.raw_worker1 && worker == 1) {
+          ASSERT_SUCCESS(consume_raw(sink, ctx, worker, tiles[t]));
+          continue;
+        }
+        TileArena arena;
+        TileView leaf;
+        ASSERT_SUCCESS(make_leaf(tiles[t], arena, &leaf));
+        const OocGroupAggSink::StarProbeLeafView view{
+            .steps = steps,
+            .out_cols = out_cols,
+            .leaf = &leaf,
+            .leaf_row_map = nullptr,
+            .slice_n = tiles[t].size(),
+        };
+        std::array<uint64_t, 2> hits{};
+        std::array<uint64_t, 2> nrej{};
+        ASSIGN_OR_ASSERT_FAIL(
+            std::optional<size_t>, matched,
+            sink.TryConsumeStarProbeLeaf(&ctx, worker, view, {}, hits, nrej));
+        if (!matched.has_value()) {
+          ASSERT_SUCCESS(consume_raw(sink, ctx, worker, tiles[t]));
+        }
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      surrogate_batches = sink.StarDimSurrogateBatches();
+      std::ostringstream explain;
+      sink.Explain(explain, 0);
+      strategy = explain.str();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      for (;;) {
+        DataChunk out;
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+        if (!more) break;
+        for (size_t i = 0; i < out.Size(); ++i) {
+          const Row r = out.RowAt(i);
+          auto as_opt = [](const Value& v) -> OptStr {
+            return v.IsNull() ? std::nullopt
+                              : OptStr(std::string(v.AsStringView()));
+          };
+          const Key key{as_opt(r[0]), as_opt(r[1]), r[2].AsInt64()};
+          EXPECT_FALSE(got.contains(key));
+          got[key] = {r[3].AsInt64(), r[4].AsInt64()};
+        }
+      }
+      src.reset();
+    }
+    EXPECT_EQ(got, expected);
+    if (cfg.op_bytes == 0) {
+      EXPECT_GT(surrogate_batches, 0U);
+      EXPECT_GT(ctx.fused_star_group_agg_batches.load(), 0U);
+    } else {
+      EXPECT_NE(strategy.find("strategy=hash-combine"), std::string::npos)
+          << strategy;
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+  mb.SetTestOpMemoryBytes(0);
+
+  // A spill request releases the cached dictionaries right away.
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{16} << 20, size_t{16} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  OocGroupAggSink sink(sink_schema,
+                       {ColumnValueExp("region"), ColumnValueExp("category"),
+                        ColumnValueExp("yr")},
+                       aggs, out_schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  std::vector<Fact> unmatched(kTileRows);
+  for (size_t j = 0; j < kTileRows; ++j) {
+    unmatched[j] = {.store_fk = 100, .item_fk = 1, .yr = 2011, .amt = 1};
+  }
+  TileArena leaf_arena;
+  TileView leaf;
+  ASSERT_SUCCESS(make_leaf(unmatched, leaf_arena, &leaf));
+  const OocGroupAggSink::StarProbeLeafView view{
+      .steps = steps,
+      .out_cols = out_cols,
+      .leaf = &leaf,
+      .leaf_row_map = nullptr,
+      .slice_n = unmatched.size(),
+  };
+  std::array<uint64_t, 2> hits{};
+  std::array<uint64_t, 2> nrej{};
+  ASSIGN_OR_ASSERT_FAIL(
+      std::optional<size_t>, matched,
+      sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
+  const size_t with_dicts = ctx.grant.UsedBytes();
+
+  ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+
+  EXPECT_EQ(matched.value_or(0), 0U);
+  EXPECT_GT(with_dicts, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+// P3-2 (BigBench B3 shape): 3-dim star join grouped by two dimension VARCHAR
+// columns and a fact INT64 column, compared against the unfused reference
+// across 1/4 threads, forced spill, ORDER BY / HAVING on a surrogate key and
+// an und:ci dimension column that must stay off the surrogate path.
+TEST(PipelineP3bTest, StarDimVarcharSurrogateB3SqlParity) {
+  const std::string prefix = "p3b_b3sur_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  // Unique table names keep repeated runs in one process (`--gtest_repeat`)
+  // from inheriting name-keyed estimates of an earlier iteration.
+  const std::string sfx = "_" + RandomString(8);
+  const std::string long_cat(40, 'k');
+  const std::vector<std::optional<std::string>> regions{"East",
+                                                        "West",
+                                                        std::nullopt,
+                                                        "",
+                                                        std::string("e\0st", 4),
+                                                        "Northern-Territory-X"};
+  const std::vector<std::optional<std::string>> cats{
+      long_cat, "books", std::nullopt, "", "clothing"};
+  const std::vector<std::string> ci_regions{"East", "EAST", "east", "West"};
+  {
+    TransactionContext tx = db->BeginContext();
+    for (const std::string& ddl :
+         {"CREATE TABLE store" + sfx + "(id INT64, region STRING);",
+          "CREATE TABLE store_ci" + sfx +
+              "(id INT64, region STRING COLLATE 'und:ci');",
+          "CREATE TABLE item" + sfx + "(id INT64, category STRING);",
+          "CREATE TABLE customer" + sfx + "(id INT64, since_yr INT64);",
+          "CREATE TABLE store_sales" + sfx +
+              "(store_id INT64, item_id INT64, customer_id INT64, yr INT64, "
+              "amt INT64);"}) {
+      ASSERT_SUCCESS(run_sql(tx, ddl).GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, st, db->GetTable(tx, "store" + sfx));
+    ASSIGN_OR_ASSERT_FAIL(Table, st_ci, db->GetTable(tx, "store_ci" + sfx));
+    ASSIGN_OR_ASSERT_FAIL(Table, it, db->GetTable(tx, "item" + sfx));
+    ASSIGN_OR_ASSERT_FAIL(Table, cu, db->GetTable(tx, "customer" + sfx));
+    ASSIGN_OR_ASSERT_FAIL(Table, ss, db->GetTable(tx, "store_sales" + sfx));
+    for (int64_t i = 0; i < 200; ++i) {
+      const auto& r = regions[static_cast<size_t>(i) % regions.size()];
+      ASSERT_SUCCESS(
+          st.Insert(tx.txn_,
+                    Row({Value(i), r ? Value(std::string(*r)) : Value()}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          st_ci
+              .Insert(tx.txn_,
+                      Row({Value(i),
+                           Value(std::string(ci_regions[static_cast<size_t>(i) %
+                                                        ci_regions.size()]))}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 300; ++i) {
+      const auto& c = cats[static_cast<size_t>(i) % cats.size()];
+      ASSERT_SUCCESS(
+          it.Insert(tx.txn_,
+                    Row({Value(i), c ? Value(std::string(*c)) : Value()}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 500; ++i) {
+      ASSERT_SUCCESS(cu.Insert(tx.txn_, Row({Value(i), Value(2000 + (i % 20))}))
+                         .GetStatus());
+    }
+    for (int64_t i = 0; i < 6000; ++i) {
+      ASSERT_SUCCESS(
+          ss.Insert(tx.txn_, Row({Value((i * 7) % 210), Value((i * 11) % 310),
+                                  Value((i * 3) % 520), Value(2009 + (i % 9)),
+                                  Value((i % 97) - 10)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  const std::string from =
+      " FROM store_sales" + sfx + " ss JOIN store" + sfx +
+      " s ON ss.store_id = s.id JOIN item" + sfx +
+      " i ON ss.item_id = i.id JOIN customer" + sfx +
+      " c ON ss.customer_id = c.id WHERE "
+      "c.since_yr <= 2003 AND ss.yr BETWEEN 2011 AND 2016 GROUP BY s.region, "
+      "i.category, ss.yr";
+  const std::string select =
+      "SELECT s.region, i.category, ss.yr, SUM(ss.amt) AS total, COUNT(*)";
+  const std::string q_total =
+      select + from + " ORDER BY total DESC, s.region, i.category, ss.yr";
+  const std::string q_region =
+      select + from + " ORDER BY s.region ASC, i.category, ss.yr";
+  const std::string q_having = select + from +
+                               " HAVING s.region LIKE 'E%' ORDER BY "
+                               "s.region, i.category, ss.yr";
+  const std::string q_ci =
+      "SELECT LOWER(s.region) AS r, i.category, ss.yr, SUM(ss.amt) AS total, "
+      "COUNT(*) FROM store_sales" +
+      sfx + " ss JOIN store_ci" + sfx + " s ON ss.store_id = s.id JOIN item" +
+      sfx +
+      " i ON ss.item_id = i.id WHERE ss.yr BETWEEN 2011 AND 2016 "
+      "GROUP BY s.region, i.category, ss.yr ORDER BY r, i.category, ss.yr";
+  const std::vector<std::string> queries{q_total, q_region, q_having, q_ci};
+  auto run_all = [&](std::vector<std::vector<Row>>* out) {
+    TransactionContext ro = db->BeginContext();
+    out->clear();
+    for (const std::string& q : queries) {
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run_sql(ro, q + ";"));
+      out->push_back(std::move(rows));
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  };
+  auto explain = [&](const std::string& q) -> std::string {
+    TransactionContext ro = db->BeginContext();
+    std::string s;
+    auto rows = run_sql(ro, "EXPLAIN ANALYZE " + q + ";");
+    EXPECT_TRUE(rows.HasValue()) << rows.GetStatus();
+    if (rows.HasValue()) {
+      for (const Row& r : rows.Value()) {
+        s += std::string(r[0].AsStringView()) + "\n";
+      }
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return s;
+  };
+
+  std::vector<std::vector<Row>> ref;
+  {
+    const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    const ScopedEnvVar one_t("TINYLAMB_MAX_THREADS", "1");
+    run_all(&ref);
+  }
+  ASSERT_EQ(ref.size(), queries.size());
+  ASSERT_FALSE(ref[0].empty());
+  // Byte-lexicographic region order (not code / insertion order).
+  std::optional<std::string> prev;
+  for (const Row& r : ref[1]) {
+    if (r[0].IsNull()) continue;
+    std::string cur(r[0].AsStringView());
+    if (prev.has_value()) EXPECT_LE(*prev, cur);
+    prev = std::move(cur);
+  }
+  ASSERT_FALSE(ref[2].empty());
+  for (const Row& r : ref[2]) {
+    ASSERT_FALSE(r[0].IsNull());
+    EXPECT_EQ(r[0].AsStringView().substr(0, 1), "E");
+  }
+  // und:ci folds East/EAST/east into one group per (category, yr).
+  std::set<std::string> ci_groups;
+  for (const Row& r : ref[3]) ci_groups.emplace(r[0].AsStringView());
+  EXPECT_EQ(ci_groups, (std::set<std::string>{"east", "west"}));
+
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const bool fused = StageEvalEnabled() && JitInt64Kernels::Available();
+  for (const char* threads : {"1", "4"}) {
+    SCOPED_TRACE(::testing::Message() << "threads=" << threads);
+    const ScopedEnvVar th("TINYLAMB_MAX_THREADS", threads);
+    std::vector<std::vector<Row>> got;
+    run_all(&got);
+    EXPECT_EQ(got, ref);
+    const std::string ex = explain(q_total);
+    if (fused) {
+      EXPECT_NE(ex.find("star_dim_surrogate_batches="), std::string::npos)
+          << ex;
+    }
+    const std::string ex_ci = explain(q_ci);
+    EXPECT_EQ(ex_ci.find("star_dim_surrogate_batches="), std::string::npos)
+        << ex_ci;
+    {
+      const ScopedEnvVar spill("TINYLAMB_ALWAYS_SPILL", "1");
+      std::vector<std::vector<Row>> spilled;
+      run_all(&spilled);
+      EXPECT_EQ(spilled, ref);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
