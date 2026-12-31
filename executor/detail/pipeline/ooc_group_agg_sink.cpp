@@ -7688,8 +7688,19 @@ struct OocGroupAggSink::CompactState {
            group * state_layout.record_bytes;
   }
   void ResizeGroups(size_t count) {
-    state_words.resize(count * (state_layout.record_bytes / sizeof(uint64_t)),
-                       0);
+    const size_t wpg = state_layout.record_bytes / sizeof(uint64_t);
+    if (wpg == 0) return;
+    state_words.resize(count * wpg, 0);
+  }
+
+  void AppendEmptyGroupState() {
+    const size_t wpg = state_layout.record_bytes / sizeof(uint64_t);
+    if (wpg == 0) return;
+    if (wpg == 1) {
+      state_words.push_back(0);
+    } else {
+      state_words.resize(num_groups * wpg, 0);
+    }
   }
 
   uint8_t GetKind(const uint8_t* rec, const AggFieldLayout& f) const noexcept {
@@ -8829,32 +8840,61 @@ struct OocGroupAggSink::CompactState {
       idx = ProbeBucketIndex(kvals, null_mask, hash, strs);
     }
     const auto gid = static_cast<uint32_t>(num_groups++);
-    for (size_t i = 0; i < ng; ++i) {
-      keys.push_back(kvals[i]);
+    if (ng == 1) {
+      keys.push_back(kvals[0]);
+    } else if (ng == 2) {
+      keys.push_back(kvals[0]);
+      keys.push_back(kvals[1]);
+    } else {
+      for (size_t i = 0; i < ng; ++i) {
+        keys.push_back(kvals[i]);
+      }
     }
     if (num_str_keys > 0) {
-      const size_t base = str_keys.size();
-      str_keys.resize(base + num_str_keys);
-      for (size_t i = 0; i < ng; ++i) {
-        const uint8_t ord = str_key_ord[i];
-        if (ord == kNoStrKeyOrd || (null_mask & (1U << i)) != 0U) {
-          continue;
+      if (num_str_keys == 1) {
+        CompactStringKey sk{};
+        for (size_t i = 0; i < ng; ++i) {
+          if (str_key_ord[i] == kNoStrKeyOrd || (null_mask & (1U << i)) != 0U) {
+            continue;
+          }
+          if (IsInlineString(kvals[i])) {
+            std::array<char, 8> buf{};
+            sk = CompactStringKey::MakeInline(
+                UnpackInlineString(kvals[i], &buf));
+          } else {
+            has_long_str_key = true;
+            sk = retagged != nullptr && retagged[i].length != 0
+                     ? retagged[i]
+                     : InternKeyString(strs[i]);
+          }
+          break;
         }
-        if (IsInlineString(kvals[i])) {
-          std::array<char, 8> buf{};
-          str_keys[base + ord] =
-              CompactStringKey::MakeInline(UnpackInlineString(kvals[i], &buf));
-        } else {
-          has_long_str_key = true;
-          str_keys[base + ord] = retagged != nullptr && retagged[i].length != 0
-                                     ? retagged[i]
-                                     : InternKeyString(strs[i]);
+        str_keys.push_back(sk);
+      } else {
+        const size_t base = str_keys.size();
+        str_keys.resize(base + num_str_keys);
+        for (size_t i = 0; i < ng; ++i) {
+          const uint8_t ord = str_key_ord[i];
+          if (ord == kNoStrKeyOrd || (null_mask & (1U << i)) != 0U) {
+            continue;
+          }
+          if (IsInlineString(kvals[i])) {
+            std::array<char, 8> buf{};
+            str_keys[base + ord] = CompactStringKey::MakeInline(
+                UnpackInlineString(kvals[i], &buf));
+          } else {
+            has_long_str_key = true;
+            str_keys[base + ord] =
+                retagged != nullptr && retagged[i].length != 0
+                    ? retagged[i]
+                    : InternKeyString(strs[i]);
+          }
         }
       }
     }
     key_nulls.push_back(null_mask);
     key_hashes.push_back(hash);
-    ResizeGroups(num_groups);
+    AppendEmptyGroupState();
     buckets[idx] = BucketEntry{gid, HashSalt(hash), 0};
     return gid;
   }
@@ -23420,6 +23460,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     compact_hashes_ready = true;
   };
+  size_t tile_max_str_bytes = 0;
   if (use_prefetch && !defer_single_int_prefetch) {
     if (!use_varchar_keys && ng == 1 && !key_all_null[0] &&
         key_ptrs[0] != nullptr) {
@@ -23430,6 +23471,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         uint16_t nm = 0;
         size_t es = 0;
         load_key(rows[i], &nm, &es);
+        tile_max_str_bytes = SaturatingAddBytes(tile_max_str_bytes, es);
         key_cache_store(i, nm, es);
         compact_hashes_[i] = key_has_long_str
                                  ? CompactState::MixKeyWithStrings(
@@ -23438,6 +23480,83 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                                  : CompactState::MixKey(kvals.data(), nm, ng);
       }
       compact_hashes_ready = true;
+    }
+  }
+  // Amortize grant reservation, budget checks, and vector/bucket growth across
+  // the tile so high-cardinality inserts avoid per-row grant & rollback work.
+  // Never pre-grow str_arena here (its growth stays driven by actual misses).
+  size_t tile_credit_remaining = 0;
+  size_t tile_credit_used = 0;
+  auto settle_tile_credit = [&]() noexcept {
+    if (tile_credit_used > 0) {
+      ChargeMemBytes(tile_credit_used);
+      if (!partition_.Partitioned()) {
+        ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+      }
+      tile_credit_used = 0;
+    }
+    if (tile_credit_remaining > 0) {
+      if (grant_cache_.has_value()) {
+        grant_cache_->Release(tile_credit_remaining);
+      }
+      tile_credit_remaining = 0;
+    }
+  };
+  const ScopeExit release_tile_credit([&]() noexcept { settle_tile_credit(); });
+  if (!always_spill && !compact_->dense_active && sum_slots_per_group == 0 &&
+      active_rows > 0 && (compact_hashes_ready || !use_varchar_keys) &&
+      PipelineGroupTable::FitsGroupIds(compact_->Size(), active_rows)) {
+    const size_t target_groups = compact_->num_groups + active_rows;
+    size_t next_buckets = compact_->buckets.size();
+    if (target_groups * 10 >= next_buckets * 7) {
+      if (next_buckets == 0) next_buckets = 16;
+      while (target_groups * 10 >= next_buckets * 7) {
+        if (next_buckets > (SIZE_MAX / 2)) {
+          next_buckets = 0;
+          break;
+        }
+        next_buckets *= 2;
+      }
+    }
+    if (next_buckets > 0) {
+      const size_t rehash_delta =
+          next_buckets > compact_->buckets.size()
+              ? (next_buckets - compact_->buckets.size()) *
+                    CompactState::kBucketEntryBytes
+              : 0;
+      const size_t groups_delta = active_rows * group_cost;
+      const size_t tile_credit = SaturatingAddBytes(
+          SaturatingAddBytes(groups_delta, rehash_delta), tile_max_str_bytes);
+      if (tile_credit > 0 && !exceeds_after_grow(tile_credit) &&
+          (!grant_cache_.has_value() || grant_cache_->Reserve(tile_credit))) {
+        const Status prep_st = RunAllocSafeWithRollback(
+            [&]() -> Status {
+              if (rehash_delta > 0) {
+                compact_->Rehash(next_buckets);
+              }
+              ReserveGeometric(compact_->keys, target_groups * ng);
+              ReserveGeometric(compact_->key_nulls, target_groups);
+              ReserveGeometric(compact_->key_hashes, target_groups);
+              if (compact_->num_str_keys > 0) {
+                ReserveGeometric(compact_->str_keys,
+                                 target_groups * compact_->num_str_keys);
+              }
+              if (const size_t wpg =
+                      compact_->state_layout.record_bytes / sizeof(uint64_t);
+                  wpg > 0) {
+                ReserveGeometric(compact_->state_words, target_groups * wpg);
+              }
+              return Status::kSuccess;
+            },
+            [&]() {
+              if (grant_cache_.has_value()) {
+                grant_cache_->Release(tile_credit);
+              }
+            });
+        RETURN_IF_FAIL(prep_st);
+        tile_credit_used = rehash_delta;
+        tile_credit_remaining = tile_credit - rehash_delta;
+      }
     }
   }
   // Staged software prefetch, by distance ahead in probe order: +8 the home
@@ -23491,6 +23610,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     uint32_t gid = CompactState::kEmptyBucket;
     bool grant_exhausted = false;
     bool inserted_new_group = false;
+    bool used_tile_credit = false;
     bool flushed_this_row = false;
     if (compact_->dense_active) {
       bool in_domain = false;
@@ -23549,13 +23669,36 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         const size_t insert_delta =
             SaturatingAddBytes(SaturatingAddBytes(group_cost, extra_str_bytes),
                                compact_->NextRehashDeltaBytes());
-        auto insert_hashed = [&]() {
-          gid = compact_->InsertMissing(hit.bucket, kvals.data(), null_mask,
-                                        khash, strings);
-        };
-        RETURN_IF_FAIL(insert_with_budget(
-            insert_delta, /*excess_release=*/0, extra_str_bytes,
-            &grant_exhausted, &flushed_this_row, insert_hashed, insert_hashed));
+        if (tile_credit_remaining >= insert_delta &&
+            compact_->NextRehashDeltaBytes() == 0) {
+          if (extra_str_bytes == 0 ||
+              compact_->str_arena.capacity() - compact_->str_arena.size() >=
+                  extra_str_bytes) {
+            gid = compact_->InsertMissing(hit.bucket, kvals.data(), null_mask,
+                                          khash, strings);
+          } else {
+            RETURN_IF_FAIL(RunAllocSafe(
+                [&]() {
+                  gid = compact_->InsertMissing(hit.bucket, kvals.data(),
+                                                null_mask, khash, strings);
+                },
+                "compact group agg insert out of memory",
+                SC::kMemoryLimitExceeded));
+          }
+          tile_credit_remaining -= insert_delta;
+          tile_credit_used += insert_delta;
+          used_tile_credit = true;
+        } else {
+          settle_tile_credit();
+          auto insert_hashed = [&]() {
+            gid = compact_->InsertMissing(hit.bucket, kvals.data(), null_mask,
+                                          khash, strings);
+          };
+          RETURN_IF_FAIL(insert_with_budget(insert_delta, /*excess_release=*/0,
+                                            extra_str_bytes, &grant_exhausted,
+                                            &flushed_this_row, insert_hashed,
+                                            insert_hashed));
+        }
       }
     }
     compact_gids_[idx] = gid;
@@ -23571,7 +23714,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       last_pair_null = null_mask;
       last_pair_gid = gid;
     }
-    if (inserted_new_group && (grant_exhausted || exceeds_after_grow(0))) {
+    if (inserted_new_group && !used_tile_credit &&
+        (grant_exhausted || exceeds_after_grow(0))) {
       RETURN_IF_FAIL(spill_prefix(idx + 1));
       flushed_this_row = true;
     }
