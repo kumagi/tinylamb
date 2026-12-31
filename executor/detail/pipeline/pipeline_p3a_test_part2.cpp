@@ -38,6 +38,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3a_test.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/rpt_transfer_graph.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/pipeline_lowering.hpp"
@@ -2382,14 +2383,16 @@ TEST(PipelineP3aTest,
                             size_t{4} << 20, size_t{64} << 10));
   PipelineContext ctx(nullptr, std::move(grant), 2);
 
-  // Unknown NDV keeps full per-column cap (256 KiB).
+  // Unknown NDV uses the full budget-bounded per-column cap.
   {
+    const size_t expected_cap =
+        ClampRptBloomBudgetBytes(ctx.OperatorBudgetBytes() / 2 / 3 / 2);
     OocTransferFilterBuildSink unknown_sink(
         {0, 1}, {ValueType::kInt64, ValueType::kVarChar});
     ASSERT_SUCCESS(unknown_sink.Init(&ctx, 2));
-    EXPECT_EQ(unknown_sink.BloomMaxBytes(0), size_t{256} << 10);
-    EXPECT_EQ(unknown_sink.BloomMaxBytes(1), size_t{256} << 10);
-    EXPECT_EQ(unknown_sink.TupleBloomMaxBytes(), size_t{256} << 10);
+    EXPECT_EQ(unknown_sink.BloomMaxBytes(0), expected_cap);
+    EXPECT_EQ(unknown_sink.BloomMaxBytes(1), expected_cap);
+    EXPECT_EQ(unknown_sink.TupleBloomMaxBytes(), expected_cap);
   }
 
   // Low est_ndv sizes blooms far below the 256 KiB cap while preserving zero
@@ -2462,6 +2465,86 @@ TEST(PipelineP3aTest,
     }
   }
   EXPECT_FALSE(stale_target->single_.contains(1));
+}
+
+TEST(PipelineP3aTest,
+     OocTransferFilterBuildSinkUnifiedBloomCapAndBudgetBounds) {
+  EXPECT_EQ(RptGraphSolveOptions{}.bloom_budget_bytes, kMaxRptBloomBytes);
+  EXPECT_EQ(RptTransferOptions{}.bloom_budget_bytes, kMaxRptBloomBytes);
+  EXPECT_EQ(kMinRptBloomBytes, BlockedBloomRuntimeFilter::kSplitBlockBytes);
+  EXPECT_EQ(ClampRptBloomBudgetBytes(0), 0U);
+  EXPECT_EQ(ClampRptBloomBudgetBytes(kMinRptBloomBytes - 1), 0U);
+  EXPECT_EQ(ClampRptBloomBudgetBytes(kMinRptBloomBytes), kMinRptBloomBytes);
+  EXPECT_EQ(ClampRptBloomBudgetBytes(127), kMinRptBloomBytes);
+  EXPECT_EQ(ClampRptBloomBudgetBytes(128), 128U);
+  EXPECT_EQ(ClampRptBloomBudgetBytes(size_t{3} << 20), size_t{2} << 20);
+  EXPECT_EQ(ClampRptBloomBudgetBytes(size_t{1} << 30), kMaxRptBloomBytes);
+  EXPECT_EQ(ClampRptBloomBudgetBytes(std::numeric_limits<size_t>::max()),
+            kMaxRptBloomBytes);
+
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, roomy_grant,
+                        coord.AcquireGrant(size_t{64} << 20));
+  PipelineContext roomy_ctx(nullptr, std::move(roomy_grant), 2);
+  OocTransferFilterBuildSink roomy_sink({0}, {ValueType::kInt64}, "RptRoomy",
+                                        {3'000'000}, 3'000'000);
+  ASSERT_SUCCESS(roomy_sink.Init(&roomy_ctx, 2));
+
+  EXPECT_GT(roomy_sink.BloomMaxBytes(0), size_t{256} << 10);
+  EXPECT_EQ(roomy_sink.BloomMaxBytes(0), kMaxRptBloomBytes);
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, mid_grant,
+                        coord.AcquireGrant(size_t{4} << 20));
+  PipelineContext mid_ctx(nullptr, std::move(mid_grant), 2);
+  OocTransferFilterBuildSink mid_sink({0}, {ValueType::kInt64}, "RptMid",
+                                      {3'000'000}, 3'000'000);
+  ASSERT_SUCCESS(mid_sink.Init(&mid_ctx, 2));
+
+  EXPECT_EQ(mid_sink.BloomMaxBytes(0), size_t{1} << 20);
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny_grant,
+                        coord.AcquireGrant(size_t{128}));
+  PipelineContext tiny_ctx(nullptr, std::move(tiny_grant), 4);
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  struct CaptureFilterSource final : PipelineSource {
+    Status Open(PipelineContext* /*ctx*/) override { return Status::kSuccess; }
+    StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& /*arena*/,
+                            TileView* /*out*/, size_t /*max_rows*/) override {
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+        ValueType /*type*/) override {
+      single[column] = group;
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override { return "Capture"; }
+    std::map<slot_t, std::shared_ptr<const RuntimeFilterGroup>> single;
+  };
+  auto target = std::make_shared<CaptureFilterSource>();
+  {
+    OocTransferFilterBuildSink tiny_sink({0}, {ValueType::kInt64}, "RptTiny",
+                                         {1'000'000}, 1'000'000);
+    tiny_sink.AddTarget(target, {0});
+    ASSERT_SUCCESS(tiny_sink.Init(&tiny_ctx, 4));
+    EXPECT_EQ(tiny_sink.BloomMaxBytes(0), 0U);
+
+    DataChunk chunk(schema, 64);
+    for (int64_t i = 0; i < 64; ++i) {
+      chunk.Append(Row({Value(i * 10)}));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(tiny_sink, &tiny_ctx, 0, chunk));
+    ASSERT_SUCCESS(tiny_sink.Combine(&tiny_ctx));
+    ASSERT_TRUE(tiny_sink.Finalize(&tiny_ctx).HasValue());
+  }
+  if (auto it = target->single.find(0); it != target->single.end()) {
+    EXPECT_FALSE(it->second->Has(RuntimeFilterKind::kBloom));
+    for (int64_t i = 0; i < 64; ++i) {
+      EXPECT_FALSE(it->second->Reject(i * 10));
+    }
+  }
+  target.reset();
+  EXPECT_EQ(tiny_ctx.grant.UsedBytes(), 0U);
 }
 
 TEST(PipelineP3aTest, R4aSingletonReduceSkipsGroupingAndPreservesSemantics) {

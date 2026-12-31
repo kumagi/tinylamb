@@ -2,6 +2,8 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_RPT_TRANSFER_GRAPH_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_RPT_TRANSFER_GRAPH_HPP
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -10,6 +12,23 @@
 #include "common/value_type.hpp"
 
 namespace tinylamb {
+
+// Single source of truth for the upper byte cap of a single RPT / runtime
+// Bloom filter, shared by the planner's FPR/saturation gate and runtime filter
+// builders (further bounded at runtime by the operator's live budget).
+inline constexpr size_t kMaxRptBloomBytes = size_t{4} << 20;
+
+// Minimum byte size of a runtime Bloom filter (one 64-byte split block).
+inline constexpr size_t kMinRptBloomBytes = 64;
+
+// Returns the largest power of two in [kMinRptBloomBytes, kMaxRptBloomBytes]
+// not exceeding `budget_bytes`, or 0 when `budget_bytes` cannot hold one block.
+// Unbounded callers must pass `kMaxRptBloomBytes` explicitly rather than 0.
+[[nodiscard]] constexpr size_t ClampRptBloomBudgetBytes(
+    size_t budget_bytes) noexcept {
+  const size_t cap = std::min(kMaxRptBloomBytes, budget_bytes);
+  return cap >= kMinRptBloomBytes ? std::bit_floor(cap) : 0;
+}
 
 enum class RptTransferDirection : uint8_t {
   kForward = 0,
@@ -88,7 +107,7 @@ struct RptGraphSolveOptions {
   // Filter memory budget in bytes for rejecting standalone transfers whose
   // split-block Bloom filter would saturate (FPR > `max_bloom_fpr`).
   // 0 disables the budget saturation gate.
-  size_t bloom_budget_bytes{size_t{4} << 20};
+  size_t bloom_budget_bytes{kMaxRptBloomBytes};
   // Maximum estimated Bloom FPR before suppressing a standalone transfer.
   double max_bloom_fpr{0.5};
   // Cost multiplier comparing standalone source scan rows against expected

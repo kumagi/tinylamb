@@ -55,7 +55,7 @@ struct RptTransferOptions {
   bool enable_backward{true};
   size_t max_backward_src_rows{0};
   size_t min_backward_dst_rows{1024};
-  size_t bloom_budget_bytes{size_t{4} << 20};
+  size_t bloom_budget_bytes{kMaxRptBloomBytes};
   double max_bloom_fpr{0.5};
   double standalone_scan_cost_factor{1.0};
   bool enable_cycle_pass{true};

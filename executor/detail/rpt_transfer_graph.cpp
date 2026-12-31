@@ -47,7 +47,7 @@ bool MeetsRatio(size_t src_rows, size_t dst_rows, size_t ratio) noexcept {
 
 double EstimatedSplitBlockBloomFpr(size_t distinct_keys,
                                    size_t budget_bytes) noexcept {
-  constexpr size_t kBlockBytes = 64;
+  constexpr size_t kBlockBytes = kMinRptBloomBytes;
   if (budget_bytes == 0 || distinct_keys == 0) {
     return 0.0;
   }

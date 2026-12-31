@@ -40,6 +40,7 @@
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/rpt_transfer_graph.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
@@ -8482,15 +8483,16 @@ bool AppendTupleKeyValue(const Value& v, ValueType expected, std::string* buf,
   return false;
 }
 
-constexpr size_t kDefaultMaxBloomBytes = size_t{256} << 10;
+static_assert(kMinRptBloomBytes == BlockedBloomRuntimeFilter::kSplitBlockBytes);
 
-size_t ComputeBudgetedBloomBytes(size_t budget_bytes) noexcept {
-  const size_t cap = budget_bytes > 0
-                         ? std::min(kDefaultMaxBloomBytes, budget_bytes)
-                         : kDefaultMaxBloomBytes;
-  return cap >= BlockedBloomRuntimeFilter::kSplitBlockBytes
-             ? std::bit_floor(cap)
-             : 0;
+size_t ComputeOperatorBloomCapBytes(const PipelineContext* ctx,
+                                    size_t budget_bytes,
+                                    size_t denom) noexcept {
+  if (ctx == nullptr) {
+    return kMaxRptBloomBytes;
+  }
+  const size_t safe_denom = std::max<size_t>(1, denom);
+  return ClampRptBloomBudgetBytes(budget_bytes / safe_denom);
 }
 
 // Zero-allocation read of a resident build VARCHAR cell for runtime filters.
@@ -8598,14 +8600,13 @@ StatusOr<std::optional<RfGroupPtr>> BuildStringRuntimeFilter(
   if (exact_or_bloom != nullptr || !sb.overflowed()) {
     return std::optional<RfGroupPtr>{std::move(exact_or_bloom)};
   }
-  const size_t budget =
-      ctx != nullptr ? ctx->OperatorBudgetBytes() / 4 : kDefaultMaxBloomBytes;
-  const size_t max_bytes = ComputeBudgetedBloomBytes(budget);
+  const size_t max_bytes = ComputeOperatorBloomCapBytes(
+      ctx, ctx != nullptr ? ctx->OperatorBudgetBytes() : 0, /*denom=*/4);
   if (max_bytes == 0) {
     return std::optional<RfGroupPtr>{nullptr};
   }
   auto bb = BlockedBloomRuntimeFilter::CreateBudgeted(
-      max_bytes, max_bytes, ctx != nullptr ? &ctx->grant : nullptr,
+      bn, max_bytes, ctx != nullptr ? &ctx->grant : nullptr,
       /*split_block=*/true);
   if (bb == nullptr) {
     return std::optional<RfGroupPtr>{nullptr};
@@ -9124,11 +9125,11 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
         }
         RfGroupPtr trf = ok ? tb.Build(/*allow_reject_all=*/true) : nullptr;
         if (ok && trf == nullptr && tb.overflowed()) {
-          const size_t budget = ctx != nullptr ? ctx->OperatorBudgetBytes() / 4
-                                               : kDefaultMaxBloomBytes;
-          const size_t max_bytes = ComputeBudgetedBloomBytes(budget);
+          const size_t max_bytes = ComputeOperatorBloomCapBytes(
+              ctx, ctx != nullptr ? ctx->OperatorBudgetBytes() : 0,
+              /*denom=*/4);
           auto bb = max_bytes > 0 ? BlockedBloomRuntimeFilter::CreateBudgeted(
-                                        max_bytes, max_bytes,
+                                        bn, max_bytes,
                                         ctx != nullptr ? &ctx->grant : nullptr,
                                         /*split_block=*/true)
                                   : nullptr;
@@ -13923,8 +13924,14 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
   const size_t bloom_denom = std::max<size_t>(
       1, column_metas_.size() + static_cast<size_t>(track_tuple_));
   // Deterministic per-column bloom sizing across workers so MergeOr matches.
-  const size_t col_cap =
-      ComputeBudgetedBloomBytes(pwb > 0 ? pwb / bloom_denom : 0);
+  // Divide directly (avoiding WorkerBudgetBytes' 16 KiB floor on tiny grants
+  // and preventing overflow via division-before-multiply), keeping half the
+  // operator budget for exact-set buffering and finalize scratch.
+  const size_t worker_bloom_share =
+      budget_bytes_ / worker_count_ / bloom_denom / 2;
+  const size_t col_cap = ctx == nullptr
+                             ? kMaxRptBloomBytes
+                             : ClampRptBloomBudgetBytes(worker_bloom_share);
   const size_t fallback_keys = std::max<size_t>(1, (col_cap / 3) * 2);
   bool all_ndv_known = !column_metas_.empty();
   size_t tuple_ndv_prod = 1;
