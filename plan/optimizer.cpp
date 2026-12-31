@@ -10851,8 +10851,27 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       info.applied_rules += (i > 0 ? "," : "") + names[i];
     }
     best->plan->SetExplainInfo(std::move(info));
+    auto any_snapshot_proof = [](const Plan& root_plan) {
+      std::vector<const PlanBase*> st;
+      if (root_plan != nullptr) {
+        st.push_back(root_plan.get());
+      }
+      while (!st.empty()) {
+        const PlanBase* cur = st.back();
+        st.pop_back();
+        if (cur->DependsOnSnapshotProof()) {
+          return true;
+        }
+        for (const PlanBase* ch : cur->PlanChildren()) {
+          if (ch != nullptr) {
+            st.push_back(ch);
+          }
+        }
+      }
+      return false;
+    };
     if (search.GetMemo().HasSnapshotProof() || any_decorr_snapshot_proof ||
-        s1a.used_snapshot_proof) {
+        s1a.used_snapshot_proof || any_snapshot_proof(best->plan)) {
       best->plan->MarkDependsOnSnapshotProof();
     }
     if (s1a.order_shortened && !input_query.order_expressions_.empty() &&

@@ -2719,4 +2719,34 @@ TEST_F(QueryTest, SqlEngineInsertOnConflictReturning) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(QueryTest, StatsMinMaxEmptyPruneIsNotCachedAcrossInsert) {
+  SqlEngine engine(*db_);
+  auto run_committed = [&](std::string_view sql) {
+    TransactionContext ctx = db_->BeginContext();
+    StatusOr<QueryResult> res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    std::vector<Row> rows;
+    if (res.HasValue()) {
+      rows = res.Value().Collect();
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ctx.PreCommit(), Status::kSuccess) << sql;
+    return rows;
+  };
+  run_committed("CREATE TABLE t_mm_prune (a INT64);");
+  run_committed(
+      "INSERT INTO t_mm_prune SELECT x FROM UNNEST(GENERATE_ARRAY(1, 100)) AS "
+      "x;");
+  run_committed("ANALYZE t_mm_prune;");
+
+  const std::string probe_sql =
+      "SELECT a FROM t_mm_prune WHERE a > 5000 LIMIT 1;";
+  const std::vector<Row> before = run_committed(probe_sql);
+  run_committed("INSERT INTO t_mm_prune VALUES (9999);");
+  const std::vector<Row> after = run_committed(probe_sql);
+
+  EXPECT_TRUE(before.empty());
+  EXPECT_EQ(after, (std::vector<Row>{Row({Value(int64_t{9999})})}));
+}
+
 }  // namespace tinylamb

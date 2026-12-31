@@ -1399,6 +1399,33 @@ TEST_F(OptimizerTest, SnapshotProofMarksPlanUncacheableWhileSchemaFkDoesNot) {
     ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(fk_query, ctx));
     EXPECT_FALSE(plan->DependsOnSnapshotProof());
   }
+
+  {
+    // stats_minmax_empty_prune produces an EmptyPlan that must carry
+    // DependsOnSnapshotProof so later INSERTs cannot hit a stale cached plan.
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, mm,
+        rs_->CreateTable(writer,
+                         Schema("MmPrune", {Column("a", ValueType::kInt64)})));
+    for (int64_t i = 1; i <= 16; ++i) {
+      ASSERT_SUCCESS(mm.Insert(writer.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+    ASSERT_SUCCESS(rs_->RunAutoAnalyzeTable("MmPrune"));
+
+    QueryData q;
+    q.from_ = {"MmPrune"};
+    q.select_ = {
+        NamedExpression("a", ColumnValueExp(ColumnName("MmPrune", "a")))};
+    q.where_ = BinaryExpressionExp(ColumnValueExp(ColumnName("MmPrune", "a")),
+                                   BinaryOperation::kGreaterThan,
+                                   ConstantValueExp(Value(int64_t{5000})));
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    EXPECT_TRUE(plan->DependsOnSnapshotProof()) << *plan;
+  }
 }
 
 TEST_F(OptimizerTest, TopNPushSkippedWhenReferentialIntegrityFails) {

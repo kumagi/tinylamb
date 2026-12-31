@@ -2597,6 +2597,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     }
     if (provably_empty) {
       Plan emp = make_shared<EmptyPlan>(sc);
+      emp->MarkDependsOnSnapshotProof();
       if (fb_sel.size() != sc.ColumnCount()) {
         emp = make_shared<ProjectionPlan>(std::move(emp), fb_sel);
       }
