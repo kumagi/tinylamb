@@ -1856,6 +1856,20 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
   const size_t min_dop_bytes = std::max<size_t>(
       size_t{64} << 10, output ? 0 : stage.sink->MinWorkerBudgetBytes());
   const bool half_for_buffer = stage.source->RequiresBufferMemoryGrant();
+  // The stage row cap needs no memory: check it before growing the grant
+  // (which may evict kColumnar caches) so a small stage that clamps to one
+  // worker never grows, and larger ones only grow for workers they can use.
+  auto rows = stage.source->EstimatedRowCount();
+  if (!rows && !output) rows = stage.source->TryExactUnfilteredRowCount(ctx);
+  const size_t rows_per_worker = output ? 2048 : 1024;
+  size_t row_cap = limit;
+  if (rows && *rows > 0) {
+    if (output && *rows < 2 * rows_per_worker) return 1;
+    const uint64_t row_workers =
+        *rows / rows_per_worker + (*rows % rows_per_worker != 0);
+    if (row_workers <= 1) return 1;
+    row_cap = static_cast<size_t>(std::min<uint64_t>(row_cap, row_workers));
+  }
   size_t budget = ctx->DopBudgetBytes();
   size_t granted = ctx->grant.GrantedBytes();
   if (granted > 0) {
@@ -1867,33 +1881,36 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
         !ctx->grant.SpillRequested() && !ctx->HasWaveMemoryOverride() &&
         !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
         ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0;
-    if (can_grow && limit <= max_sz / min_dop_bytes) {
-      size_t target_budget = limit * min_dop_bytes;
-      const bool target_ok = !half_for_buffer || target_budget <= max_sz / 2;
-      if (target_ok) {
-        if (half_for_buffer) target_budget *= 2;
-        if (std::min(budget, headroom) < target_budget) {
-          const size_t wave_stages = ctx->WaveStageCount();
-          const size_t mult = std::max<size_t>(
-              {size_t{1}, ctx->grant.GrowingConsumerCount(), wave_stages});
-          const size_t fixed = ctx->grant.FixedResidentBytes();
-          const size_t base_used =
-              wave_stages > 0 ? std::max(fixed, ctx->WaveStartUsedBytes())
-                              : fixed;
-          const bool headroom_ok = used <= max_sz - target_budget;
-          const bool op_ok = target_budget <= max_sz / mult &&
-                             base_used <= max_sz - (target_budget * mult);
-          if (headroom_ok && op_ok) {
-            const size_t needed_granted = std::max(
-                used + target_budget, base_used + (target_budget * mult));
-            if (needed_granted > granted &&
-                ctx->grant.TryGrow(needed_granted - granted)) {
-              granted = ctx->grant.GrantedBytes();
-              used = ctx->grant.UsedBytes();
-              headroom = granted > used ? (granted - used) : 0;
-              budget = ctx->DopBudgetBytes();
-            }
-          }
+    if (can_grow) {
+      const size_t wave_stages = ctx->WaveStageCount();
+      const size_t mult = std::max<size_t>(
+          {size_t{1}, ctx->grant.GrowingConsumerCount(), wave_stages});
+      const size_t fixed = ctx->grant.FixedResidentBytes();
+      const size_t base_used =
+          wave_stages > 0 ? std::max(fixed, ctx->WaveStartUsedBytes()) : fixed;
+      // Ask for the full row-capped DOP first, then step down: a grant that
+      // cannot grow for every worker may still grow for fewer of them.
+      for (size_t target_dop = row_cap; target_dop > 1; target_dop /= 2) {
+        if (target_dop > max_sz / min_dop_bytes) continue;
+        size_t target_budget = target_dop * min_dop_bytes;
+        if (half_for_buffer) {
+          if (target_budget > max_sz / 2) continue;
+          target_budget *= 2;
+        }
+        if (std::min(budget, headroom) >= target_budget) break;
+        if (used > max_sz - target_budget || target_budget > max_sz / mult ||
+            base_used > max_sz - (target_budget * mult)) {
+          continue;
+        }
+        const size_t needed_granted =
+            std::max(used + target_budget, base_used + (target_budget * mult));
+        if (needed_granted <= granted) break;
+        if (ctx->grant.TryGrow(needed_granted - granted)) {
+          granted = ctx->grant.GrantedBytes();
+          used = ctx->grant.UsedBytes();
+          headroom = granted > used ? (granted - used) : 0;
+          budget = ctx->DopBudgetBytes();
+          break;
         }
       }
     }
@@ -1904,7 +1921,7 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
   if (half_for_buffer) budget /= 2;
   if (!budget && !ctx->grant.Unlimited()) return 1;
   size_t dop =
-      QueryMemoryGrant::ComputeEffectiveDop(limit, budget, min_dop_bytes);
+      QueryMemoryGrant::ComputeEffectiveDop(row_cap, budget, min_dop_bytes);
   if (dop <= 1) {
     return dop;
   }
@@ -1915,15 +1932,8 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
   if (dop <= 1) {
     return dop;
   }
-  auto rows = stage.source->EstimatedRowCount();
-  if (!rows && !output) rows = stage.source->TryExactUnfilteredRowCount(ctx);
-  if (!rows || (*rows == 0 && (output || (max_w && *max_w > 1)))) return dop;
-  const size_t rows_per_worker = output ? 2048 : 1024;
-  if (output && *rows < 2 * rows_per_worker) return 1;
-  if (*rows / rows_per_worker < dop) {
-    dop = std::max<size_t>(
-        1, *rows / rows_per_worker + (*rows % rows_per_worker != 0));
-  }
+  // A zero estimate only caps sinks fed by single-worker sources.
+  if (rows && *rows == 0 && !output && !(max_w && *max_w > 1)) return 1;
   return dop;
 }
 

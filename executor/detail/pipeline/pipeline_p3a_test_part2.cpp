@@ -14190,5 +14190,162 @@ TEST(PipelineP3aTest, TransferFilterOverflowBloomSurvivesHighWorkerCounts) {
   target.reset();
 }
 
+TEST(PipelineP3aTest, StageDopChecksRowCapBeforeGrowthAndStepsDown) {
+  struct RowsParallelSource final : PipelineSource {
+    explicit RowsParallelSource(std::optional<uint64_t> rows_in)
+        : rows(rows_in) {}
+    bool SupportsParallelPull() const noexcept override { return true; }
+    std::optional<uint64_t> EstimatedRowCount() const noexcept override {
+      return rows;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
+      return false;
+    }
+    StatusOr<bool> NextTileParallel(PipelineContext*, size_t, TileArena&,
+                                    TileView*, size_t) override {
+      return false;
+    }
+    std::string Describe() const override { return "RowsParallelSource"; }
+    std::optional<uint64_t> rows;
+  };
+  struct PinSink final : PipelineSink {
+    explicit PinSink(size_t bytes) : pin_bytes(bytes) {}
+    Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
+    Status ConsumeTile(PipelineContext*, size_t, const TileView&) override {
+      return Status::kSuccess;
+    }
+    Status Combine(PipelineContext*) override { return Status::kSuccess; }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext* ctx) override {
+      if (!ctx->grant.TryConsume(pin_bytes)) {
+        return Status::kMemoryLimitExceeded;
+      }
+      held = pin_bytes;
+      return std::shared_ptr<PipelineSource>(
+          std::make_shared<RowVectorSource>(std::vector<Row>{}));
+    }
+    void Release(PipelineContext* ctx) noexcept {
+      if (held > 0) {
+        ctx->grant.ReleaseConsumed(std::exchange(held, 0));
+      }
+    }
+    std::string Describe() const override { return "PinSink"; }
+    size_t pin_bytes{0};
+    size_t held{0};
+  };
+  struct ObsSink final : PipelineSink {
+    ObsSink(std::shared_ptr<PinSink> pin_in, size_t min_worker)
+        : pin(std::move(pin_in)), min_worker_bytes(min_worker) {}
+    bool SupportsParallelConsume() const noexcept override { return true; }
+    size_t MinWorkerBudgetBytes() const noexcept override {
+      return min_worker_bytes;
+    }
+    Status Init(PipelineContext* ctx, size_t workers) override {
+      observed_dop = workers;
+      observed_granted = ctx->grant.GrantedBytes();
+      return Status::kSuccess;
+    }
+    Status ConsumeTile(PipelineContext*, size_t, const TileView&) override {
+      return Status::kSuccess;
+    }
+    Status Combine(PipelineContext*) override { return Status::kSuccess; }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext* ctx) override {
+      pin->Release(ctx);
+      return std::shared_ptr<PipelineSource>(
+          std::make_shared<RowVectorSource>(std::vector<Row>{}));
+    }
+    std::string Describe() const override { return "ObsSink"; }
+    std::shared_ptr<PinSink> pin;
+    size_t min_worker_bytes{0};
+    size_t observed_dop{0};
+    size_t observed_granted{0};
+  };
+
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(size_t{256} << 20, 0, 0, /*check_rss_pressure=*/false);
+  const OpBudgetOverrideGuard no_override(0);
+  constexpr size_t kInitialGrant = size_t{2} << 20;
+  constexpr size_t kMinWorker = size_t{256} << 10;
+  constexpr size_t kReqDop = 4;
+  struct Case {
+    const char* name;
+    std::optional<uint64_t> rows;
+    size_t max_grant;  // 0 = elastic solo grant
+    size_t expect_dop;
+    size_t expect_granted;
+  };
+  // Every case pins the whole initial grant, so any worker past the first
+  // needs growth. A stage the row cap clamps to one worker never grows; a
+  // row cap of two grows for two workers, not the requested four; and a
+  // ceiling that only fits two workers still grows for those two.
+  const std::array<Case, 3> cases = {{
+      {"small_stage", 1000, 0, 1, kInitialGrant},
+      {"row_capped", 2048, 0, 2, kInitialGrant + (2 * kMinWorker)},
+      {"step_down", std::nullopt, kInitialGrant + (2 * kMinWorker), 2,
+       kInitialGrant + (2 * kMinWorker)},
+  }};
+
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const std::string max_str =
+        tc.max_grant > 0 ? std::to_string(tc.max_grant) : std::string();
+    const ScopedEnvVar max_grant_env("TINYLAMB_QUERY_MEMORY_BYTES",
+                                     max_str.c_str());
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(kInitialGrant, kInitialGrant, 50));
+    grant.EnableAutoGrow(true);
+    auto pin_sink = std::make_shared<PinSink>(kInitialGrant);
+    auto obs_sink = std::make_shared<ObsSink>(pin_sink, kMinWorker);
+    auto binding = std::make_shared<DeferredPipelineSource>("ObsOut");
+    binding->SetUpstreamStageId(1);
+    const LambValue done_token{1, 1};
+    binding->RequireReady(LambValue::ReadyAfter(done_token));
+    PipelineGraph graph;
+    graph.requested_dop = kReqDop;
+    graph.output_schema = Schema("t", {Column("k", ValueType::kInt64)});
+    graph.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "PinStage",
+        .source = std::make_shared<RowsParallelSource>(std::nullopt),
+        .operators = {},
+        .sink = pin_sink,
+        .output_binding = nullptr,
+        .ready_after = 0,
+    });
+    graph.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "ObsStage",
+        .source = std::make_shared<RowsParallelSource>(tc.rows),
+        .operators = {},
+        .sink = obs_sink,
+        .output_binding = binding,
+        .ready_after = 1,
+        .completion = done_token,
+    });
+    graph.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "RootStage",
+        .source = binding,
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    ASSERT_SUCCESS(graph.Verify());
+    PipelineExecutor exec(nullptr, std::move(graph), std::move(grant));
+
+    const std::vector<Row> rows = DrainExecutor(&exec);
+
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_TRUE(rows.empty());
+    EXPECT_EQ(obs_sink->observed_dop, tc.expect_dop);
+    EXPECT_EQ(obs_sink->observed_granted, tc.expect_granted);
+    EXPECT_EQ(pin_sink->held, 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
