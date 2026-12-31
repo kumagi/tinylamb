@@ -14266,6 +14266,922 @@ Status OocTransferFilterBuildSink::Combine(PipelineContext* /*ctx*/) {
   return Status::kSuccess;
 }
 
+namespace {
+
+constexpr size_t kRptParallelMinKeys = 8192;
+constexpr size_t kRptParallelMinMergeWords = size_t{32} << 10;
+constexpr size_t kRptMinWordsPerStripe = 4096;
+constexpr size_t kRptMergeTileWords = 1024;
+constexpr size_t kRptParallelMinFreeStrings = 2048;
+constexpr size_t kRptDefaultRadixBatch = 32768;
+constexpr size_t kRptMinRadixBatch = 1024;
+constexpr size_t kRptMaxRadixScratchBytes = size_t{8} << 20;
+
+[[nodiscard]] constexpr size_t RptSatAdd(size_t a, size_t b) noexcept {
+  return a > std::numeric_limits<size_t>::max() - b
+             ? std::numeric_limits<size_t>::max()
+             : a + b;
+}
+
+[[nodiscard]] constexpr size_t RptCeilDiv(size_t a, size_t b) noexcept {
+  return (a / b) + (a % b != 0 ? size_t{1} : size_t{0});
+}
+
+struct alignas(64) RptAlignedCount {
+  size_t value{0};
+};
+
+struct alignas(64) RptAlignedStatus {
+  Status status{Status::kSuccess};
+};
+
+// Budget-accounted radix scratch for atomic-free parallel Bloom / dense-bitmap
+// population. `cache` precedes all containers so heap memory is always freed
+// before the grant reservation is released.
+struct RptRadixScratch {
+  QueryMemoryGrant::LocalBatchCache cache;
+  bool has_grant{false};
+  std::vector<uint64_t> buf;
+  std::vector<uint32_t> counts;
+  std::vector<uint32_t> cursor;
+
+  explicit RptRadixScratch(QueryMemoryGrant* grant) noexcept
+      : cache(grant, /*refill_bytes=*/0), has_grant(grant != nullptr) {}
+  RptRadixScratch(const RptRadixScratch&) = delete;
+  RptRadixScratch& operator=(const RptRadixScratch&) = delete;
+  ~RptRadixScratch() { Reset(); }
+
+  void Reset() noexcept {
+    FreeContainer(cursor);
+    FreeContainer(counts);
+    FreeContainer(buf);
+    cache.ReleaseAll();
+  }
+
+  [[nodiscard]] bool TryAllocate(size_t num_shards, size_t num_parts,
+                                 size_t batch, size_t slots_per_key) noexcept {
+    Reset();
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    if (num_shards == 0 || num_parts == 0 || batch == 0 || slots_per_key == 0 ||
+        num_parts > kMax - 1) {
+      return false;
+    }
+    if (num_shards > kMax / batch) {
+      return false;
+    }
+    const size_t shard_batch = num_shards * batch;
+    if (shard_batch > kMax / slots_per_key) {
+      return false;
+    }
+    const size_t buf_elems = shard_batch * slots_per_key;
+    if (buf_elems > kMax / sizeof(uint64_t)) {
+      return false;
+    }
+    const size_t buf_bytes = buf_elems * sizeof(uint64_t);
+    const size_t pp1 = num_parts + 1;
+    if (num_shards > kMax / pp1) {
+      return false;
+    }
+    const size_t count_elems = num_shards * pp1;
+    const size_t cursor_elems = num_shards * num_parts;
+    if (count_elems > kMax / sizeof(uint32_t) ||
+        cursor_elems > kMax / sizeof(uint32_t)) {
+      return false;
+    }
+    const size_t count_bytes = count_elems * sizeof(uint32_t);
+    const size_t cursor_bytes = cursor_elems * sizeof(uint32_t);
+    if (count_bytes > kMax - cursor_bytes) {
+      return false;
+    }
+    const size_t meta_bytes = count_bytes + cursor_bytes;
+    if (buf_bytes > kMax - meta_bytes) {
+      return false;
+    }
+    const size_t total_bytes = buf_bytes + meta_bytes;
+    if (has_grant && !cache.Reserve(total_bytes)) {
+      return false;
+    }
+    const Status st = RunAllocSafe([&]() {
+      buf.resize(buf_elems);
+      counts.assign(count_elems, 0U);
+      cursor.resize(cursor_elems);
+    });
+    if (!st.ok()) {
+      Reset();
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool TryAllocateAdaptive(size_t num_shards, size_t num_parts,
+                                         size_t max_shard, size_t slots_per_key,
+                                         size_t scratch_budget,
+                                         size_t* out_batch) noexcept {
+    if (num_shards == 0 || num_parts == 0 || max_shard == 0 ||
+        slots_per_key == 0 || scratch_budget == 0) {
+      return false;
+    }
+    const size_t per_item = slots_per_key * sizeof(uint64_t);
+    const size_t cap = std::min(kRptMaxRadixScratchBytes, scratch_budget);
+    if (num_shards > cap / per_item) {
+      return false;
+    }
+    const size_t budget_batch = cap / per_item / num_shards;
+    const size_t min_batch = std::min(max_shard, kRptMinRadixBatch);
+    size_t batch = std::min({max_shard, kRptDefaultRadixBatch, budget_batch});
+    while (batch >= min_batch && batch > 0) {
+      if (TryAllocate(num_shards, num_parts, batch, slots_per_key)) {
+        *out_batch = batch;
+        return true;
+      }
+      batch /= 2;
+    }
+    return false;
+  }
+};
+
+Status FirstErrorStatus(const std::vector<RptAlignedStatus>& statuses) {
+  for (const RptAlignedStatus& entry : statuses) {
+    RETURN_IF_FAIL(entry.status);
+  }
+  return Status::kSuccess;
+}
+
+std::vector<std::span<const int64_t>> SliceIntVectors(
+    const std::vector<const std::vector<int64_t>*>& vecs, size_t total_keys,
+    size_t dop) {
+  std::vector<std::span<const int64_t>> shards;
+  if (total_keys == 0 || vecs.empty()) {
+    return shards;
+  }
+  const size_t target = std::max<size_t>(
+      kRptMinRadixBatch, RptCeilDiv(total_keys, std::max<size_t>(1, dop)));
+  for (const std::vector<int64_t>* vec : vecs) {
+    const size_t n = vec->size();
+    for (size_t off = 0; off < n; off += target) {
+      shards.emplace_back(vec->data() + off, std::min(target, n - off));
+    }
+  }
+  return shards;
+}
+
+StatusOr<size_t> ParallelPopcountWords(const PipelineContext* ctx,
+                                       std::span<const uint64_t> words,
+                                       size_t dop) {
+  if (dop <= 1 || words.size() < kRptParallelMinMergeWords) {
+    size_t total = 0;
+    for (size_t i = 0; i < words.size(); ++i) {
+      RETURN_IF_FAIL(PollCancel(ctx, i));
+      total += static_cast<size_t>(std::popcount(words[i]));
+    }
+    return total;
+  }
+  const size_t tasks =
+      std::min(dop, RptCeilDiv(words.size(), kRptMinWordsPerStripe));
+  const size_t stride = RptCeilDiv(words.size(), tasks);
+  std::vector<RptAlignedCount> pops(tasks);
+  std::vector<RptAlignedStatus> statuses(tasks);
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  RETURN_IF_FAIL(RunParallelTasks(tasks, [&](size_t t) {
+    Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+    const size_t beg = t * stride;
+    const size_t end = std::min(words.size(), beg + stride);
+    size_t local = 0;
+    for (size_t i = beg; i < end; ++i) {
+      if ((i & 4095U) == 0) {
+        const Status st = CheckOocCancel(ctx);
+        if (!st.ok()) {
+          statuses[t].status = st;
+          return;
+        }
+      }
+      local += static_cast<size_t>(std::popcount(words[i]));
+    }
+    pops[t].value = local;
+  }));
+  RETURN_IF_FAIL(FirstErrorStatus(statuses));
+  size_t total = 0;
+  for (const RptAlignedCount& c : pops) {
+    total += c.value;
+  }
+  return total;
+}
+
+void PrefixSumAndCopyCursor(uint32_t* cnt, uint32_t* cur,
+                            size_t num_parts) noexcept {
+  uint32_t running = 0;
+  cnt[0] = 0;
+  for (size_t p = 0; p < num_parts; ++p) {
+    running += cnt[p + 1];
+    cnt[p + 1] = running;
+    cur[p] = cnt[p];
+  }
+}
+
+Status RunBloomRadixPhase2(const PipelineContext* ctx, uint64_t* dst,
+                           uint64_t block_mask, bool split_block,
+                           size_t words_per_part, size_t num_shards,
+                           size_t num_parts, size_t shard_stride,
+                           size_t scat_offset, const RptRadixScratch& scratch,
+                           bool popcount_final,
+                           std::vector<RptAlignedCount>* part_pops,
+                           std::vector<RptAlignedStatus>* p2_status,
+                           int64_t deadline_ns) {
+  const size_t pp1 = num_parts + 1;
+  RETURN_IF_FAIL(RunParallelTasks(num_parts, [&](size_t p) {
+    Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+    (*p2_status)[p].status = Status::kSuccess;
+    size_t seen = 0;
+    for (size_t s = 0; s < num_shards; ++s) {
+      const uint32_t beg = scratch.counts[(s * pp1) + p];
+      const uint32_t end = scratch.counts[(s * pp1) + p + 1];
+      const uint64_t* sbuf =
+          scratch.buf.data() + (s * shard_stride) + scat_offset;
+      for (uint32_t j = beg; j < end; ++j) {
+        if ((seen++ & 4095U) == 0) {
+          const Status st = CheckOocCancel(ctx);
+          if (!st.ok()) {
+            (*p2_status)[p].status = st;
+            return;
+          }
+        }
+        BlockedBloomRuntimeFilter::InsertHashIntoBlocks(dst, block_mask,
+                                                        split_block, sbuf[j]);
+      }
+    }
+    if (popcount_final) {
+      const size_t wb = p * words_per_part;
+      const size_t we = wb + words_per_part;
+      size_t local = 0;
+      for (size_t i = wb; i < we; ++i) {
+        local += static_cast<size_t>(std::popcount(dst[i]));
+      }
+      (*part_pops)[p].value = local;
+    }
+  }));
+  return FirstErrorStatus(*p2_status);
+}
+
+Status InsertIntSpansIntoBloom(
+    PipelineContext* ctx, BlockedBloomRuntimeFilter& bloom,
+    const std::vector<std::span<const int64_t>>& shards, size_t total_keys,
+    size_t dop, size_t scratch_budget, std::optional<size_t>* out_set_bits) {
+  if (out_set_bits != nullptr) {
+    out_set_bits->reset();
+  }
+  if (total_keys == 0) {
+    return Status::kSuccess;
+  }
+  const std::span<uint64_t> dst_span = bloom.MutableBlocks();
+  if (dst_span.empty()) {
+    return Status::kSuccess;
+  }
+  uint64_t* dst = dst_span.data();
+  const uint64_t block_mask = bloom.BlockMask();
+  const bool split_block = bloom.IsSplitBlock();
+  const size_t block_words =
+      split_block ? BlockedBloomRuntimeFilter::kSplitBlockWords : size_t{1};
+  const size_t num_blocks = static_cast<size_t>(block_mask) + 1;
+  const size_t bloom_bytes = dst_span.size() * sizeof(uint64_t);
+  const size_t num_parts = std::bit_floor(
+      std::min(dop, bloom_bytes / BlockedBloomRuntimeFilter::kSplitBlockBytes));
+  size_t max_shard = 0;
+  for (const auto sp : shards) {
+    max_shard = std::max(max_shard, sp.size());
+  }
+  RptRadixScratch scratch(ctx != nullptr ? &ctx->grant : nullptr);
+  size_t batch = 0;
+  std::vector<size_t> pos;
+  std::vector<RptAlignedStatus> p1_status;
+  std::vector<RptAlignedStatus> p2_status;
+  std::vector<RptAlignedCount> part_pops;
+  bool use_parallel =
+      dop > 1 && total_keys >= kRptParallelMinKeys && num_parts >= 2 &&
+      !shards.empty() &&
+      scratch.TryAllocateAdaptive(shards.size(), num_parts, max_shard,
+                                  /*slots_per_key=*/1, scratch_budget, &batch);
+  if (use_parallel) {
+    const Status alloc_st = RunAllocSafe([&]() {
+      pos.assign(shards.size(), 0);
+      p1_status.resize(shards.size());
+      p2_status.resize(num_parts);
+      part_pops.resize(num_parts);
+    });
+    if (!alloc_st.ok()) {
+      scratch.Reset();
+      use_parallel = false;
+    }
+  }
+  if (!use_parallel) {
+    size_t seen = 0;
+    for (const auto sp : shards) {
+      for (const int64_t k : sp) {
+        RETURN_IF_FAIL(PollCancel(ctx, seen++));
+        BlockedBloomRuntimeFilter::InsertHashIntoBlocks(
+            dst, block_mask, split_block, BlockedBloomRuntimeFilter::MixKey(k));
+      }
+    }
+    bloom.AddDistinctKeys(total_keys);
+    return Status::kSuccess;
+  }
+
+  const unsigned part_shift = static_cast<unsigned>(
+      std::countr_zero(num_blocks) - std::countr_zero(num_parts));
+  const size_t words_per_part = (num_blocks / num_parts) * block_words;
+  const size_t num_shards = shards.size();
+  const size_t pp1 = num_parts + 1;
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  for (;;) {
+    bool any_left = false;
+    bool final_round = true;
+    for (size_t s = 0; s < num_shards; ++s) {
+      const size_t rem = shards[s].size() - pos[s];
+      if (rem > 0) {
+        any_left = true;
+        if (rem > batch) {
+          final_round = false;
+        }
+      }
+    }
+    if (!any_left) {
+      break;
+    }
+    auto phase1 = [&](size_t s) {
+      Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+      p1_status[s].status = Status::kSuccess;
+      uint32_t* cnt = scratch.counts.data() + (s * pp1);
+      std::fill(cnt, cnt + pp1, 0U);
+      const size_t rem = shards[s].size() - pos[s];
+      if (rem == 0) {
+        return;
+      }
+      const size_t take = std::min(batch, rem);
+      const int64_t* src = shards[s].data() + pos[s];
+      for (size_t j = 0; j < take; ++j) {
+        if ((j & 4095U) == 0) {
+          const Status st = CheckOocCancel(ctx);
+          if (!st.ok()) {
+            p1_status[s].status = st;
+            return;
+          }
+        }
+        const uint64_t h = BlockedBloomRuntimeFilter::MixKey(src[j]);
+        const size_t p =
+            static_cast<size_t>(((h >> 32U) & block_mask) >> part_shift);
+        ++cnt[p + 1];
+      }
+      uint32_t* cur = scratch.cursor.data() + (s * num_parts);
+      PrefixSumAndCopyCursor(cnt, cur, num_parts);
+      uint64_t* sbuf = scratch.buf.data() + (s * batch);
+      for (size_t j = 0; j < take; ++j) {
+        const uint64_t h = BlockedBloomRuntimeFilter::MixKey(src[j]);
+        const size_t p =
+            static_cast<size_t>(((h >> 32U) & block_mask) >> part_shift);
+        sbuf[cur[p]++] = h;
+      }
+      pos[s] += take;
+    };
+    if (num_shards == 1) {
+      phase1(0);
+    } else {
+      RETURN_IF_FAIL(RunParallelTasks(num_shards, phase1));
+    }
+    RETURN_IF_FAIL(FirstErrorStatus(p1_status));
+    RETURN_IF_FAIL(RunBloomRadixPhase2(
+        ctx, dst, block_mask, split_block, words_per_part, num_shards,
+        num_parts, /*shard_stride=*/batch, /*scat_offset=*/0, scratch,
+        final_round && out_set_bits != nullptr, &part_pops, &p2_status,
+        deadline_ns));
+  }
+  if (out_set_bits != nullptr) {
+    size_t total_pop = 0;
+    for (const RptAlignedCount& c : part_pops) {
+      total_pop += c.value;
+    }
+    *out_set_bits = total_pop;
+  }
+  bloom.AddDistinctKeys(total_keys);
+  return Status::kSuccess;
+}
+
+Status InsertStringSetsIntoBloom(
+    PipelineContext* ctx, BlockedBloomRuntimeFilter& bloom,
+    const std::vector<const std::unordered_set<std::string>*>& sets,
+    bool ci_fold, size_t total_keys, size_t dop, size_t scratch_budget,
+    std::optional<size_t>* out_set_bits) {
+  if (out_set_bits != nullptr) {
+    out_set_bits->reset();
+  }
+  if (total_keys == 0) {
+    return Status::kSuccess;
+  }
+  const std::span<uint64_t> dst_span = bloom.MutableBlocks();
+  if (dst_span.empty()) {
+    return Status::kSuccess;
+  }
+  uint64_t* dst = dst_span.data();
+  const uint64_t block_mask = bloom.BlockMask();
+  const bool split_block = bloom.IsSplitBlock();
+  const size_t block_words =
+      split_block ? BlockedBloomRuntimeFilter::kSplitBlockWords : size_t{1};
+  const size_t num_blocks = static_cast<size_t>(block_mask) + 1;
+  const size_t bloom_bytes = dst_span.size() * sizeof(uint64_t);
+  const size_t num_parts = std::bit_floor(
+      std::min(dop, bloom_bytes / BlockedBloomRuntimeFilter::kSplitBlockBytes));
+  size_t max_shard = 0;
+  for (const auto* sset : sets) {
+    max_shard = std::max(max_shard, sset->size());
+  }
+  RptRadixScratch scratch(ctx != nullptr ? &ctx->grant : nullptr);
+  size_t batch = 0;
+  std::vector<std::unordered_set<std::string>::const_iterator> iters;
+  std::vector<size_t> rem_vec;
+  std::vector<RptAlignedStatus> p1_status;
+  std::vector<RptAlignedStatus> p2_status;
+  std::vector<RptAlignedCount> part_pops;
+  bool use_parallel =
+      dop > 1 && total_keys >= kRptParallelMinKeys && num_parts >= 2 &&
+      !sets.empty() &&
+      scratch.TryAllocateAdaptive(sets.size(), num_parts, max_shard,
+                                  /*slots_per_key=*/2, scratch_budget, &batch);
+  if (use_parallel) {
+    const Status alloc_st = RunAllocSafe([&]() {
+      iters.reserve(sets.size());
+      rem_vec.reserve(sets.size());
+      for (const auto* sset : sets) {
+        iters.push_back(sset->begin());
+        rem_vec.push_back(sset->size());
+      }
+      p1_status.resize(sets.size());
+      p2_status.resize(num_parts);
+      part_pops.resize(num_parts);
+    });
+    if (!alloc_st.ok()) {
+      scratch.Reset();
+      use_parallel = false;
+    }
+  }
+  if (!use_parallel) {
+    size_t seen = 0;
+    for (const auto* sset : sets) {
+      for (const std::string& s : *sset) {
+        RETURN_IF_FAIL(PollCancel(ctx, seen++));
+        BlockedBloomRuntimeFilter::InsertHashIntoBlocks(
+            dst, block_mask, split_block,
+            BlockedBloomRuntimeFilter::HashBytesKey(s, ci_fold));
+      }
+    }
+    bloom.AddDistinctKeys(total_keys);
+    return Status::kSuccess;
+  }
+
+  const unsigned part_shift = static_cast<unsigned>(
+      std::countr_zero(num_blocks) - std::countr_zero(num_parts));
+  const size_t words_per_part = (num_blocks / num_parts) * block_words;
+  const size_t num_shards = sets.size();
+  const size_t pp1 = num_parts + 1;
+  const size_t shard_stride = batch * 2;
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  for (;;) {
+    bool any_left = false;
+    bool final_round = true;
+    for (size_t s = 0; s < num_shards; ++s) {
+      if (rem_vec[s] > 0) {
+        any_left = true;
+        if (rem_vec[s] > batch) {
+          final_round = false;
+        }
+      }
+    }
+    if (!any_left) {
+      break;
+    }
+    auto phase1 = [&](size_t s) {
+      Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+      p1_status[s].status = Status::kSuccess;
+      uint32_t* cnt = scratch.counts.data() + (s * pp1);
+      std::fill(cnt, cnt + pp1, 0U);
+      const size_t rem = rem_vec[s];
+      if (rem == 0) {
+        return;
+      }
+      const size_t take = std::min(batch, rem);
+      uint64_t* hbuf = scratch.buf.data() + (s * shard_stride);
+      uint64_t* sbuf = hbuf + batch;
+      auto it = iters[s];
+      for (size_t j = 0; j < take; ++j, ++it) {
+        if ((j & 4095U) == 0) {
+          const Status st = CheckOocCancel(ctx);
+          if (!st.ok()) {
+            p1_status[s].status = st;
+            return;
+          }
+        }
+        const uint64_t h =
+            BlockedBloomRuntimeFilter::HashBytesKey(*it, ci_fold);
+        hbuf[j] = h;
+        const size_t p =
+            static_cast<size_t>(((h >> 32U) & block_mask) >> part_shift);
+        ++cnt[p + 1];
+      }
+      iters[s] = it;
+      rem_vec[s] = rem - take;
+      uint32_t* cur = scratch.cursor.data() + (s * num_parts);
+      PrefixSumAndCopyCursor(cnt, cur, num_parts);
+      for (size_t j = 0; j < take; ++j) {
+        const uint64_t h = hbuf[j];
+        const size_t p =
+            static_cast<size_t>(((h >> 32U) & block_mask) >> part_shift);
+        sbuf[cur[p]++] = h;
+      }
+    };
+    if (num_shards == 1) {
+      phase1(0);
+    } else {
+      RETURN_IF_FAIL(RunParallelTasks(num_shards, phase1));
+    }
+    RETURN_IF_FAIL(FirstErrorStatus(p1_status));
+    RETURN_IF_FAIL(RunBloomRadixPhase2(
+        ctx, dst, block_mask, split_block, words_per_part, num_shards,
+        num_parts, shard_stride, /*scat_offset=*/batch, scratch,
+        final_round && out_set_bits != nullptr, &part_pops, &p2_status,
+        deadline_ns));
+  }
+  if (out_set_bits != nullptr) {
+    size_t total_pop = 0;
+    for (const RptAlignedCount& c : part_pops) {
+      total_pop += c.value;
+    }
+    *out_set_bits = total_pop;
+  }
+  bloom.AddDistinctKeys(total_keys);
+  return Status::kSuccess;
+}
+
+StatusOr<bool> FinalizeBloomChecked(const PipelineContext* ctx,
+                                    BlockedBloomRuntimeFilter& bloom,
+                                    std::optional<size_t> fused_set_bits,
+                                    size_t dop) {
+  if (bloom.disabled() || bloom.Blocks().empty()) {
+    bloom.Disable();
+    return false;
+  }
+  size_t set_bits = 0;
+  if (fused_set_bits.has_value()) {
+    set_bits = *fused_set_bits;
+  } else {
+    ASSIGN_OR_RETURN(size_t, counted,
+                     ParallelPopcountWords(ctx, bloom.Blocks(), dop));
+    set_bits = counted;
+  }
+  return bloom.FinalizeWithSetBitsOrDisable(
+      set_bits, BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr);
+}
+
+template <typename InsertExtraFn>
+StatusOr<std::unique_ptr<BlockedBloomRuntimeFilter>>
+MergeAndFinalizeWorkerBlooms(
+    const PipelineContext* ctx,
+    const std::vector<std::unique_ptr<BlockedBloomRuntimeFilter>*>& bloom_slots,
+    bool any_missing_overflow, bool has_extra, size_t dop,
+    InsertExtraFn&& insert_extra) {
+  if (any_missing_overflow || bloom_slots.empty()) {
+    return std::unique_ptr<BlockedBloomRuntimeFilter>{nullptr};
+  }
+  std::unique_ptr<BlockedBloomRuntimeFilter> merged =
+      std::move(*bloom_slots[0]);
+  if (merged == nullptr || merged->disabled()) {
+    return std::unique_ptr<BlockedBloomRuntimeFilter>{nullptr};
+  }
+  const bool split_block = merged->IsSplitBlock();
+  const size_t nwords = merged->Blocks().size();
+  std::vector<std::unique_ptr<BlockedBloomRuntimeFilter>*> others;
+  others.reserve(bloom_slots.size() - 1);
+  size_t added_keys = 0;
+  for (size_t i = 1; i < bloom_slots.size(); ++i) {
+    auto* slot = bloom_slots[i];
+    if (*slot == nullptr || (*slot)->disabled() ||
+        (*slot)->IsSplitBlock() != split_block ||
+        (*slot)->Blocks().size() != nwords) {
+      merged->Disable();
+      return std::unique_ptr<BlockedBloomRuntimeFilter>{nullptr};
+    }
+    added_keys = RptSatAdd(added_keys, (*slot)->DistinctKeys());
+    others.push_back(slot);
+  }
+
+  std::optional<size_t> fused_set_bits;
+  if (!others.empty()) {
+    const bool parallel_merge =
+        dop > 1 && (nwords >= kRptParallelMinMergeWords ||
+                    nwords > kRptParallelMinMergeWords / others.size());
+    const bool compute_pop = !has_extra && parallel_merge;
+    if (parallel_merge) {
+      uint64_t* dst = merged->MutableBlocks().data();
+      const size_t tasks =
+          std::min(dop, RptCeilDiv(nwords, kRptMinWordsPerStripe));
+      const size_t stride = RptCeilDiv(nwords, tasks);
+      std::vector<RptAlignedCount> pops(tasks);
+      std::vector<RptAlignedStatus> statuses(tasks);
+      const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+      const Status par_st = RunParallelTasks(tasks, [&](size_t t) {
+        Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+        const size_t beg = t * stride;
+        const size_t end = std::min(nwords, beg + stride);
+        size_t local_pop = 0;
+        for (size_t tb = beg; tb < end; tb += kRptMergeTileWords) {
+          if (((tb - beg) & 4095U) == 0) {
+            const Status st = CheckOocCancel(ctx);
+            if (!st.ok()) {
+              statuses[t].status = st;
+              return;
+            }
+          }
+          const size_t te = std::min(end, tb + kRptMergeTileWords);
+          for (auto* oslot : others) {
+            const uint64_t* src = (*oslot)->Blocks().data();
+            for (size_t i = tb; i < te; ++i) {
+              dst[i] |= src[i];
+            }
+          }
+          if (compute_pop) {
+            for (size_t i = tb; i < te; ++i) {
+              local_pop += static_cast<size_t>(std::popcount(dst[i]));
+            }
+          }
+        }
+        pops[t].value = local_pop;
+      });
+      for (auto* oslot : others) {
+        oslot->reset();
+      }
+      if (!par_st.ok()) {
+        merged->Disable();
+        return par_st;
+      }
+      const Status err_st = FirstErrorStatus(statuses);
+      if (!err_st.ok()) {
+        merged->Disable();
+        return err_st;
+      }
+      merged->AddDistinctKeys(added_keys);
+      if (compute_pop) {
+        size_t total_pop = 0;
+        for (const RptAlignedCount& c : pops) {
+          total_pop += c.value;
+        }
+        fused_set_bits = total_pop;
+      }
+    } else {
+      bool ok = true;
+      for (auto* oslot : others) {
+        ok &= merged->MergeOr(**oslot);
+        oslot->reset();
+      }
+      if (!ok) {
+        merged->Disable();
+        return std::unique_ptr<BlockedBloomRuntimeFilter>{nullptr};
+      }
+    }
+  }
+
+  if (has_extra) {
+    fused_set_bits.reset();
+    const Status extra_st = insert_extra(*merged, &fused_set_bits);
+    if (!extra_st.ok()) {
+      merged->Disable();
+      return extra_st;
+    }
+  }
+
+  ASSIGN_OR_RETURN(bool, keep,
+                   FinalizeBloomChecked(ctx, *merged, fused_set_bits, dop));
+  if (!keep) {
+    return std::unique_ptr<BlockedBloomRuntimeFilter>{nullptr};
+  }
+  return merged;
+}
+
+StatusOr<RfGroupPtr> TryBuildDenseIntFilterParallel(
+    PipelineContext* ctx, const std::vector<std::span<const int64_t>>& shards,
+    int64_t lo, int64_t hi, size_t words, size_t dop, size_t scratch_budget) {
+  std::vector<uint64_t> dense_bits;
+  const Status bm_st =
+      RunAllocSafe([&]() { dense_bits.assign(words, uint64_t{0}); });
+  if (!bm_st.ok()) {
+    return RfGroupPtr{nullptr};
+  }
+  const uint64_t base_u = static_cast<uint64_t>(lo);
+  const size_t words_per_part = std::max<size_t>(
+      size_t{8}, std::bit_ceil(RptCeilDiv(words, std::max<size_t>(1, dop))));
+  const unsigned part_shift =
+      static_cast<unsigned>(std::countr_zero(words_per_part));
+  const size_t num_parts = RptCeilDiv(words, words_per_part);
+  size_t max_shard = 0;
+  for (const auto sp : shards) {
+    max_shard = std::max(max_shard, sp.size());
+  }
+  RptRadixScratch scratch(ctx != nullptr ? &ctx->grant : nullptr);
+  size_t batch = 0;
+  std::vector<size_t> pos;
+  std::vector<RptAlignedStatus> p1_status;
+  std::vector<RptAlignedStatus> p2_status;
+  std::vector<RptAlignedCount> part_pops;
+  bool use_parallel =
+      dop > 1 && num_parts >= 2 && !shards.empty() &&
+      scratch.TryAllocateAdaptive(shards.size(), num_parts, max_shard,
+                                  /*slots_per_key=*/1, scratch_budget, &batch);
+  if (use_parallel) {
+    const Status alloc_st = RunAllocSafe([&]() {
+      pos.assign(shards.size(), 0);
+      p1_status.resize(shards.size());
+      p2_status.resize(num_parts);
+      part_pops.resize(num_parts);
+    });
+    if (!alloc_st.ok()) {
+      scratch.Reset();
+      use_parallel = false;
+    }
+  }
+  size_t distinct_count = 0;
+  if (!use_parallel) {
+    size_t seen = 0;
+    for (const auto sp : shards) {
+      for (const int64_t k : sp) {
+        RETURN_IF_FAIL(PollCancel(ctx, seen++));
+        if (k >= lo && k <= hi) {
+          const uint64_t off = static_cast<uint64_t>(k) - base_u;
+          const uint64_t mask = uint64_t{1} << (off & 63U);
+          uint64_t& word = dense_bits[off >> 6U];
+          if ((word & mask) == 0) {
+            word |= mask;
+            ++distinct_count;
+          }
+        }
+      }
+    }
+  } else {
+    const size_t num_shards = shards.size();
+    const size_t pp1 = num_parts + 1;
+    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+    uint64_t* dst = dense_bits.data();
+    for (;;) {
+      bool any_left = false;
+      bool final_round = true;
+      for (size_t s = 0; s < num_shards; ++s) {
+        const size_t rem = shards[s].size() - pos[s];
+        if (rem > 0) {
+          any_left = true;
+          if (rem > batch) {
+            final_round = false;
+          }
+        }
+      }
+      if (!any_left) {
+        break;
+      }
+      auto phase1 = [&](size_t s) {
+        Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+        p1_status[s].status = Status::kSuccess;
+        uint32_t* cnt = scratch.counts.data() + (s * pp1);
+        std::fill(cnt, cnt + pp1, 0U);
+        const size_t rem = shards[s].size() - pos[s];
+        if (rem == 0) {
+          return;
+        }
+        const size_t take = std::min(batch, rem);
+        const int64_t* src = shards[s].data() + pos[s];
+        for (size_t j = 0; j < take; ++j) {
+          if ((j & 4095U) == 0) {
+            const Status st = CheckOocCancel(ctx);
+            if (!st.ok()) {
+              p1_status[s].status = st;
+              return;
+            }
+          }
+          const int64_t k = src[j];
+          if (k >= lo && k <= hi) {
+            const uint64_t off = static_cast<uint64_t>(k) - base_u;
+            const size_t p = static_cast<size_t>((off >> 6U) >> part_shift);
+            ++cnt[p + 1];
+          }
+        }
+        uint32_t* cur = scratch.cursor.data() + (s * num_parts);
+        PrefixSumAndCopyCursor(cnt, cur, num_parts);
+        uint64_t* sbuf = scratch.buf.data() + (s * batch);
+        for (size_t j = 0; j < take; ++j) {
+          const int64_t k = src[j];
+          if (k >= lo && k <= hi) {
+            const uint64_t off = static_cast<uint64_t>(k) - base_u;
+            const size_t p = static_cast<size_t>((off >> 6U) >> part_shift);
+            sbuf[cur[p]++] = off;
+          }
+        }
+        pos[s] += take;
+      };
+      if (num_shards == 1) {
+        phase1(0);
+      } else {
+        RETURN_IF_FAIL(RunParallelTasks(num_shards, phase1));
+      }
+      RETURN_IF_FAIL(FirstErrorStatus(p1_status));
+      RETURN_IF_FAIL(RunParallelTasks(num_parts, [&](size_t p) {
+        Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+        p2_status[p].status = Status::kSuccess;
+        size_t seen = 0;
+        for (size_t s = 0; s < num_shards; ++s) {
+          const uint32_t beg = scratch.counts[(s * pp1) + p];
+          const uint32_t end = scratch.counts[(s * pp1) + p + 1];
+          const uint64_t* sbuf = scratch.buf.data() + (s * batch);
+          for (uint32_t j = beg; j < end; ++j) {
+            if ((seen++ & 4095U) == 0) {
+              const Status st = CheckOocCancel(ctx);
+              if (!st.ok()) {
+                p2_status[p].status = st;
+                return;
+              }
+            }
+            const uint64_t off = sbuf[j];
+            dst[off >> 6U] |= uint64_t{1} << (off & 63U);
+          }
+        }
+        if (final_round) {
+          const size_t wb = p * words_per_part;
+          const size_t we = std::min(words, wb + words_per_part);
+          size_t local = 0;
+          for (size_t i = wb; i < we; ++i) {
+            local += static_cast<size_t>(std::popcount(dst[i]));
+          }
+          part_pops[p].value = local;
+        }
+      }));
+      RETURN_IF_FAIL(FirstErrorStatus(p2_status));
+    }
+    for (const RptAlignedCount& c : part_pops) {
+      distinct_count += c.value;
+    }
+  }
+  scratch.Reset();
+  RfGroupPtr rf;
+  const Status build_st = RunAllocSafe([&]() {
+    std::vector<std::unique_ptr<RuntimeFilter>> parts;
+    if (distinct_count <= RuntimeFilterBuilder::kMaxExactKeys) {
+      std::vector<int64_t> distinct;
+      distinct.reserve(distinct_count);
+      for (size_t w = 0; w < words; ++w) {
+        const uint64_t word_base = base_u + (static_cast<uint64_t>(w) << 6U);
+        for (uint64_t bits = dense_bits[w]; bits != 0; bits &= bits - 1) {
+          distinct.push_back(
+              static_cast<int64_t>(word_base + std::countr_zero(bits)));
+        }
+      }
+      parts.push_back(std::make_unique<ExactSetRuntimeFilter>(
+          std::move(distinct), true, true));
+    } else {
+      parts.push_back(
+          std::make_unique<MinMaxRuntimeFilter>(lo, hi, distinct_count));
+      parts.push_back(std::make_unique<BloomRuntimeFilter>(
+          std::vector<uint64_t>(8, ~uint64_t{0}), 512, distinct_count));
+    }
+    rf = std::make_shared<RuntimeFilterGroup>(std::move(parts),
+                                              std::move(dense_bits), lo, hi);
+  });
+  return build_st.ok() ? rf : RfGroupPtr{nullptr};
+}
+
+template <typename Workers, typename GetSet, typename ReleaseMem>
+void ParallelFreeWorkerStringSets(Workers& workers, size_t dop,
+                                  size_t total_nodes, GetSet&& get_set,
+                                  bool use_capacity,
+                                  ReleaseMem&& release_mem) noexcept {
+  auto free_one = [&](size_t wi) noexcept {
+    auto& w = workers[wi];
+    if (!w.initialized) {
+      return;
+    }
+    auto& sset = get_set(w);
+    if (sset.empty()) {
+      return;
+    }
+    size_t freed = 0;
+    for (const std::string& s : sset) {
+      freed = RptSatAdd(freed, (use_capacity ? s.capacity() : s.size()) + 48);
+    }
+    FreeContainer(sset);
+    release_mem(&w, freed);
+  };
+  if (dop > 1 && workers.size() > 1 &&
+      total_nodes >= kRptParallelMinFreeStrings) {
+    (void)RunParallelTasks(workers.size(), free_one);
+  } else {
+    for (size_t wi = 0; wi < workers.size(); ++wi) {
+      free_one(wi);
+    }
+  }
+}
+
+}  // namespace
+
 StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
     PipelineContext* ctx) {
   if (!combined_) {
@@ -14282,6 +15198,65 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
     filter_description_ = "skipped=no_target";
     return EmptySource("RptTransferComplete");
   }
+  for (WorkerState& w : workers_) {
+    if (w.initialized && w.grant_cache.has_value()) {
+      w.grant_cache->FlushUnusedCache();
+    }
+  }
+  const size_t dop = ParallelWorkerCount(worker_count_);
+  const size_t bloom_denom = std::max<size_t>(
+      1, column_metas_.size() + static_cast<size_t>(track_tuple_));
+  auto live_headroom = [&]() noexcept -> size_t {
+    if (ctx == nullptr) {
+      return kRptMaxRadixScratchBytes;
+    }
+    size_t avail = ctx->OperatorBudgetBytes();
+    if (!ctx->grant.Unlimited()) {
+      const size_t granted = ctx->grant.GrantedBytes();
+      const size_t used = std::min(granted, ctx->grant.UsedBytes());
+      avail = std::min(avail, granted - used);
+    }
+    return avail;
+  };
+  auto compute_final_cap = [&]() noexcept -> size_t {
+    if (ctx == nullptr) {
+      return kMaxRptBloomBytes;
+    }
+    const size_t share =
+        std::min(ctx->OperatorBudgetBytes() / bloom_denom / 2, live_headroom());
+    return ClampRptBloomBudgetBytes(share);
+  };
+  auto scratch_budget = [&]() noexcept -> size_t {
+    if (ctx == nullptr) {
+      return kRptMaxRadixScratchBytes;
+    }
+    const size_t avail = live_headroom();
+    return std::min(kRptMaxRadixScratchBytes, avail / 2);
+  };
+  auto release_exact_and_flush = [](WorkerState* w, size_t freed) noexcept {
+    const size_t drop = std::min(w->mem_bytes, freed);
+    w->mem_bytes -= drop;
+    if (w->grant_cache.has_value()) {
+      if (drop > 0) {
+        w->grant_cache->Release(drop);
+      }
+      w->grant_cache->FlushUnusedCache();
+    }
+  };
+  auto free_int_column = [&](size_t ci) noexcept {
+    for (WorkerState& w : workers_) {
+      if (!w.initialized) {
+        continue;
+      }
+      auto& vec = w.columns[ci].int_keys;
+      if (vec.capacity() == 0) {
+        continue;
+      }
+      const size_t freed = vec.capacity() * sizeof(int64_t);
+      FreeContainer(vec);
+      release_exact_and_flush(&w, freed);
+    }
+  };
   std::string combined_desc;
   auto attach_all = [&](const RfGroupPtr& rf, auto&& attach_fn,
                         std::string_view label) {
@@ -14299,6 +15274,56 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
   };
   const bool enable_dynamic_bypass =
       !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RPT_DYNAMIC");
+
+  auto build_string_set_rf = [&](auto&& get_set, bool saw_null, bool ci_fold,
+                                 bool free_after,
+                                 bool use_capacity) -> StatusOr<RfGroupPtr> {
+    std::vector<const std::unordered_set<std::string>*> sets;
+    sets.reserve(workers_.size());
+    size_t total_keys = 0;
+    for (const WorkerState& w : workers_) {
+      if (!w.initialized) {
+        continue;
+      }
+      const auto& sset = get_set(w);
+      if (!sset.empty()) {
+        sets.push_back(&sset);
+        total_keys = RptSatAdd(total_keys, sset.size());
+      }
+    }
+    if (total_keys <= StringRuntimeFilterBuilder::kMaxExactStringKeys) {
+      return DrainStringSetsToFilter(workers_, get_set, saw_null, ci_fold);
+    }
+    RfGroupPtr out_rf;
+    const size_t max_bytes = compute_final_cap();
+    auto bb = max_bytes > 0 ? BlockedBloomRuntimeFilter::CreateBudgeted(
+                                  total_keys, max_bytes,
+                                  ctx != nullptr ? &ctx->grant : nullptr,
+                                  /*split_block=*/true)
+                            : nullptr;
+    if (bb != nullptr) {
+      std::optional<size_t> fused_pop;
+      const Status ins_st =
+          InsertStringSetsIntoBloom(ctx, *bb, sets, ci_fold, total_keys, dop,
+                                    scratch_budget(), &fused_pop);
+      if (!ins_st.ok()) {
+        bb->Disable();
+        return ins_st;
+      }
+      ASSIGN_OR_RETURN(bool, keep,
+                       FinalizeBloomChecked(ctx, *bb, fused_pop, dop));
+      if (keep) {
+        const size_t distinct_est = bb->DistinctKeys();
+        out_rf = RuntimeFilterGroup::FromBlockedBloomString(
+            std::move(bb), ci_fold, distinct_est);
+      }
+    }
+    if (free_after) {
+      ParallelFreeWorkerStringSets(workers_, dop, total_keys, get_set,
+                                   use_capacity, release_exact_and_flush);
+    }
+    return out_rf;
+  };
 
   for (size_t ci = 0; ci < column_metas_.size(); ++ci) {
     const ColumnMeta& meta = column_metas_[ci];
@@ -14326,182 +15351,226 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
       continue;
     }
     RfGroupPtr rf;
-    if (IsIntOrDate(meta.type)) {
+    if (IsIntOrDate(meta.type) || meta.type == ValueType::kDouble) {
+      const bool is_int = IsIntOrDate(meta.type);
+      std::vector<const std::vector<int64_t>*> int_vecs;
+      int_vecs.reserve(workers_.size());
+      size_t total_keys = 0;
+      for (const WorkerState& w : workers_) {
+        if (w.initialized && !w.columns[ci].int_keys.empty()) {
+          int_vecs.push_back(&w.columns[ci].int_keys);
+          total_keys = RptSatAdd(total_keys, w.columns[ci].int_keys.size());
+        }
+      }
       if (int_ovf && any_bloom && !any_bloom_failed) {
-        std::unique_ptr<BlockedBloomRuntimeFilter> merged;
-        bool merge_ok = true;
+        std::vector<std::unique_ptr<BlockedBloomRuntimeFilter>*> bloom_slots;
+        bloom_slots.reserve(workers_.size());
+        bool missing_overflow = false;
         for (WorkerState& w : workers_) {
-          if (!w.initialized) continue;
+          if (!w.initialized) {
+            continue;
+          }
           auto& wc = w.columns[ci];
           if (wc.bloom != nullptr) {
-            if (merged == nullptr) {
-              merged = std::move(wc.bloom);
-            } else {
-              merge_ok &= merged->MergeOr(*wc.bloom);
-              wc.bloom.reset();
-            }
+            bloom_slots.push_back(&wc.bloom);
           } else if (wc.int_overflowed) {
-            merge_ok = false;
+            missing_overflow = true;
           }
         }
-        if (merge_ok && merged != nullptr) {
-          for (WorkerState& w : workers_) {
-            if (!w.initialized) continue;
-            auto& wc = w.columns[ci];
-            for (const int64_t k : wc.int_keys) {
-              merged->Insert(k);
-            }
-            FreeContainer(wc.int_keys);
+        ASSIGN_OR_RETURN(
+            std::unique_ptr<BlockedBloomRuntimeFilter>, merged,
+            MergeAndFinalizeWorkerBlooms(
+                ctx, bloom_slots, missing_overflow, total_keys > 0, dop,
+                [&](BlockedBloomRuntimeFilter& dst_bloom,
+                    std::optional<size_t>* fused_pop) -> Status {
+                  const auto shards =
+                      SliceIntVectors(int_vecs, total_keys, dop);
+                  return InsertIntSpansIntoBloom(ctx, dst_bloom, shards,
+                                                 total_keys, dop,
+                                                 scratch_budget(), fused_pop);
+                }));
+        free_int_column(ci);
+        if (merged != nullptr) {
+          std::vector<std::unique_ptr<RuntimeFilter>> parts;
+          if (is_int && has_mm) {
+            parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
+                lo, hi, merged->DistinctKeys()));
           }
-          if (merged->FinalizeOrDisable(
-                  BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+          parts.push_back(std::move(merged));
+          rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
+        }
+      }
+      if (!rf && is_int) {
+        size_t dense_words = 0;
+        const bool within_tracked =
+            !int_ovf && total_keys <= RuntimeFilterBuilder::kMaxTrackedKeys;
+        const bool can_dense =
+            within_tracked && has_mm && total_keys > 64 &&
+            RuntimeFilterBuilder::CanUseDenseBitmap(lo, hi, total_keys,
+                                                    &dense_words) &&
+            (ctx == nullptr ||
+             dense_words <= live_headroom() / sizeof(uint64_t));
+        if (can_dense && dop > 1 && total_keys >= kRptParallelMinKeys) {
+          const auto shards = SliceIntVectors(int_vecs, total_keys, dop);
+          ASSIGN_OR_RETURN(
+              RfGroupPtr, dense_rf,
+              TryBuildDenseIntFilterParallel(ctx, shards, lo, hi, dense_words,
+                                             dop, scratch_budget()));
+          rf = std::move(dense_rf);
+          if (rf != nullptr) {
+            free_int_column(ci);
+          }
+        }
+        if (!rf && within_tracked &&
+            total_keys > RuntimeFilterBuilder::kMaxExactKeys && !can_dense) {
+          const size_t max_bytes = compute_final_cap();
+          auto bb = max_bytes > 0 ? BlockedBloomRuntimeFilter::CreateBudgeted(
+                                        total_keys, max_bytes,
+                                        ctx != nullptr ? &ctx->grant : nullptr,
+                                        /*split_block=*/false)
+                                  : nullptr;
+          if (bb != nullptr) {
+            const auto shards = SliceIntVectors(int_vecs, total_keys, dop);
+            std::optional<size_t> fused_pop;
+            const Status ins_st =
+                InsertIntSpansIntoBloom(ctx, *bb, shards, total_keys, dop,
+                                        scratch_budget(), &fused_pop);
+            if (!ins_st.ok()) {
+              bb->Disable();
+              return ins_st;
+            }
+            ASSIGN_OR_RETURN(bool, keep,
+                             FinalizeBloomChecked(ctx, *bb, fused_pop, dop));
+            if (keep) {
+              std::vector<std::unique_ptr<RuntimeFilter>> parts;
+              if (has_mm) {
+                parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
+                    lo, hi, bb->DistinctKeys()));
+              }
+              parts.push_back(std::move(bb));
+              rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
+            }
+          }
+          if (!rf && has_mm) {
             std::vector<std::unique_ptr<RuntimeFilter>> parts;
+            parts.push_back(std::make_unique<MinMaxRuntimeFilter>(lo, hi, 0));
+            rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
+          }
+          free_int_column(ci);
+        }
+        if (!rf) {
+          const bool use_minmax_only =
+              int_ovf || total_keys > RuntimeFilterBuilder::kMaxTrackedKeys;
+          RuntimeFilterBuilder ib(
+              use_minmax_only ? 1 : RuntimeFilterBuilder::kMaxTrackedKeys);
+          if (saw_null) {
+            ib.ObserveNull();
+          }
+          if (use_minmax_only) {
             if (has_mm) {
-              parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
-                  lo, hi, merged->DistinctKeys()));
+              ib.Observe(lo);
+              ib.Observe(hi);
             }
-            parts.push_back(std::move(merged));
-            rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
-          }
-        }
-      }
-      if (!rf) {
-        // max_tracked_keys=1 with two observations forces MinMax-only
-        // enclosure.
-        RuntimeFilterBuilder ib(
-            int_ovf ? 1 : RuntimeFilterBuilder::kMaxTrackedKeys);
-        if (saw_null) {
-          ib.ObserveNull();
-        }
-        if (int_ovf) {
-          if (has_mm) {
-            ib.Observe(lo);
-            ib.Observe(hi);
-          }
-        } else {
-          for (WorkerState& w : workers_) {
-            if (w.initialized && !w.columns[ci].int_keys.empty()) {
-              ib.Observe(std::span<const int64_t>(w.columns[ci].int_keys));
-              FreeContainer(w.columns[ci].int_keys);
+          } else {
+            ib.Reserve(total_keys);
+            for (const std::vector<int64_t>* vec : int_vecs) {
+              ib.Observe(std::span<const int64_t>(*vec));
             }
           }
+          free_int_column(ci);
+          rf = ib.Build(/*allow_reject_all=*/true);
         }
-        rf = ib.Build(/*allow_reject_all=*/true);
-      }
-    } else if (meta.type == ValueType::kDouble) {
-      // kDouble must stay bloom-only (no MinMax/bounds, since signed int64_t
-      // order inverts negative IEEE-754 bits). NaN keys are skipped on both
-      // build and probe so zero false negatives occur; emit RejectAll only on
-      // an empty build stream (never on all-NaN).
-      if (int_ovf && any_bloom && !any_bloom_failed) {
-        std::unique_ptr<BlockedBloomRuntimeFilter> merged;
-        bool merge_ok = true;
-        for (WorkerState& w : workers_) {
-          if (!w.initialized) continue;
-          auto& wc = w.columns[ci];
-          if (wc.bloom != nullptr) {
-            if (merged == nullptr) {
-              merged = std::move(wc.bloom);
-            } else {
-              merge_ok &= merged->MergeOr(*wc.bloom);
-              wc.bloom.reset();
-            }
-          } else if (wc.int_overflowed) {
-            merge_ok = false;
-          }
-        }
-        if (merge_ok && merged != nullptr) {
-          for (WorkerState& w : workers_) {
-            if (!w.initialized) continue;
-            auto& wc = w.columns[ci];
-            for (const int64_t k : wc.int_keys) {
-              merged->Insert(k);
-            }
-            FreeContainer(wc.int_keys);
-          }
-          if (merged->FinalizeOrDisable(
-                  BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
-            std::vector<std::unique_ptr<RuntimeFilter>> parts;
-            parts.push_back(std::move(merged));
-            rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
-          }
-        }
-      } else if (!int_ovf) {
-        size_t total_keys = 0;
-        for (const WorkerState& w : workers_) {
-          if (w.initialized) {
-            total_keys += w.columns[ci].int_keys.size();
-          }
-        }
+      } else if (!rf && !int_ovf) {
+        // kDouble must stay bloom-only (no MinMax/bounds, since signed int64_t
+        // order inverts negative IEEE-754 bits). NaN keys are skipped on both
+        // build and probe so zero false negatives occur; emit RejectAll only on
+        // an empty build stream (never on all-NaN).
         if (total_keys == 0) {
           if (rows_consumed_ == 0) {
             std::vector<std::unique_ptr<RuntimeFilter>> parts;
             parts.push_back(std::make_unique<RejectAllRuntimeFilter>());
             rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
           }
-        } else if (meta.bloom_max_bytes > 0) {
-          auto bb = BlockedBloomRuntimeFilter::CreateBudgeted(
-              std::max(meta.bloom_expected_keys, total_keys),
-              meta.bloom_max_bytes, ctx != nullptr ? &ctx->grant : nullptr,
-              /*split_block=*/false);
+        } else {
+          const size_t max_bytes = compute_final_cap();
+          auto bb = max_bytes > 0 ? BlockedBloomRuntimeFilter::CreateBudgeted(
+                                        total_keys, max_bytes,
+                                        ctx != nullptr ? &ctx->grant : nullptr,
+                                        /*split_block=*/false)
+                                  : nullptr;
           if (bb != nullptr) {
-            for (WorkerState& w : workers_) {
-              if (!w.initialized) continue;
-              auto& wc = w.columns[ci];
-              for (const int64_t k : wc.int_keys) {
-                bb->Insert(k);
-              }
-              FreeContainer(wc.int_keys);
+            const auto shards = SliceIntVectors(int_vecs, total_keys, dop);
+            std::optional<size_t> fused_pop;
+            const Status ins_st =
+                InsertIntSpansIntoBloom(ctx, *bb, shards, total_keys, dop,
+                                        scratch_budget(), &fused_pop);
+            if (!ins_st.ok()) {
+              bb->Disable();
+              return ins_st;
             }
-            if (bb->FinalizeOrDisable(
-                    BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+            ASSIGN_OR_RETURN(bool, keep,
+                             FinalizeBloomChecked(ctx, *bb, fused_pop, dop));
+            if (keep) {
               std::vector<std::unique_ptr<RuntimeFilter>> parts;
               parts.push_back(std::move(bb));
               rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
             }
           }
         }
+        free_int_column(ci);
       }
     } else if (IsByteLikeRfType(meta.type)) {
       const bool ci_fold = (meta.type == ValueType::kVarChar);
+      auto get_col_set = [&](auto& w) -> auto& {
+        return w.columns[ci].str_keys;
+      };
       if (!str_ovf) {
-        rf = DrainStringSetsToFilter(
-            workers_,
-            [&](WorkerState& w) -> auto& { return w.columns[ci].str_keys; },
-            saw_null, ci_fold);
+        const bool free_now = track_tuple_ || ci + 1 < column_metas_.size();
+        ASSIGN_OR_RETURN(
+            RfGroupPtr, str_rf,
+            build_string_set_rf(get_col_set, saw_null, ci_fold, free_now,
+                                /*use_capacity=*/true));
+        rf = std::move(str_rf);
       } else if (any_bloom && !any_bloom_failed) {
-        std::unique_ptr<BlockedBloomRuntimeFilter> merged;
-        bool merge_ok = true;
+        std::vector<std::unique_ptr<BlockedBloomRuntimeFilter>*> bloom_slots;
+        bloom_slots.reserve(workers_.size());
+        std::vector<const std::unordered_set<std::string>*> extra_sets;
+        size_t extra_keys = 0;
+        bool missing_overflow = false;
         for (WorkerState& w : workers_) {
-          if (!w.initialized) continue;
+          if (!w.initialized) {
+            continue;
+          }
           auto& wc = w.columns[ci];
           if (wc.bloom != nullptr) {
-            if (merged == nullptr) {
-              merged = std::move(wc.bloom);
-            } else {
-              merge_ok &= merged->MergeOr(*wc.bloom);
-              wc.bloom.reset();
-            }
+            bloom_slots.push_back(&wc.bloom);
           } else if (wc.str_overflowed) {
-            merge_ok = false;
+            missing_overflow = true;
+          }
+          if (!wc.str_keys.empty()) {
+            extra_sets.push_back(&wc.str_keys);
+            extra_keys = RptSatAdd(extra_keys, wc.str_keys.size());
           }
         }
-        if (merge_ok && merged != nullptr) {
-          for (WorkerState& w : workers_) {
-            if (!w.initialized) continue;
-            auto& wc = w.columns[ci];
-            for (const std::string& s : wc.str_keys) {
-              merged->InsertHash(
-                  BlockedBloomRuntimeFilter::HashBytesKey(s, ci_fold));
-            }
-            FreeContainer(wc.str_keys);
-          }
-          if (merged->FinalizeOrDisable(
-                  BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
-            const size_t distinct_est = merged->DistinctKeys();
-            rf = RuntimeFilterGroup::FromBlockedBloomString(
-                std::move(merged), ci_fold, distinct_est);
-          }
+        ASSIGN_OR_RETURN(
+            std::unique_ptr<BlockedBloomRuntimeFilter>, merged,
+            MergeAndFinalizeWorkerBlooms(
+                ctx, bloom_slots, missing_overflow, extra_keys > 0, dop,
+                [&](BlockedBloomRuntimeFilter& dst_bloom,
+                    std::optional<size_t>* fused_pop) -> Status {
+                  return InsertStringSetsIntoBloom(ctx, dst_bloom, extra_sets,
+                                                   ci_fold, extra_keys, dop,
+                                                   scratch_budget(), fused_pop);
+                }));
+        if (extra_keys > 0 && (track_tuple_ || ci + 1 < column_metas_.size())) {
+          ParallelFreeWorkerStringSets(workers_, dop, extra_keys, get_col_set,
+                                       /*use_capacity=*/true,
+                                       release_exact_and_flush);
+        }
+        if (merged != nullptr) {
+          const size_t distinct_est = merged->DistinctKeys();
+          rf = RuntimeFilterGroup::FromBlockedBloomString(
+              std::move(merged), ci_fold, distinct_est);
         }
       }
     }
@@ -14534,41 +15603,48 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
     }
     if (ok) {
       RfGroupPtr trf;
+      auto get_tup_set = [&](auto& w) -> auto& { return w.tuple_keys; };
       if (!ovf) {
-        trf = DrainStringSetsToFilter(
-            workers_, [&](WorkerState& w) -> auto& { return w.tuple_keys; },
-            saw_null);
+        ASSIGN_OR_RETURN(
+            RfGroupPtr, tup_rf,
+            build_string_set_rf(get_tup_set, saw_null,
+                                /*ci_fold=*/false, /*free_after=*/false,
+                                /*use_capacity=*/false));
+        trf = std::move(tup_rf);
       } else if (any_bloom && !any_bloom_failed) {
-        std::unique_ptr<BlockedBloomRuntimeFilter> merged;
-        bool merge_ok = true;
+        std::vector<std::unique_ptr<BlockedBloomRuntimeFilter>*> bloom_slots;
+        bloom_slots.reserve(workers_.size());
+        std::vector<const std::unordered_set<std::string>*> extra_sets;
+        size_t extra_keys = 0;
+        bool missing_overflow = false;
         for (WorkerState& w : workers_) {
-          if (!w.initialized) continue;
+          if (!w.initialized) {
+            continue;
+          }
           if (w.tuple_bloom != nullptr) {
-            if (merged == nullptr) {
-              merged = std::move(w.tuple_bloom);
-            } else {
-              merge_ok &= merged->MergeOr(*w.tuple_bloom);
-              w.tuple_bloom.reset();
-            }
+            bloom_slots.push_back(&w.tuple_bloom);
           } else if (w.tuple_overflowed) {
-            merge_ok = false;
+            missing_overflow = true;
+          }
+          if (!w.tuple_keys.empty()) {
+            extra_sets.push_back(&w.tuple_keys);
+            extra_keys = RptSatAdd(extra_keys, w.tuple_keys.size());
           }
         }
-        if (merge_ok && merged != nullptr) {
-          for (WorkerState& w : workers_) {
-            if (!w.initialized) continue;
-            for (const std::string& s : w.tuple_keys) {
-              merged->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
-                  s, /*case_insensitive=*/false));
-            }
-            FreeContainer(w.tuple_keys);
-          }
-          if (merged->FinalizeOrDisable(
-                  BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
-            const size_t distinct_est = merged->DistinctKeys();
-            trf = RuntimeFilterGroup::FromBlockedBloomString(
-                std::move(merged), /*case_insensitive=*/false, distinct_est);
-          }
+        ASSIGN_OR_RETURN(
+            std::unique_ptr<BlockedBloomRuntimeFilter>, merged,
+            MergeAndFinalizeWorkerBlooms(
+                ctx, bloom_slots, missing_overflow, extra_keys > 0, dop,
+                [&](BlockedBloomRuntimeFilter& dst_bloom,
+                    std::optional<size_t>* fused_pop) -> Status {
+                  return InsertStringSetsIntoBloom(
+                      ctx, dst_bloom, extra_sets, /*ci_fold=*/false, extra_keys,
+                      dop, scratch_budget(), fused_pop);
+                }));
+        if (merged != nullptr) {
+          const size_t distinct_est = merged->DistinctKeys();
+          trf = RuntimeFilterGroup::FromBlockedBloomString(
+              std::move(merged), /*case_insensitive=*/false, distinct_est);
         }
       }
       if (trf && !trf->empty()) {
@@ -14589,6 +15665,24 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
   }
   filter_description_ =
       combined_desc.empty() ? "skipped=unusable_domain" : combined_desc;
+
+  size_t total_str_nodes = 0;
+  for (const WorkerState& w : workers_) {
+    if (!w.initialized) {
+      continue;
+    }
+    total_str_nodes = RptSatAdd(total_str_nodes, w.tuple_keys.size());
+    for (const WorkerColumnState& wc : w.columns) {
+      total_str_nodes = RptSatAdd(total_str_nodes, wc.str_keys.size());
+    }
+  }
+  if (dop > 1 && workers_.size() > 1 &&
+      total_str_nodes >= kRptParallelMinFreeStrings) {
+    (void)RunParallelTasks(workers_.size(),
+                           [&](size_t wi) { ClearWorkerState(&workers_[wi]); });
+    workers_.clear();
+    consumer_guard_.reset();
+  }
   return EmptySource("RptTransferComplete");
 }
 

@@ -300,13 +300,28 @@ BlockedBloomRuntimeFilter::BlockedBloomRuntimeFilter(
     : BlockedBloomRuntimeFilter(std::move(blocks), distinct_keys, false,
                                 QueryMemoryGrant::LocalBatchCache{}) {}
 
+namespace {
+double BlockedBloomFprFromSetBits(size_t set_bits, size_t word_count,
+                                  bool split_block) noexcept {
+  const size_t total_bits = MulSat(word_count, size_t{64});
+  const double fill = static_cast<double>(std::min(set_bits, total_bits)) /
+                      static_cast<double>(total_bits);
+  if (split_block) {
+    const double f2 = fill * fill;
+    const double f4 = f2 * f2;
+    return f4 * f4;
+  }
+  return fill * fill * fill;
+}
+}  // namespace
+
 BlockedBloomRuntimeFilter::BlockedBloomRuntimeFilter(
     std::vector<uint64_t> blocks, size_t distinct_keys, bool split_block,
     QueryMemoryGrant::LocalBatchCache grant_cache)
-    : blocks_(std::move(blocks)),
+    : grant_cache_(std::move(grant_cache)),
+      blocks_(std::move(blocks)),
       distinct_keys_(distinct_keys),
-      split_block_(split_block),
-      grant_cache_(std::move(grant_cache)) {
+      split_block_(split_block) {
   const size_t block_words = split_block_ ? kSplitBlockWords : size_t{1};
   if (blocks_.empty() || (blocks_.size() % block_words) != 0 ||
       !std::has_single_bit(blocks_.size() / block_words)) {
@@ -327,14 +342,12 @@ void BlockedBloomRuntimeFilter::InsertHash(uint64_t hash) noexcept {
   if (disabled_) [[unlikely]] {
     return;
   }
-  const size_t block_idx = static_cast<size_t>((hash >> 32U) & block_mask_);
-  if (split_block_) {
-    uint64_t* block = blocks_.data() + (block_idx * kSplitBlockWords);
-    SplitBlockBloomInsert(block, static_cast<uint32_t>(hash));
-  } else {
-    blocks_[block_idx] |= WordMask(hash);
-  }
+  InsertHashIntoBlocks(blocks_.data(), block_mask_, split_block_, hash);
   IncSat(distinct_keys_, 1);
+}
+
+void BlockedBloomRuntimeFilter::AddDistinctKeys(size_t count) noexcept {
+  IncSat(distinct_keys_, count);
 }
 
 bool BlockedBloomRuntimeFilter::RejectHash(uint64_t hash) const noexcept {
@@ -382,23 +395,30 @@ double BlockedBloomRuntimeFilter::EstimatedFalsePositiveRate() const noexcept {
   for (const uint64_t w : blocks_) {
     set_bits += static_cast<size_t>(std::popcount(w));
   }
-  const double total_bits = static_cast<double>(blocks_.size()) * 64.0;
-  const double fill = static_cast<double>(set_bits) / total_bits;
-  if (split_block_) {
-    const double f2 = fill * fill;
-    const double f4 = f2 * f2;
-    return f4 * f4;
-  }
-  return fill * fill * fill;
+  return BlockedBloomFprFromSetBits(set_bits, blocks_.size(), split_block_);
 }
 
-bool BlockedBloomRuntimeFilter::FinalizeOrDisable(double max_fpr) noexcept {
-  if (disabled_ || std::isnan(max_fpr) ||
-      EstimatedFalsePositiveRate() > max_fpr) {
+bool BlockedBloomRuntimeFilter::FinalizeWithSetBitsOrDisable(
+    size_t set_bits, double max_fpr) noexcept {
+  if (disabled_ || blocks_.empty() || std::isnan(max_fpr) ||
+      BlockedBloomFprFromSetBits(set_bits, blocks_.size(), split_block_) >
+          max_fpr) {
     DisableAndRelease();
     return false;
   }
   return true;
+}
+
+bool BlockedBloomRuntimeFilter::FinalizeOrDisable(double max_fpr) noexcept {
+  if (disabled_ || blocks_.empty() || std::isnan(max_fpr)) {
+    DisableAndRelease();
+    return false;
+  }
+  size_t set_bits = 0;
+  for (const uint64_t w : blocks_) {
+    set_bits += static_cast<size_t>(std::popcount(w));
+  }
+  return FinalizeWithSetBitsOrDisable(set_bits, max_fpr);
 }
 
 std::optional<uint64_t> BlockedBloomRuntimeFilter::HashDoubleKey(
@@ -870,6 +890,12 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
       BlockedBloomRuntimeFilter::BuildFromKeys(distinct, distinct.size()));
   return std::make_shared<const RuntimeFilterGroup>(std::move(parts),
                                                     &distinct);
+}
+
+bool RuntimeFilterBuilder::CanUseDenseBitmap(int64_t lo, int64_t hi,
+                                             size_t key_count,
+                                             size_t* words_out) noexcept {
+  return tinylamb::CanUseDenseBitmap(lo, hi, key_count, words_out);
 }
 
 std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::FromKeys(

@@ -2547,6 +2547,368 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(tiny_ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3aTest,
+     OocTransferFilterBuildSinkParallelFinalizeBitParityAndZeroLeak) {
+  struct CaptureFilterSource final : PipelineSource {
+    Status Open(PipelineContext* /*ctx*/) override { return Status::kSuccess; }
+    StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& /*arena*/,
+                            TileView* /*out*/, size_t /*max_rows*/) override {
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+        ValueType /*type*/) override {
+      single[column] = group;
+      return true;
+    }
+    bool AttachCompositeRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group,
+        const std::vector<slot_t>& /*columns*/,
+        const std::vector<ValueType>& /*types*/,
+        const std::vector<bool>& /*ci*/) override {
+      composite = group;
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override { return "Capture"; }
+    std::map<slot_t, std::shared_ptr<const RuntimeFilterGroup>> single;
+    std::shared_ptr<const RuntimeFilterGroup> composite;
+  };
+  struct Snapshot {
+    bool has_single{false};
+    bool has_bounds{false};
+    bool has_dense{false};
+    bool is_inline_bloom{false};
+    int64_t lo{0};
+    int64_t hi{0};
+    size_t distinct{0};
+    std::vector<uint64_t> dense_words;
+    std::vector<uint64_t> bloom_words;
+    std::vector<uint64_t> str_bloom_words;
+    std::vector<uint64_t> tuple_bloom_words;
+    std::string desc;
+  };
+
+  const auto run_build =
+      [&](const Schema& schema, const std::vector<ValueType>& types,
+          const std::vector<Row>& rows, size_t workers, bool skew_to_w0,
+          size_t grant_bytes, const std::vector<size_t>& est_ndv,
+          const std::vector<size_t>& spill_workers,
+          const auto& verify_rf) -> Snapshot {
+    Snapshot snap;
+    QueryMemoryCoordinator coord(nullptr);
+    auto grant_or = coord.AcquireGrant(grant_bytes);
+    EXPECT_TRUE(grant_or.HasValue());
+    if (!grant_or.HasValue()) {
+      return snap;
+    }
+    OocQueryMetrics metrics;
+    PipelineContext ctx(nullptr, std::move(grant_or.Value()), workers);
+    OocQueryScope scope(&metrics, &ctx.grant);
+    auto target = std::make_shared<CaptureFilterSource>();
+    {
+      std::vector<slot_t> slots(types.size());
+      for (size_t i = 0; i < types.size(); ++i) {
+        slots[i] = static_cast<slot_t>(i);
+      }
+      const size_t src_est = est_ndv.empty() ? rows.size() : 0;
+      OocTransferFilterBuildSink sink(slots, types, "RptParTest", est_ndv,
+                                      src_est);
+      sink.AddTarget(target, slots);
+      EXPECT_SUCCESS(sink.Init(&ctx, workers));
+
+      constexpr size_t kChunk = 512;
+      for (size_t off = 0, ci = 0; off < rows.size(); off += kChunk, ++ci) {
+        const size_t take = std::min(kChunk, rows.size() - off);
+        DataChunk chunk(schema, take);
+        for (size_t j = 0; j < take; ++j) {
+          chunk.Append(rows[off + j]);
+        }
+        const size_t wid = skew_to_w0 ? 0 : (ci % workers);
+        EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, wid, chunk));
+        if (ci == workers * 4) {
+          for (const size_t sw : spill_workers) {
+            if (sw < workers) {
+              EXPECT_SUCCESS(sink.OnSpillRequested(&ctx, sw));
+            }
+          }
+        }
+      }
+      for (const size_t sw : spill_workers) {
+        if (sw < workers) {
+          EXPECT_SUCCESS(sink.OnSpillRequested(&ctx, sw));
+        }
+      }
+
+      EXPECT_SUCCESS(sink.Combine(&ctx));
+      auto done = sink.Finalize(&ctx);
+      EXPECT_TRUE(done.HasValue()) << done.GetStatus().GetMessage();
+      snap.desc = sink.FilterDescription();
+    }
+    verify_rf(target->single, target->composite);
+    if (auto it = target->single.find(0); it != target->single.end()) {
+      const auto& rf = *it->second;
+      snap.has_single = true;
+      snap.has_bounds = rf.has_bounds();
+      snap.has_dense = rf.has_dense_bits();
+      snap.is_inline_bloom = rf.IsInlineBlockedBloom();
+      snap.lo = rf.Lo();
+      snap.hi = rf.Hi();
+      snap.distinct = rf.DistinctKeys();
+      if (rf.has_dense_bits()) {
+        snap.dense_words.assign(
+            rf.dense_bits_data(),
+            rf.dense_bits_data() + rf.dense_bits_word_count());
+      }
+      if (rf.IsInlineBlockedBloom() && rf.BlockedBloomWords() != nullptr) {
+        const size_t nw = static_cast<size_t>(rf.BlockedBloomMask()) + 1;
+        snap.bloom_words.assign(rf.BlockedBloomWords(),
+                                rf.BlockedBloomWords() + nw);
+      }
+      const auto sw = rf.StringBlockedBloomWords();
+      snap.str_bloom_words.assign(sw.begin(), sw.end());
+    }
+    if (target->composite != nullptr) {
+      const auto tw = target->composite->StringBlockedBloomWords();
+      snap.tuple_bloom_words.assign(tw.begin(), tw.end());
+    }
+    target.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    return snap;
+  };
+
+  constexpr size_t kRows = 20000;
+  constexpr size_t kGrant = size_t{64} << 20;
+
+  // Dense INT64 with duplicates and NULLs.
+  {
+    const Schema sc("t", {Column("k", ValueType::kInt64)});
+    std::vector<Row> rows;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      if (i % 17 == 0) {
+        rows.push_back(Row({Value()}));
+      } else {
+        rows.push_back(Row({Value(static_cast<int64_t>((i % 15000) * 3))}));
+      }
+    }
+    auto check = [](const auto& single, const auto&) {
+      ASSERT_TRUE(single.contains(0));
+      for (size_t i = 0; i < kRows; ++i) {
+        if (i % 17 != 0) {
+          ASSERT_FALSE(
+              single.at(0)->Reject(static_cast<int64_t>((i % 15000) * 3)));
+        }
+      }
+    };
+
+    const Snapshot s1 = run_build(sc, {ValueType::kInt64}, rows, 1, false,
+                                  kGrant, {}, {}, check);
+    const Snapshot s8 = run_build(sc, {ValueType::kInt64}, rows, 8, false,
+                                  kGrant, {}, {}, check);
+    const Snapshot skew = run_build(sc, {ValueType::kInt64}, rows, 4, true,
+                                    kGrant, {}, {}, check);
+
+    EXPECT_TRUE(s1.has_dense);
+    EXPECT_EQ(s8.has_dense, s1.has_dense);
+    EXPECT_EQ(s8.lo, s1.lo);
+    EXPECT_EQ(s8.hi, s1.hi);
+    EXPECT_EQ(s8.distinct, s1.distinct);
+    EXPECT_EQ(s8.dense_words, s1.dense_words);
+    EXPECT_EQ(skew.dense_words, s1.dense_words);
+  }
+
+  // Sparse wide-span INT64 (exceeds dense bitmap, hits blocked Bloom path).
+  {
+    const Schema sc("t", {Column("k", ValueType::kInt64)});
+    std::vector<Row> rows;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      if (i % 23 == 0) {
+        rows.push_back(Row({Value()}));
+      } else {
+        rows.push_back(Row(
+            {Value(static_cast<int64_t>(i % 18000) * 100'000'000LL - 500LL)}));
+      }
+    }
+    auto check = [](const auto& single, const auto&) {
+      ASSERT_TRUE(single.contains(0));
+      for (size_t i = 0; i < kRows; ++i) {
+        if (i % 23 != 0) {
+          ASSERT_FALSE(single.at(0)->Reject(
+              static_cast<int64_t>(i % 18000) * 100'000'000LL - 500LL));
+        }
+      }
+    };
+
+    const Snapshot s1 = run_build(sc, {ValueType::kInt64}, rows, 1, false,
+                                  kGrant, {}, {}, check);
+    const Snapshot s8 = run_build(sc, {ValueType::kInt64}, rows, 8, false,
+                                  kGrant, {}, {}, check);
+
+    EXPECT_TRUE(s1.is_inline_bloom);
+    EXPECT_FALSE(s1.bloom_words.empty());
+    EXPECT_EQ(s8.bloom_words, s1.bloom_words);
+    EXPECT_EQ(s8.lo, s1.lo);
+    EXPECT_EQ(s8.hi, s1.hi);
+  }
+
+  // DOUBLE with -0.0/+0.0 folding, NaN exclusion, infinities, and NULLs.
+  {
+    const Schema sc("t", {Column("d", ValueType::kDouble)});
+    std::vector<Row> rows;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      if (i == 0) {
+        rows.push_back(Row({Value(-0.0)}));
+      } else if (i == 1) {
+        rows.push_back(Row({Value(std::numeric_limits<double>::quiet_NaN())}));
+      } else if (i == 2) {
+        rows.push_back(Row({Value(std::numeric_limits<double>::infinity())}));
+      } else if (i == 3) {
+        rows.push_back(Row({Value(-std::numeric_limits<double>::infinity())}));
+      } else if (i % 31 == 0) {
+        rows.push_back(Row({Value()}));
+      } else {
+        rows.push_back(
+            Row({Value(static_cast<double>(i % 16000) * 0.25 - 2000.0)}));
+      }
+    }
+    auto check = [](const auto& single, const auto&) {
+      ASSERT_TRUE(single.contains(0));
+      EXPECT_FALSE(single.at(0)->has_bounds());
+      EXPECT_FALSE(single.at(0)->Reject(int64_t{0}));
+    };
+
+    const Snapshot s1 = run_build(sc, {ValueType::kDouble}, rows, 1, false,
+                                  kGrant, {}, {}, check);
+    const Snapshot s8 = run_build(sc, {ValueType::kDouble}, rows, 8, false,
+                                  kGrant, {}, {}, check);
+
+    EXPECT_TRUE(s1.is_inline_bloom);
+    EXPECT_FALSE(s1.bloom_words.empty());
+    EXPECT_EQ(s8.bloom_words, s1.bloom_words);
+  }
+
+  // VARCHAR (> 15 bytes, mixed ASCII case) with duplicates and NULLs.
+  {
+    const Schema sc("t", {Column("s", ValueType::kVarChar)});
+    std::vector<Row> rows;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      if (i % 29 == 0) {
+        rows.push_back(Row({Value()}));
+      } else {
+        const std::string prefix = (i % 2 == 0) ? "KeyItem_" : "KEYITEM_";
+        rows.push_back(Row({Value(prefix + std::to_string(10000000 + i))}));
+      }
+    }
+    auto check = [](const auto& single, const auto&) {
+      ASSERT_TRUE(single.contains(0));
+      for (size_t i = 0; i < kRows; ++i) {
+        if (i % 29 != 0) {
+          ASSERT_FALSE(single.at(0)->RejectString(
+              "keyitem_" + std::to_string(10000000 + i)));
+        }
+      }
+    };
+
+    const Snapshot s1 = run_build(sc, {ValueType::kVarChar}, rows, 1, false,
+                                  kGrant, {}, {}, check);
+    const Snapshot s8 = run_build(sc, {ValueType::kVarChar}, rows, 8, false,
+                                  kGrant, {}, {}, check);
+
+    EXPECT_FALSE(s1.str_bloom_words.empty());
+    EXPECT_EQ(s8.str_bloom_words, s1.str_bloom_words);
+  }
+
+  // Composite (INT64, INT64) above kMaxExactStringKeys builds tuple Bloom.
+  {
+    const Schema sc(
+        "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+    std::vector<Row> rows;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      if (i % 37 == 0) {
+        rows.push_back(Row({Value(static_cast<int64_t>(i)), Value()}));
+      } else {
+        rows.push_back(Row({Value(static_cast<int64_t>(i)),
+                            Value(static_cast<int64_t>(i * 3 + 1))}));
+      }
+    }
+    auto check = [](const auto&, const auto& comp) {
+      ASSERT_NE(comp, nullptr);
+      std::string buf;
+      for (size_t i = 0; i < kRows; ++i) {
+        if (i % 37 != 0) {
+          buf.clear();
+          AppendTupleKeyInt64(&buf, static_cast<int64_t>(i));
+          AppendTupleKeyInt64(&buf, static_cast<int64_t>(i * 3 + 1));
+          ASSERT_FALSE(comp->RejectString(buf));
+        }
+      }
+    };
+
+    const Snapshot s1 = run_build(sc, {ValueType::kInt64, ValueType::kInt64},
+                                  rows, 1, false, kGrant, {}, {}, check);
+    const Snapshot s8 = run_build(sc, {ValueType::kInt64, ValueType::kInt64},
+                                  rows, 8, false, kGrant, {}, {}, check);
+
+    EXPECT_FALSE(s1.tuple_bloom_words.empty());
+    EXPECT_EQ(s8.tuple_bloom_words, s1.tuple_bloom_words);
+  }
+
+  // Large (>= 512 KiB) multi-worker spilled Bloom merge + non-spilled exact
+  // workers exercises parallel striped OR-merge and parallel extra-key insert.
+  {
+    const Schema sc("t", {Column("k", ValueType::kInt64)});
+    std::vector<Row> rows;
+    rows.reserve(40000);
+    for (size_t i = 0; i < 40000; ++i) {
+      rows.push_back(Row({Value(static_cast<int64_t>(i) * 13 + 7)}));
+    }
+    auto ref = BlockedBloomRuntimeFilter::CreateBudgeted(
+        300000, kMaxRptBloomBytes, nullptr, /*split_block=*/false);
+    ASSERT_NE(ref, nullptr);
+    for (size_t i = 0; i < 40000; ++i) {
+      ref->Insert(static_cast<int64_t>(i) * 13 + 7);
+    }
+    auto check = [](const auto& single, const auto&) {
+      ASSERT_TRUE(single.contains(0));
+      for (size_t i = 0; i < 40000; ++i) {
+        ASSERT_FALSE(single.at(0)->Reject(static_cast<int64_t>(i) * 13 + 7));
+      }
+    };
+
+    const Snapshot s4 = run_build(sc, {ValueType::kInt64}, rows, 4, false,
+                                  kGrant, {300000}, {0, 2}, check);
+
+    EXPECT_TRUE(s4.is_inline_bloom);
+    EXPECT_GE(s4.bloom_words.size(), size_t{64} << 10);
+    EXPECT_TRUE(std::ranges::equal(s4.bloom_words, ref->Blocks()));
+  }
+
+  // Tight-budget parallel Finalize falls back cleanly when radix scratch does
+  // not fit, keeping zero false negatives and zero leaked grant bytes.
+  {
+    const Schema sc("t", {Column("k", ValueType::kInt64)});
+    std::vector<Row> rows;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      rows.push_back(Row({Value(static_cast<int64_t>(i) * 100'000'000LL)}));
+    }
+    auto check = [](const auto& single, const auto&) {
+      ASSERT_TRUE(single.contains(0));
+      for (size_t i = 0; i < kRows; ++i) {
+        ASSERT_FALSE(
+            single.at(0)->Reject(static_cast<int64_t>(i) * 100'000'000LL));
+      }
+    };
+
+    (void)run_build(sc, {ValueType::kInt64}, rows, 4, false, size_t{256} << 10,
+                    {}, {}, check);
+  }
+}
+
 TEST(PipelineP3aTest, R4aSingletonReduceSkipsGroupingAndPreservesSemantics) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});

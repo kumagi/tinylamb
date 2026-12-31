@@ -13,10 +13,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <random>
+#include <ranges>
 #include <set>
 #include <string>
 #include <thread>
@@ -1358,6 +1360,58 @@ TEST(RuntimeFilterTest, FilterBatchMatchesScalarRejectAcrossAllModesAndBounds) {
     EXPECT_FALSE(sampling->IsDynamicallyBypassed());
     EXPECT_NEAR(sampling->ObservedPassRate(), 1.0, 1e-9);
   }
+}
+
+TEST(RuntimeFilterTest, BlockedBloomStaticInsertFinalizeWithSetBitsAndDisable) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{1} << 20));
+  for (const bool split_block : {false, true}) {
+    auto seq = BlockedBloomRuntimeFilter::CreateBudgeted(4096, 8192, &grant,
+                                                         split_block);
+    auto ext = BlockedBloomRuntimeFilter::CreateBudgeted(4096, 8192, &grant,
+                                                         split_block);
+    ASSERT_NE(seq, nullptr);
+    ASSERT_NE(ext, nullptr);
+    const auto ext_blocks = ext->MutableBlocks();
+    ASSERT_FALSE(ext_blocks.empty());
+
+    for (int64_t k = 0; k < 4096; ++k) {
+      const uint64_t h = BlockedBloomRuntimeFilter::MixKey(k * 7 - 13);
+      seq->InsertHash(h);
+      BlockedBloomRuntimeFilter::InsertHashIntoBlocks(
+          ext_blocks.data(), ext->BlockMask(), split_block, h);
+    }
+    ext->AddDistinctKeys(4096);
+    size_t set_bits = 0;
+    for (const uint64_t w : ext->Blocks()) {
+      set_bits += static_cast<size_t>(std::popcount(w));
+    }
+    const bool seq_ok = seq->FinalizeOrDisable(0.5);
+    const bool ext_ok = ext->FinalizeWithSetBitsOrDisable(set_bits, 0.5);
+
+    EXPECT_TRUE(seq_ok);
+    EXPECT_EQ(ext_ok, seq_ok);
+    EXPECT_EQ(ext->DistinctKeys(), seq->DistinctKeys());
+    EXPECT_TRUE(std::ranges::equal(seq->Blocks(), ext->Blocks()));
+    EXPECT_FALSE(ext->FinalizeWithSetBitsOrDisable(
+        set_bits, std::numeric_limits<double>::quiet_NaN()));
+    EXPECT_TRUE(ext->disabled());
+    EXPECT_TRUE(ext->MutableBlocks().empty());
+    EXPECT_EQ(ext->ChargedBytes(), 0U);
+    seq->Disable();
+    EXPECT_TRUE(seq->disabled());
+    EXPECT_EQ(seq->ChargedBytes(), 0U);
+  }
+
+  size_t words = 0;
+  EXPECT_TRUE(RuntimeFilterBuilder::CanUseDenseBitmap(0, 1000, 100, &words));
+  EXPECT_EQ(words, 16U);
+  EXPECT_FALSE(RuntimeFilterBuilder::CanUseDenseBitmap(10, 5, 100, &words));
+  EXPECT_FALSE(RuntimeFilterBuilder::CanUseDenseBitmap(
+      0, static_cast<int64_t>(RuntimeFilterGroup::kMaxDenseSpan) + 1, 1000000,
+      &words));
+  EXPECT_EQ(grant.UsedBytes(), 0U);
 }
 
 }  // namespace

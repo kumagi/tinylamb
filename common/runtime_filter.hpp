@@ -163,12 +163,30 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
   [[nodiscard]] std::span<const uint64_t> Blocks() const noexcept {
     return blocks_;
   }
+  [[nodiscard]] std::span<uint64_t> MutableBlocks() noexcept {
+    return disabled_ ? std::span<uint64_t>{} : std::span<uint64_t>{blocks_};
+  }
   [[nodiscard]] uint64_t BlockMask() const noexcept { return block_mask_; }
   [[nodiscard]] bool IsSplitBlock() const noexcept { return split_block_; }
   [[nodiscard]] bool disabled() const noexcept { return disabled_; }
 
   void Insert(int64_t key) noexcept { InsertHash(MixKey(key)); }
   void InsertHash(uint64_t hash) noexcept;
+  // Inserts a pre-hashed key into `blocks` without mutating metadata so
+  // callers owning disjoint block/word ranges can populate in parallel without
+  // atomics and then call `AddDistinctKeys` once after joining.
+  static void InsertHashIntoBlocks(uint64_t* blocks, uint64_t block_mask,
+                                   bool split_block, uint64_t hash) noexcept {
+    const size_t block_idx = static_cast<size_t>((hash >> 32U) & block_mask);
+    if (split_block) {
+      SplitBlockBloomInsert(blocks + (block_idx * kSplitBlockWords),
+                            static_cast<uint32_t>(hash));
+    } else {
+      blocks[block_idx] |= WordMask(hash);
+    }
+  }
+  void AddDistinctKeys(size_t count) noexcept;
+  void Disable() noexcept { DisableAndRelease(); }
   // Bitwise-OR merges `other` into `*this`. If `other` is disabled or has a
   // different layout/size, `*this` is disabled and returns false so no false
   // negatives can be introduced.
@@ -181,6 +199,10 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
   // reservation, and returns false (caller must not publish it).
   [[nodiscard]] bool FinalizeOrDisable(
       double max_fpr = kDefaultMaxPublishFpr) noexcept;
+  // Same as `FinalizeOrDisable`, using a caller-computed popcount over
+  // `Blocks()` so parallel striped builders/mergers avoid an extra scan.
+  [[nodiscard]] bool FinalizeWithSetBitsOrDisable(
+      size_t set_bits, double max_fpr = kDefaultMaxPublishFpr) noexcept;
 
   static uint64_t MixKey(int64_t key) noexcept {
     return SplitMix64Finalizer(static_cast<uint64_t>(key));
@@ -216,12 +238,14 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
                             QueryMemoryGrant::LocalBatchCache grant_cache);
   void DisableAndRelease() noexcept;
 
+  // Declared before `blocks_` so destruction frees heap memory before releasing
+  // the grant reservation.
+  QueryMemoryGrant::LocalBatchCache grant_cache_;
   std::vector<uint64_t> blocks_;
   uint64_t block_mask_{0};
   size_t distinct_keys_{0};
   bool split_block_{false};
   bool disabled_{false};
-  QueryMemoryGrant::LocalBatchCache grant_cache_;
 };
 
 class RejectAllRuntimeFilter final : public RuntimeFilter {
@@ -566,6 +590,11 @@ class
   FromBlockedBloomString(std::unique_ptr<BlockedBloomRuntimeFilter> bloom,
                          bool case_insensitive, size_t distinct_keys);
   [[nodiscard]] bool RejectString(std::string_view key) const noexcept;
+  [[nodiscard]] std::span<const uint64_t> StringBlockedBloomWords()
+      const noexcept {
+    return string_blocked_bloom_ != nullptr ? string_blocked_bloom_->Blocks()
+                                            : std::span<const uint64_t>{};
+  }
   [[nodiscard]] const uint64_t* BlockedBloomWords() const noexcept {
     return blocked_bloom_words_;
   }
@@ -799,6 +828,9 @@ class RuntimeFilterBuilder {
   [[nodiscard]] std::shared_ptr<const RuntimeFilterGroup> Build(
       bool allow_reject_all = false,
       size_t max_exact_keys = kMaxExactKeys) const;
+  [[nodiscard]] static bool CanUseDenseBitmap(int64_t lo, int64_t hi,
+                                              size_t key_count,
+                                              size_t* words_out) noexcept;
   [[nodiscard]] static std::shared_ptr<const RuntimeFilterGroup> FromKeys(
       const std::vector<int64_t>& keys, size_t max_exact_keys = kMaxExactKeys);
 
