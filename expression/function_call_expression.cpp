@@ -3920,6 +3920,34 @@ ValOr EvalTemporalTrunc(SF id, const string& name, std::span<const Value> av) {
   const TU u = ParseUnit(unit);
   const bool has_tz = HasExplicitZone(d);
   const string trunc_tz = av.size() == 3 ? Raw(av[2]) : DefTz();
+  if (id == SF::kTimestampTrunc && d.type == VT::kTimestamp &&
+      trunc_tz == "UTC") {
+    const TimestampValue ts = d.AsTimestamp();
+    int64_t step_sec = 0;
+    int32_t step_ns = 0;
+    if (unit == "second") {
+      step_sec = 1;
+    } else if (unit == "minute") {
+      step_sec = 60;
+    } else if (unit == "hour") {
+      step_sec = 3600;
+    } else if (unit == "day") {
+      step_sec = 86400;
+    } else if (unit == "millisecond") {
+      step_ns = 1'000'000;
+    } else if (unit == "microsecond") {
+      step_ns = 1'000;
+    }
+    if (step_sec > 0) {
+      int64_t q = ts.seconds / step_sec;
+      if (ts.seconds % step_sec < 0) --q;
+      return Value::Timestamp(TimestampValue{q * step_sec, 0});
+    }
+    if (step_ns > 0) {
+      return Value::Timestamp(
+          TimestampValue{ts.seconds, (ts.nanos / step_ns) * step_ns});
+    }
+  }
   auto apply_trunc = [&](CT& tgt) -> Status {
     if (u == TU::kYear) {
       tgt.month = tgt.day = 1;

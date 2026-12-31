@@ -849,6 +849,30 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<Expression> having_conjuncts_;
   std::vector<uint32_t> pred_stage_selected_;
   std::optional<size_t> output_limit_;
+  struct SharedLimitKeyFilter {
+    static constexpr size_t kMaxKeys = 64;
+    std::atomic<bool> frozen{false};
+    std::mutex mu;
+    std::array<uint64_t, 4> bloom{};
+    std::array<uint64_t, kMaxKeys> hashes{};
+    size_t count{0};
+    size_t owner_worker_id{SIZE_MAX};
+    [[nodiscard]] bool MayContain(uint64_t h) const noexcept {
+      const uint64_t b0 = uint64_t{1} << (h & 63U);
+      const uint64_t b1 = uint64_t{1} << ((h >> 8) & 63U);
+      const size_t w0 = (h >> 6) & 3U;
+      const size_t w1 = (h >> 14) & 3U;
+      if ((bloom[w0] & b0) == 0ULL || (bloom[w1] & b1) == 0ULL) {
+        return false;
+      }
+      for (size_t i = 0; i < count; ++i) {
+        if (hashes[i] == h) return true;
+      }
+      return false;
+    }
+  };
+  std::shared_ptr<SharedLimitKeyFilter> shared_limit_filter_;
+  size_t limit_worker_id_{0};
   std::optional<TopKHint> topk_hint_;
   std::shared_ptr<OocSortSink> direct_topn_consumer_;
   std::shared_ptr<DeferredPipelineSource> direct_topn_output_binding_;

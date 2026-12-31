@@ -12148,6 +12148,20 @@ struct OocGroupAggSink::CompactState {
                                       out_chunks, out_group_count);
     }
 
+    const bool single_count_lead =
+        topk.keys.size() == 1 && topk.keys[0].agg_output_slot >= ng &&
+        aggs[topk.keys[0].agg_output_slot - ng] != nullptr &&
+        aggs[topk.keys[0].agg_output_slot - ng]->GetType() == AT::kCount;
+    const size_t lead_cnt_off =
+        single_count_lead
+            ? state_layout.fields[SlotIndex(topk.keys[0].agg_output_slot - ng)]
+                  .count_offset
+            : 0;
+    const bool lead_asc = topk.keys[0].ascending;
+    auto load_lead_cnt = [&](uint32_t g) noexcept -> int64_t {
+      return AggStateLayout::LoadI64(GroupPtr(g), lead_cnt_off);
+    };
+
     auto heap_cmp = [this, &topk, &aggs](uint32_t lhs, uint32_t rhs) {
       const int c = CompareGroupSlots(lhs, rhs, topk, aggs);
       return c != 0 ? (c < 0) : (lhs < rhs);
@@ -12156,13 +12170,20 @@ struct OocGroupAggSink::CompactState {
     uint64_t pruned = 0;
     if (snap.valid) {
       heap.reserve(std::min(n_in, k));
+      int64_t worst_cnt = 0;
       for (size_t idx = 0; idx < n_in; ++idx) {
         if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
         const uint32_t g = gid_at(idx);
         if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
           RETURN_IF_FAIL(verify_group_overflow(g));
         }
-        if (strictly_worse_than_fence(g)) {
+        if (single_count_lead && heap.size() == k) {
+          const int64_t c = load_lead_cnt(g);
+          if (lead_asc ? (c >= worst_cnt) : (c <= worst_cnt)) {
+            ++pruned;
+            continue;
+          }
+        } else if (strictly_worse_than_fence(g)) {
           ++pruned;
           continue;
         }
@@ -12170,11 +12191,13 @@ struct OocGroupAggSink::CompactState {
           heap.push_back(g);
           if (heap.size() == k) {
             std::make_heap(heap.begin(), heap.end(), heap_cmp);
+            if (single_count_lead) worst_cnt = load_lead_cnt(heap.front());
           }
         } else if (heap_cmp(g, heap.front())) {
           std::pop_heap(heap.begin(), heap.end(), heap_cmp);
           heap.back() = g;
           std::push_heap(heap.begin(), heap.end(), heap_cmp);
+          if (single_count_lead) worst_cnt = load_lead_cnt(heap.front());
         }
       }
       if (pruned_out != nullptr) *pruned_out += pruned;
@@ -12217,6 +12240,7 @@ struct OocGroupAggSink::CompactState {
         heap.push_back(g);
       }
       std::make_heap(heap.begin(), heap.end(), heap_cmp);
+      int64_t worst_cnt = single_count_lead ? load_lead_cnt(heap.front()) : 0;
       for (size_t idx = k; idx < n_in; ++idx) {
         if ((idx & 4095U) == 0) {
           RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -12225,10 +12249,17 @@ struct OocGroupAggSink::CompactState {
         if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
           RETURN_IF_FAIL(verify_group_overflow(g));
         }
+        if (single_count_lead) {
+          const int64_t c = load_lead_cnt(g);
+          if (lead_asc ? (c >= worst_cnt) : (c <= worst_cnt)) {
+            continue;
+          }
+        }
         if (heap_cmp(g, heap.front())) {
           std::pop_heap(heap.begin(), heap.end(), heap_cmp);
           heap.back() = g;
           std::push_heap(heap.begin(), heap.end(), heap_cmp);
+          if (single_count_lead) worst_cnt = load_lead_cnt(heap.front());
         }
       }
       if (use_fence) {
@@ -15926,6 +15957,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   flushed_groups_ = 0;
   ResetAllMemBytes();
   if (compact_active_ && compact_ != nullptr && group_domain_ > 1024 &&
+      shared_limit_filter_ == nullptr &&
       !ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
     const size_t dop = std::max<size_t>(1, worker_count_);
     const size_t worker_rows =
@@ -16024,10 +16056,32 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t worker_count) {
                                   /*register_consumer_guard=*/false));
   partition_budget_.SetLimit(budget_bytes_);
   shared_root_fanout_bits_ = 0;
+  shared_limit_filter_.reset();
   if (worker_count_ > 1) {
     if (!all_combinable_) {
       worker_count_ = 1;
       return Status::kSuccess;
+    }
+    if (output_limit_.has_value() && *output_limit_ > 0 &&
+        *output_limit_ <= SharedLimitKeyFilter::kMaxKeys &&
+        !group_keys_.empty() && !having_predicate_ && !topk_hint_.has_value() &&
+        compact_active_ &&
+        !ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+      bool can_limit_filter = true;
+      for (size_t a = 0; a < aggregates_.size(); ++a) {
+        const AggregateExpression* agg = aggregates_[a];
+        if (agg == nullptr) continue;
+        const AT t = agg->GetType();
+        if ((t != AT::kCount && t != AT::kMin && t != AT::kMax) ||
+            (!agg_direct_slots_[a].is_count_star &&
+             !agg_direct_slots_[a].child_slot.has_value())) {
+          can_limit_filter = false;
+          break;
+        }
+      }
+      if (can_limit_filter) {
+        shared_limit_filter_ = std::make_shared<SharedLimitKeyFilter>();
+      }
     }
     // Share one top-level radix fan-out across workers so spilled leaves from
     // every worker map to the same key buckets without double-spilling (MA-7).
@@ -16081,6 +16135,9 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   child->group_domain_ = group_domain_;
   child->input_rows_estimate_ = input_rows_estimate_;
   child->worker_count_ = worker_count_;
+  child->output_limit_ = output_limit_;
+  child->shared_limit_filter_ = shared_limit_filter_;
+  child->limit_worker_id_ = worker_id;
   child->shared_root_fanout_bits_ = shared_root_fanout_bits_;
   RETURN_IF_FAIL(child->InitSingleWorker(ctx, per_worker_budget_,
                                          /*register_consumer_guard=*/false));
@@ -24530,11 +24587,57 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           }
           continue;
         }
+        if (!large_any_str_tile && shared_limit_filter_ != nullptr &&
+            !compact_->dense_active && !partition_.Partitioned() &&
+            multiplicities.empty() &&
+            shared_limit_filter_->frozen.load(std::memory_order_acquire)) {
+          const bool has_long_str = key_has_long_str;
+          const uint64_t khash =
+              use_prefetch
+                  ? compact_hashes_[idx]
+                  : (has_long_str
+                         ? CompactState::MixKeyWithStrings(
+                               kvals.data(), kstrs.data(), null_mask, ng,
+                               compact_->key_types.data())
+                         : CompactState::MixKey(kvals.data(), null_mask, ng));
+          if (!shared_limit_filter_->MayContain(khash)) {
+            if (agg_batch_start < idx) {
+              RETURN_IF_FAIL(
+                  apply_aggregates(agg_batch_start, idx, dispatch_skip_span));
+              RETURN_IF_FAIL(apply_dispatch_groups(agg_batch_start, idx));
+            }
+            agg_batch_start = idx + 1;
+            continue;
+          }
+        }
         bool inserted_new = false;
         RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
                                           nullptr, &inserted_new));
         if (inserted_new) {
           ++tile_misses;
+          if (!large_any_str_tile && shared_limit_filter_ != nullptr &&
+              !compact_->dense_active && !partition_.Partitioned() &&
+              output_limit_.has_value() && compact_->Size() >= *output_limit_ &&
+              !shared_limit_filter_->frozen.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(shared_limit_filter_->mu);
+            if (!shared_limit_filter_->frozen.load(std::memory_order_relaxed)) {
+              const size_t k =
+                  std::min(*output_limit_, SharedLimitKeyFilter::kMaxKeys);
+              shared_limit_filter_->count = k;
+              shared_limit_filter_->owner_worker_id = limit_worker_id_;
+              shared_limit_filter_->bloom.fill(0);
+              for (size_t gi = 0; gi < k; ++gi) {
+                const uint64_t h = compact_->key_hashes[gi];
+                shared_limit_filter_->hashes[gi] = h;
+                shared_limit_filter_->bloom[(h >> 6) & 3U] |= uint64_t{1}
+                                                              << (h & 63U);
+                shared_limit_filter_->bloom[(h >> 14) & 3U] |=
+                    uint64_t{1} << ((h >> 8) & 63U);
+              }
+              shared_limit_filter_->frozen.store(true,
+                                                 std::memory_order_release);
+            }
+          }
         }
         if (large_any_str_tile) {
           RETURN_IF_FAIL(
@@ -25840,6 +25943,89 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           return workers_[wi]->compact_active_ && workers_[wi]->compact_;
         });
     if (!partition_merge) {
+      if (all_compact && shared_limit_filter_ != nullptr &&
+          shared_limit_filter_->frozen.load(std::memory_order_acquire)) {
+        const size_t owner_wi = shared_limit_filter_->owner_worker_id;
+        const size_t k = shared_limit_filter_->count;
+        if (owner_wi < workers_.size() && workers_[owner_wi] != nullptr &&
+            workers_[owner_wi]->compact_ != nullptr &&
+            workers_[owner_wi]->compact_->Size() >= k) {
+          const CompactState& owner_cs = *workers_[owner_wi]->compact_;
+          CompactState merged(group_keys_.size(), *compact_layout_,
+                              owner_cs.state_layout);
+          for (const size_t wi : active_indices) {
+            RETURN_IF_FAIL(
+                merged.SyncStrKeyLayout(workers_[wi]->compact_.get()));
+          }
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                merged.ReserveGroups(k);
+                return Status::kSuccess;
+              },
+              "compact limit merge reserve out of memory",
+              SC::kMemoryLimitExceeded));
+          for (uint32_t g = 0; g < static_cast<uint32_t>(k); ++g) {
+            ASSIGN_OR_RETURN(
+                bool, ok,
+                merged.TryMergeGroup(owner_cs, g, aggregates_,
+                                     [](size_t, size_t) { return true; }));
+            if (!ok) return Status::kMemoryLimitExceeded;
+          }
+          std::array<int64_t, CompactState::kMaxCompactKeys> kvals{};
+          std::array<std::string_view, CompactState::kMaxCompactKeys> kstrs{};
+          for (const size_t wi : active_indices) {
+            if (wi == owner_wi) continue;
+            const CompactState& wc = *workers_[wi]->compact_;
+            const size_t wn = wc.Size();
+            for (uint32_t g = 0; g < static_cast<uint32_t>(wn); ++g) {
+              const uint64_t h = wc.key_hashes[g];
+              if (!shared_limit_filter_->MayContain(h)) continue;
+              const uint16_t nm = wc.key_nulls[g];
+              const int64_t* src_k =
+                  wc.keys.data() + static_cast<size_t>(g) * wc.ng;
+              const std::string_view* strs_ptr = nullptr;
+              if (wc.has_varchar_key) {
+                for (size_t ki = 0; ki < wc.ng; ++ki) {
+                  kvals[ki] = src_k[ki];
+                  if ((nm & (1U << ki)) == 0U &&
+                      wc.key_types[ki] == VT::kVarChar) {
+                    kstrs[ki] = wc.StoredKeyStr(g, ki);
+                  }
+                }
+                strs_ptr = kstrs.data();
+              }
+              const auto loc = merged.Locate(
+                  wc.has_varchar_key ? kvals.data() : src_k, nm, h, strs_ptr);
+              if (loc.gid != CompactState::kEmptyBucket) {
+                RETURN_IF_FAIL(
+                    merged.MergeGroupSlots(wc, g, loc.gid, aggregates_));
+              }
+            }
+          }
+          std::vector<TileView> out_chunks;
+          size_t out_groups = 0;
+          RETURN_IF_FAIL(merged.FinishToChunks(ctx, aggregates_, output_schema_,
+                                               std::nullopt, &out_chunks,
+                                               &out_groups));
+          release_all_workers();
+          combined_worker_leaves_.clear();
+          compact_.reset();
+          compact_active_ = false;
+          agg_table_.reset();
+          ResetInt64KeyIndex();
+          ResetAllMemBytes();
+          if (grant_cache_.has_value()) {
+            grant_cache_->ReleaseAll();
+            grant_cache_.reset();
+          }
+          auto out_guard = std::move(consumer_guard_);
+          consumer_guard_.reset();
+          output_groups_ = std::make_shared<std::atomic<size_t>>(out_groups);
+          finalized_ = true;
+          return std::make_shared<TileVectorSource>(
+              std::move(out_chunks), label_ + "Output", std::move(out_guard));
+        }
+      }
       if (!all_compact) {
         for (const size_t wi : active_indices) {
           if (workers_[wi]->compact_active_) {

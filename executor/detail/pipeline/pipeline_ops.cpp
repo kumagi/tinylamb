@@ -5148,8 +5148,8 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
     if (active_workers_ > 1 && total_blocks > 0 &&
         total_blocks < active_workers_ * 8) {
       const size_t target = active_workers_ * 8;
-      tlcs_slices_per_block_ = static_cast<uint32_t>(
-          std::clamp<size_t>((target + total_blocks - 1) / total_blocks, 1, 8));
+      tlcs_slices_per_block_ = static_cast<uint32_t>(std::clamp<size_t>(
+          (target + total_blocks - 1) / total_blocks, 1, 32));
     } else {
       tlcs_slices_per_block_ = 1;
     }

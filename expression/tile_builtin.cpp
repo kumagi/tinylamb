@@ -2263,6 +2263,75 @@ uint32_t TryExecuteTypedBuiltinTile(ScalarFunctionId id,
     }
   }
 
+  if (id == ScalarFunctionId::kTimestampTrunc && arity == 2 &&
+      args[0].encoding == TileColEncoding::kTimestamp &&
+      args[0].type == ValueType::kTimestamp &&
+      args[1].encoding == TileColEncoding::kStringSlice &&
+      args[1].type == ValueType::kVarChar &&
+      out.encoding == TileColEncoding::kTimestamp &&
+      out.type == ValueType::kTimestamp && GetDefaultTimeZone() == "UTC") {
+    const bool unit_const = (args[1].flags & kTileColFlagConstant) != 0U;
+    if (unit_const && (InputNullWord(args[1], 0, 1ULL) == 0ULL)) {
+      const auto* unit_slices = static_cast<const StringSlice*>(args[1].data);
+      const std::string unit = AsciiLowerCopy(unit_slices[0].View());
+      int64_t step_sec = 0;
+      int32_t step_ns = 0;
+      if (unit == "second") {
+        step_sec = 1;
+      } else if (unit == "minute") {
+        step_sec = 60;
+      } else if (unit == "hour") {
+        step_sec = 3600;
+      } else if (unit == "day") {
+        step_sec = 86400;
+      } else if (unit == "millisecond") {
+        step_ns = 1'000'000;
+      } else if (unit == "microsecond") {
+        step_ns = 1'000;
+      }
+      if (step_sec > 0 || step_ns > 0) {
+        *handled = true;
+        const auto* src = static_cast<const TimestampValue*>(args[0].data);
+        auto* dst = static_cast<TimestampValue*>(out.data);
+        const bool src_const = (args[0].flags & kTileColFlagConstant) != 0U;
+        const size_t nwords = BitmapWords(count);
+        const uint32_t full_words = count >> kWordsShift;
+        for (size_t w = 0; w < nwords; ++w) {
+          const uint32_t base = static_cast<uint32_t>(w << kWordsShift);
+          const uint64_t valid =
+              (w < full_words)
+                  ? ~uint64_t{0}
+                  : ((count & 63U) == 0U
+                         ? 0ULL
+                         : ((uint64_t{1} << (count & 63U)) - 1ULL));
+          const uint64_t word =
+              active_mask != nullptr ? (active_mask[w] & valid) : valid;
+          ScrubMaskedLanes(out, base, valid & ~word);
+          if (word == 0ULL) continue;
+          const uint64_t nulls = InputNullWord(args[0], w, word);
+          ScrubMaskedLanes(out, base, nulls);
+          uint64_t live = word & ~nulls;
+          while (live != 0ULL) {
+            const uint32_t row =
+                base + static_cast<uint32_t>(std::countr_zero(live));
+            live &= live - 1ULL;
+            const TimestampValue ts = src[src_const ? 0U : row];
+            if (step_sec > 0) {
+              int64_t q = ts.seconds / step_sec;
+              const int64_t r = ts.seconds % step_sec;
+              if (r < 0) --q;
+              dst[row] = TimestampValue{q * step_sec, 0};
+            } else {
+              dst[row] =
+                  TimestampValue{ts.seconds, (ts.nanos / step_ns) * step_ns};
+            }
+          }
+        }
+        return kTileBuiltinOk;
+      }
+    }
+  }
+
   return kTileBuiltinOk;
 }
 
