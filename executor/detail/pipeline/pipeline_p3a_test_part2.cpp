@@ -2508,7 +2508,7 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(mid_sink.BloomMaxBytes(0), size_t{1} << 20);
 
   OocTransferFilterBuildSink mid_sat_sink({0}, {ValueType::kInt64}, "RptMidSat",
-                                          {3'000'000}, 3'000'000);
+                                          {5'000'000}, 5'000'000);
   ASSERT_SUCCESS(mid_sat_sink.Init(&mid_ctx, 2));
 
   EXPECT_EQ(mid_sat_sink.BloomMaxBytes(0), 0U);
@@ -14087,6 +14087,35 @@ TEST(PipelineP3aTest, SpilledGroupAggWorkersFlushBeforeGrantBoundedFinalize) {
         << k;
   }
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3aTest, TransferFilterSaturationFollowsBloomLayout) {
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{256} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 8);
+  // 1.5M keys in a 512 KiB per-worker cap is ~2.86 keys/byte: past the
+  // 8-probe split-block limit (~2.49) but within the 3-probe register-blocked
+  // limit (~4.21) used for INT64/DATE/DOUBLE keys.
+  constexpr size_t kKeys = 1'500'000;
+  OocTransferFilterBuildSink int_sink({0}, {ValueType::kInt64}, "IntLayout",
+                                      {kKeys}, kKeys);
+  OocTransferFilterBuildSink date_sink({0}, {ValueType::kDate}, "DateLayout",
+                                       {kKeys}, kKeys);
+  OocTransferFilterBuildSink dbl_sink({0}, {ValueType::kDouble}, "DblLayout",
+                                      {kKeys}, kKeys);
+  OocTransferFilterBuildSink str_sink({0}, {ValueType::kVarChar}, "StrLayout",
+                                      {kKeys}, kKeys);
+
+  ASSERT_SUCCESS(int_sink.Init(&ctx, 8));
+  ASSERT_SUCCESS(date_sink.Init(&ctx, 8));
+  ASSERT_SUCCESS(dbl_sink.Init(&ctx, 8));
+  ASSERT_SUCCESS(str_sink.Init(&ctx, 8));
+
+  EXPECT_EQ(int_sink.BloomMaxBytes(0), size_t{512} << 10);
+  EXPECT_EQ(date_sink.BloomMaxBytes(0), size_t{512} << 10);
+  EXPECT_EQ(dbl_sink.BloomMaxBytes(0), size_t{512} << 10);
+  EXPECT_EQ(str_sink.BloomMaxBytes(0), 0U);
 }
 
 }  // namespace

@@ -8495,22 +8495,32 @@ size_t ComputeOperatorBloomCapBytes(const PipelineContext* ctx,
   return ClampRptBloomBudgetBytes(budget_bytes / safe_denom);
 }
 
-// Matches `EstimatedSplitBlockBloomFpr` in
-// `executor/detail/rpt_transfer_graph.cpp` (file-local there; kept internal
-// here to avoid widening `rpt_transfer_graph.hpp`).
-[[nodiscard]] double EstimatedSplitBlockBloomFpr(size_t distinct_keys,
-                                                 size_t budget_bytes) noexcept {
+// Estimated FPR of a `BlockedBloomRuntimeFilter` holding `distinct_keys` in at
+// most `budget_bytes`: the cache-line split-block layout (512-bit blocks, 8
+// probes; the `split_block` case matches `EstimatedSplitBlockBloomFpr` in
+// `executor/detail/rpt_transfer_graph.cpp`) or the register-blocked layout
+// used for INT64/DATE/DOUBLE keys (64-bit words, 3 probes).
+[[nodiscard]] double EstimatedBlockedBloomFpr(size_t distinct_keys,
+                                              size_t budget_bytes,
+                                              bool split_block) noexcept {
   if (budget_bytes == 0 || distinct_keys == 0) {
     return 0.0;
   }
-  const size_t blocks = budget_bytes / kMinRptBloomBytes;
+  const size_t block_bytes = split_block
+                                 ? BlockedBloomRuntimeFilter::kSplitBlockBytes
+                                 : sizeof(uint64_t);
+  const size_t blocks = budget_bytes / block_bytes;
   if (blocks == 0) {
     return 1.0;
   }
-  const size_t usable_bytes = std::bit_floor(blocks) * kMinRptBloomBytes;
+  const size_t usable_bytes = std::bit_floor(blocks) * block_bytes;
   const double total_bits = static_cast<double>(usable_bytes) * 8.0;
+  const double probes = split_block ? 8.0 : 3.0;
   const double fill =
-      -std::expm1((-8.0 * static_cast<double>(distinct_keys)) / total_bits);
+      -std::expm1((-probes * static_cast<double>(distinct_keys)) / total_bits);
+  if (!split_block) {
+    return fill * fill * fill;
+  }
   const double f2 = fill * fill;
   const double f4 = f2 * f2;
   return f4 * f4;
@@ -14034,16 +14044,19 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
     const bool known_expected = ndv > 0 || src_est_rows_ > 0;
     meta.bloom_expected_keys =
         ndv > 0 ? ndv : (src_est_rows_ > 0 ? src_est_rows_ : fallback_keys);
+    // INT64/DATE/DOUBLE keys demote to the register-blocked layout.
+    const bool split_block =
+        !IsIntOrDate(meta.type) && meta.type != ValueType::kDouble;
     const bool bloom_saturated =
         known_expected && col_cap > 0 &&
-        EstimatedSplitBlockBloomFpr(meta.bloom_expected_keys, col_cap) >
+        EstimatedBlockedBloomFpr(meta.bloom_expected_keys, col_cap,
+                                 split_block) >
             BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr;
-    meta.bloom_max_bytes = (col_cap > 0 && !bloom_saturated)
-                               ? BlockedBloomRuntimeFilter::BoundedBytesForKeys(
-                                     meta.bloom_expected_keys, col_cap,
-                                     /*split_block=*/!IsIntOrDate(meta.type) &&
-                                         meta.type != ValueType::kDouble)
-                               : 0;
+    meta.bloom_max_bytes =
+        (col_cap > 0 && !bloom_saturated)
+            ? BlockedBloomRuntimeFilter::BoundedBytesForKeys(
+                  meta.bloom_expected_keys, col_cap, split_block)
+            : 0;
   }
   if (track_tuple_ && col_cap > 0) {
     size_t expected = all_ndv_known ? tuple_ndv_prod : src_est_rows_;
@@ -14056,7 +14069,8 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
     tuple_expected_keys_ = expected;
     const bool tuple_saturated =
         known_expected &&
-        EstimatedSplitBlockBloomFpr(tuple_expected_keys_, col_cap) >
+        EstimatedBlockedBloomFpr(tuple_expected_keys_, col_cap,
+                                 /*split_block=*/true) >
             BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr;
     tuple_bloom_max_bytes_ =
         tuple_saturated
