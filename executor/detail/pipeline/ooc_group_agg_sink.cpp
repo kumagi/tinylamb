@@ -25723,10 +25723,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             RadixPartGroups(use_topk_hint,
                             use_topk_hint ? topk_hint_->keep_count : 0));
         size_t merge_width = num_parts;
+        QueryMemoryGrant::LocalBatchCache scratch;
         RadixPartScratch part_scratch;
         const size_t num_active = active_indices.size();
         constexpr size_t kRangeWords = kParallelRadixRangeWords;
-        QueryMemoryGrant::LocalBatchCache scratch;
 
         size_t output_reservation = 0;
         bool stream_compact_output = false;
