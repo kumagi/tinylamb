@@ -2486,21 +2486,32 @@ TEST(PipelineP3aTest,
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, roomy_grant,
                         coord.AcquireGrant(size_t{64} << 20));
   PipelineContext roomy_ctx(nullptr, std::move(roomy_grant), 2);
+  OocTransferFilterBuildSink roomy_sink_1t(
+      {0}, {ValueType::kInt64}, "RptRoomy1T", {3'000'000}, 3'000'000);
+  ASSERT_SUCCESS(roomy_sink_1t.Init(&roomy_ctx, 1));
+  EXPECT_EQ(roomy_sink_1t.BloomMaxBytes(0), kMaxRptBloomBytes);
+
   OocTransferFilterBuildSink roomy_sink({0}, {ValueType::kInt64}, "RptRoomy",
                                         {3'000'000}, 3'000'000);
   ASSERT_SUCCESS(roomy_sink.Init(&roomy_ctx, 2));
 
   EXPECT_GT(roomy_sink.BloomMaxBytes(0), size_t{256} << 10);
-  EXPECT_EQ(roomy_sink.BloomMaxBytes(0), kMaxRptBloomBytes);
+  EXPECT_EQ(roomy_sink.BloomMaxBytes(0), kMaxRptBloomBytes / 2);
 
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, mid_grant,
                         coord.AcquireGrant(size_t{4} << 20));
   PipelineContext mid_ctx(nullptr, std::move(mid_grant), 2);
   OocTransferFilterBuildSink mid_sink({0}, {ValueType::kInt64}, "RptMid",
-                                      {3'000'000}, 3'000'000);
+                                      {1'000'000}, 1'000'000);
   ASSERT_SUCCESS(mid_sink.Init(&mid_ctx, 2));
 
   EXPECT_EQ(mid_sink.BloomMaxBytes(0), size_t{1} << 20);
+
+  OocTransferFilterBuildSink mid_sat_sink({0}, {ValueType::kInt64}, "RptMidSat",
+                                          {3'000'000}, 3'000'000);
+  ASSERT_SUCCESS(mid_sat_sink.Init(&mid_ctx, 2));
+
+  EXPECT_EQ(mid_sat_sink.BloomMaxBytes(0), 0U);
 
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny_grant,
                         coord.AcquireGrant(size_t{128}));
@@ -13808,6 +13819,215 @@ TEST(PipelineP3aTest, P31SliceKernelFiresAndMatchesDisabledStageJit) {
   EXPECT_EQ(ci.rows, P31Expected(JoinKind::kInner, 1, build, probe));
   EXPECT_EQ(ci.ht_probe_llvm_rows, 0U);
   EXPECT_EQ(ci.used_after, 0U);
+}
+
+TEST(PipelineP3aTest,
+     OocTransferFilterBuildSinkBoundsPerWorkerBloomAndSkipsSaturated) {
+  struct CaptureFilterSource final : PipelineSource {
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+        ValueType) override {
+      single[column] = group;
+      return true;
+    }
+    bool AttachCompositeRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group,
+        const std::vector<slot_t>&, const std::vector<ValueType>&,
+        const std::vector<bool>&) override {
+      composite = group;
+      return true;
+    }
+    std::string Describe() const override { return "Capture"; }
+    std::map<slot_t, std::shared_ptr<const RuntimeFilterGroup>> single;
+    std::shared_ptr<const RuntimeFilterGroup> composite;
+  };
+
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{256} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 32);
+
+  // Per-worker cap divides kMaxRptBloomBytes down to a 256 KiB floor for both
+  // budgeted and null-context callers (avoiding N * 4 MiB replication).
+  constexpr size_t kMinPerWorker = size_t{256} << 10;
+  const std::array<std::pair<size_t, size_t>, 7> cap_cases = {{
+      {1, size_t{4} << 20},
+      {2, size_t{2} << 20},
+      {3, size_t{1} << 20},
+      {4, size_t{1} << 20},
+      {8, size_t{512} << 10},
+      {16, kMinPerWorker},
+      {32, kMinPerWorker},
+  }};
+  for (const auto& [workers, expected_cap] : cap_cases) {
+    SCOPED_TRACE(workers);
+    OocTransferFilterBuildSink sink({0}, {ValueType::kInt64});
+    OocTransferFilterBuildSink null_ctx_sink({0}, {ValueType::kInt64});
+
+    ASSERT_SUCCESS(sink.Init(&ctx, workers));
+    ASSERT_SUCCESS(null_ctx_sink.Init(nullptr, workers));
+
+    EXPECT_EQ(sink.BloomMaxBytes(0), expected_cap);
+    EXPECT_EQ(null_ctx_sink.BloomMaxBytes(0), expected_cap);
+    if (workers <= 16) {
+      EXPECT_LE(workers * sink.BloomMaxBytes(0), kMaxRptBloomBytes);
+    }
+  }
+
+  // Known NDV / row estimates that saturate the per-worker cap skip per-worker
+  // Bloom allocation, while unsaturated and unknown estimates retain Blooms.
+  {
+    OocTransferFilterBuildSink keep_600k({0}, {ValueType::kInt64}, "Keep600k",
+                                         {600'000}, 7'200'000);
+    OocTransferFilterBuildSink keep_100k({0}, {ValueType::kInt64}, "Keep100k",
+                                         {100'000}, 100'000);
+    OocTransferFilterBuildSink sat_ndv({0}, {ValueType::kInt64}, "SatNdv",
+                                       {7'200'000}, 7'200'000);
+    OocTransferFilterBuildSink sat_rows({0}, {ValueType::kInt64}, "SatRows",
+                                        {0}, 7'200'000);
+    OocTransferFilterBuildSink unknown({0}, {ValueType::kInt64}, "Unknown", {},
+                                       0);
+    OocTransferFilterBuildSink sat_tuple({0, 1},
+                                         {ValueType::kInt64, ValueType::kInt64},
+                                         "SatTuple", {2000, 2000}, 4'000'000);
+
+    ASSERT_SUCCESS(keep_600k.Init(&ctx, 8));
+    ASSERT_SUCCESS(keep_100k.Init(&ctx, 8));
+    ASSERT_SUCCESS(sat_ndv.Init(&ctx, 8));
+    ASSERT_SUCCESS(sat_rows.Init(&ctx, 8));
+    ASSERT_SUCCESS(unknown.Init(&ctx, 8));
+    ASSERT_SUCCESS(sat_tuple.Init(&ctx, 8));
+
+    EXPECT_EQ(keep_600k.BloomMaxBytes(0), size_t{512} << 10);
+    EXPECT_EQ(keep_100k.BloomMaxBytes(0), size_t{256} << 10);
+    EXPECT_EQ(sat_ndv.BloomMaxBytes(0), 0U);
+    EXPECT_EQ(sat_rows.BloomMaxBytes(0), 0U);
+    EXPECT_EQ(unknown.BloomMaxBytes(0), size_t{512} << 10);
+    EXPECT_EQ(sat_tuple.BloomMaxBytes(0), size_t{4096});
+    EXPECT_EQ(sat_tuple.BloomMaxBytes(1), size_t{4096});
+    EXPECT_EQ(sat_tuple.TupleBloomMaxBytes(), 0U);
+  }
+
+  // Saturated INT64 with worker spill skips Bloom and falls back to MinMax
+  // with zero false negatives; without overflow, Finalize still builds a Bloom.
+  const Schema int_sc("t", {Column("k", ValueType::kInt64)});
+  {
+    auto spill_target = std::make_shared<CaptureFilterSource>();
+    auto exact_target = std::make_shared<CaptureFilterSource>();
+    {
+      OocTransferFilterBuildSink spill_sink({0}, {ValueType::kInt64},
+                                            "SatSpill", {7'200'000}, 7'200'000);
+      OocTransferFilterBuildSink exact_sink({0}, {ValueType::kInt64},
+                                            "SatExact", {7'200'000}, 7'200'000);
+      spill_sink.AddTarget(spill_target, {0});
+      exact_sink.AddTarget(exact_target, {0});
+      ASSERT_SUCCESS(spill_sink.Init(&ctx, 8));
+      ASSERT_SUCCESS(exact_sink.Init(&ctx, 8));
+      ASSERT_EQ(spill_sink.BloomMaxBytes(0), 0U);
+      ASSERT_EQ(exact_sink.BloomMaxBytes(0), 0U);
+
+      for (size_t off = 0, ci = 0; off < 20'000; off += 500, ++ci) {
+        DataChunk ch(int_sc, 500);
+        for (size_t j = 0; j < 500; ++j) {
+          ch.Append(
+              Row({Value(static_cast<int64_t>(off + j) * 100'000'000LL)}));
+        }
+        ASSERT_SUCCESS(TestConsumeChunk(spill_sink, &ctx, ci % 8, ch));
+        ASSERT_SUCCESS(TestConsumeChunk(exact_sink, &ctx, ci % 8, ch));
+      }
+      ASSERT_SUCCESS(spill_sink.OnSpillRequested(&ctx, 0));
+      ASSERT_SUCCESS(spill_sink.Combine(&ctx));
+      ASSERT_SUCCESS(exact_sink.Combine(&ctx));
+      ASSERT_TRUE(spill_sink.Finalize(&ctx).HasValue());
+      ASSERT_TRUE(exact_sink.Finalize(&ctx).HasValue());
+    }
+
+    ASSERT_TRUE(spill_target->single.contains(0));
+    EXPECT_FALSE(spill_target->single[0]->Has(RuntimeFilterKind::kBloom));
+    EXPECT_TRUE(spill_target->single[0]->has_bounds());
+    ASSERT_TRUE(exact_target->single.contains(0));
+    EXPECT_TRUE(exact_target->single[0]->IsInlineBlockedBloom());
+    for (size_t i = 0; i < 20'000; ++i) {
+      const int64_t k = static_cast<int64_t>(i) * 100'000'000LL;
+      ASSERT_FALSE(spill_target->single[0]->Reject(k));
+      ASSERT_FALSE(exact_target->single[0]->Reject(k));
+    }
+    spill_target.reset();
+    exact_target.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // Saturated VARCHAR/DOUBLE with worker spill omit the filter safely.
+  {
+    const Schema mixed_sc("m", {Column("d", ValueType::kDouble),
+                                Column("s", ValueType::kVarChar)});
+    auto target = std::make_shared<CaptureFilterSource>();
+    {
+      OocTransferFilterBuildSink sink(
+          {0, 1}, {ValueType::kDouble, ValueType::kVarChar}, "SatMixed",
+          {7'200'000, 7'200'000}, 7'200'000);
+      sink.AddTarget(target, {0, 1});
+      ASSERT_SUCCESS(sink.Init(&ctx, 8));
+      ASSERT_EQ(sink.BloomMaxBytes(0), 0U);
+      ASSERT_EQ(sink.BloomMaxBytes(1), 0U);
+
+      DataChunk ch(mixed_sc, 64);
+      for (int64_t i = 0; i < 64; ++i) {
+        ch.Append(Row(
+            {Value(static_cast<double>(i)), Value("v_" + std::to_string(i))}));
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+    }
+
+    EXPECT_TRUE(target->single.empty());
+    EXPECT_EQ(target->composite, nullptr);
+    target.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 8-worker 512 KiB per-worker Blooms merge cleanly via striped OR merge with
+  // zero false negatives and zero leaked grant bytes.
+  {
+    auto target = std::make_shared<CaptureFilterSource>();
+    {
+      OocTransferFilterBuildSink sink({0}, {ValueType::kInt64}, "Merge512k",
+                                      {600'000}, 600'000);
+      sink.AddTarget(target, {0});
+      ASSERT_SUCCESS(sink.Init(&ctx, 8));
+      ASSERT_EQ(sink.BloomMaxBytes(0), size_t{512} << 10);
+
+      for (size_t off = 0, ci = 0; off < 40'000; off += 500, ++ci) {
+        DataChunk ch(int_sc, 500);
+        for (size_t j = 0; j < 500; ++j) {
+          ch.Append(Row({Value(static_cast<int64_t>(off + j) * 17 + 3)}));
+        }
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, ci % 8, ch));
+      }
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 3));
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 7));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+    }
+
+    ASSERT_TRUE(target->single.contains(0));
+    EXPECT_TRUE(target->single[0]->IsInlineBlockedBloom());
+    EXPECT_EQ((static_cast<size_t>(target->single[0]->BlockedBloomMask()) + 1) *
+                  sizeof(uint64_t),
+              size_t{512} << 10);
+    for (size_t i = 0; i < 40'000; ++i) {
+      ASSERT_FALSE(target->single[0]->Reject(static_cast<int64_t>(i) * 17 + 3));
+    }
+    target.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
 }
 
 }  // namespace

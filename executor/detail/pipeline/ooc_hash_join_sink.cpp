@@ -8495,6 +8495,27 @@ size_t ComputeOperatorBloomCapBytes(const PipelineContext* ctx,
   return ClampRptBloomBudgetBytes(budget_bytes / safe_denom);
 }
 
+// Matches `EstimatedSplitBlockBloomFpr` in
+// `executor/detail/rpt_transfer_graph.cpp` (file-local there; kept internal
+// here to avoid widening `rpt_transfer_graph.hpp`).
+[[nodiscard]] double EstimatedSplitBlockBloomFpr(size_t distinct_keys,
+                                                 size_t budget_bytes) noexcept {
+  if (budget_bytes == 0 || distinct_keys == 0) {
+    return 0.0;
+  }
+  const size_t blocks = budget_bytes / kMinRptBloomBytes;
+  if (blocks == 0) {
+    return 1.0;
+  }
+  const size_t usable_bytes = std::bit_floor(blocks) * kMinRptBloomBytes;
+  const double total_bits = static_cast<double>(usable_bytes) * 8.0;
+  const double fill =
+      -std::expm1((-8.0 * static_cast<double>(distinct_keys)) / total_bits);
+  const double f2 = fill * fill;
+  const double f4 = f2 * f2;
+  return f4 * f4;
+}
+
 // Zero-allocation read of a resident build VARCHAR cell for runtime filters.
 // Returns kMissing if the representation cannot provide a VARCHAR value.
 enum class FilterCellKind : uint8_t { kMissing = 0, kNull = 1, kValue = 2 };
@@ -13965,12 +13986,20 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
   // Deterministic per-column bloom sizing across workers so MergeOr matches.
   // Divide directly (avoiding WorkerBudgetBytes' 16 KiB floor on tiny grants
   // and preventing overflow via division-before-multiply), keeping half the
-  // operator budget for exact-set buffering and finalize scratch.
+  // operator budget for exact-set buffering and finalize scratch. Also bound
+  // per-worker ConsumeTile Blooms so aggregate footprint stays within
+  // kMaxRptBloomBytes (with a 256 KiB per-worker floor) instead of replicating
+  // a full 4 MiB Bloom per worker and thrashing L2/L3; Finalize still uses the
+  // full kMaxRptBloomBytes when workers stay in exact sets.
+  constexpr size_t kMinPerWorkerRptBloomBytes = size_t{256} << 10;
+  const size_t aggregate_worker_cap =
+      std::max(kMinPerWorkerRptBloomBytes, kMaxRptBloomBytes / worker_count_);
   const size_t worker_bloom_share =
       budget_bytes_ / worker_count_ / bloom_denom / 2;
   const size_t col_cap = ctx == nullptr
-                             ? kMaxRptBloomBytes
-                             : ClampRptBloomBudgetBytes(worker_bloom_share);
+                             ? ClampRptBloomBudgetBytes(aggregate_worker_cap)
+                             : ClampRptBloomBudgetBytes(std::min(
+                                   worker_bloom_share, aggregate_worker_cap));
   const size_t fallback_keys = std::max<size_t>(1, (col_cap / 3) * 2);
   bool all_ndv_known = !column_metas_.empty();
   size_t tuple_ndv_prod = 1;
@@ -13989,9 +14018,14 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
     } else {
       all_ndv_known = false;
     }
+    const bool known_expected = ndv > 0 || src_est_rows_ > 0;
     meta.bloom_expected_keys =
         ndv > 0 ? ndv : (src_est_rows_ > 0 ? src_est_rows_ : fallback_keys);
-    meta.bloom_max_bytes = col_cap > 0
+    const bool bloom_saturated =
+        known_expected && col_cap > 0 &&
+        EstimatedSplitBlockBloomFpr(meta.bloom_expected_keys, col_cap) >
+            BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr;
+    meta.bloom_max_bytes = (col_cap > 0 && !bloom_saturated)
                                ? BlockedBloomRuntimeFilter::BoundedBytesForKeys(
                                      meta.bloom_expected_keys, col_cap,
                                      /*split_block=*/!IsIntOrDate(meta.type) &&
@@ -14000,14 +14034,22 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
   }
   if (track_tuple_ && col_cap > 0) {
     size_t expected = all_ndv_known ? tuple_ndv_prod : src_est_rows_;
-    if (expected == 0) {
+    const bool known_expected = expected > 0;
+    if (!known_expected) {
       expected = fallback_keys;
     } else if (src_est_rows_ > 0 && expected > src_est_rows_) {
       expected = src_est_rows_;
     }
     tuple_expected_keys_ = expected;
-    tuple_bloom_max_bytes_ = BlockedBloomRuntimeFilter::BoundedBytesForKeys(
-        tuple_expected_keys_, col_cap, /*split_block=*/true);
+    const bool tuple_saturated =
+        known_expected &&
+        EstimatedSplitBlockBloomFpr(tuple_expected_keys_, col_cap) >
+            BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr;
+    tuple_bloom_max_bytes_ =
+        tuple_saturated
+            ? 0
+            : BlockedBloomRuntimeFilter::BoundedBytesForKeys(
+                  tuple_expected_keys_, col_cap, /*split_block=*/true);
   } else {
     tuple_expected_keys_ = 0;
     tuple_bloom_max_bytes_ = 0;
