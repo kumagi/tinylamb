@@ -3414,6 +3414,9 @@ bool AccumulateLogicalProperties(
             if (c.second == c.first) {
               return true;
             }
+            if (dst_bare == bare_lower(c.first)) {
+              return true;
+            }
             const auto dst_id = resolve_col_id(c.second);
             if (dst_id.has_value() && dst_id != resolve_col_id(c.first)) {
               return false;
@@ -3692,6 +3695,16 @@ bool AccumulateLogicalProperties(
           bool is_double{false};
         };
         std::vector<ProjectedBareKey> projected_bare_keys;
+        const bool has_agg_target =
+            rg::any_of(e.target_list, [](const NE& t) {
+              return t.expression && rule_detail::ContainsAggregate(t.expression);
+            });
+        std::unordered_map<std::string, size_t> gkey_bare_counts;
+        for (const Expr& g : gsets) {
+          if (g && IsCol(g)) {
+            ++gkey_bare_counts[AsciiToLower(ColOf(g).name)];
+          }
+        }
         for (const Expr& g : gsets) {
           if (!g) {
             all_keys_projected = false;
@@ -3712,6 +3725,7 @@ bool AccumulateLogicalProperties(
             std::string bare_out = gc.name;
             bool key_aliased = false;
             bool found_target = e.target_list.empty();
+            bool implicit_gkey = false;
             size_t match_ti = e.target_list.size();
             for (size_t ti = 0; ti < e.target_list.size(); ++ti) {
               const NE& t = e.target_list[ti];
@@ -3731,12 +3745,21 @@ bool AccumulateLogicalProperties(
                 break;
               }
             }
+            if (!found_target && has_agg_target && !gc.name.empty() &&
+                (e.output_schema.ColumnCount() == 0 ||
+                 e.output_schema.Offset(gc) >= 0 ||
+                 e.output_schema.Offset(Col("", gc.name)) >= 0) &&
+                out_counts[AsciiToLower(gc.name)] == 0 &&
+                gkey_bare_counts[AsciiToLower(gc.name)] == 1) {
+              found_target = true;
+              implicit_gkey = true;
+            }
             if (!found_target) {
               all_keys_projected = false;
               continue;
             }
             bool bare_ok = true;
-            if (!e.target_list.empty()) {
+            if (!e.target_list.empty() && !implicit_gkey) {
               if (bare_out.empty() || out_counts[AsciiToLower(bare_out)] != 1) {
                 emit_key_ok = false;
                 bare_ok = false;

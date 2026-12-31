@@ -302,6 +302,8 @@ relational executor; each needs its own design note):
 
 ## Phase 10 — Unified Full-Query Memo & General Subquery Unnesting (LambIR Warm-Parity Prerequisite)
 
+See the [optimizer remediation plan](cascade.md) for reproduced SQL failures, prerequisites, and acceptance tests for this phase.
+
 To ensure zero structural blind spots on cached warm executions alongside LambIR
 ([`docs/ir/74-lambir.md`](ir/74-lambir.md) §3, §6.7), Cascades must optimize the
 entire query algebra inside a single Memo and decorrelate arbitrary subqueries

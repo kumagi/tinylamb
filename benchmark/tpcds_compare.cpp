@@ -20,6 +20,7 @@
 #include "common/json_string.hpp"
 #include "common/query_parallelism.hpp"
 #include "database/database.hpp"
+#include "expression/proto_text.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "type/date.hpp"
@@ -227,9 +228,34 @@ void Load(Database& db, const std::filesystem::path& directory,
           case 'F':
             values.emplace_back(Number<double>(cells[i]));
             break;
-          case 'S':
-            values.emplace_back(Unhex(cells[i]));
+          case 'S': {
+            std::string decoded = Unhex(cells[i]);
+            const ValueType col_type = destination.GetSchema().GetColumn(i).Type();
+            if (col_type == ValueType::kTimestamp || col_type == ValueType::kDatetime) {
+              const auto nanos_opt = ParseTimestampTextNanos(decoded);
+              if (!nanos_opt.has_value()) {
+                throw std::runtime_error("invalid timestamp: " + decoded);
+              }
+              const platform::Int128 kNanosPerSec = 1000000000;
+              platform::Int128 sec = *nanos_opt / kNanosPerSec;
+              platform::Int128 rem = *nanos_opt % kNanosPerSec;
+              if (rem < 0) {
+                rem += kNanosPerSec;
+                sec -= 1;
+              }
+              auto ts = TryMakeTimestamp(static_cast<int64_t>(sec),
+                                         static_cast<int64_t>(rem));
+              if (!ts.HasValue()) {
+                throw std::runtime_error(ts.GetStatus().GetMessage());
+              }
+              values.push_back(col_type == ValueType::kTimestamp
+                                   ? Value::Timestamp(ts.MoveValue())
+                                   : Value::Datetime(ts.MoveValue()));
+            } else {
+              values.emplace_back(std::move(decoded));
+            }
             break;
+          }
           case 'D':
             values.push_back(Value::Date(cells[i]));
             break;

@@ -16,6 +16,7 @@ ENGINES = (
     ("duckdb", "DuckDB", "#f59e0b", "s--"),
     ("clickhouse", "ClickHouse", "#dc2626", "^:"),
     ("lakeserve", "Lakeserve", "#059669", "D-."),
+    ("spanner_omni", "Spanner Omni", "#7c3aed", "P-"),
 )
 SCALABLE = {
     "tpch": "TPC-H (22Q)",
@@ -115,10 +116,10 @@ def ratios(point, field):
     base = point.get(f"tinylamb_{field}")
     if not base or base <= 0:
         return ""
-    if "clickhouse_s" not in point and "lakeserve_s" not in point:
+    if "clickhouse_s" not in point and "lakeserve_s" not in point and "spanner_omni_s" not in point:
         duck = point.get(f"duckdb_{field}")
         return f"TL / DuckDB  {base / duck:.2f}×" if duck else ""
-    labels = {"duckdb": "DD", "clickhouse": "CH", "lakeserve": "LS"}
+    labels = {"duckdb": "DD", "clickhouse": "CH", "lakeserve": "LS", "spanner_omni": "SO"}
     return " | ".join(f"{value / base:.2f}× {label}" for key, label in labels.items()
                       if (value := point.get(f"{key}_{field}")) is not None)
 

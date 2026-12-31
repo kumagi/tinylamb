@@ -15,6 +15,7 @@ import platform
 import re
 import socket
 import statistics
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -24,12 +25,14 @@ import analytics_bench as analytics
 import clickbench
 import cloud_bi_bench as cloud
 from run import file_sha256
+import spanner_omni_support as spanner_omni
 import suite_metrics
 import tpcds
 import workloads
 from reports.lakeserve import run_lakeserve_12suites as lakeserve
 
 ENGINES = ("duckdb", "tinylamb", "clickhouse", "lakeserve")
+ALL_ENGINES = (*ENGINES, "spanner_omni")
 CORE_SUITES = {"tpch": 22, "tpcds": 99, "clickbench": 43}
 BI_SUITES = ("costbench", "pbench", "iceberg", "public_bi")
 SUITES = (*CORE_SUITES, *analytics.ALL_FAMILIES, *BI_SUITES)
@@ -74,7 +77,7 @@ class CoreFixture:
                 raise FileNotFoundError(path)
 
     def sql(self, engine, suite, query):
-        source = self.queries["duckdb" if engine == "lakeserve" else engine]
+        source = self.queries["duckdb" if engine in ("lakeserve", "spanner_omni") else engine]
         sql = (source / (query + ".sql")).read_text().strip()
         if suite == "clickbench" and engine == "tinylamb":
             # Old fixtures predate the quoted unit needed in grouped queries.
@@ -94,6 +97,10 @@ class CoreFixture:
                 # division rounds the reported averages to six places.
                 sql = re.sub(r"\b(1\.0000|3\.0+)\b", r"CAST(\1 AS DOUBLE)", sql)
             sql = lakeserve.adapt_sql_for_lakeserve(sql, suite, pgwire=True)
+        elif engine == "spanner_omni":
+            if suite == "clickbench":
+                sql = (self.queries["tinylamb"] / (query + ".sql")).read_text()
+            sql = spanner_omni.adapt_sql_for_spanner_omni(sql, suite)
         return sql
 
 
@@ -179,6 +186,16 @@ def server_engine(name, suite, args, work, snapshot=None):
                 threads=args.threads, memory_bytes=args.memory_mib << 20))
             yield LakeEngine(server, work, args)
             return
+        if name == "spanner_omni":
+            pg, = ports(1)
+            cpus = sorted(os.sched_getaffinity(0))[:args.threads]
+            engine = stack.enter_context(spanner_omni.SpannerOmniEngine(
+                work / "spanner_omni", pg, threads=args.threads, cpus=cpus,
+                memory_mib=args.memory_mib, timeout=args.timeout,
+                image=args.spanner_omni_image, pgadapter_image=args.pgadapter_image,
+                license_file=args.spanner_omni_license))
+            yield engine
+            return
         cfg = analytics.build_parser().parse_args([])
         cfg.threads = cfg.read_workers = args.threads
         cfg.timeout = args.timeout
@@ -257,12 +274,39 @@ def load_core_lake(engine, fixture, work, args):
                 parquet.unlink(missing_ok=True)
 
 
+_WAL_TAIL_MAGIC = 0x544C4632
+_WAL_TAIL_SLOT_STRUCT = struct.Struct(">IQQQI")
+_WAL_TAIL_BYTES = 64
+
+
+def tiny_wal_logical_size(path):
+    size = path.stat().st_size
+    if size < _WAL_TAIL_BYTES:
+        return size
+    data_limit = size - _WAL_TAIL_BYTES
+    with path.open("rb") as handle:
+        handle.seek(data_limit)
+        tail = handle.read(_WAL_TAIL_BYTES)
+    if len(tail) != _WAL_TAIL_BYTES:
+        return size
+    best = None
+    for offset in (0, _WAL_TAIL_SLOT_STRUCT.size):
+        magic, _idx, gen, end, _crc = _WAL_TAIL_SLOT_STRUCT.unpack_from(tail, offset)
+        if magic == _WAL_TAIL_MAGIC and end <= data_limit:
+            if best is None or gen >= best[0]:
+                best = (gen, end)
+    return best[1] if best is not None else size
+
+
 def tiny_storage(prefix, *, wal=False):
-    patterns = [prefix.name + ".db", prefix.name + ".db.*"]
+    total = sum(path.stat().st_size for pattern in (prefix.name + ".db", prefix.name + ".db.*")
+                for path in prefix.parent.glob(pattern) if path.is_file())
     if wal:
-        patterns += [prefix.name + ".log", prefix.name + ".log.*"]
-    return sum(path.stat().st_size for pattern in patterns
-               for path in prefix.parent.glob(pattern) if path.is_file())
+        for pattern in (prefix.name + ".log", prefix.name + ".log.*"):
+            for path in prefix.parent.glob(pattern):
+                if path.is_file():
+                    total += tiny_wal_logical_size(path)
+    return total
 
 
 def storage_bytes(engine, work):
@@ -273,6 +317,8 @@ def storage_bytes(engine, work):
         return engine.path.stat().st_size
     if engine.name == "clickhouse":
         return lakeserve.dir_size_bytes(engine.root / "data" / "store")
+    if engine.name == "spanner_omni":
+        return engine.storage_bytes()
     return engine.server.warehouse_bytes()
 
 
@@ -294,6 +340,8 @@ def core_reader(name, suite, fixture, args, work, sizes):
             client.timeout = args.timeout
             if name == "lakeserve":
                 load_core_lake(engine, fixture, work, args)
+            elif name == "spanner_omni":
+                engine.load_core_duckdb(fixture.duck, work, args.threads, args.memory_mib)
             sizes[name] = storage_bytes(engine, work)
             if name == "clickhouse" and suite == "clickbench":
                 # The ClickBench adapter resolves DateTime columns exported
@@ -457,6 +505,8 @@ def core_binary_sha256(name, args):
             path = spec.origin
         elif name == "tinylamb":
             path = args.tinylamb_adbc_library
+        elif name == "spanner_omni":
+            return spanner_omni.image_sha256(args.spanner_omni_image)
         else:
             path = getattr(args, name)
         return file_sha256(path)
@@ -563,6 +613,8 @@ def run_family(family, scale, args, work, sizes):
             for table in family.tables:
                 engine.create_table(table)
                 engine.load(table, work / family.key / (table.name + ".csv"))
+            if hasattr(engine, "analyze"):
+                engine.analyze()
             yield from timed_reads(
                 family.key, scale, name, engine.transport, queries,
                 lambda sql: tpcds.arrow_response(engine.arrow, sql), answers,
@@ -593,6 +645,8 @@ def run_bi(suite, args, work, sizes):
                 for table, _ in tables:
                     engine.create_table(table)
                     engine.load(table, work / (table.name + ".csv"))
+                if hasattr(engine, "analyze"):
+                    engine.analyze()
                 records = []
                 label = {"public_bi": "Public BI", "iceberg": "Iceberg SQL", "pbench": "PBench"}[suite]
                 cloud.measure(engine, label, cases, args.repeats, records)
@@ -691,7 +745,7 @@ def write_group(output, suite, scale, records, sizes=None, engines=ENGINES, *, b
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, default=Path.home() / "evo-bench-12suites")
-    parser.add_argument("--engines", nargs="+", choices=ENGINES, default=ENGINES)
+    parser.add_argument("--engines", nargs="+", choices=ALL_ENGINES, default=ENGINES)
     parser.add_argument("--dataset-root", type=Path,
                         help="Use SUITE/SCALE directories with native/tinylamb and reference.duckdb")
     parser.add_argument("--output", type=Path, required=True)
@@ -710,6 +764,12 @@ def build_parser():
     parser.add_argument("--tinylamb-adbc-library", type=Path, required=True)
     parser.add_argument("--clickhouse", type=Path)
     parser.add_argument("--lakeserve", type=Path)
+    parser.add_argument("--spanner-omni-image", default=spanner_omni.DEFAULT_IMAGE,
+                        help="Docker image for opt-in spanner_omni engine")
+    parser.add_argument("--pgadapter-image", default=spanner_omni.DEFAULT_PGADAPTER_IMAGE,
+                        help="Docker image for PGAdapter fronting spanner_omni")
+    parser.add_argument("--spanner-omni-license", type=Path,
+                        help="optional license file for spanner_omni above 4 threads")
     parser.add_argument("--clickbench-sf100", type=Path,
                         default=Path.home() / "tinylamb-bench/ch-server-100m")
     parser.add_argument("--bi-cache", type=Path, default=Path.home() / ".cache/tinylamb-cloud-bi")
@@ -728,6 +788,13 @@ def main():
     if (len(set(args.engines)) != len(args.engines) or args.engines[0] != "duckdb"
             or "tinylamb" not in args.engines):
         parser.error("select DuckDB first, include TinyLamb and select each engine once")
+    if "spanner_omni" in args.engines:
+        if args.spanner_omni_license is not None:
+            args.spanner_omni_license = args.spanner_omni_license.resolve(strict=True)
+        try:
+            spanner_omni.validate_free_tier_threads(args.threads, args.spanner_omni_license)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.dataset_root is not None:
         args.dataset_root = args.dataset_root.resolve(strict=True)
     for option in ("tinylamb_server", "tinylamb_adbc_library", "clickhouse", "lakeserve"):

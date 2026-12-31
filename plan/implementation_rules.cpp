@@ -2551,6 +2551,59 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                   : Alts{};
   }
   Alts out;
+  // stats_minmax_empty_prune (#statsprune): when exact, unsampled, DML-clean
+  // table statistics prove a pure top-level filter conjunct is disjoint from
+  // the column's [min, max] range (and the current transaction has no
+  // uncommitted writes), offer a zero-cost EmptyPlan alternative alongside
+  // normal scan alternatives.
+  if (filter && !ContainsParameterSlot(filter) && !req.require_row_position &&
+      st.IsMeasured() && !st.IsSampled() && st.ModificationCount() == 0 &&
+      st.OorModificationCount() == 0 && st.Rows() > 0 &&
+      st.LayoutGeneration() != 0 &&
+      st.LayoutGeneration() == tbl.LayoutGeneration() &&
+      (ctx.transaction == nullptr ||
+       (!ctx.transaction->HasUncommittedStatsUpdate() &&
+        ctx.transaction->txn_.WriteSetEmpty())) &&
+      SafeToReduceEvaluationCountWithSchema(filter, sc)) {
+    bool provably_empty = false;
+    for (const Expr& conj : SplitConjuncts(filter)) {
+      const Expr unq = RewriteQualifiers(conj, sc.Name(), "");
+      auto sp_opt = relational_detail::TryCompileSimpleCompare(unq, sc);
+      if (!sp_opt || sp_opt->column >= st.Columns() ||
+          sp_opt->constant.IsNull() || sp_opt->constant.type != VT::kInt64 ||
+          sp_opt->constant.IsUnsigned()) {
+        continue;
+      }
+      const ColumnStats& cs = st.Column(sp_opt->column);
+      if (cs.Type() != VT::kInt64 || cs.IsUnsigned() ||
+          cs.NonNullCount() == 0 || !cs.MinMax().has_value() ||
+          !cs.MinMax()->min_exact || !cs.MinMax()->max_exact ||
+          cs.MinMax()->min_value.IsNull() || cs.MinMax()->max_value.IsNull() ||
+          cs.MinMax()->min_value.type != VT::kInt64 ||
+          cs.MinMax()->max_value.type != VT::kInt64) {
+        continue;
+      }
+      const int64_t lo = cs.MinMax()->min_value.value.int_value;
+      const int64_t hi = cs.MinMax()->max_value.value.int_value;
+      const int64_t v = sp_opt->constant.value.int_value;
+      if ((sp_opt->op == BO::kGreaterThan && v >= hi) ||
+          (sp_opt->op == BO::kGreaterThanEquals && v > hi) ||
+          (sp_opt->op == BO::kLessThan && v <= lo) ||
+          (sp_opt->op == BO::kLessThanEquals && v < lo) ||
+          (sp_opt->op == BO::kEquals && (v < lo || v > hi))) {
+        provably_empty = true;
+        break;
+      }
+    }
+    if (provably_empty) {
+      Plan emp = make_shared<EmptyPlan>(sc);
+      if (fb_sel.size() != sc.ColumnCount()) {
+        emp = make_shared<ProjectionPlan>(std::move(emp), fb_sel);
+      }
+      out.push_back(
+          MkAlt(RenameToRelation(std::move(emp), out_rel, phys), 0.0, 0.0));
+    }
+  }
   const auto fin = [&](Plan p, bool proj) {
     if (proj && fb_sel.size() != p->GetSchema().ColumnCount()) {
       p = make_shared<ProjectionPlan>(std::move(p), fb_sel);

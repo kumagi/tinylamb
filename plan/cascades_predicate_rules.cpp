@@ -615,6 +615,10 @@ void OrToUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
     return;
   }
   const bool is_scan = expr.operation == Op::kScan;
+  const bool is_join = expr.operation == Op::kJoin && expr.join_type == 0 &&
+                       expr.children.size() == 2 &&
+                       expr.predicate.has_value() && *expr.predicate &&
+                       !expr.demand_guard;
   Expr raw_pred;
   GId in_id = kInvalidGroup;
   StrVec in_rels;
@@ -656,6 +660,20 @@ void OrToUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
     if (in_rels.empty() || GroupSubtreeHasVolatileOrSample(m, in_id)) {
       return;
     }
+  } else if (is_join) {
+    const Group& grp = m.Get(g);
+    if (grp.sample_barrier || grp.relations.size() < 2) {
+      return;
+    }
+    raw_pred = *expr.predicate;
+    if (!HasTopLevelOr(raw_pred)) {
+      return;
+    }
+    if (GroupSubtreeHasVolatileOrSample(m, expr.children[0]) ||
+        GroupSubtreeHasVolatileOrSample(m, expr.children[1])) {
+      return;
+    }
+    in_rels = grp.relations;
   } else {
     return;
   }
@@ -732,6 +750,134 @@ void OrToUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
     return;
   }
   const Expr rest_pred = rest.empty() ? Expr{} : Canon(rest);
+  // If `expr` is a kSelection over a base inner kJoin group, expand directly
+  // into per-branch kJoin(Selection(left), Selection(right)) so each branch
+  // pushes its disjunct into the child scan/index.
+  const LE* join_le = is_join ? &expr : nullptr;
+  if (!is_scan && !is_join && in_id != kInvalidGroup) {
+    for (const LE& ce : m.Get(in_id).expressions) {
+      if (ce.operation == Op::kJoin && ce.join_type == 0 &&
+          ce.children.size() == 2 && ce.predicate.has_value() &&
+          *ce.predicate && !ce.demand_guard &&
+          !GroupSubtreeHasVolatileOrSample(m, ce.children[0]) &&
+          !GroupSubtreeHasVolatileOrSample(m, ce.children[1])) {
+        join_le = &ce;
+        break;
+      }
+    }
+  }
+  if (join_le != nullptr) {
+    const Expr base_jpred =
+        is_join ? rest_pred
+                : (rest_pred ? BinaryExpressionExp(*join_le->predicate, BO::kAnd,
+                                                   rest_pred)
+                             : *join_le->predicate);
+    if (!base_jpred) {
+      return;
+    }
+    const GId lid = join_le->children[0];
+    const GId rid = join_le->children[1];
+    const StrSet lrels(m.Get(lid).relations.begin(),
+                       m.Get(lid).relations.end());
+    const StrSet rrels(m.Get(rid).relations.begin(),
+                       m.Get(rid).relations.end());
+    const auto side_of_expr = [&](const Expr& e) -> int {
+      bool touches_l = false;
+      bool touches_r = false;
+      for (const Col& c : e->TouchedColumns()) {
+        if (!c.schema.empty()) {
+          touches_l |= lrels.contains(c.schema);
+          touches_r |= rrels.contains(c.schema);
+        } else {
+          return 3;
+        }
+      }
+      if (touches_l && !touches_r) return 1;
+      if (touches_r && !touches_l) return 2;
+      return 3;
+    };
+    bool any_pushable_l = false;
+    bool any_pushable_r = false;
+    for (const Expr& d : disj) {
+      const int s = side_of_expr(d);
+      any_pushable_l |= (s == 1);
+      any_pushable_r |= (s == 2);
+    }
+    if (any_pushable_l && any_pushable_r) {
+      std::vector<GId> branches;
+      branches.reserve(disj.size());
+      for (size_t i = 0; i < disj.size(); ++i) {
+        Expr bp = IsBoolValuedExpr(disj[i])
+                      ? disj[i]
+                      : UnaryExpressionExp(disj[i], UO::kIsTrue);
+        for (size_t j = 0; j < i; ++j) {
+          const Expr neg =
+              IsBoolValuedExpr(disj[j])
+                  ? UnaryExpressionExp(disj[j], UO::kIsNotTrue)
+                  : UnaryExpressionExp(UnaryExpressionExp(disj[j], UO::kIsTrue),
+                                       UO::kIsNotTrue);
+          bp = BinaryExpressionExp(std::move(bp), BO::kAnd, neg);
+        }
+        std::vector<Expr> l_extra, r_extra, j_extra;
+        j_extra.push_back(base_jpred);
+        for (const Expr& bc : SplitConjuncts(bp)) {
+          const int s = side_of_expr(bc);
+          if (s == 1) {
+            l_extra.push_back(bc);
+          } else if (s == 2) {
+            r_extra.push_back(bc);
+          } else {
+            j_extra.push_back(bc);
+          }
+        }
+        GId blid = lid;
+        if (!l_extra.empty()) {
+          const Expr lp = Canon(l_extra);
+          blid = m.EnsureDerivedGroup(
+              m.Get(lid).relations,
+              "or_union_branch_l:" + IntegerToString(lid) + ':' +
+                  IntegerToString(i) + ':' + ExpressionIdentity(lp));
+          if (blid == kInvalidGroup || blid == g || blid == lid) {
+            return;
+          }
+          m.Get(blid).branch_local = true;
+          m.AddExpression(blid, MakeLE(Op::kSelection, {lid}, lp));
+          (void)AttachDerivedScanFilter(m, blid, lid, lp);
+        }
+        GId brid = rid;
+        if (!r_extra.empty()) {
+          const Expr rp = Canon(r_extra);
+          brid = m.EnsureDerivedGroup(
+              m.Get(rid).relations,
+              "or_union_branch_r:" + IntegerToString(rid) + ':' +
+                  IntegerToString(i) + ':' + ExpressionIdentity(rp));
+          if (brid == kInvalidGroup || brid == g || brid == rid) {
+            return;
+          }
+          m.Get(brid).branch_local = true;
+          m.AddExpression(brid, MakeLE(Op::kSelection, {rid}, rp));
+          (void)AttachDerivedScanFilter(m, brid, rid, rp);
+        }
+        const Expr jp = Canon(j_extra);
+        const GId bg = m.EnsureDerivedGroup(
+            in_rels, "or_union_branch:" + IntegerToString(g) + ':' +
+                         IntegerToString(i) + ':' + ExpressionIdentity(bp));
+        if (bg == kInvalidGroup || bg == g) {
+          return;
+        }
+        m.Get(bg).branch_local = true;
+        LE jle = MakeLE(Op::kJoin, {blid, brid}, jp);
+        jle.join_type = 0;
+        m.AddExpression(bg, std::move(jle));
+        branches.push_back(bg);
+      }
+      m.AddExpression(g, MakeLE(Op::kUnionAll, std::move(branches)));
+      return;
+    }
+    if (is_join) {
+      return;
+    }
+  }
   GId base_id = in_id;
   if (is_scan) {
     const Str btag = "or_union_base:" + expr.table + ":" +
@@ -1198,7 +1344,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
   built.Add(Rule("in_list_to_semi_join", Pattern::Any(), &InListToSemiJoin,
                  {Op::kSelection, Op::kScan}));
   built.Add(Rule("or_to_union", Pattern::Any(), &OrToUnion,
-                 {Op::kSelection, Op::kScan}));
+                 {Op::kSelection, Op::kScan, Op::kJoin}));
   built.Add(Rule("join_disjunction_to_union_all", Pattern::Any(),
                  &JoinDisjunctionToUnionAll, {Op::kJoin}));
 }

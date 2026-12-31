@@ -8509,8 +8509,8 @@ bool GroupPreservesSingleTableUniqueness(  // NOLINT(misc-no-recursion)
     if (ex.operation == LO::kScan) {
       return true;
     }
-    if (OneOf(ex.operation, LO::kSelection, LO::kSort, LO::kLimit, LO::kTopN,
-              LO::kDistinct) &&
+    if (OneOf(ex.operation, LO::kSelection, LO::kProjection, LO::kSort,
+              LO::kLimit, LO::kTopN, LO::kDistinct) &&
         ex.children.size() == 1) {
       const GroupId child = m.FindGroup(ex.children[0]);
       if (child != canon &&
@@ -8963,7 +8963,7 @@ bool HasUniqueRightKeyEquality(const Memo& memo, GroupId r, const Expr& pred,
       continue;
     }
     if (single_table_unique_preserved && !rcol.is_computed &&
-        !rcol.is_renamed && uc->GetConstraint().IsUnique() &&
+        uc->GetConstraint().IsUnique() &&
         (!null_safe || uc->GetConstraint().ctype == Constraint::kPrimaryKey ||
          uc->IsNotNull())) {
       return true;

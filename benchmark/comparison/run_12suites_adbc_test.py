@@ -429,6 +429,55 @@ class TrialLogTest(unittest.TestCase):
             self.assertEqual(log[-2]["record"]["validation_error"], "DuckDB reference unavailable")
             self.assertEqual((log[-1]["event"], log[-1]["query"], log[-1]["trial"]), ("start", "q2", 0))
 
+    def test_spanner_omni_is_opt_in_and_supported_by_reports(self):
+        parser = runner.build_parser()
+        base_args = ["--output", "results", "--tinylamb-server", "server",
+                     "--tinylamb-adbc-library", "library"]
+
+        default_parsed = parser.parse_args(base_args)
+        opt_in_parsed = parser.parse_args(
+            base_args + ["--engines", "duckdb", "tinylamb", "spanner_omni", "--threads", "4"]
+        )
+
+        self.assertNotIn("spanner_omni", default_parsed.engines)
+        self.assertEqual(tuple(default_parsed.engines), runner.ENGINES)
+        self.assertEqual(opt_in_parsed.engines, ["duckdb", "tinylamb", "spanner_omni"])
+
+        engines = ("duckdb", "tinylamb", "spanner_omni")
+        records = [
+            dict(engine="duckdb", query="q1", median_ms=2.0, transport="adbc-duckdb"),
+            dict(engine="tinylamb", query="q1", median_ms=1.0, transport="adbc-tinylamb-embedded"),
+            dict(engine="spanner_omni", query="q1", median_ms=4.0, transport="adbc-spanner_omni-pgwire"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = runner.write_group(root, "tpch", 0.1, records, engines=engines)
+            runner.write_json(root / "summary.json", {
+                "transport": "adbc", "engines": list(engines), "suites": ["tpch"],
+                "scales": [0.1], "threads": 4, "timing": "execute through Arrow EOF",
+                "groups": [summary],
+            })
+            report = plot_12suites_adbc.read_results(root)
+            point, = report["scalable"]["tpch"]
+
+            self.assertEqual(point["verified_by_engine"], dict.fromkeys(engines, 1))
+            self.assertIn("4.00× SO", plot_12suites_adbc.ratios(point, "s"))
+
+    def test_tiny_storage_uses_logical_length_for_preallocated_wal_segments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prefix = root / "tinylamb"
+            (root / "tinylamb.db").write_bytes(b"x" * 100)
+            (root / "tinylamb.log.meta").write_bytes(b"m" * 20)
+            payload = bytearray(4096)
+            slot0 = runner._WAL_TAIL_SLOT_STRUCT.pack(runner._WAL_TAIL_MAGIC, 0, 1, 512, 0)
+            slot1 = runner._WAL_TAIL_SLOT_STRUCT.pack(runner._WAL_TAIL_MAGIC, 0, 2, 1234, 0)
+            (root / "tinylamb.log").write_bytes(bytes(payload) + slot0 + slot1)
+            (root / "tinylamb.log.00000000000000000001").write_bytes(b"r" * 300)
+
+            self.assertEqual(runner.tiny_storage(prefix, wal=False), 100)
+            self.assertEqual(runner.tiny_storage(prefix, wal=True), 100 + 20 + 1234 + 300)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 """ADBC transport for read queries in the cross-engine benchmarks."""
 
 from contextlib import suppress
+from decimal import Decimal
 from pathlib import Path
 import os
 import sys
@@ -111,6 +112,12 @@ class AdbcClient:
         # Convert each column by position. Arrow permits duplicate column names.
         rows = [row for batch in batches
                 for row in zip(*(column.to_pylist() for column in batch.columns))]
+        if schema is not None:
+            numeric = {i for i, field in enumerate(schema)
+                       if (field.metadata or {}).get(b"ADBC:postgresql:typname") == b"numeric"}
+            if numeric:
+                rows = [tuple(Decimal(value) if i in numeric and isinstance(value, str) else value
+                              for i, value in enumerate(row)) for row in rows]
         return elapsed, rows, schema
 
     def close(self):
