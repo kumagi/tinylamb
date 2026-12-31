@@ -12200,8 +12200,7 @@ TEST(PipelineP3bTest, VarianceAndStddevAccumulatorMergeAndPartialSerdes) {
     std::string_view truncated("abc", 3);
     EXPECT_EQ(bad.MergeSerializedPartialState(&truncated).GetCode(),
               StatusCode::kCorrupt);
-    std::string neg_cnt(
-        sizeof(int64_t) + 2 * platform::kExtendedFloatEncodedBytes, '\0');
+    std::string neg_cnt(WelfordState::kPartialEncodedBytes, '\0');
     const int64_t minus_one = -1;
     std::memcpy(neg_cnt.data(), &minus_one, sizeof(minus_one));
     std::string_view neg_sv(neg_cnt);
@@ -12224,6 +12223,53 @@ TEST(PipelineP3bTest, VarianceAndStddevAccumulatorMergeAndPartialSerdes) {
     ASSERT_SUCCESS(rhs.Add(Value(2.0)));
     EXPECT_EQ(ovf.Merge(rhs).GetCode(), StatusCode::kIsInfinity);
   }
+
+  // Tightly clustered INT64_MAX / UINT64_MAX inputs whose intermediate means
+  // are non-half-integers (1 ULP of unshifted 64-bit ExtendedFloat is 0.5 / 1).
+  auto check_shifted_cluster = [](const std::array<Value, 5>& vals) {
+    const AggregateExpression vs_expr(AggregationType::kVarSamp,
+                                      ColumnValueExp("x"));
+    const AggregateExpression vp_expr(AggregationType::kVarPop,
+                                      ColumnValueExp("x"));
+    for (const auto& [expr, want] :
+         std::array<std::pair<const AggregateExpression*, double>, 2>{
+             {{&vs_expr, 2.5}, {&vp_expr, 2.0}}}) {
+      AggregateAccumulator serial_perm(expr);
+      for (const size_t idx : {1U, 3U, 0U, 2U, 4U}) {
+        ASSERT_SUCCESS(serial_perm.Add(vals[idx]));
+      }
+      ASSIGN_OR_ASSERT_FAIL(Value, perm_v, serial_perm.TryFinish());
+      EXPECT_NEAR(perm_v.value.double_value, want, 1e-12);
+
+      AggregateAccumulator w0(expr);
+      AggregateAccumulator w2(expr);
+      AggregateAccumulator w4(expr);
+      AggregateAccumulator w6(expr);
+      ASSERT_SUCCESS(w0.Add(vals[1]));
+      ASSERT_SUCCESS(w2.Add(vals[0]));
+      ASSERT_SUCCESS(w2.Add(vals[4]));
+      ASSERT_SUCCESS(w4.Add(vals[3]));
+      ASSERT_SUCCESS(w6.Add(vals[2]));
+      AggregateAccumulator merged(expr);
+      for (const auto* part : {&w0, &w2, &w4, &w6}) {
+        std::string wire;
+        ASSERT_SUCCESS(part->SerializePartialState(&wire));
+        std::string_view sv(wire);
+        ASSERT_SUCCESS(merged.MergeSerializedPartialState(&sv));
+        EXPECT_TRUE(sv.empty());
+      }
+      ASSIGN_OR_ASSERT_FAIL(Value, merged_v, merged.TryFinish());
+      EXPECT_NEAR(merged_v.value.double_value, want, 1e-12);
+    }
+  };
+  check_shifted_cluster(
+      {Value(int64_t{INT64_MAX}), Value(int64_t{INT64_MAX - 1}),
+       Value(int64_t{INT64_MAX - 2}), Value(int64_t{INT64_MAX - 3}),
+       Value(int64_t{INT64_MAX - 4})});
+  check_shifted_cluster(
+      {Value(int64_t{-1}).WithUnsigned(), Value(int64_t{-2}).WithUnsigned(),
+       Value(int64_t{-3}).WithUnsigned(), Value(int64_t{-4}).WithUnsigned(),
+       Value(int64_t{-5}).WithUnsigned()});
 }
 
 TEST(PipelineP3bTest, VarianceAndStddevCompactParallelRadixAndSpill) {
@@ -12331,6 +12377,9 @@ TEST(PipelineP3bTest, VarianceAndStddevCompactParallelRadixAndSpill) {
   }};
 
   for (const Mode& mode : kModes) {
+    SCOPED_TRACE("workers=" + std::to_string(mode.workers) +
+                 " budget=" + std::to_string(mode.budget) +
+                 " always_spill=" + std::to_string(mode.always_spill));
     TestKnobsGuard knobs(mode.budget, mode.always_spill);
     QueryMemoryCoordinator coord(nullptr);
     ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
@@ -12374,8 +12423,16 @@ TEST(PipelineP3bTest, VarianceAndStddevCompactParallelRadixAndSpill) {
                               TestNextChunk(*source, &ctx, &output, 256));
         if (!got) break;
         for (size_t i = 0; i < output.Size(); ++i) {
-          Row r = output.RowAt(i);
-          actual.emplace(r[0].value.int_value, std::move(r));
+          // Read columns directly so DataChunk::RowAt does not increment
+          // OocQueryScope::row_conversions while verifying the operator itself.
+          const size_t phys = output.MapRowIndex(i);
+          std::vector<Value> vals;
+          vals.reserve(output.ColumnCount());
+          for (size_t c = 0; c < output.ColumnCount(); ++c) {
+            vals.push_back(output.ColumnAt(c).ValueAt(phys));
+          }
+          ASSERT_FALSE(vals[0].IsNull());
+          actual.emplace(vals[0].value.int_value, Row(std::move(vals)));
         }
       }
       row_conversions = metrics.Snapshot().row_conversions;
@@ -12394,6 +12451,7 @@ TEST(PipelineP3bTest, VarianceAndStddevCompactParallelRadixAndSpill) {
       const auto it = actual.find(k);
       ASSERT_NE(it, actual.end());
       for (size_t a = 0; a < accs.size(); ++a) {
+        SCOPED_TRACE("k=" + std::to_string(k) + " a=" + std::to_string(a));
         ASSIGN_OR_ASSERT_FAIL(Value, ref, accs[a].TryFinish());
         expect_row_close(it->second[1 + a], ref);
       }

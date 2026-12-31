@@ -195,18 +195,69 @@ struct WideNumericSum {
          type == AggregationType::kStddevSamp;
 }
 
-// Shared Welford / Chan parallel moment state for VAR_*/STDDEV_* (the non-null
-// count is stored alongside it by the caller).
+// Shared shifted Welford / Chan parallel moment state for VAR_*/STDDEV_* (the
+// non-null count is stored alongside it by the caller). Anchoring `origin` at
+// the first finite sample keeps `mean` (offset from `origin`) centered near
+// zero for tightly clustered large inputs (e.g. INT64_MAX - {0..4}, where 1 ULP
+// of an unshifted 64-bit-significand ExtendedFloat is 0.5).
 struct WelfordState {
-  platform::ExtendedFloat mean{0};
-  platform::ExtendedFloat m2{0};
+  static constexpr size_t kPartialEncodedBytes =
+      sizeof(int64_t) + 3 * platform::kExtendedFloatEncodedBytes;
+
+  platform::ExtendedFloat origin{0};
+  platform::ExtendedFloat mean{0};  // mean of (x - origin)
+  platform::ExtendedFloat m2{0};    // sum of ((x - origin) - mean)^2
+
+  [[nodiscard]] static bool IsNonFinite(platform::ExtendedFloat x) noexcept {
+    return platform::IsNaN(x) || platform::IsInf(x);
+  }
+
+  static void PoisonNaN(WelfordState* ws) noexcept {
+    const platform::ExtendedFloat nan{std::numeric_limits<double>::quiet_NaN()};
+    ws->origin = platform::ExtendedFloat{0};
+    ws->mean = nan;
+    ws->m2 = nan;
+  }
 
   void Add(int64_t* count, platform::ExtendedFloat x) {
-    const int64_t n = *count + 1;
+    const int64_t prev = *count;
+    const int64_t n = prev + 1;
     *count = n;
-    const platform::ExtendedFloat delta = x - mean;
+    if (IsNonFinite(x)) {
+      PoisonNaN(this);
+      return;
+    }
+    if (prev == 0) {
+      origin = x;
+      mean = platform::ExtendedFloat{0};
+      m2 = platform::ExtendedFloat{0};
+      return;
+    }
+    if (IsNonFinite(origin) || IsNonFinite(mean) || IsNonFinite(m2)) {
+      PoisonNaN(this);
+      return;
+    }
+    const platform::ExtendedFloat shifted = x - origin;
+    const platform::ExtendedFloat delta = shifted - mean;
+    if (IsNonFinite(shifted) || IsNonFinite(delta)) {
+      PoisonNaN(this);
+      return;
+    }
     mean += delta / static_cast<platform::ExtendedFloat>(n);
-    m2 += delta * (x - mean);
+    m2 += delta * (shifted - mean);
+  }
+
+  // Caller must ensure *count <= INT64_MAX - weight.
+  void AddRepeated(int64_t* count, uint32_t weight, platform::ExtendedFloat x) {
+    if (weight == 0) return;
+    if (weight == 1) {
+      Add(count, x);
+      return;
+    }
+    WelfordState single{};
+    int64_t single_cnt = 0;
+    single.Add(&single_cnt, x);
+    Merge(count, static_cast<int64_t>(weight), single);
   }
 
   // Caller must ensure *dst_count <= INT64_MAX - src_count.
@@ -218,20 +269,26 @@ struct WelfordState {
       return;
     }
     const int64_t total = *dst_count + src_count;
+    if (IsNonFinite(origin) || IsNonFinite(mean) || IsNonFinite(m2) ||
+        IsNonFinite(src.origin) || IsNonFinite(src.mean) ||
+        IsNonFinite(src.m2)) {
+      PoisonNaN(this);
+      *dst_count = total;
+      return;
+    }
+    const platform::ExtendedFloat delta =
+        (src.origin - origin) + (src.mean - mean);
+    if (IsNonFinite(delta)) {
+      PoisonNaN(this);
+      *dst_count = total;
+      return;
+    }
     const auto n_a = static_cast<platform::ExtendedFloat>(*dst_count);
     const auto n_b = static_cast<platform::ExtendedFloat>(src_count);
     const auto n = static_cast<platform::ExtendedFloat>(total);
-    const platform::ExtendedFloat delta = src.mean - mean;
-    if (platform::IsNaN(delta) || platform::IsInf(delta)) {
-      const platform::ExtendedFloat nan{
-          std::numeric_limits<double>::quiet_NaN()};
-      mean = nan;
-      m2 = nan;
-    } else {
-      const platform::ExtendedFloat weight = (n_a * n_b) / n;
-      mean += delta * (n_b / n);
-      m2 += src.m2 + delta * delta * weight;
-    }
+    const platform::ExtendedFloat weight = (n_a * n_b) / n;
+    mean += delta * (n_b / n);
+    m2 += src.m2 + delta * delta * weight;
     *dst_count = total;
   }
 };

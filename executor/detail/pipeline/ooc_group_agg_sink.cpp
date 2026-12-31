@@ -7400,7 +7400,8 @@ struct OocGroupAggSink::CompactState {
     return static_cast<platform::ExtendedFloat>(av.DoubleAt(r));
   }
   Status AddWelfordValue(uint8_t* rec, const AggFieldLayout& f,
-                         platform::ExtendedFloat x) {
+                         platform::ExtendedFloat x, uint32_t weight = 1) {
+    if (weight == 0) return Status::kSuccess;
     const uint8_t cur_k = GetKind(rec, f);
     relational_detail::WelfordState* ws = nullptr;
     int64_t cnt = 0;
@@ -7416,7 +7417,7 @@ struct OocGroupAggSink::CompactState {
       ws = LoadWelford(rec, f);
       cnt = AggStateLayout::LoadI64(rec, f.count_offset);
     }
-    ws->Add(&cnt, x);
+    ws->AddRepeated(&cnt, weight, x);
     AggStateLayout::StoreI64(rec, f.count_offset, cnt);
     return Status::kSuccess;
   }
@@ -9273,7 +9274,7 @@ struct OocGroupAggSink::CompactState {
       if (src_ws == nullptr) {
         return Status::kCorrupt;
       }
-      if (dk == kKindEmpty || dst_cnt == 0) {
+      if (dk == kKindEmpty) {
         relational_detail::WelfordState* dst_ws = nullptr;
         try {
           dst_ws = &welfords.emplace_back(*src_ws);
@@ -10595,7 +10596,7 @@ struct OocGroupAggSink::CompactState {
              !IsInlineString(AggStateLayout::LoadI64(src_rec, sf.value_offset));
     }
     if (relational_detail::IsVarianceAggregate(t)) {
-      return dk == kKindEmpty;
+      return sk == kKindWelford && src_cnt > 0 && dk == kKindEmpty;
     }
     if (t == AT::kSum || t == AT::kAvg) {
       if (sk == kKindExact || dk == kKindExact || sk == kKindWideNumeric ||
@@ -21630,9 +21631,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         case AT::kStddevSamp: {
           ASSIGN_OR_RETURN(platform::ExtendedFloat, x,
                            CompactState::ReadVarianceScalar(av, r));
-          for (uint32_t k = 0; k < weight; ++k) {
-            RETURN_IF_FAIL(compact_->AddWelfordValue(rec, f, x));
-          }
+          RETURN_IF_FAIL(compact_->AddWelfordValue(rec, f, x, weight));
           break;
         }
         case AT::kSum:

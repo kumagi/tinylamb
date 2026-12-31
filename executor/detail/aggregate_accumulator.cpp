@@ -629,16 +629,23 @@ Status ApplyPercentile(auto& cold, bool is_disc, bool respect_nulls,
   }
   return Ok();
 }
+WelfordState LoadColdWelford(const auto& st) noexcept {
+  return WelfordState{.origin = st.sy, .mean = st.sx, .m2 = st.sxx};
+}
+void StoreColdWelford(auto* st, const WelfordState& ws) noexcept {
+  st->sy = ws.origin;
+  st->sx = ws.mean;
+  st->sxx = ws.m2;
+}
 Status ApplyStat(auto& cold, int64_t& cnt, AT t, const Value& v,
                  const VV& trailing) {
   auto& st = cold;
   if (IsVarianceAggregate(t)) {
     if (cnt == INT64_MAX) return OverflowErr("aggregate count overflow");
     ASSIGN_OR_RETURN(EF, x, TryNumericCast<EF>(v, true));
-    WelfordState ws{.mean = st.sx, .m2 = st.sxx};
+    WelfordState ws = cnt > 0 ? LoadColdWelford(st) : WelfordState{};
     ws.Add(&cnt, x);
-    st.sx = ws.mean;
-    st.sxx = ws.m2;
+    StoreColdWelford(&st, ws);
     return Ok();
   }
   if (trailing.empty()) {
@@ -688,7 +695,8 @@ StatusOr<Value> FinishPercentile(auto& cold, bool is_disc) {
 Value FinishStat(const auto& st, AT t, int64_t n) {
   auto dbl = [](EF x) { return Value(static_cast<double>(x)); };
   if (IsVarianceAggregate(t)) {
-    return FinishVarianceValue(t, n, WelfordState{.mean = st.sx, .m2 = st.sxx});
+    return FinishVarianceValue(t, n,
+                               n > 0 ? LoadColdWelford(st) : WelfordState{});
   }
   if (n == 0) {
     return {};
@@ -1042,6 +1050,7 @@ struct Acc::ColdState {
   std::optional<WideNumericSum> wide_numeric_;
   // Shared by disjoint ARRAY_AGG/APPROX_QUANTILES/ARRAY_CONCAT/ELEMENTWISE_*.
   std::string elem_type_;
+  // For VAR_*/STDDEV_*, `sy` holds Welford `origin`, `sx` `mean`, `sxx` `m2`.
   EF sx = 0, sxx = 0, sy = 0, syy = 0, sxy = 0;
   size_t concat_array_count_ = 0, percentile_null_count_ = 0;
   int64_t sketch_precision_ = 0;
@@ -2207,12 +2216,9 @@ Status Acc::Merge(const Acc& other) {
     }
     try {
       ColdState& dst = EnsureCold();
-      WelfordState ws = count > 0 ? WelfordState{.mean = dst.sx, .m2 = dst.sxx}
-                                  : WelfordState{};
-      ws.Merge(&count, other.count,
-               WelfordState{.mean = other.cold_->sx, .m2 = other.cold_->sxx});
-      dst.sx = ws.mean;
-      dst.sxx = ws.m2;
+      WelfordState ws = count > 0 ? LoadColdWelford(dst) : WelfordState{};
+      ws.Merge(&count, other.count, LoadColdWelford(*other.cold_));
+      StoreColdWelford(&dst, ws);
     } catch (const std::bad_alloc&) {
       return Status::kMemoryLimitExceeded;
     }
@@ -2291,8 +2297,7 @@ Status Acc::SerializePartialState(std::string* dst) const {
       return Status::kCorrupt;
     }
     const WelfordState ws =
-        (count > 0 && cold_) ? WelfordState{.mean = cold_->sx, .m2 = cold_->sxx}
-                             : WelfordState{};
+        (count > 0 && cold_) ? LoadColdWelford(*cold_) : WelfordState{};
     return SerializeWelfordPartial(count, ws, dst);
   }
   if (OneOf(core_type_, kSum, kAvg)) {
@@ -2374,12 +2379,9 @@ Status Acc::MergeSerializedPartialState(SV* src, const Shape& shape) {
     }
     try {
       ColdState& dst_cold = EnsureCold();
-      WelfordState ws =
-          count > 0 ? WelfordState{.mean = dst_cold.sx, .m2 = dst_cold.sxx}
-                    : WelfordState{};
+      WelfordState ws = count > 0 ? LoadColdWelford(dst_cold) : WelfordState{};
       ws.Merge(&count, rhs_cnt, rhs_ws);
-      dst_cold.sx = ws.mean;
-      dst_cold.sxx = ws.m2;
+      StoreColdWelford(&dst_cold, ws);
     } catch (const std::bad_alloc&) {
       return Status::kMemoryLimitExceeded;
     }
@@ -2502,15 +2504,13 @@ Status Acc::SetWelford(int64_t n, const WelfordState& w) {
   count = n;
   if (n == 0) {
     if (cold_) {
-      cold_->sx = EF{0};
-      cold_->sxx = EF{0};
+      StoreColdWelford(cold_.get(), WelfordState{});
     }
     return Ok();
   }
   try {
     ColdState& dst = EnsureCold();
-    dst.sx = w.mean;
-    dst.sxx = w.m2;
+    StoreColdWelford(&dst, w);
   } catch (const std::bad_alloc&) {
     count = 0;
     return Status::kMemoryLimitExceeded;
@@ -2527,12 +2527,14 @@ Status SerializeWelfordPartial(int64_t count, const WelfordState& w,
     return Status::kCorrupt;
   }
   constexpr size_t kEfBytes = platform::kExtendedFloatEncodedBytes;
-  std::array<char, sizeof(int64_t) + 2 * kEfBytes> buf{};
+  std::array<char, WelfordState::kPartialEncodedBytes> buf{};
   std::memcpy(buf.data(), &count, sizeof(count));
+  const EF origin = count > 0 ? w.origin : EF{0};
   const EF mean = count > 0 ? w.mean : EF{0};
   const EF m2 = count > 0 ? w.m2 : EF{0};
-  platform::EncodeExtendedFloat(mean, buf.data() + sizeof(count));
-  platform::EncodeExtendedFloat(m2, buf.data() + sizeof(count) + kEfBytes);
+  platform::EncodeExtendedFloat(origin, buf.data() + sizeof(count));
+  platform::EncodeExtendedFloat(mean, buf.data() + sizeof(count) + kEfBytes);
+  platform::EncodeExtendedFloat(m2, buf.data() + sizeof(count) + 2 * kEfBytes);
   try {
     dst->append(buf.data(), buf.size());
   } catch (const std::bad_alloc&) {
@@ -2544,7 +2546,7 @@ Status SerializeWelfordPartial(int64_t count, const WelfordState& w,
 Status DeserializeWelfordPartial(SV* src, int64_t* count_out,
                                  WelfordState* w_out) {
   constexpr size_t kEfBytes = platform::kExtendedFloatEncodedBytes;
-  constexpr size_t kNeed = sizeof(int64_t) + 2 * kEfBytes;
+  constexpr size_t kNeed = WelfordState::kPartialEncodedBytes;
   if (src == nullptr || count_out == nullptr || w_out == nullptr ||
       src->size() < kNeed) {
     return StatusError(StatusCode::kCorrupt,
@@ -2552,17 +2554,27 @@ Status DeserializeWelfordPartial(SV* src, int64_t* count_out,
   }
   int64_t cnt = 0;
   std::memcpy(&cnt, src->data(), sizeof(cnt));
+  EF origin{0};
   EF mean{0};
   EF m2{0};
   if (cnt < 0 ||
-      !platform::DecodeExtendedFloat(src->data() + sizeof(cnt), &mean) ||
+      !platform::DecodeExtendedFloat(src->data() + sizeof(cnt), &origin) ||
       !platform::DecodeExtendedFloat(src->data() + sizeof(cnt) + kEfBytes,
+                                     &mean) ||
+      !platform::DecodeExtendedFloat(src->data() + sizeof(cnt) + 2 * kEfBytes,
                                      &m2)) {
     return Status::kCorrupt;
   }
   src->remove_prefix(kNeed);
   *count_out = cnt;
-  *w_out = cnt > 0 ? WelfordState{.mean = mean, .m2 = m2} : WelfordState{};
+  if (cnt == 0) {
+    *w_out = WelfordState{};
+  } else if (WelfordState::IsNonFinite(origin) ||
+             WelfordState::IsNonFinite(mean) || WelfordState::IsNonFinite(m2)) {
+    WelfordState::PoisonNaN(w_out);
+  } else {
+    *w_out = WelfordState{.origin = origin, .mean = mean, .m2 = m2};
+  }
   return Ok();
 }
 
