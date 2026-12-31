@@ -3219,16 +3219,19 @@ class OocSetOpAggFilterSource final : public PipelineSource {
     return inner_->Open(ctx);
   }
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
-    return inner_ != nullptr && (parallel_ == nullptr || inner_->CanReset()) &&
+    return inner_ != nullptr && ParallelReopenable() &&
            inner_->SupportsParallelPull();
   }
   [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
-    return inner_ != nullptr && inner_->SupportsParallelRoot();
+    return inner_ != nullptr && ParallelReopenable() &&
+           inner_->SupportsParallelRoot();
   }
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override {
-    return inner_ != nullptr ? inner_->MaxParallelWorkers(ctx)
-                             : std::optional<size_t>{1};
+    if (inner_ == nullptr || !ParallelReopenable()) {
+      return size_t{1};
+    }
+    return inner_->MaxParallelWorkers(ctx);
   }
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
@@ -3353,6 +3356,12 @@ class OocSetOpAggFilterSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return "SetOperation"; }
 
  private:
+  // After OpenParallel the lanes own `inner_`; only a resettable inner source
+  // may be reopened for another parallel pull.
+  [[nodiscard]] bool ParallelReopenable() const noexcept {
+    return parallel_ == nullptr || inner_->CanReset();
+  }
+
   struct FilterState {
     TileArena in_arena{MakePipelineWireArena()};
     TileView cur;
