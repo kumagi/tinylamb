@@ -22191,6 +22191,20 @@ TEST(HighProgramTest,
     return std::make_shared<HashAggregatePlan>(std::move(input),
                                                std::move(payload));
   };
+  // No GROUP BY: one row whatever the HAVING, and no group key to filter.
+  auto make_scalar_having_agg = [&]() -> Plan {
+    AggregatePayload payload{
+        .aggregates = {NamedExpression(
+            "k", std::make_shared<AggregateExpression>(
+                     AggregationType::kMin, ColumnValueExp("ha.k")))},
+        .having = BinaryExpressionExp(ColumnValueExp(ColumnName("", "k")),
+                                      BinaryOperation::kGreaterThanEquals,
+                                      ConstantValueExp(Value(int64_t{0}))),
+        .estimated_groups = 1.0,
+    };
+    return std::make_shared<HashAggregatePlan>(
+        std::make_shared<FullScanPlan>(ta, *st_a), std::move(payload));
+  };
   auto make_join = [&](const Plan& agg_side, size_t other_rows) {
     Plan other =
         std::make_shared<FullScanPlan>(tb, st_b->ScaleToRows(other_rows));
@@ -22228,6 +22242,8 @@ TEST(HighProgramTest,
   const auto selection_small_other = make_join(filtered_agg, 120);
   const auto having_large_other = make_join(having_agg, 5000);
   const auto plain_small_other = make_join(plain_agg, 120);
+  const auto scalar_having_small_other =
+      make_join(make_scalar_having_agg(), 120);
   ASSERT_TRUE(having_small_other->BuildLeft());
   ASSERT_TRUE(selection_small_other->BuildLeft());
   size_t having_small_rows = 0;
@@ -22235,6 +22251,7 @@ TEST(HighProgramTest,
   size_t selection_small_rows = 0;
   size_t having_large_rows = 0;
   size_t plain_small_rows = 0;
+  size_t scalar_having_small_rows = 0;
 
   const bool having_small_hoisted =
       lower(having_small_other, &having_small_rows);
@@ -22245,17 +22262,21 @@ TEST(HighProgramTest,
   const bool having_large_hoisted =
       lower(having_large_other, &having_large_rows);
   const bool plain_small_hoisted = lower(plain_small_other, &plain_small_rows);
+  const bool scalar_having_small_hoisted =
+      lower(scalar_having_small_other, &scalar_having_small_rows);
 
   EXPECT_FALSE(having_small_hoisted);
   EXPECT_FALSE(distinct_small_hoisted);
   EXPECT_FALSE(selection_small_hoisted);
   EXPECT_TRUE(having_large_hoisted);
   EXPECT_TRUE(plain_small_hoisted);
+  EXPECT_TRUE(scalar_having_small_hoisted);
   EXPECT_EQ(having_small_rows, 120U);
   EXPECT_EQ(distinct_small_rows, 120U);
   EXPECT_EQ(selection_small_rows, 120U);
   EXPECT_EQ(having_large_rows, 120U);
   EXPECT_EQ(plain_small_rows, 120U);
+  EXPECT_EQ(scalar_having_small_rows, 1U);
   ASSERT_SUCCESS(ro.Abort());
 }
 

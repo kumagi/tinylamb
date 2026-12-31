@@ -587,9 +587,14 @@ const PlanBase* UnderlyingCompactBreaker(const Plan& p) {
 // True when the compact breaker under `side` is an Aggregation whose output
 // estimate is thinned by a HAVING clause or a post-aggregate Selection. That
 // selectivity rests on per-group size distributions derived from multi-column
-// NDV estimates, the least reliable cardinality in a plan.
+// NDV estimates, the least reliable cardinality in a plan. A scalar aggregate
+// (no GROUP BY) emits at most one row whatever its HAVING, and has no group
+// key a join-key runtime filter could prune, so it never qualifies.
 bool IsHavingFilteredAggregate(const Plan& side, const PlanBase* breaker) {
   if (breaker == nullptr || breaker->NodeKind() != PK::kAggregation) {
+    return false;
+  }
+  if (As<AggregationPlan>(breaker)->GroupKeys().empty()) {
     return false;
   }
   if (As<AggregationPlan>(breaker)->Having() != nullptr) {
