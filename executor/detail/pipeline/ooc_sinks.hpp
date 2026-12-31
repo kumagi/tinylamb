@@ -603,6 +603,10 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] uint64_t StarDimSurrogateBatches() const noexcept {
     return star_dim_surrogate_batches_;
   }
+  [[nodiscard]] static size_t StarDimDictMaxRowsForBudget(
+      size_t budget_bytes) noexcept;
+  [[nodiscard]] static size_t StarDimDictMaxDistinctForBudget(
+      size_t budget_bytes, size_t rows, bool has_nulls) noexcept;
   [[nodiscard]] bool CompactCapableForTest() const noexcept {
     return compact_capable_;
   }
@@ -1690,6 +1694,23 @@ struct OocHashJoinContext {
       return build_tuples->RowCount();
     }
     return 0;
+  }
+  static constexpr size_t kMinColumnarBuildBudgetBytes = size_t{2} << 20;
+  static constexpr size_t kDefaultColumnarBuildBytes = size_t{256} << 20;
+  // Byte cap for materializing an optional columnar build tile from
+  // `build_rows`, derived from the operator's live budget and already-charged
+  // `used_bytes`. Returns `kDefaultColumnarBuildBytes` when `budget_bytes == 0`
+  // (unbounded/test callers).
+  [[nodiscard]] static constexpr size_t ColumnarBuildCapBytes(
+      size_t budget_bytes, size_t used_bytes = 0) noexcept {
+    if (budget_bytes == 0) {
+      return kDefaultColumnarBuildBytes;
+    }
+    if (budget_bytes < kMinColumnarBuildBudgetBytes ||
+        used_bytes >= budget_bytes) {
+      return 0;
+    }
+    return std::min(budget_bytes / 4U, budget_bytes - used_bytes);
   }
   void ReleaseResidentMemory() noexcept;
 };

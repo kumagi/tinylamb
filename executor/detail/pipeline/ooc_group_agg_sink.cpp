@@ -6700,8 +6700,53 @@ void OocGroupAggSink::BuildLayout() {
 // build tile. `charge` bills every buffer to the query grant and is declared
 // first so it is released after the buffers.
 struct OocGroupAggSink::StarDimStringDict {
+  // Legacy defaults used only when no finite operator budget is provided
+  // (`budget_bytes == 0`); budgeted runs scale both caps from
+  // `budget_bytes / 4` (with `index` growing dynamically past `kMaxDistinct`).
   static constexpr size_t kMaxBuildRows = size_t{1} << 20;
   static constexpr size_t kMaxDistinct = size_t{1} << 16;
+  // `index` stores `code + 1` in uint32_t with load factor <= 0.5, so cap
+  // distinct strings strictly below 2^30 (and below UINT32_MAX - 1).
+  static constexpr size_t kHardMaxDistinct =
+      sizeof(size_t) >= 8 ? (size_t{1} << 29) : (size_t{1} << 24);
+  static constexpr size_t kMinBytesPerDistinct =
+      sizeof(size_t) + (2U * sizeof(uint32_t));
+
+  [[nodiscard]] static constexpr size_t MaxBuildRowsForBudget(
+      size_t budget_bytes) noexcept {
+    if (budget_bytes == 0) {
+      return kMaxBuildRows;
+    }
+    const size_t max_bytes = budget_bytes / 4U;
+    return std::min<size_t>(static_cast<size_t>(TileBuilder::kMaxRows),
+                            max_bytes / sizeof(int64_t));
+  }
+  [[nodiscard]] static constexpr size_t MaxDistinctForBudget(
+      size_t budget_bytes, size_t rows, bool has_nulls) noexcept {
+    if (rows == 0) {
+      return 0;
+    }
+    if (budget_bytes == 0) {
+      return std::min(rows, kMaxDistinct);
+    }
+    const size_t max_bytes = budget_bytes / 4U;
+    if (rows > max_bytes / sizeof(int64_t)) {
+      return 0;
+    }
+    size_t fixed = rows * sizeof(int64_t);
+    if (has_nulls) {
+      const size_t words = (rows / 64U) + ((rows % 64U) != 0U ? 1U : 0U);
+      if (words > (max_bytes - fixed) / sizeof(uint64_t)) {
+        return 0;
+      }
+      fixed += words * sizeof(uint64_t);
+    }
+    if (max_bytes <= fixed || max_bytes - fixed <= sizeof(size_t)) {
+      return 0;
+    }
+    const size_t rem = max_bytes - fixed - sizeof(size_t);
+    return std::min({rows, kHardMaxDistinct, rem / kMinBytesPerDistinct});
+  }
   // Identity of the build-tile column a dictionary was built from.
   struct Source {
     const TileView* tile{nullptr};
@@ -6742,8 +6787,10 @@ struct OocGroupAggSink::StarDimStringDict {
   // VARCHAR key in TryConsumeCompactChunk. `Build` may still refuse an
   // admitted column (too many distinct values or bytes, an oversized string,
   // or the grant).
-  [[nodiscard]] static bool Admits(const TileColumnView& raw) noexcept {
-    return raw.phys_rows > 0 && raw.phys_rows <= kMaxBuildRows &&
+  [[nodiscard]] static bool Admits(const TileColumnView& raw,
+                                   size_t budget_bytes = 0) noexcept {
+    return raw.phys_rows > 0 &&
+           raw.phys_rows <= MaxBuildRowsForBudget(budget_bytes) &&
            raw.logical_type == VT::kVarChar &&
            raw.phys_type.kind == PhysTypeKind::kSlice16 && !raw.is_json &&
            !raw.is_heterogeneous && !raw.has_mixed_collation &&
@@ -18166,6 +18213,16 @@ void OocGroupAggSink::EnsureFusedMapPlan(FusedMapPlan& plan, size_t ng,
   });
 }
 
+size_t OocGroupAggSink::StarDimDictMaxRowsForBudget(
+    size_t budget_bytes) noexcept {
+  return StarDimStringDict::MaxBuildRowsForBudget(budget_bytes);
+}
+
+size_t OocGroupAggSink::StarDimDictMaxDistinctForBudget(
+    size_t budget_bytes, size_t rows, bool has_nulls) noexcept {
+  return StarDimStringDict::MaxDistinctForBudget(budget_bytes, rows, has_nulls);
+}
+
 std::shared_ptr<const OocGroupAggSink::StarDimStringDict>
 OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
                                           const TileView& tile, size_t col) {
@@ -18173,13 +18230,17 @@ OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
   if (col >= tile.ColumnCount()) return none;
   const TileColumnView& raw = tile.Col(col);
   const size_t rows = raw.phys_rows;
-  if (!Admits(raw)) return none;
+  const size_t budget_bytes = ctx != nullptr ? ctx->OperatorBudgetBytes() : 0;
+  if (!Admits(raw, budget_bytes)) return none;
   try {
-    const size_t max_bytes =
-        ctx != nullptr ? ctx->OperatorBudgetBytes() / 4 : SIZE_MAX;
+    const size_t max_bytes = budget_bytes > 0 ? (budget_bytes / 4U) : SIZE_MAX;
     // A budget under 4 bytes affords no dictionary (and `WillAddExceed`
     // reads a 0 cap as unlimited).
     if (max_bytes == 0) return none;
+    const bool has_nulls = raw.HasNulls();
+    const size_t max_distinct =
+        MaxDistinctForBudget(budget_bytes, rows, has_nulls);
+    if (max_distinct == 0) return none;
     auto dict = std::make_shared<StarDimStringDict>();
     if (ctx != nullptr) {
       dict->charge.emplace(&ctx->grant, /*refill_bytes=*/0);
@@ -18194,15 +18255,38 @@ OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
       charged += bytes;
       return true;
     };
+    auto table_bytes = [](size_t s, size_t c) noexcept -> size_t {
+      if (c > SIZE_MAX / sizeof(uint32_t) || s > SIZE_MAX / sizeof(size_t)) {
+        return SIZE_MAX;
+      }
+      const size_t ib = c * sizeof(uint32_t);
+      const size_t ob = s * sizeof(size_t);
+      return ib > SIZE_MAX - ob ? SIZE_MAX : ib + ob;
+    };
     // Every row-proportional buffer is reserved before anything (including
     // the flatten scratch, billed to the grant below) is allocated.
-    const bool has_nulls = raw.HasNulls();
-    const size_t words = (rows + 63) / 64;
-    const size_t slots = std::min(rows, kMaxDistinct) + 1;
-    const size_t cap = std::bit_ceil(std::max<size_t>(16, 2 * slots));
-    if (!reserve((rows * sizeof(int64_t)) +
-                 (has_nulls ? words * sizeof(uint64_t) : 0) +
-                 (cap * sizeof(uint32_t)) + (slots * sizeof(size_t)))) {
+    const size_t words = (rows / 64U) + ((rows % 64U) != 0U ? 1U : 0U);
+    if (rows > SIZE_MAX / sizeof(int64_t) ||
+        (has_nulls && words > SIZE_MAX / sizeof(uint64_t))) {
+      return none;
+    }
+    const size_t code_bytes = rows * sizeof(int64_t);
+    const size_t null_bytes = has_nulls ? words * sizeof(uint64_t) : 0;
+    if (null_bytes > SIZE_MAX - code_bytes) return none;
+    const size_t row_bytes = code_bytes + null_bytes;
+    // Start at <= kMaxDistinct (64K) so wide low-NDV columns do not waste RAM
+    // up front, then grow `index`/`offsets` dynamically up to `max_distinct`.
+    size_t slots = std::min({rows, max_distinct, kMaxDistinct}) + 1U;
+    size_t cap = std::bit_ceil(std::max<size_t>(16U, 2U * slots));
+    while (slots > 2U &&
+           WillAddExceed(row_bytes, table_bytes(slots, cap), max_bytes)) {
+      slots = std::max<size_t>(2U, ((slots - 1U) / 2U) + 1U);
+      cap = std::bit_ceil(std::max<size_t>(16U, 2U * slots));
+    }
+    const size_t init_tbl_bytes = table_bytes(slots, cap);
+    if (init_tbl_bytes == SIZE_MAX ||
+        WillAddExceed(row_bytes, init_tbl_bytes, max_bytes) ||
+        !reserve(row_bytes + init_tbl_bytes)) {
       return none;
     }
     TileArena flatten_arena =
@@ -18237,8 +18321,9 @@ OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
         grant_step_cap -= std::min(grant_step_cap, bytes);
       }
     };
-    const size_t mask = cap - 1;
+    size_t mask = cap - 1;
     for (size_t r = 0; r < rows; ++r) {
+      if ((r & 4095U) == 0U && !CheckOocCancel(ctx).ok()) return none;
       if (has_nulls && flat.IsNullPhysical(static_cast<uint32_t>(r))) {
         dict->null_bm[r >> 6U] |= uint64_t{1} << (r & 63U);
         dict->row_to_code[r] = 0;
@@ -18257,7 +18342,55 @@ OocGroupAggSink::StarDimStringDict::Build(PipelineContext* ctx,
       }
       if (code < 0) {
         const size_t d = dict->Distinct();
-        if (d >= kMaxDistinct) return none;
+        if (d >= max_distinct) return none;
+        if (d + 1U >= slots || d + 1U >= cap / 2U) {
+          if (cap > SIZE_MAX / 2U) return none;
+          const size_t new_cap = cap * 2U;
+          const size_t new_slots = std::min(max_distinct + 1U, new_cap / 2U);
+          const size_t old_tbl_bytes = table_bytes(slots, cap);
+          const size_t new_tbl_bytes = table_bytes(new_slots, new_cap);
+          if (new_slots <= slots || new_tbl_bytes == SIZE_MAX ||
+              !reserve(new_tbl_bytes)) {
+            return none;
+          }
+          consume_cap(new_tbl_bytes);
+          std::vector<uint32_t> new_index(new_cap, 0);
+          std::vector<size_t> new_offsets;
+          new_offsets.reserve(new_slots);
+          new_offsets.assign(dict->offsets.begin(), dict->offsets.end());
+          const size_t new_mask = new_cap - 1U;
+          for (size_t c = 0; c < d; ++c) {
+            const std::string_view prev(dict->bytes.data() + new_offsets[c],
+                                        new_offsets[c + 1U] - new_offsets[c]);
+            size_t ni = static_cast<size_t>(HashBytes64(prev)) & new_mask;
+            while (new_index[ni] != 0) {
+              ni = (ni + 1U) & new_mask;
+            }
+            new_index[ni] = static_cast<uint32_t>(c + 1U);
+          }
+          dict->index.swap(new_index);
+          dict->offsets.swap(new_offsets);
+          // Free old buffers before releasing their grant charge.
+          std::vector<uint32_t>().swap(new_index);
+          std::vector<size_t>().swap(new_offsets);
+          if (dict->charge.has_value()) {
+            dict->charge->Release(old_tbl_bytes);
+            dict->charge->FlushUnusedCache();
+          }
+          charged -= old_tbl_bytes;
+          if (grant_step_cap != SIZE_MAX) {
+            grant_step_cap +=
+                std::min(old_tbl_bytes, SIZE_MAX - grant_step_cap);
+          }
+          cap = new_cap;
+          slots = new_slots;
+          mask = new_mask;
+          i = static_cast<size_t>(HashBytes64(sv)) & mask;
+          while (dict->index[i] != 0) {
+            i = (i + 1U) & mask;
+          }
+        }
+        if (sv.size() > SIZE_MAX - dict->bytes.size()) return none;
         const size_t need = dict->bytes.size() + sv.size();
         if (need > bytes_charged) {
           // Grow geometrically, but never past what `max_bytes` still leaves
@@ -18793,9 +18926,11 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
         }
         const TileColumnView& raw = st.build_tile->Col(orig.col_idx);
         const size_t sink_col = *group_key_slots_[k];
+        const size_t op_budget =
+            ctx != nullptr ? ctx->OperatorBudgetBytes() : 0;
         if (sink_col >= input_schema_.ColumnCount() ||
             input_schema_.GetColumn(sink_col).GetCollation() != 0 ||
-            !StarDimStringDict::Admits(raw)) {
+            !StarDimStringDict::Admits(raw, op_budget)) {
           return DimKey::kReject;
         }
         if (k < star_dim_dicts_.size() && star_dim_dicts_[k] != nullptr &&
