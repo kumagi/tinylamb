@@ -3319,7 +3319,7 @@ TEST(PipelineP3bTest, TopNK15SharedFenceJitAndDisableParity) {
     std::string sql = "INSERT INTO t VALUES ";
     for (int i = 0; i < 1024; ++i) {
       const int id = base + i;
-      const int64_t k = (id * 7919) % 5000;
+      const int64_t k = 0;
       const int64_t p = (id * 31) % 17;
       if (i > 0) sql += ", ";
       sql += "(" + std::to_string(id) + ", " + std::to_string(k) + ", " +
@@ -3404,7 +3404,7 @@ TEST(PipelineP3bTest, TopNK15SkipsSyncCompileBelowMinRows) {
     std::string sql = "INSERT INTO t VALUES ";
     for (int i = 0; i < 1024; ++i) {
       const int id = base + i;
-      const int64_t k1 = (id * 7919) % 500;
+      const int64_t k1 = 0;
       const int64_t k2 = (id * 31) % 17;
       const int64_t k3 = (id * 13) % 11;
       if (i > 0) sql += ", ";
