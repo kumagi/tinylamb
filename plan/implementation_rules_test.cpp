@@ -16035,5 +16035,85 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(rctx_tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       SharedCteConsumerPostInAndGroupByBalancesAdjacentYears) {
+  const std::string tname = "o19_yr_" + RandomString();
+  const Schema sc(tname, {Column("k", ValueType::kInt64),
+                          Column("d_year", ValueType::kInt64),
+                          Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(ctx, sc).GetStatus());
+    ASSERT_SUCCESS(ctx.txn_.PreCommit());
+  }
+  TransactionContext rctx_tx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rctx_tx.GetTable(tname));
+  const auto i64 = [](int64_t v) { return Value(v); };
+  ColumnStats k_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 1354000, 0, 500000, {}, {},
+                                {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  ColumnStats yr_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1354000, 0, 4,
+      {HistogramBucket{i64(1998), i64(1999), 695000, 2, 330000, 365000},
+       HistogramBucket{i64(2000), i64(2001), 659000, 2, 365000, 294000}},
+      {}, {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  ColumnStats v_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 1354000, 0, 1000, {}, {}, {},
+                                {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  TableStatistics base_st(sc);
+  base_st.Assign(1354000, {k_cs, yr_cs, v_cs});
+  const Plan scan = std::make_shared<FullScanPlan>(*tbl, base_st);
+  const Expression in_pred = InExpressionExp(
+      ColumnValueExp(ColumnName(tname, "d_year")),
+      {ConstantValueExp(i64(1999)), ConstantValueExp(i64(2000))});
+  const Plan sel = std::make_shared<SelectionPlan>(scan, in_pred, base_st);
+  AggregatePayload payload;
+  payload.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName(tname, "k"))),
+      NamedExpression("d_year", ColumnValueExp(ColumnName(tname, "d_year")))};
+  payload.aggregates = {NamedExpression(
+      "total",
+      AggregateExpressionExp(AggregationType::kSum,
+                             ColumnValueExp(ColumnName(tname, "v")), false))};
+  payload.estimated_groups = 1000000.0;
+  const Plan agg = std::make_shared<HashAggregatePlan>(sel, std::move(payload));
+  const auto eval_year = [&](int64_t year) {
+    Memo memo;
+    const GroupId gc = memo.Build({"yt"});
+    memo.Get(gc).filter = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("yt", "d_year")), BinaryOperation::kEquals,
+        ConstantValueExp(i64(year)));
+    memo.Get(gc).filter_version = 1;
+    std::unordered_map<plan_ir::CteId, cascades::ActiveCteState> active;
+    active.emplace(0, cascades::ActiveCteState{.producer_plan = agg,
+                                               .spool_read_cost = 100000.0,
+                                               .producer_rows = 1000000.0});
+    RuleContext ctx = RuleContext::Empty();
+    ctx.active_ctes = &active;
+    const LogicalExpression le{.operation = LogicalOperator::kCteConsumer,
+                               .cte_name = "yt",
+                               .cte_id = 0};
+    const auto alts =
+        FindRule("cte").Apply(memo, gc, le, {}, PhysicalProperties{}, ctx);
+    EXPECT_EQ(alts.size(), 1U);
+    const auto leaf = EstimateLogicalLeafCardinality(memo, gc, le, ctx);
+    EXPECT_TRUE(leaf.has_value());
+    return std::pair{alts.empty() ? -1.0 : alts[0].estimated_rows,
+                     leaf.has_value() ? leaf->rows : -1.0};
+  };
+
+  const auto [alt_1999, leaf_1999] = eval_year(1999);
+  const auto [alt_2000, leaf_2000] = eval_year(2000);
+
+  EXPECT_DOUBLE_EQ(alt_1999, leaf_1999);
+  EXPECT_DOUBLE_EQ(alt_2000, leaf_2000);
+  EXPECT_NEAR(alt_1999 / 1000000.0, 330.0 / 624.0, 0.01);
+  EXPECT_NEAR(alt_2000 / 1000000.0, 294.0 / 624.0, 0.01);
+  ASSERT_EQ(agg->GetStats().Column(1).Histogram().size(), 2U);
+  EXPECT_EQ(agg->GetStats().Column(1).Histogram()[1].lower_repeat,
+            agg->GetStats().Column(1).Histogram()[1].count);
+  ASSERT_SUCCESS(rctx_tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

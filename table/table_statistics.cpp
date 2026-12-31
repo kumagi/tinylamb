@@ -12240,26 +12240,58 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
     if (clip_lo || clip_hi) {
       const Value new_lo = clip_lo ? *clo : b.lower;
       const Value new_hi = clip_hi ? *chi : b.upper;
-      const double frac = InterpolateSubrangeFraction(
-          b.lower, b.upper, new_lo, new_hi, collation_,
-          (CompareUnderCollation(new_lo, new_hi, coll) == 0)
-              ? (1.0 / std::max(1.0, Dbl(b.distinct)))
-              : 0.5);
-      const size_t rep =
-          (!clip_hi && !drop_upper) ? std::min(b.repeat_count, b.count) : 0;
-      const size_t interior = b.count > rep ? b.count - rep : 0;
-      const size_t new_interior =
-          interior > 0
-              ? std::max<size_t>(clip_hi ? 1 : 0, ScaleCount(interior, frac))
+      const bool point_clip = CompareUnderCollation(new_lo, new_hi, coll) == 0;
+      const size_t orig_hi_rep =
+          (!drop_upper && b.upper_inclusive && !b.upper_truncated)
+              ? std::min(b.repeat_count, b.count)
               : 0;
-      b.count = new_interior + rep;
-      b.repeat_count = clip_hi ? 0 : std::min(rep, b.count);
+      const size_t orig_lo_rep =
+          (!drop_lower && !left_open && !b.lower_truncated &&
+           CompareUnderCollation(b.lower, b.upper, coll) < 0)
+              ? std::min(b.lower_repeat, b.count - orig_hi_rep)
+              : 0;
+      const size_t keep_hi_rep = clip_hi ? 0 : orig_hi_rep;
+      const size_t keep_lo_rep = clip_lo ? 0 : orig_lo_rep;
+      const size_t interior = b.count - orig_hi_rep - orig_lo_rep;
+      const size_t orig_end_d = (orig_hi_rep > 0 ? size_t{1} : size_t{0}) +
+                                (orig_lo_rep > 0 ? size_t{1} : size_t{0});
+      const size_t int_d =
+          b.distinct > orig_end_d ? b.distinct - orig_end_d : 0;
+      const size_t eff_int_d =
+          int_d > 0 ? int_d : (interior > 0 ? size_t{1} : size_t{0});
+      size_t new_interior = 0;
+      size_t new_int_d = 0;
+      if (interior > 0) {
+        if (point_clip) {
+          // A degenerate [v, v] clip has zero continuous width, so
+          // InterpolateSubrangeFraction returns 0.0 when b.lower < b.upper;
+          // when neither kept endpoint repeat already accounts for v, assign
+          // one average interior value's mass instead of collapsing to 1 row.
+          if (keep_lo_rep == 0 && keep_hi_rep == 0) {
+            const bool eff_lo_inc =
+                clip_lo ? hist_lo_inc : (!left_open && !drop_lower);
+            const bool eff_hi_inc = clip_hi ? hist_hi_inc : b.upper_inclusive;
+            if (eff_lo_inc && eff_hi_inc) {
+              new_interior = std::max<size_t>(
+                  1, ScaleCount(interior, 1.0 / std::max(1.0, Dbl(eff_int_d))));
+              new_int_d = 1;
+            }
+          }
+        } else {
+          const double frac = InterpolateSubrangeFraction(
+              b.lower, b.upper, new_lo, new_hi, collation_, 0.5);
+          new_interior = std::max<size_t>((clip_hi && keep_lo_rep == 0) ? 1 : 0,
+                                          ScaleCount(interior, frac));
+          new_int_d = ScaleCount(eff_int_d, frac);
+          if (new_interior > 0 && new_int_d == 0) {
+            new_int_d = 1;
+          }
+        }
+      }
+      b.count = new_interior + keep_lo_rep + keep_hi_rep;
       if (clip_lo) {
-        b.lower_repeat = 0;
         b.lower_inclusive = lo_inc;
         b.lower_truncated = lo_cr->truncated;
-      } else {
-        b.lower_repeat = std::min(b.lower_repeat, b.count - b.repeat_count);
       }
       if (clip_hi) {
         b.upper_inclusive = hi_inc;
@@ -12268,11 +12300,18 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
       if (b.count == 0) {
         continue;
       }
-      const size_t int_d =
-          (rep > 0 && b.distinct > 1) ? b.distinct - 1 : b.distinct;
-      const size_t new_d =
-          ScaleCount(int_d, frac) + (rep > 0 ? size_t{1} : size_t{0});
-      b.distinct = std::clamp<size_t>(new_d, 1, std::max<size_t>(1, b.count));
+      if (point_clip && !b.lower_truncated && !b.upper_truncated) {
+        b.lower_repeat = b.count;
+        b.repeat_count = b.count;
+        b.distinct = 1;
+      } else {
+        b.lower_repeat = std::min(keep_lo_rep, b.count);
+        b.repeat_count = std::min(keep_hi_rep, b.count - b.lower_repeat);
+        const size_t keep_end_d = (keep_hi_rep > 0 ? size_t{1} : size_t{0}) +
+                                  (keep_lo_rep > 0 ? size_t{1} : size_t{0});
+        const size_t new_d = new_int_d + keep_end_d;
+        b.distinct = std::clamp<size_t>(new_d, 1, std::max<size_t>(1, b.count));
+      }
       b.lower = new_lo;
       b.upper = new_hi;
     }

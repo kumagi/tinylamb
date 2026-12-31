@@ -258,11 +258,25 @@ void ScaleKeyDistMulti(const ColumnStats& cs, size_t nn_cnt,
     if (c == 0) {
       continue;
     }
+    const bool singleton = b.distinct == 1 && !b.lower_truncated &&
+                           !b.upper_truncated && b.lower_repeat == b.count &&
+                           b.repeat_count == b.count;
     const size_t rep =
-        std::min(c, ClampToSize(static_cast<double>(b.repeat_count) * scale));
+        singleton
+            ? c
+            : std::min(
+                  c, ClampToSize(static_cast<double>(b.repeat_count) * scale));
+    const size_t lo_rep =
+        singleton
+            ? c
+            : std::min(
+                  c - rep,
+                  ClampToSize(static_cast<double>(b.lower_repeat) * scale));
     const size_t ndv =
         b.distinct == 0 ? 1 : std::clamp<size_t>(b.distinct, 1, c);
-    out_hist->push_back(HistogramBucket{b.lower, b.upper, c, ndv, rep});
+    out_hist->push_back(HistogramBucket{b.lower, b.upper, c, ndv, rep, lo_rep,
+                                        b.lower_inclusive, b.upper_inclusive,
+                                        b.lower_truncated, b.upper_truncated});
     used += c;
   }
 }

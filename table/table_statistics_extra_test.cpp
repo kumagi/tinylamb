@@ -8576,4 +8576,74 @@ TEST(TableStatisticsFilterTest, KeepsColumnsIndependentOfThePredicate) {
   EXPECT_EQ(one_day.Column(1).MinMax()->max_value, Value(int64_t{199}));
 }
 
+TEST(TableStatisticsFilterTest,
+     ClipToRangePreservesLowerRepeatAndPointClipMassAcrossInList) {
+  const Schema schema("d", {Column("d_year", ValueType::kInt64)});
+  const auto i64 = [](int64_t v) { return Value(v); };
+  ColumnStats yr = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1354, 0, 4,
+      {HistogramBucket{i64(1998), i64(1999), 695, 2, 330, 365},
+       HistogramBucket{i64(2000), i64(2001), 659, 2, 365, 294}},
+      {}, {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  TableStatistics stats(schema);
+  stats.Assign(1354, {yr});
+
+  const Expression in_pred = InExpressionExp(
+      ColumnValueExp("d.d_year"),
+      {ConstantValueExp(i64(1999)), ConstantValueExp(i64(2000))});
+  const TableStatistics filtered = stats.Filter(schema, in_pred);
+  const double sel_1999 =
+      filtered.EstimateSelectivity(schema, ColumnEquals("d.d_year", 1999));
+  const double sel_2000 =
+      filtered.EstimateSelectivity(schema, ColumnEquals("d.d_year", 2000));
+
+  EXPECT_EQ(filtered.Rows(), 624U);
+  EXPECT_NEAR(sel_1999, 330.0 / 624.0, 1e-6);
+  EXPECT_NEAR(sel_2000, 294.0 / 624.0, 1e-6);
+  ASSERT_EQ(filtered.Column(0).Histogram().size(), 2U);
+  EXPECT_EQ(filtered.Column(0).Histogram()[0].count, 330U);
+  EXPECT_EQ(filtered.Column(0).Histogram()[0].lower_repeat, 330U);
+  EXPECT_EQ(filtered.Column(0).Histogram()[0].repeat_count, 330U);
+  EXPECT_EQ(filtered.Column(0).Histogram()[1].count, 294U);
+  EXPECT_EQ(filtered.Column(0).Histogram()[1].lower_repeat, 294U);
+  EXPECT_EQ(filtered.Column(0).Histogram()[1].repeat_count, 294U);
+
+  ColumnStats no_lo_rep = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1354, 0, 4,
+      {HistogramBucket{i64(1998), i64(1999), 695, 2, 330, 0},
+       HistogramBucket{i64(2000), i64(2001), 659, 2, 365, 0}},
+      {}, {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  TableStatistics no_lo_stats(schema);
+  no_lo_stats.Assign(1354, {no_lo_rep});
+
+  const TableStatistics no_lo_filtered = no_lo_stats.Filter(schema, in_pred);
+
+  EXPECT_NEAR(no_lo_filtered.EstimateSelectivity(
+                  schema, ColumnEquals("d.d_year", 1999)),
+              330.0 / 624.0, 1e-6);
+  EXPECT_NEAR(no_lo_filtered.EstimateSelectivity(
+                  schema, ColumnEquals("d.d_year", 2000)),
+              294.0 / 624.0, 1e-6);
+
+  ColumnStats open_hi = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1354, 0, 4,
+      {HistogramBucket{i64(1998), i64(1999), 365, 1, 0, 365, true, false},
+       HistogramBucket{i64(2000), i64(2001), 659, 2, 365, 294}},
+      {}, {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  open_hi.SetCounts(294, 0, 1);
+  open_hi.ClipToRange(i64(1999), true, i64(2000), true);
+
+  ASSERT_EQ(open_hi.Histogram().size(), 1U);
+  EXPECT_EQ(open_hi.Histogram()[0].lower, i64(2000));
+  EXPECT_EQ(open_hi.Histogram()[0].count, 294U);
+
+  ColumnStats le_clip = yr;
+  le_clip.SetCounts(989, 0, 3);
+  le_clip.ClipToRange(std::nullopt, true, i64(2000), true);
+
+  ASSERT_EQ(le_clip.Histogram().size(), 2U);
+  EXPECT_EQ(le_clip.Histogram()[1].count, 294U);
+  EXPECT_NEAR(le_clip.EstimateEqual(i64(2000)), 294.0, 1e-6);
+}
+
 }  // namespace tinylamb
