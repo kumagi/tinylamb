@@ -7698,6 +7698,10 @@ struct OocGroupAggSink::CompactState {
     if (wpg == 0) return;
     if (wpg == 1) {
       state_words.push_back(0);
+    } else if (wpg <= 8) {
+      for (size_t i = 0; i < wpg; ++i) {
+        state_words.push_back(0);
+      }
     } else {
       state_words.resize(num_groups * wpg, 0);
     }
@@ -8794,12 +8798,24 @@ struct OocGroupAggSink::CompactState {
       if (ng == 1) {
         return stored[0] == kvals[0];
       }
+      if (ng == 2) {
+        return stored[0] == kvals[0] && stored[1] == kvals[1];
+      }
       for (size_t i = 0; i < ng; ++i) {
         if (stored[i] != kvals[i]) {
           return false;
         }
       }
       return true;
+    }
+    if (ng == 1) {
+      if ((null_mask & 1U) != 0U) {
+        return true;
+      }
+      if (stored[0] != kvals[0]) {
+        return false;
+      }
+      return IsInlineString(stored[0]) || StrKeyEquals(str_keys[gid], strs[0]);
     }
     for (size_t i = 0; i < ng; ++i) {
       if ((null_mask & (1U << i)) != 0U) {
@@ -9549,8 +9565,23 @@ struct OocGroupAggSink::CompactState {
                          uint32_t dst_gid,
                          const std::vector<const AggregateExpression*>& aggs) {
     const auto width = layout.updates.size();
+    if (width == 0) {
+      return Status::kSuccess;
+    }
     uint8_t* dst_rec = GroupPtr(dst_gid);
     const uint8_t* src_rec = other.GroupPtr(src_gid);
+    if (width == 1) {
+      const auto& df = state_layout.fields[0];
+      if (df.kind == JitStageAggKind::kCountStar ||
+          df.kind == JitStageAggKind::kCountExpr) {
+        const auto& sf = other.state_layout.fields[0];
+        AggStateLayout::StoreI64(
+            dst_rec, df.count_offset,
+            AggStateLayout::LoadI64(dst_rec, df.count_offset) +
+                AggStateLayout::LoadI64(src_rec, sf.count_offset));
+        return Status::kSuccess;
+      }
+    }
     for (size_t i = 0; i < width; ++i) {
       RETURN_IF_FAIL(MergeSlot(aggs[layout.updates[i]], dst_rec,
                                state_layout.fields[i], other, src_rec,
@@ -23487,9 +23518,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   // Never pre-grow str_arena here (its growth stays driven by actual misses).
   size_t tile_credit_remaining = 0;
   size_t tile_credit_used = 0;
+  size_t tile_credit_new_groups = 0;
   auto settle_tile_credit = [&]() noexcept {
     if (tile_credit_used > 0) {
       ChargeMemBytes(tile_credit_used);
+      if (tile_credit_new_groups > 0) {
+        charged_sum_slots_ += tile_credit_new_groups * sum_slots_per_group;
+        tile_credit_new_groups = 0;
+      }
       if (!partition_.Partitioned()) {
         ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
       }
@@ -23687,6 +23723,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           }
           tile_credit_remaining -= insert_delta;
           tile_credit_used += insert_delta;
+          ++tile_credit_new_groups;
           used_tile_credit = true;
         } else {
           settle_tile_credit();
@@ -24229,113 +24266,129 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
         bool grant_exhausted = false;
         bool inserted_new_group = false;
+        bool used_tile_credit_row = false;
         if (gid == CompactState::kEmptyBucket) {
           inserted_new_group = true;
-          auto flush_only = [&]() -> Status {
+          if (!compact_->dense_active && tile_credit_remaining >= group_cost &&
+              compact_->NextRehashDeltaBytes() == 0) {
+            gid = compact_->InsertMissing(loc.bucket, kvals.data(), null_mask,
+                                          khash, nullptr);
+            tile_credit_remaining -= group_cost;
+            tile_credit_used += group_cost;
+            ++tile_credit_new_groups;
+            used_tile_credit_row = true;
+          } else {
+            settle_tile_credit();
+            auto flush_only = [&]() -> Status {
+              RETURN_IF_FAIL(EnsurePartitioner(ctx));
+              RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+              has_last_i64_key = false;
+              has_last_pair_key = false;
+              restore_latched_types();
+              return Status::kSuccess;
+            };
+            size_t initial_delta = 0;
+            size_t excess_release = 0;
+            if (compact_->dense_active) {
+              if (in_domain) {
+                initial_delta = group_cost;
+              } else {
+                const size_t hash_bytes = CompactState::HashCapacityForGroups(
+                                              compact_->num_groups + 1) *
+                                          CompactState::kBucketEntryBytes;
+                const size_t dense_bytes =
+                    compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
+                const size_t gross_add =
+                    SaturatingAddBytes(group_cost, hash_bytes);
+                initial_delta =
+                    gross_add > dense_bytes ? (gross_add - dense_bytes) : 0;
+                excess_release =
+                    dense_bytes > gross_add ? (dense_bytes - gross_add) : 0;
+              }
+            } else {
+              initial_delta = SaturatingAddBytes(
+                  group_cost, compact_->NextRehashDeltaBytes());
+            }
+            auto release_if = [&](bool reserved, size_t bytes) {
+              if (reserved && bytes > 0 && grant_cache_.has_value()) {
+                grant_cache_->Release(bytes);
+              }
+            };
+            bool reserved = !grant_cache_.has_value() || initial_delta == 0 ||
+                            grant_cache_->Reserve(initial_delta);
+            size_t charged_delta = initial_delta;
+            bool flushed = false;
+            if (sum_slots_per_group != 0)
+              trim_if_needed(initial_delta, &reserved);
+            if ((!reserved ||
+                 !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
+                 exceeds_after_grow(initial_delta)) &&
+                !compact_->Empty()) {
+              release_if(reserved, initial_delta);
+              RETURN_IF_FAIL(flush_only());
+              charged_delta = SaturatingAddBytes(
+                  group_cost, compact_->NextRehashDeltaBytes());
+              reserved = !grant_cache_.has_value() ||
+                         grant_cache_->Reserve(charged_delta);
+              flushed = true;
+            }
+            grant_exhausted = !reserved;
+            RETURN_IF_FAIL(RunAllocSafeWithRollback(
+                [&]() -> Status {
+                  if (flushed) {
+                    bool dummy = false;
+                    gid =
+                        compact_->FindOrInsert(kvals.data(), null_mask, &dummy);
+                  } else if (compact_->dense_active) {
+                    if (in_domain) {
+                      gid = compact_->DenseInsertInDomain(kvals.data(),
+                                                          null_mask);
+                    } else {
+                      compact_->DemoteDenseToHash(/*extra_reserve=*/1);
+                      bool dummy = false;
+                      gid = compact_->FindOrInsert(kvals.data(), null_mask,
+                                                   &dummy);
+                    }
+                  } else {
+                    gid = compact_->InsertMissing(loc.bucket, kvals.data(),
+                                                  null_mask, khash, nullptr);
+                  }
+                  return Status::kSuccess;
+                },
+                [&]() { release_if(reserved, charged_delta); }));
+            if (!flushed && excess_release > 0) {
+              ReleaseMemBytes(std::min(mem_bytes_, excess_release));
+              if (grant_cache_.has_value()) {
+                grant_cache_->Release(excess_release);
+              }
+            } else {
+              ChargeMemBytes(charged_delta);
+            }
+            if (reserved) {
+              charged_sum_slots_ += sum_slots_per_group;
+            }
+            if (!partition_.Partitioned()) {
+              ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+            }
+          }
+        }
+        compact_gids_[idx] = gid;
+        RETURN_IF_FAIL(apply_scalar_one_row(idx, 1, dispatch_skip_span));
+        if (!used_tile_credit_row || sum_slots_per_group > 0) {
+          const size_t before_mem = mem_bytes_;
+          const size_t before_sum_slots = charged_sum_slots_;
+          const bool sum_synced = SyncCompactSumStorage();
+          if ((inserted_new_group || !sum_synced ||
+               charged_sum_slots_ > before_sum_slots ||
+               mem_bytes_ > before_mem) &&
+              (grant_exhausted || !sum_synced || exceeds_after_grow(0))) {
+            settle_tile_credit();
             RETURN_IF_FAIL(EnsurePartitioner(ctx));
             RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
             has_last_i64_key = false;
             has_last_pair_key = false;
             restore_latched_types();
-            return Status::kSuccess;
-          };
-          size_t initial_delta = 0;
-          size_t excess_release = 0;
-          if (compact_->dense_active) {
-            if (in_domain) {
-              initial_delta = group_cost;
-            } else {
-              const size_t hash_bytes = CompactState::HashCapacityForGroups(
-                                            compact_->num_groups + 1) *
-                                        CompactState::kBucketEntryBytes;
-              const size_t dense_bytes =
-                  compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
-              const size_t gross_add =
-                  SaturatingAddBytes(group_cost, hash_bytes);
-              initial_delta =
-                  gross_add > dense_bytes ? (gross_add - dense_bytes) : 0;
-              excess_release =
-                  dense_bytes > gross_add ? (dense_bytes - gross_add) : 0;
-            }
-          } else {
-            initial_delta = SaturatingAddBytes(
-                group_cost, compact_->NextRehashDeltaBytes());
           }
-          auto release_if = [&](bool reserved, size_t bytes) {
-            if (reserved && bytes > 0 && grant_cache_.has_value()) {
-              grant_cache_->Release(bytes);
-            }
-          };
-          bool reserved = !grant_cache_.has_value() || initial_delta == 0 ||
-                          grant_cache_->Reserve(initial_delta);
-          size_t charged_delta = initial_delta;
-          bool flushed = false;
-          if (sum_slots_per_group != 0)
-            trim_if_needed(initial_delta, &reserved);
-          if ((!reserved ||
-               !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
-               exceeds_after_grow(initial_delta)) &&
-              !compact_->Empty()) {
-            release_if(reserved, initial_delta);
-            RETURN_IF_FAIL(flush_only());
-            charged_delta = SaturatingAddBytes(
-                group_cost, compact_->NextRehashDeltaBytes());
-            reserved = !grant_cache_.has_value() ||
-                       grant_cache_->Reserve(charged_delta);
-            flushed = true;
-          }
-          grant_exhausted = !reserved;
-          RETURN_IF_FAIL(RunAllocSafeWithRollback(
-              [&]() -> Status {
-                if (flushed) {
-                  bool dummy = false;
-                  gid = compact_->FindOrInsert(kvals.data(), null_mask, &dummy);
-                } else if (compact_->dense_active) {
-                  if (in_domain) {
-                    gid =
-                        compact_->DenseInsertInDomain(kvals.data(), null_mask);
-                  } else {
-                    compact_->DemoteDenseToHash(/*extra_reserve=*/1);
-                    bool dummy = false;
-                    gid =
-                        compact_->FindOrInsert(kvals.data(), null_mask, &dummy);
-                  }
-                } else {
-                  gid = compact_->InsertMissing(loc.bucket, kvals.data(),
-                                                null_mask, khash, nullptr);
-                }
-                return Status::kSuccess;
-              },
-              [&]() { release_if(reserved, charged_delta); }));
-          if (!flushed && excess_release > 0) {
-            ReleaseMemBytes(std::min(mem_bytes_, excess_release));
-            if (grant_cache_.has_value()) {
-              grant_cache_->Release(excess_release);
-            }
-          } else {
-            ChargeMemBytes(charged_delta);
-          }
-          if (reserved) {
-            charged_sum_slots_ += sum_slots_per_group;
-          }
-          if (!partition_.Partitioned()) {
-            ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
-          }
-        }
-        compact_gids_[idx] = gid;
-        RETURN_IF_FAIL(apply_scalar_one_row(idx, 1, dispatch_skip_span));
-        const size_t before_mem = mem_bytes_;
-        const size_t before_sum_slots = charged_sum_slots_;
-        const bool sum_synced = SyncCompactSumStorage();
-        if ((inserted_new_group || !sum_synced ||
-             charged_sum_slots_ > before_sum_slots ||
-             mem_bytes_ > before_mem) &&
-            (grant_exhausted || !sum_synced || exceeds_after_grow(0))) {
-          RETURN_IF_FAIL(EnsurePartitioner(ctx));
-          RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
-          has_last_i64_key = false;
-          has_last_pair_key = false;
-          restore_latched_types();
         }
         return Status::kSuccess;
       };
