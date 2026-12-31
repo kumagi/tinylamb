@@ -22,6 +22,7 @@
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
@@ -3562,6 +3563,31 @@ ScalarPredKind ClassifyConstantValue(const Value& v) noexcept {
                     : ScalarPredKind::kAlwaysFalse;
 }
 
+// `error()` is volatile only so the planner never folds it. It has no side
+// effect, and under INNER WHERE semantics (EvalInnerJoinConjuncts) a rejecting
+// conjunct suppresses it, so the scalar path may evaluate it on the rows that
+// survive the vectorized conjuncts. Every other volatile call keeps the
+// per-pair AST order.
+bool ContainsOrderSensitiveVolatileCall(  // NOLINT(misc-no-recursion)
+    const Expression& expr) {
+  if (expr == nullptr) {
+    return false;
+  }
+  if (expr->Type() == TypeTag::kFunctionCallExp) {
+    const auto& call = static_cast<const FunctionCallExpression&>(*expr);
+    if (call.FuncId() != ScalarFunctionId::kError &&
+        GetFunctionVolatility(call.FuncName()) == Volatility::kVolatile) {
+      return true;
+    }
+  }
+  if (expr->Type() == TypeTag::kLambdaExp) {
+    return ContainsOrderSensitiveVolatileCall(
+        expr->AsLambdaExpression().Body());
+  }
+  return std::ranges::any_of(ExpressionChildren(expr),
+                             ContainsOrderSensitiveVolatileCall);
+}
+
 bool CanUseScalarFastPath(const OocCrossJoinContext& ctx,
                           bool scalar_is_left) noexcept {
   if (ctx.left_width + ctx.right_width != ctx.combined_schema.ColumnCount() ||
@@ -3571,7 +3597,9 @@ bool CanUseScalarFastPath(const OocCrossJoinContext& ctx,
   }
   if (ctx.residual != nullptr &&
       (relational_detail::ContainsQuery(ctx.residual) ||
-       ContainsVolatileCall(ctx.residual))) {
+       (ctx.kind == JoinKind::kInner
+            ? ContainsOrderSensitiveVolatileCall(ctx.residual)
+            : ContainsVolatileCall(ctx.residual)))) {
     return false;
   }
   const size_t ow = ctx.output_schema.ColumnCount();
@@ -3696,6 +3724,9 @@ struct ScalarPredicatePlan {
   std::optional<LambProjectionStage::Bound> stage;
   LambSelectionKernel sel_kernel;
   std::unique_ptr<const BatchExpression> three_val_expr;
+  // INNER only: folded conjuncts `stage` could not compile, evaluated over
+  // `other_schema` on the rows the stage keeps.
+  std::vector<Expression> rest_conjuncts;
 };
 
 struct ScalarWorkerScratch {
@@ -3734,6 +3765,7 @@ void BuildScalarPredicatePlan(const OocCrossJoinContext& ctx,
     out->other_schema = scalar_is_left ? ctx.right_schema : ctx.left_schema;
     out->stage.reset();
     out->three_val_expr.reset();
+    out->rest_conjuncts.clear();
     if (ctx.residual == nullptr) {
       out->kind = ScalarPredKind::kAlwaysTrue;
       return;
@@ -3783,12 +3815,67 @@ void BuildScalarPredicatePlan(const OocCrossJoinContext& ctx,
       out->stage.emplace(LambProjectionStage::Bound{
           std::move(*item), std::move(literals), std::nullopt});
       out->kind = ScalarPredKind::kStageFilter;
+      return;
+    }
+    if (ctx.kind != JoinKind::kInner) {
+      return;
+    }
+    // INNER pairs pass iff every conjunct is TRUE, and a rejecting conjunct
+    // suppresses its siblings' errors, so the compilable conjuncts may run
+    // first as a vectorized filter and the rest only on the rows it keeps.
+    Expression compiled;
+    std::vector<Expression> rest;
+    for (Expression& conjunct : SplitConjuncts(folded)) {
+      LambLiteralFrame probe;
+      if (LambProjectionStage::Match(std::nullopt, conjunct, out->other_schema,
+                                     &probe)) {
+        compiled = compiled == nullptr
+                       ? std::move(conjunct)
+                       : BinaryExpressionExp(std::move(compiled),
+                                             BinaryOperation::kAnd,
+                                             std::move(conjunct));
+      } else {
+        rest.push_back(std::move(conjunct));
+      }
+    }
+    if (compiled == nullptr) {
+      return;
+    }
+    LambLiteralFrame split_literals;
+    if (auto item = LambProjectionStage::Match(
+            std::nullopt, compiled, out->other_schema, &split_literals)) {
+      out->stage.emplace(LambProjectionStage::Bound{
+          std::move(*item), std::move(split_literals), std::nullopt});
+      out->rest_conjuncts = std::move(rest);
+      out->kind = ScalarPredKind::kStageFilter;
     }
   } catch (...) {
     out->kind = ScalarPredKind::kAstFallback;
     out->stage.reset();
     out->three_val_expr.reset();
+    out->rest_conjuncts.clear();
   }
+}
+
+// Keeps the stage survivors in `sel` whose remaining INNER conjuncts pass
+// (EvalInnerJoinConjuncts: FALSE/NULL rejects, else the first error surfaces).
+Status FilterScalarRestConjuncts(const PipelineContext* pctx,
+                                 const ScalarPredicatePlan& plan,
+                                 const TileView& tile,
+                                 std::vector<uint32_t>* sel) {
+  size_t kept = 0;
+  size_t evals = 1;
+  for (const uint32_t i : *sel) {
+    RETURN_IF_FAIL(PollCancel(pctx, evals, 1023U));
+    ASSIGN_OR_RETURN(bool, ok,
+                     EvalInnerJoinConjuncts(plan.rest_conjuncts,
+                                            plan.other_schema, tile.RowAt(i)));
+    if (ok) {
+      (*sel)[kept++] = i;
+    }
+  }
+  sel->resize(kept);
+  return Status::kSuccess;
 }
 
 Status ReplayScalarRows2Val(const PipelineContext* pctx,
@@ -3909,6 +3996,10 @@ StatusOr<bool> ApplyScalarJoinToTileImpl(
       if (ran.HasValue()) {
         if (jit_batches_out != nullptr && ran.Value()) {
           jit_batches_out->fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!plan->rest_conjuncts.empty()) {
+          RETURN_IF_FAIL(FilterScalarRestConjuncts(pctx, *plan, *eval_tile,
+                                                   &scratch->sel));
         }
       } else if (IsJoinPredicateError(ran.GetStatus())) {
         RETURN_IF_FAIL(ReplayScalarRows2Val(

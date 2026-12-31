@@ -11363,6 +11363,167 @@ TEST(PipelineP3aTest, ScalarBnljAllJoinKindsParityAcrossLazyAndProbe) {
   }
 }
 
+// Deferred scalar-subquery checks (`CASE WHEN cnt > 1 THEN error(...)`) land
+// in the residual of the INNER join with the subquery's 1-row aggregate. The
+// volatile-but-pure `error()` must not push the join off the broadcast path,
+// and a check over the other side is replayed only for the rows the
+// vectorized conjuncts keep.
+TEST(PipelineP3aTest, ScalarBnljDeferredErrorCheckStaysVectorized) {
+  using enum BinaryOperation;
+  const Schema ls(
+      "l", {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs("r", {Column("rv", ValueType::kInt64),
+                        Column("rcnt", ValueType::kInt64)});
+  auto check = [](const char* col, const char* message) {
+    return CaseExpressionExp(
+        {{BinaryExpressionExp(ColumnValueExp(col), kGreaterThan,
+                              ConstantValueExp(Value(int64_t{1}))),
+          FunctionCallExp("error",
+                          {ConstantValueExp(Value(std::string(message)))})}},
+        ConstantValueExp(Value(true)));
+  };
+  const Expression range = BinaryExpressionExp(
+      ColumnValueExp("lk"), kLessThanEquals, ColumnValueExp("rv"));
+  const Expression scalar_check =
+      BinaryExpressionExp(range, kAnd, check("rcnt", "scalar check"));
+  const Expression other_check =
+      BinaryExpressionExp(scalar_check, kAnd, check("lv", "other check"));
+  struct Result {
+    StatusOr<std::vector<Row>> rows{std::vector<Row>{}};
+    uint64_t row_conversions{0};
+  };
+  auto run = [&](const Expression& pred, const std::vector<Row>& lrows,
+                 const std::vector<Row>& rrows, bool parallel) {
+    auto ctx = std::make_shared<OocCrossJoinContext>();
+    ctx->kind = JoinKind::kInner;
+    ctx->left_width = 2;
+    ctx->right_width = 2;
+    ctx->left_schema = ls;
+    ctx->right_schema = rs;
+    ctx->combined_schema = ls + rs;
+    ctx->output_schema = ls + rs;
+    ctx->prefer_bnl = true;
+    ctx->BindResidual(pred);
+    PipelineContext pctx(nullptr, QueryMemoryGrant{}, parallel ? 4 : 1);
+    OocLazyCrossJoinSource src(
+        ctx, {std::make_shared<RowVectorSource>(lrows), {}, ls},
+        {std::make_shared<RowVectorSource>(rrows), {}, rs});
+    OocQueryMetrics metrics;
+    std::mutex mu;
+    std::vector<Row> out;
+    Status status = Status::kSuccess;
+    auto pull = [&](auto&& next) {
+      while (true) {
+        TileArena a = MakePipelineWireArena();
+        TileView t;
+        StatusOr<bool> got(false);
+        {
+          OocQueryScope scope(&metrics);
+          got = next(a, &t);
+        }
+        std::scoped_lock lk(mu);
+        if (!got.HasValue()) {
+          status = got.GetStatus();
+          return;
+        }
+        if (!got.Value()) return;
+        for (uint32_t r = 0; r < t.Size(); ++r) out.push_back(t.RowAt(r));
+      }
+    };
+    Result res;
+    if (parallel) {
+      EXPECT_TRUE(src.SupportsParallelPull());
+      {
+        OocQueryScope scope(&metrics);
+        status = src.OpenParallel(&pctx, 4);
+      }
+      if (status.ok()) {
+        RunParallelTasks(4, [&](size_t wid) {
+          pull([&](TileArena& a, TileView* t) {
+            return src.NextTileParallel(&pctx, wid, a, t, 64);
+          });
+        });
+      }
+    } else {
+      {
+        OocQueryScope scope(&metrics);
+        status = src.Open(&pctx);
+      }
+      if (status.ok()) {
+        pull([&](TileArena& a, TileView* t) {
+          return src.NextTile(&pctx, a, t, 64);
+        });
+      }
+    }
+    res.row_conversions = metrics.row_conversions.load();
+    std::ranges::sort(out, [](const Row& a, const Row& b) {
+      return std::pair(a[0].AsInt64(), a[1].AsInt64()) <
+             std::pair(b[0].AsInt64(), b[1].AsInt64());
+    });
+    if (status.ok()) {
+      res.rows = std::move(out);
+    } else {
+      res.rows = status;
+    }
+    return res;
+  };
+  std::vector<Row> lrows;
+  std::vector<Row> expected;
+  for (int64_t i = 0; i < 3000; ++i) {
+    const Value lk = i % 97 == 0 ? Value() : Value(i % 500);
+    lrows.push_back(Row({lk, Value(i % 2)}));
+    if (!lk.IsNull() && lk.AsInt64() <= 120) {
+      expected.push_back(
+          Row({lk, Value(i % 2), Value(int64_t{120}), Value(int64_t{1})}));
+    }
+  }
+  std::ranges::sort(expected, [](const Row& a, const Row& b) {
+    return std::pair(a[0].AsInt64(), a[1].AsInt64()) <
+           std::pair(b[0].AsInt64(), b[1].AsInt64());
+  });
+  const std::vector<Row> one{Row({Value(int64_t{120}), Value(int64_t{1})})};
+  const std::vector<Row> two{Row({Value(int64_t{120}), Value(int64_t{2})})};
+  const std::vector<Row> null_bound{Row({Value(), Value(int64_t{1})})};
+  const Row out_of_range({Value(int64_t{499}), Value(int64_t{1000})});
+  std::vector<Row> loud = lrows;
+  loud.push_back(out_of_range);
+
+  for (const bool parallel : {false, true}) {
+    const Result range_only = run(range, lrows, one, parallel);
+    const Result folded = run(scalar_check, lrows, one, parallel);
+    const Result replayed = run(other_check, lrows, one, parallel);
+    const Result failed = run(scalar_check, lrows, two, parallel);
+    const Result rejected = run(scalar_check, {out_of_range}, two, parallel);
+    const Result no_left = run(scalar_check, {}, two, parallel);
+    const Result null_rhs = run(scalar_check, lrows, null_bound, parallel);
+    const Result suppressed = run(other_check, loud, one, parallel);
+    const Result raised =
+        run(other_check, {Row({Value(int64_t{3}), Value(int64_t{1000})})}, one,
+            parallel);
+
+    ASSERT_SUCCESS(range_only.rows.GetStatus());
+    EXPECT_EQ(range_only.rows.Value(), expected);
+    ASSERT_SUCCESS(folded.rows.GetStatus());
+    EXPECT_EQ(folded.rows.Value(), expected);
+    EXPECT_EQ(folded.row_conversions, range_only.row_conversions);
+    ASSERT_SUCCESS(replayed.rows.GetStatus());
+    EXPECT_EQ(replayed.rows.Value(), expected);
+    EXPECT_EQ(replayed.row_conversions,
+              range_only.row_conversions + expected.size());
+    EXPECT_FALSE(failed.rows.HasValue());
+    ASSERT_SUCCESS(rejected.rows.GetStatus());
+    EXPECT_TRUE(rejected.rows.Value().empty());
+    ASSERT_SUCCESS(no_left.rows.GetStatus());
+    EXPECT_TRUE(no_left.rows.Value().empty());
+    ASSERT_SUCCESS(null_rhs.rows.GetStatus());
+    EXPECT_TRUE(null_rhs.rows.Value().empty());
+    EXPECT_EQ(null_rhs.row_conversions, range_only.row_conversions);
+    ASSERT_SUCCESS(suppressed.rows.GetStatus());
+    EXPECT_EQ(suppressed.rows.Value(), expected);
+    EXPECT_FALSE(raised.rows.HasValue());
+  }
+}
+
 TEST(PipelineP3aTest, ScalarBnljLeftRowR11FoldNanCollationAndErrors) {
   using enum BinaryOperation;
 
