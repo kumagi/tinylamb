@@ -1155,7 +1155,9 @@ TEST_F(MaterializedViewTest, AvgDerivesFromSumAndCount) {
        "GROUP BY g ORDER BY g",
        true},
       {"SELECT AVG(n) AS an FROM mva_t", true},
-      {"SELECT AVG(n) AS an, COUNT(*) AS c FROM mva_t WHERE g >= 99", true},
+      {"SELECT AVG(n) AS an, COUNT(*) AS c FROM mva_t WHERE g >= 99", false},
+      {"SELECT AVG(n) AS an, COUNT(*) AS c FROM mva_t WHERE g IN (99, 100)",
+       true},
       {"SELECT g, h, AVG(nn) AS ann FROM mva_t WHERE h >= 1 GROUP BY g, h "
        "ORDER BY g, h",
        true},
