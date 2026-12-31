@@ -1711,7 +1711,7 @@ ValOr FormatFunction(const string& name, const Vals& av) {
   size_t ai = 1;
   bool saw_null = false;
   auto emit = [&](SV piece) -> Status {
-    FAIL_IF(res.size() + piece.size() > kMaxBytes,
+    FAIL_IF(piece.size() > kMaxBytes - res.size(),
             "FORMAT output exceeds maximum allowed size");
     res.append(piece);
     return Status::kSuccess;
@@ -1722,13 +1722,22 @@ ValOr FormatFunction(const string& name, const Vals& av) {
     const Value& v = av[ai++];
     if (v.IsNull()) {
       saw_null = true;
-    } else if (!IsInt(v)) {
+      *out = allow_neg ? 0 : -1;
+      return Status::kSuccess;
+    }
+    if (!IsInt(v)) {
       return ErrArg(string("FORMAT: dynamic ") + kind + " must be an integer");
     }
-    FAIL_IF(v.IsUnsigned() ? Uv(v) > ToU64(kMaxW)
-                           : ((allow_neg && Iv(v) < -kMaxW) || Iv(v) > kMaxW),
+    if (v.IsUnsigned()) {
+      FAIL_IF(Uv(v) > ToU64(kMaxW),
+              string("FORMAT: ") + kind + " exceeds maximum allowed size");
+      *out = static_cast<int64_t>(Uv(v));
+      return Status::kSuccess;
+    }
+    const int64_t iv = Iv(v);
+    FAIL_IF((allow_neg && iv < -kMaxW) || iv > kMaxW,
             string("FORMAT: ") + kind + " exceeds maximum allowed size");
-    *out = (!allow_neg && Iv(v) < 0) ? -1 : Iv(v);
+    *out = (!allow_neg && iv < 0) ? -1 : iv;
     return Status::kSuccess;
   };
   for (size_t i = 0; i < fmt.size(); ++i) {
@@ -1751,14 +1760,18 @@ ValOr FormatFunction(const string& name, const Vals& av) {
       if (i < fmt.size() && fmt[i] == '*') {
         TRY(next_dyn(kind, neg, out));
         ++i;
-      } else if (rst) {
+        FAIL_IF(i < fmt.size() && IsDig(fmt[i]),
+                string("FORMAT: unexpected digit after '*' in ") + kind);
+        return Status::kSuccess;
+      }
+      if (rst) {
         *out = 0;
       }
       while (i < fmt.size() && IsDig(fmt[i])) {
-        *out =
-            ((rst ? std::max<int64_t>(*out, 0) : *out) * 10) + (fmt[i++] - '0');
-        FAIL_IF(*out > kMaxW,
+        const int64_t digit = fmt[i++] - '0';
+        FAIL_IF(*out > (kMaxW - digit) / 10,
                 string("FORMAT: ") + kind + " exceeds maximum allowed size");
+        *out = (*out * 10) + digit;
       }
       return Status::kSuccess;
     };
@@ -1814,8 +1827,10 @@ ValOr FormatFunction(const string& name, const Vals& av) {
         item.insert(item.begin(), (fmask & 2U) != 0 ? '+' : ' ');
       }
     }
-    const size_t fw = ToSz(width < 0 ? -width : width),
-                 fc = CountCodePointsNoAlloc(item);
+    const uint64_t abs_width =
+        width < 0 ? (uint64_t{0} - static_cast<uint64_t>(width))
+                  : static_cast<uint64_t>(width);
+    const size_t fw = ToSz(abs_width), fc = CountCodePointsNoAlloc(item);
     if (fc < fw) {
       const size_t pad = fw - fc;
       if ((fmask & 1U) != 0 || width < 0) {

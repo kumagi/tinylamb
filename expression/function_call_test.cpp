@@ -3926,5 +3926,40 @@ TEST(FunctionCallTest, ScalePartialSumAvgCoversAllKindsAndErrors) {
             StatusCode::kCorrupt);
 }
 
+TEST(FunctionCallTest, FormatRejectsDigitsAfterStarAndWidthOverflow) {
+  const auto overflow_neg = ExecuteFunction(
+      "format", {Value("%*2036854775808d"), Value(int64_t{-922337}), Value(1)});
+  const auto bypass_zeros = ExecuteFunction(
+      "format", {Value("%*00000000d"), Value(int64_t{-1}), Value(1)});
+  const auto prec_digits =
+      ExecuteFunction("format", {Value("%.*2d"), Value(1), Value(1)});
+  const auto min_i64 = ExecuteFunction(
+      "format",
+      {Value("%*d"), Value(std::numeric_limits<int64_t>::min()), Value(1)});
+  const auto huge_pos = ExecuteFunction(
+      "format", {Value("%*d"), Value(int64_t{1'000'001}), Value(1)});
+  const auto huge_neg = ExecuteFunction(
+      "format", {Value("%*d"), Value(int64_t{-1'000'001}), Value(1)});
+  const auto huge_uint = ExecuteFunction(
+      "format",
+      {Value("%*d"), Value(int64_t{1'000'001}).WithUnsigned(), Value(1)});
+  const auto valid_neg =
+      ExecuteFunction("format", {Value("%*d"), Value(int64_t{-5}), Value(42)});
+  const auto valid_null =
+      ExecuteFunction("format", {Value("%*d"), Value(), Value(42)});
+
+  EXPECT_EQ(overflow_neg.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(bypass_zeros.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(prec_digits.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(min_i64.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(huge_pos.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(huge_neg.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(huge_uint.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_TRUE(valid_neg.HasValue());
+  EXPECT_EQ(valid_neg.Value(), Value("42   "));
+  ASSERT_TRUE(valid_null.HasValue());
+  EXPECT_TRUE(valid_null.Value().IsNull());
+}
+
 }  // namespace
 }  // namespace tinylamb
