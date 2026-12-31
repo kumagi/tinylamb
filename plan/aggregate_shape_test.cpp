@@ -54,6 +54,7 @@
 #include "plan/limit_plan.hpp"
 #include "plan/normalize/rbo_passes.hpp"
 #include "plan/plan.hpp"
+#include "plan/projection_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
@@ -2341,6 +2342,50 @@ TEST_F(AggregateShapeTest, EagerAggTwoSidedSqlTypesCollationAndHaving) {
   EXPECT_EQ(s_rows[1][1], Value(int64_t{3 * 3 * 10}));
   EXPECT_EQ(s_rows[1][2], Value(int64_t{3 * 3 * 10}));
   ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST_F(AggregateShapeTest, PermutedStreamAggregateIsNotScaledByParallelDop) {
+  constexpr size_t kRows = 10000;
+  const Plan sorted = std::make_shared<BufferedSortPlan>(
+      WideLeaf(kRows),
+      std::vector<SortKey>{
+          SortKey{.expression = K(), .ascending = true, .nulls_first = true},
+          SortKey{
+              .expression = Name(), .ascending = true, .nulls_first = true}});
+  RuleContext parallel_ctx = RuleContext::Empty();
+  parallel_ctx.effective_dop = 8;
+
+  const auto in_order = ApplyAggregationRule(
+      sorted, {K(), Name()}, static_cast<double>(kRows), false, parallel_ctx);
+  const auto permuted = ApplyAggregationRule(
+      sorted, {Name(), K()}, static_cast<double>(kRows), false, parallel_ctx);
+
+  const auto find_cost = [](const std::vector<PlanAlternative>& alts,
+                            auto&& pred) -> std::optional<double> {
+    for (const PlanAlternative& alt : alts) {
+      if (pred(alt.plan)) {
+        return alt.local_cost;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto hash_cost = find_cost(permuted, [](const Plan& p) {
+    return std::dynamic_pointer_cast<HashAggregatePlan>(p) != nullptr;
+  });
+  const auto in_order_stream_cost = find_cost(in_order, [](const Plan& p) {
+    return std::dynamic_pointer_cast<StreamAggregatePlan>(p) != nullptr;
+  });
+  const auto permuted_stream_cost = find_cost(permuted, [](const Plan& p) {
+    const auto proj = std::dynamic_pointer_cast<ProjectionPlan>(p);
+    return proj != nullptr && std::dynamic_pointer_cast<StreamAggregatePlan>(
+                                  proj->GetSource()) != nullptr;
+  });
+  ASSERT_TRUE(hash_cost.has_value());
+  ASSERT_TRUE(in_order_stream_cost.has_value());
+  ASSERT_TRUE(permuted_stream_cost.has_value());
+  EXPECT_GT(*in_order_stream_cost, *hash_cost);
+  EXPECT_GT(*permuted_stream_cost, *hash_cost);
+  EXPECT_GT(*permuted_stream_cost, *in_order_stream_cost);
 }
 
 }  // namespace tinylamb

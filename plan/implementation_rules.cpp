@@ -12990,12 +12990,21 @@ Alts ImplAggregation(const RuleArgs& a) {
           restore.emplace_back(want.name, ColumnValueExp(want));
         }
         if (map_ok) {
+          double proj_cost = 0.0;
+          for (const auto& t : restore) {
+            proj_cost += EstimateExprEvalCost(t.expression);
+          }
+          proj_cost =
+              emit_rows *
+              std::max(cost_model::kDefaultWeights.expr_eval_unit, proj_cost);
           Plan wrapped =
               make_shared<ProjectionPlan>(std::move(splan), std::move(restore));
+          // Grouped `StreamAggregatePlan` lowers to serial
+          // `OocStreamGroupAggSource`, so keep its CPU cost unscaled (1.0, not
+          // parallel `agg_dfac`) and add the outer reordering ProjectionPlan.
           const double scost =
-              (((rows * 0.8 * row_unit) + state_codec + partial_decode) *
-               agg_dfac) +
-              carg;
+              ((rows * 0.8 * row_unit) + state_codec + partial_decode) + carg +
+              proj_cost;
           Alt salt = MkAlt(std::move(wrapped), scost, emit_rows);
           salt.cost_breakdown = {.startup = 0.0, .total = scost, .cpu = scost};
           alts.push_back(std::move(salt));
