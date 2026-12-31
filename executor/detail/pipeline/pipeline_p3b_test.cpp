@@ -4115,7 +4115,7 @@ TEST(PipelineP3bTest, ParachuteFkInnerJoinPrunesReopensAndInvalidatesOnDml) {
       "WHERE d1.r1 = 0 AND d2.r2 = 0;";
   const std::string empty_query =
       "SELECT COUNT(*) FROM pf_fact f JOIN pf_d1 d1 ON f.d1_id = d1.id "
-      "WHERE d1.r1 = 999;";
+      "WHERE d1.r1 IN (999, 1000);";
 
   std::vector<Row> ref_rows;
   run_exec(*db, "ANALYZE TABLE pf_d1;");
