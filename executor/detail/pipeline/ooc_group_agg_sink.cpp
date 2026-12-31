@@ -16342,10 +16342,16 @@ Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
       RETURN_IF_FAIL(EnsurePartitioner(ctx));
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
     }
+    if (partitioner_ != nullptr) {
+      RETURN_IF_FAIL(partitioner_->FlushStagedTiles());
+    }
   } else {
     std::lock_guard<std::mutex> lock(non_combinable_mu_);
     if (!partition_.Partitioned() && !raw_rows_.empty()) {
       RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
+    }
+    if (partitioner_ != nullptr) {
+      RETURN_IF_FAIL(partitioner_->FlushStagedTiles());
     }
     if (grant_cache_.has_value()) {
       grant_cache_->FlushUnusedCache();

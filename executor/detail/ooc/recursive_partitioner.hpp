@@ -109,6 +109,7 @@ class RecursivePartitioner {
   [[nodiscard]] Status AddTile(const TileView& tile);
   [[nodiscard]] Status AddTile(const TileView& tile,
                                std::span<const uint64_t> hashes);
+  [[nodiscard]] Status FlushStagedTiles();
   [[nodiscard]] Status Finalize(PartitionLeafSet* result_out);
   [[nodiscard]] static Status ReadLeafRows(
       SpillStore* store, const PartitionLeaf& leaf,

@@ -8105,4 +8105,84 @@ TEST(ChunkCodecTest, SpillReadersSkipZoneMapsByDefaultAndHonorOptIn) {
   EXPECT_EQ(store_tile.ZoneMapAt(0), nullptr);
 }
 
+TEST(RecursivePartitionerTest,
+     FlushStagedTilesReleasesGrantAndHonorsAlwaysSpill) {
+  TempDirGuard dir("ooc_part_flush_staged");
+  SpillStore store(
+      SpillStoreOptions{.temp_dir = dir.path, .temp_dir_set = true});
+  QueryMemoryCoordinator coord(nullptr);
+  constexpr size_t kBudget = 4ULL << 20;
+  constexpr uint32_t kFanoutBits = 4;
+  constexpr uint32_t kRows = 16;
+  const Schema schema("s", {Column("id", ValueType::kInt64)});
+  std::vector<Row> rows;
+  std::vector<uint64_t> hashes;
+  rows.reserve(kRows);
+  hashes.reserve(kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    rows.push_back(Row({Value(static_cast<int64_t>(i))}));
+    hashes.push_back(SplitMix64(static_cast<uint64_t>(i) + 1U));
+  }
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSERT_SUCCESS(PackRowSpanToTile(schema, rows, arena, &tile));
+
+  auto run_case = [&](bool always_spill, size_t* used_before_flush,
+                      size_t* used_after_flush) {
+    auto& budget = ProcessMemoryBudget::Global();
+    const bool prev = budget.AlwaysSpillEnabled();
+    const ScopeExit restore(
+        [&]() noexcept { budget.SetTestAlwaysSpill(prev); });
+    budget.SetTestAlwaysSpill(always_spill);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(kBudget, kBudget));
+    RecursivePartitioner part(
+        RecursivePartitioner::Options{
+            .spill_store = &store,
+            .memory_budget_bytes = kBudget,
+            .grant = &grant,
+            .force_spill = true,
+            .fixed_root_fanout_bits = kFanoutBits,
+        },
+        [](const TileView&, uint64_t*) {});
+
+    ASSERT_SUCCESS(part.AddTile(tile, hashes));
+    *used_before_flush = grant.UsedBytes();
+    ASSERT_SUCCESS(part.FlushStagedTiles());
+    *used_after_flush = grant.UsedBytes();
+    PartitionLeafSet leaves;
+    ASSERT_SUCCESS(part.Finalize(&leaves));
+
+    std::vector<int64_t> got;
+    for (size_t li = 0; li < leaves.leaves.size(); ++li) {
+      ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+          &store, leaves.leaves[li], [&](TileView&& out_tile) -> Status {
+            for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+              got.push_back(out_tile.RowAt(r)[0].AsInt64());
+            }
+            return Status::kSuccess;
+          }));
+      leaves.DropLeaf(li);
+    }
+    std::sort(got.begin(), got.end());
+    ASSERT_EQ(got.size(), kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      EXPECT_EQ(got[i], static_cast<int64_t>(i));
+    }
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  };
+
+  size_t normal_before = 0;
+  size_t normal_after = 0;
+  run_case(false, &normal_before, &normal_after);
+  size_t spill_before = 0;
+  size_t spill_after = 0;
+  run_case(true, &spill_before, &spill_after);
+
+  EXPECT_GT(normal_before, normal_after);
+  EXPECT_EQ(spill_before, spill_after);
+  EXPECT_EQ(normal_after, spill_after);
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+}
+
 }  // namespace tinylamb

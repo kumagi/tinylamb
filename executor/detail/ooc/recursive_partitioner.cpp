@@ -531,7 +531,9 @@ void RecursivePartitioner::ComputeTileStageCaps(
     size_t* per_bucket_cap_out, size_t* total_cap_out) const noexcept {
   *per_bucket_cap_out = 0;
   *total_cap_out = 0;
-  if (fanout == 0 || writer_buf < kPartitionTileStageMinBucketBytes) {
+  if (fanout == 0 || writer_buf < kPartitionTileStageMinBucketBytes ||
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      (options_.grant != nullptr && options_.grant->SpillRequested())) {
     return;
   }
   const size_t io_total = SaturatedMul(fanout, writer_buf);
@@ -735,6 +737,23 @@ Status RecursivePartitioner::FlushAllTileBuckets(
           &bw, scratch, writer_buf, /*retain_cap=*/0, total_stage_bytes,
           flush_writer_if_unreserved, release_arena, poison_on_error));
     }
+  }
+  return Status::kSuccess;
+}
+
+Status RecursivePartitioner::FlushStagedTiles() {
+  if (!spilled_ || finalization_started_ || root_writers_.empty()) {
+    return Status::kSuccess;
+  }
+  if (root_tile_stage_bytes_ > 0) {
+    RETURN_IF_FAIL(CheckPartStoreAlive(options_.spill_store, store_alive_));
+    RETURN_IF_FAIL(FlushAllTileBuckets(
+        &root_writers_, &encode_scratch_, root_writer_buf_bytes_,
+        &root_tile_stage_bytes_, root_writers_unreserved_,
+        /*release_arena=*/true));
+  }
+  if (grant_cache_.has_value()) {
+    grant_cache_->FlushUnusedCache();
   }
   return Status::kSuccess;
 }

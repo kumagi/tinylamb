@@ -14925,6 +14925,9 @@ Status OocWindowSink::OnSpillRequested(PipelineContext* ctx) {
        topk_state_ != nullptr)) {
     RETURN_IF_FAIL(TransitionToOoc(ctx));
   }
+  if (tuple_partitioner_ != nullptr) {
+    RETURN_IF_FAIL(tuple_partitioner_->FlushStagedTiles());
+  }
   if (stage0_sorter_ != nullptr) {
     RETURN_IF_FAIL(stage0_sorter_->ForceSpillCurrentRun());
   }
