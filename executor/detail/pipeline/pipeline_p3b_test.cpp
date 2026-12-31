@@ -12636,5 +12636,47 @@ TEST(PipelineP3bTest, VarianceAndStddevQ39ShapeUngroupedAndModifiers) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3bTest, SerialWindowTupleAppendOomReturnsStatusAndReleasesGrant) {
+  auto db =
+      Database::Create("p3b_win_append_oom_" + RandomString()).MoveValue();
+  {
+    auto txn = db->BeginContext();
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 20));
+    PipelineContext ctx(&txn, std::move(grant), 1);
+    const Schema schema(
+        "in", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const auto rn = MakeWindowCall(
+        "ROW_NUMBER", {},
+        {{.expression = ColumnValueExp("k"), .ascending = true}});
+    OocWindowSink sink(
+        schema, schema + Schema("out", {Column("rn", ValueType::kInt64)}),
+        {NamedExpression("rn", rn)}, /*preserve_input_order=*/false,
+        /*spill_capable_plan=*/true, size_t{64} << 20);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk(schema);
+    for (int64_t i = 0; i < 64; ++i) {
+      chunk.Append(Row({Value(i), Value(i * 3)}));
+    }
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(chunk, arena, &tile));
+    const ScopeExit clear_hook(
+        [] { ooc::TupleDataCollection::SetBeforeAppendTileHookForTest({}); });
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+
+    ooc::TupleDataCollection::SetBeforeAppendTileHookForTest(
+        [] { throw std::bad_alloc(); });
+    const Status oom = sink.ConsumeTile(&ctx, 0, tile);
+    ooc::TupleDataCollection::SetBeforeAppendTileHookForTest({});
+    const size_t used_after = ctx.grant.UsedBytes();
+
+    EXPECT_EQ(oom.GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(used_after, 0U);
+  }
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

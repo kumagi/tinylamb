@@ -15419,7 +15419,22 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       RETURN_IF_FAIL(SpillBufferedTuples(ctx));
     } else {
       const size_t before_bytes = in_mem_tuples_->MemoryBytes();
-      if (in_mem_tuples_->AppendTile(input)) {
+      // A throwing append leaves partial rows behind, so drop the buffered
+      // tuples and every charge they hold (as the parallel path does).
+      const StatusOr<bool> appended = RunAllocSafeWithRollback(
+          [&]() -> StatusOr<bool> { return in_mem_tuples_->AppendTile(input); },
+          [&]() noexcept {
+            in_mem_tuples_->Clear();
+            buffered_bytes_ = 0;
+            if (grant_cache_.has_value()) {
+              grant_cache_->ReleaseAll();
+            }
+          },
+          "window tuple append allocation failed", SC::kMemoryLimitExceeded);
+      if (!appended.HasValue()) {
+        return appended.GetStatus();
+      }
+      if (appended.Value()) {
         const size_t actual_delta =
             in_mem_tuples_->MemoryBytes() >= before_bytes
                 ? (in_mem_tuples_->MemoryBytes() - before_bytes)
