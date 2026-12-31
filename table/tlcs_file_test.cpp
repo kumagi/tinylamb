@@ -10676,5 +10676,163 @@ TEST(TlcsFileTest, ParallelImportProbesWaveZeroAndBoundsWideSkewStaging) {
   }
 }
 
+TEST(TlcsFileTest,
+     StreamCacheTwoHitFilterUsesIndependentBitIndexAndChecksCapBeforeCopy) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  constexpr size_t kBlocks = 256;
+  constexpr slot_t kCols = 32;
+  std::vector<Column> cols;
+  cols.reserve(kCols);
+  for (slot_t c = 0; c < kCols; ++c) {
+    cols.emplace_back("c" + std::to_string(c), ValueType::kInt64);
+  }
+  const Schema schema("sc_alias", std::move(cols));
+  auto hash_key = [](uint32_t bi, slot_t cid) noexcept {
+    const uint64_t k = (uint64_t{1} << 48) | (uint64_t{bi} << 16) | cid;
+    const uint64_t h = SplitMix64Finalizer(k);
+    return h == 0 ? 1ULL : h;
+  };
+  std::vector<std::optional<std::pair<uint32_t, slot_t>>> seen_bucket(4096);
+  std::optional<std::pair<uint32_t, slot_t>> pair_a;
+  std::optional<std::pair<uint32_t, slot_t>> pair_b;
+  for (uint32_t bi = 0; bi < kBlocks && !pair_b.has_value(); ++bi) {
+    for (slot_t c = 0; c < kCols; ++c) {
+      const uint64_t h = hash_key(bi, c);
+      const size_t bucket = static_cast<size_t>(h & 4095U);
+      if (seen_bucket[bucket].has_value()) {
+        const auto prev = *seen_bucket[bucket];
+        const uint64_t hp = hash_key(prev.first, prev.second);
+        if (((hp >> 12) & 63U) != ((h >> 12) & 63U)) {
+          pair_a = prev;
+          pair_b = {bi, c};
+          break;
+        }
+      } else {
+        seen_bucket[bucket] = {bi, c};
+      }
+    }
+  }
+  ASSERT_TRUE(pair_a.has_value());
+  ASSERT_TRUE(pair_b.has_value());
+  const std::string prefix = "tlcs_sc_alias_" + RandomString();
+  std::string path;
+  bool balanced = false;
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  TlcsImportSource src{
+      .blocks = kBlocks,
+      .workers = 1,
+      .read = [&](size_t b, ImportBlock& block) {
+        block.rows = 1;
+        block.columns.assign(kCols, ImportColumn{});
+        for (slot_t c = 0; c < kCols; ++c) {
+          block.columns[c].words.push_back(static_cast<int64_t>((b * 31U) + c));
+        }
+        return Status::kSuccess;
+      }};
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(prefix, src, schema, &path, &balanced));
+  ASSERT_TRUE(balanced);
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  const size_t columnar_before = budget.ColumnarUsed();
+
+  size_t after_a1 = 1;
+  size_t after_b1 = 1;
+  size_t after_b2 = 0;
+  size_t after_tiny_cap = 1;
+  size_t after_reused_cap = 0;
+  size_t single_pass_admitted = 0;
+  constexpr size_t kSinglePassKeys = 160;
+  {
+    ScopedEnvVar big_cap("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "16777216");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, schema));
+    TlcsFile::DecodedBlock blk;
+    const std::array<slot_t, 1> col_a{pair_a->second};
+    const std::array<slot_t, 1> col_b{pair_b->second};
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        pair_a->first, col_a, schema, &blk, true, nullptr, {}, false, {},
+        true));
+    after_a1 = tlcs->StreamCacheBytesForTest();
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        pair_b->first, col_b, schema, &blk, true, nullptr, {}, false, {},
+        true));
+    after_b1 = tlcs->StreamCacheBytesForTest();
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        pair_b->first, col_b, schema, &blk, true, nullptr, {}, false, {},
+        true));
+    after_b2 = tlcs->StreamCacheBytesForTest();
+  }
+  {
+    ScopedEnvVar big_cap("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "16777216");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, schema));
+    std::array<size_t, 64> shard_counts{};
+    for (uint32_t bi = 0; bi < kBlocks; ++bi) {
+      for (slot_t c = 0; c < kCols; ++c) {
+        ++shard_counts[static_cast<size_t>(hash_key(bi, c) & 63U)];
+      }
+    }
+    const size_t target_shard = static_cast<size_t>(
+        std::ranges::max_element(shard_counts) - shard_counts.begin());
+    size_t probed = 0;
+    TlcsFile::DecodedBlock blk;
+    for (uint32_t bi = 0; bi < kBlocks && probed < kSinglePassKeys; ++bi) {
+      for (slot_t c = 0; c < kCols && probed < kSinglePassKeys; ++c) {
+        if ((hash_key(bi, c) & 63U) != target_shard) {
+          continue;
+        }
+        const size_t before_b = tlcs->StreamCacheBytesForTest();
+        const std::array<slot_t, 1> one{c};
+        ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+            bi, one, schema, &blk, true, nullptr, {}, false, {}, true));
+        if (tlcs->StreamCacheBytesForTest() > before_b) {
+          ++single_pass_admitted;
+        }
+        ++probed;
+      }
+    }
+    ASSERT_GE(probed, 128U);
+  }
+  {
+    ScopedEnvVar tiny_cap("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "64");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, schema));
+    TlcsFile::DecodedBlock blk;
+    const std::array<slot_t, 1> one{0};
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        0, one, schema, &blk, true, nullptr, {}, false, {}, true));
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        0, one, schema, &blk, true, nullptr, {}, false, {}, true));
+    after_tiny_cap = tlcs->StreamCacheBytesForTest();
+  }
+  {
+    ScopedEnvVar mid_cap("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "16384");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, schema));
+    TlcsFile::DecodedBlock blk;
+    blk.columns.resize(1);
+    blk.columns[0].int_cells.reserve(4096);
+    const std::array<slot_t, 1> one{0};
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        0, one, schema, &blk, true, nullptr, {}, false, {}, true));
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        0, one, schema, &blk, true, nullptr, {}, false, {}, true));
+    after_reused_cap = tlcs->StreamCacheBytesForTest();
+  }
+
+  EXPECT_EQ(after_a1, 0U);
+  EXPECT_EQ(after_b1, 0U);
+  EXPECT_GT(after_b2, 0U);
+  // Broken 64-bit filter admitted ~73+ of 128+ same-shard keys on first touch.
+  EXPECT_LT(single_pass_admitted, 16U);
+  EXPECT_EQ(after_tiny_cap, 0U);
+  EXPECT_GT(after_reused_cap, 0U);
+  EXPECT_LE(after_reused_cap, 16384U);
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before);
+}
+
 }  // namespace
 }  // namespace tinylamb

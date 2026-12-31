@@ -3399,13 +3399,32 @@ struct TlcsFile::Helper {
     return nullptr;
   }
 
+  static size_t EstimateDecodedChunkSizeBytes(const Chunk& c) noexcept {
+    return sizeof(Chunk) + c.nulls.size() +
+           (c.int_cells.size() * sizeof(int64_t)) +
+           (c.timestamp_cells.size() * sizeof(TimestampValue)) +
+           (c.decimal128_cells.size() * sizeof(LSTableDecimal128)) +
+           c.dict_codes.size() + c.varchar_bytes.size() +
+           (c.varchar_ends.size() * sizeof(uint32_t));
+  }
+
   static std::shared_ptr<const Chunk> AdmitStreamCache(const TlcsFile* f,
                                                        uint64_t k,
                                                        size_t cache_cap,
                                                        const Chunk& src) {
+    // Reject chunks that cannot fit before locking the shard or copying `src`.
+    // Use logical `.size()` here so reused caller buffers with inflated
+    // `.capacity()` are not falsely skipped; `cb` below charges actual copied
+    // capacity.
+    const size_t min_cb = EstimateDecodedChunkSizeBytes(src);
+    if (min_cb == 0 || min_cb > cache_cap) {
+      return nullptr;
+    }
+    static_assert(kStreamCacheShards == 64);
     const uint64_t h = HashU64(k);
     const size_t sidx = h & (kStreamCacheShards - 1);
     auto& sh = f->stream_cache_shards_[sidx];
+    static_assert(std::tuple_size_v<decltype(sh.seen_once)> == 64);
     bool admit = false;
     {
       std::scoped_lock lk(sh.mu);
@@ -3413,8 +3432,11 @@ struct TlcsFile::Helper {
         sh.seen_once.fill(0);
         sh.seen_once_inserts = 0;
       }
+      // Partition `h` into disjoint 6-bit fields: [0..5] shard, [6..11] word,
+      // [12..17] bit. Reusing [0..5] for the bit collapsed the 4,096-bit
+      // per-shard filter to 64 bits and prevented reaching the reset threshold.
       const size_t wi = (h >> 6) & 63U;
-      const uint64_t bit = uint64_t{1} << (h & 63U);
+      const uint64_t bit = uint64_t{1} << ((h >> 12) & 63U);
       if ((sh.seen_once[wi] & bit) == 0) {
         sh.seen_once[wi] |= bit;
         ++sh.seen_once_inserts;
@@ -3425,18 +3447,11 @@ struct TlcsFile::Helper {
     if (!admit) {
       return nullptr;
     }
-    std::shared_ptr<ChargedDecodedChunk> owner;
-    try {
-      owner = std::make_shared<ChargedDecodedChunk>(src);
-    } catch (const std::bad_alloc&) {
-      return nullptr;
-    }
-    const size_t cb = EstimateDecodedChunkBytes(owner->chunk);
-    if (cb == 0 || cb > cache_cap) {
-      return nullptr;
-    }
-    if (f->stream_cache_bytes_.load(std::memory_order_relaxed) + cb >
-        cache_cap) {
+    auto evict_to_fit = [&](size_t need) {
+      if (f->stream_cache_bytes_.load(std::memory_order_relaxed) <=
+          cache_cap - need) {
+        return;
+      }
       std::vector<StreamCacheEntry> evicted;
       size_t evicted_b = 0;
       auto evict_shard = [&](StreamCacheShard& s, bool try_only) {
@@ -3447,9 +3462,8 @@ struct TlcsFile::Helper {
         DrainLru(
             s.lru, s.map, s.bytes, evicted_b,
             [&] {
-              return f->stream_cache_bytes_.load(std::memory_order_relaxed) +
-                         cb <=
-                     cache_cap;
+              return f->stream_cache_bytes_.load(std::memory_order_relaxed) <=
+                     cache_cap - need;
             },
             [&](StreamCacheEntry& e) {
               f->stream_cache_bytes_.fetch_sub(e.bytes,
@@ -3459,10 +3473,9 @@ struct TlcsFile::Helper {
             });
       };
       evict_shard(sh, false);
-      for (size_t probe = 1;
-           probe < kStreamCacheShards &&
-           f->stream_cache_bytes_.load(std::memory_order_relaxed) + cb >
-               cache_cap;
+      for (size_t probe = 1; probe < kStreamCacheShards &&
+                             f->stream_cache_bytes_.load(
+                                 std::memory_order_relaxed) > cache_cap - need;
            ++probe) {
         evict_shard(
             f->stream_cache_shards_[(sidx + probe) & (kStreamCacheShards - 1)],
@@ -3471,20 +3484,50 @@ struct TlcsFile::Helper {
       // Dropping evicted entries releases kColumnar only for chunks not still
       // held by an active BufferPin.
       evicted.clear();
-    }
-    if (f->stream_cache_bytes_.load(std::memory_order_relaxed) + cb >
-            cache_cap ||
-        !Budget::Global().TryReserve(MemoryPoolKind::kColumnar, cb, true)) {
+    };
+    evict_to_fit(min_cb);
+    if (f->stream_cache_bytes_.load(std::memory_order_relaxed) >
+            cache_cap - min_cb ||
+        !Budget::Global().TryReserve(MemoryPoolKind::kColumnar, min_cb, true)) {
       return nullptr;
     }
-    owner->charged_bytes = cb;
+    size_t reserved = min_cb;
+    const UnwindGuard release_reserved([&] {
+      if (reserved > 0) {
+        Budget::Global().Release(MemoryPoolKind::kColumnar, reserved);
+      }
+    });
+    std::shared_ptr<ChargedDecodedChunk> owner;
+    try {
+      owner = std::make_shared<ChargedDecodedChunk>(src);
+    } catch (const std::bad_alloc&) {
+      return nullptr;
+    }
+    const size_t cb = EstimateDecodedChunkBytes(owner->chunk);
+    if (cb == 0 || cb > cache_cap) {
+      return nullptr;
+    }
+    if (cb > reserved) {
+      evict_to_fit(cb);
+      if (f->stream_cache_bytes_.load(std::memory_order_relaxed) >
+              cache_cap - cb ||
+          !Budget::Global().TryReserve(MemoryPoolKind::kColumnar, cb - reserved,
+                                       true)) {
+        return nullptr;
+      }
+      reserved = cb;
+    } else if (cb < reserved) {
+      Budget::Global().Release(MemoryPoolKind::kColumnar, reserved - cb);
+      reserved = cb;
+    }
+    owner->charged_bytes = std::exchange(reserved, 0);
     std::shared_ptr<const Chunk> chunk_ptr(owner, &owner->chunk);
     std::shared_ptr<const Chunk> out;
     {
       std::scoped_lock lk(sh.mu);
       if (!sh.map.contains(k) &&
-          f->stream_cache_bytes_.load(std::memory_order_relaxed) + cb <=
-              cache_cap) {
+          f->stream_cache_bytes_.load(std::memory_order_relaxed) <=
+              cache_cap - cb) {
         sh.lru.push_front(k);
         sh.map.emplace(
             k, StreamCacheEntry{
