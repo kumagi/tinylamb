@@ -5162,5 +5162,60 @@ TEST(RboSargPropagationTest, CteAndGroupByAuditRegressions) {
   EXPECT_FALSE(run_nested_rhs(5));  // DISTINCT ON inside RHS join
 }
 
+TEST(RboSargPropagationTest, RedundantFilterEliminatedAboveUnionDistinct) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+
+  const auto run = [](int64_t branch1_val) {
+    cascades::Memo memo;
+    const Schema t1_sc("t1",
+                       {Column(ColumnName("t1", "x"), ValueType::kInt64)});
+    const Schema t2_sc("t2",
+                       {Column(ColumnName("t2", "x"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"t1", t1_sc}, {"t2", t2_sc}});
+    NodePtr s1 = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t1"}, {}, {"t1"});
+    s1->scan_filter =
+        BinaryExpressionExp(ColumnValueExp(ColumnName("t1", "x")), BO::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    NodePtr s2 = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t2"}, {}, {"t2"});
+    s2->scan_filter =
+        BinaryExpressionExp(ColumnValueExp(ColumnName("t2", "x")), BO::kEquals,
+                            ConstantValueExp(Value(branch1_val)));
+    std::vector<NodePtr> kids;
+    kids.push_back(std::move(s1));
+    kids.push_back(std::move(s2));
+    NodePtr u = normalize::MakeLogicalNode(LE{.operation = LO::kUnion},
+                                           std::move(kids), {"t1", "t2"});
+    const Expression x_col = ColumnValueExp(ColumnName("", "x"));
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(x_col, BO::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))),
+        BO::kOr,
+        BinaryExpressionExp(x_col, BO::kEquals,
+                            ConstantValueExp(Value(int64_t{2}))));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection, .predicate = pred}, std::move(u)),
+        .context_memo = &memo};
+
+    normalize::RboOptions simp_only;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "simplify_selections_and_joins") {
+        simp_only.disabled_passes.insert(name);
+      }
+    }
+    const auto st = normalize::NormalizeLogicalTree(tree, simp_only);
+    EXPECT_TRUE(st.HasValue()) << normalize::VerifyLogicalTree(tree);
+    return tree.root->expr.operation;
+  };
+
+  EXPECT_EQ(run(2), LO::kUnion);
+  EXPECT_EQ(run(3), LO::kSelection);
+}
+
 }  // namespace
 }  // namespace tinylamb

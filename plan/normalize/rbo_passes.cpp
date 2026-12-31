@@ -2828,8 +2828,8 @@ Expr SargGuaranteeExpr(const Col& col, const SargDomain& dom,
 // are exposed as grouping keys of `kAggregation` (or non-null-preserving sides
 // of `kJoin`/`kOuterJoin`/`kSemiJoin`/`kAntiJoin`). Filterable leaves
 // (`kScan`, shared-CTE `kDerivedPlan`, leaf `kCteConsumer`) contribute their
-// scan filter; `kUnionAll` contributes, per output column, the union of the
-// branches' SargSets (every branch must constrain that column in one exact
+// scan filter; `kUnion`/`kUnionAll` contribute, per output column, the union of
+// the branches' SargSets (every branch must constrain that column in one exact
 // domain). `metas` records the declared metadata of unqualified output names
 // so callers can resolve SargDomains (see ResolvePulledColMeta).
 bool ResolveCteProducerOutputCols(const Memo& m, const LogicalNode& prod,
@@ -3116,7 +3116,7 @@ void CollectPulledUpPredicates(
     }
     return;
   }
-  if (op == LO::kUnionAll && node.kids.size() >= 2 &&
+  if (rd::OneOf(op, LO::kUnion, LO::kUnionAll) && node.kids.size() >= 2 &&
       rg::all_of(node.kids, [](const NodePtr& k) { return k != nullptr; })) {
     const auto names =
         NodeUnionOutputNames(m, node, /*allow_schema_name_fallback=*/true);
