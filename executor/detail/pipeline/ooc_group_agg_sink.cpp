@@ -26324,7 +26324,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           // the ordinary radix merge, which still compares full keys.
           if (!used_disjoint && emit_compact_chunks &&
               (!use_topk_hint || !having_predicate_)) {
-            const size_t words = std::bit_floor(total_partial_groups) / 8;
+            const size_t floor_groups = std::bit_floor(total_partial_groups);
+            size_t words = floor_groups / 4;
+            if (words * 2 * sizeof(uint64_t) > (size_t{64} << 20)) {
+              words = floor_groups / 8;
+            }
             const size_t mask = words * 64 - 1;
             const size_t bytes = words * 2 * sizeof(uint64_t);
             if (words > 0 && reserve(bytes)) {
