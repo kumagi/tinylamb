@@ -174,4 +174,39 @@ TEST_F(QueryTest, SharedGroupedUnionCtePushesToBranchZeroAndQualifiedCols) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(QueryTest, SharedGroupedUnionCteRefusesMixedTypeBranchRestriction) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE gu_i (k INT64, x INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE gu_dbl (k INT64, x DOUBLE, v INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO gu_i VALUES (1, 9007199254740992, 10), "
+         "(1, 9007199254740993, 20);");
+  RunSql(ctx, *db_, "INSERT INTO gu_dbl VALUES (1, 1.5, 100);");
+  RunSql(ctx, *db_, "ANALYZE gu_i;");
+  RunSql(ctx, *db_, "ANALYZE gu_dbl;");
+  SqlEngine engine(*db_);
+  const std::string sql =
+      "WITH cte AS (SELECT x, k, SUM(v) AS sv FROM ("
+      "  SELECT x, k, v FROM gu_i UNION ALL SELECT x, k, v FROM gu_dbl"
+      ") u GROUP BY x, k) "
+      "SELECT a.sv, b.sv FROM cte a JOIN cte b ON a.k = b.k "
+      "WHERE a.x = 9007199254740992 AND b.x = 9007199254740992;";
+
+  StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
+  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                    << engine.LastError();
+  std::vector<Row> rows;
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+    rows.push_back(row);
+  }
+
+  // UNION ALL widens gu_i.x to DOUBLE, where 2^53 + 1 rounds to 2^53, so the
+  // group sums both rows; filtering gu_i.x as INT64 first would keep only 10.
+  EXPECT_EQ(engine.LastCteRestrictionPushdowns(), 0U);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0], Row({Value(30), Value(30)}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

@@ -1732,6 +1732,41 @@ bool CteBodyTakesRestriction(Stmt& body, Txn& ctx, vector<Stmt*>* targets,
   *tables_out = std::move(tbls);
   return true;
 }
+
+// Exact static scalar type of a set-operation branch expression. `type ==
+// kNull` marks an untyped NULL literal, which adopts any branch type.
+struct BranchScalarType {
+  VT type{VT::kNull};
+  bool is_unsigned{false};
+  bool is_bool{false};
+  bool is_float32{false};
+  bool operator==(const BranchScalarType&) const = default;
+};
+optional<BranchScalarType> BranchColumnType(const Column& col) {
+  if (col.IsVector() || col.GetCollation() != 0 ||
+      In(col.Type(), VT::kArray, VT::kStruct, VT::kNull)) {
+    return nullopt;
+  }
+  return BranchScalarType{.type = col.Type(),
+                          .is_unsigned = col.IsUnsigned(),
+                          .is_bool = col.IsBool(),
+                          .is_float32 = col.IsFloat32()};
+}
+
+optional<BranchScalarType> BranchConstantType(const Value& v) {
+  if (v.IsNull()) {
+    return BranchScalarType{};
+  }
+  // Tags 3/4 mark UINT64/BOOL INT64s; any text tag (collation, JSON) fails.
+  if (v.IsVector() || In(v.type, VT::kArray, VT::kStruct) ||
+      (v.type != VT::kInt64 && v.Collation() != 0)) {
+    return nullopt;
+  }
+  return BranchScalarType{
+      .type = v.type,
+      .is_unsigned = v.IsUnsigned(),
+      .is_bool = v.type == VT::kInt64 && v.Collation() == 4};
+}
 }  // namespace
 
 size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
@@ -2441,6 +2476,24 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       vector<BranchCol> per_branch;
       per_branch.reserve(branches.size());
       bool col_ok = true;
+      // A branch filtered before the set operation compares in its own type,
+      // while the consumers compare the unified output type (e.g. INT64
+      // 2^53 + 1 widened to DOUBLE equals 2^53). Push only when every branch
+      // already has one exact type, signedness, BOOL flag and binary text.
+      optional<BranchScalarType> unified;
+      const auto unify = [&](const optional<BranchScalarType>& t) {
+        if (!t) {
+          return false;
+        }
+        if (t->type == VT::kNull) {
+          return true;
+        }
+        if (unified && *unified != *t) {
+          return false;
+        }
+        unified = t;
+        return true;
+      };
       for (size_t bi = 0; bi < branches.size(); ++bi) {
         const auto& item = branches[bi]->SelectList()[ci];
         if (IsCol(item.expression)) {
@@ -2449,7 +2502,7 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
           const Column* col = nullptr;
           if (ResolveCteSourceCol(branches[bi]->Sources(), c, ctx, &q, &tname,
                                   &col) &&
-              col->GetCollation() == 0 &&
+              col->GetCollation() == 0 && unify(BranchColumnType(*col)) &&
               (branches[bi]->GroupBy().empty() ||
                MatchesCteGroupKey(branches[bi]->GroupBy(), c, OutName(item)))) {
             per_branch.push_back(BranchCol{
@@ -2459,15 +2512,16 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
             continue;
           }
         } else if (IsNonParamConstant(item.expression)) {
-          per_branch.push_back(BranchCol{
-              .is_const = true,
-              .const_val = item.expression->AsConstantValue().GetValue()});
-          continue;
+          const Value& cv = item.expression->AsConstantValue().GetValue();
+          if (unify(BranchConstantType(cv))) {
+            per_branch.push_back(BranchCol{.is_const = true, .const_val = cv});
+            continue;
+          }
         }
         col_ok = false;
         break;
       }
-      if (!col_ok) {
+      if (!col_ok || !unified) {
         continue;
       }
       for (size_t bi = 0; bi < branches.size(); ++bi) {
