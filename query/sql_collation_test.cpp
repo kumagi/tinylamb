@@ -1001,10 +1001,11 @@ TEST_F(SqlCollationTest, ConditionalCollationGroupsTheSameWhicheverRouteRuns) {
   const auto rows_of = [](const std::string& cs) {
     return "(SELECT " + cs + " AS cs FROM dt)";
   };
-  // DISTINCT over GROUP BY on the same key, which runs as one partition-wise
+  // Window over GROUP BY on the same key, which runs as one partition-wise
   // chain when it spills: every peer must hash to the same partition.
   const auto chain_of = [&](const std::string& cs) {
-    return "SELECT DISTINCT cs, n FROM (SELECT cs, COUNT(*) AS n FROM " +
+    return "SELECT cs, n, ROW_NUMBER() OVER (PARTITION BY cs ORDER BY n) "
+           "FROM (SELECT cs, COUNT(*) AS n FROM " +
            rows_of(cs) + " GROUP BY cs)";
   };
   const std::string mixed =
