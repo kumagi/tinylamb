@@ -632,11 +632,13 @@ Status ApplyPercentile(auto& cold, bool is_disc, bool respect_nulls,
 Status ApplyStat(auto& cold, int64_t& cnt, AT t, const Value& v,
                  const VV& trailing) {
   auto& st = cold;
-  if (OneOf(t, kVarSamp, kVarPop, kStddevSamp, kStddevPop)) {
+  if (IsVarianceAggregate(t)) {
+    if (cnt == INT64_MAX) return OverflowErr("aggregate count overflow");
     ASSIGN_OR_RETURN(EF, x, TryNumericCast<EF>(v, true));
-    const EF d = x - st.sx;
-    st.sx += d / ++cnt;
-    st.sxx += d * (x - st.sx);
+    WelfordState ws{.mean = st.sx, .m2 = st.sxx};
+    ws.Add(&cnt, x);
+    st.sx = ws.mean;
+    st.sxx = ws.m2;
     return Ok();
   }
   if (trailing.empty()) {
@@ -685,13 +687,8 @@ StatusOr<Value> FinishPercentile(auto& cold, bool is_disc) {
 }
 Value FinishStat(const auto& st, AT t, int64_t n) {
   auto dbl = [](EF x) { return Value(static_cast<double>(x)); };
-  if (OneOf(t, kVarPop, kVarSamp, kStddevPop, kStddevSamp)) {
-    const bool samp = OneOf(t, kVarSamp, kStddevSamp);
-    if (n < (samp ? 2 : 1)) {
-      return {};
-    }
-    const EF var = (st.sxx < 0 ? EF{0} : st.sxx) / (samp ? (n - 1) : n);
-    return dbl(OneOf(t, kStddevPop, kStddevSamp) ? platform::Sqrt(var) : var);
+  if (IsVarianceAggregate(t)) {
+    return FinishVarianceValue(t, n, WelfordState{.mean = st.sx, .m2 = st.sxx});
   }
   if (n == 0) {
     return {};
@@ -1259,8 +1256,6 @@ Status Acc::MergeSumAvg(const Acc& b, bool is_avg) {
   count += b.count;
   return Ok();
 }
-
-size_t Acc::ColdStateBytes() noexcept { return sizeof(ColdState); }
 
 Acc::AggregateAccumulator(const AggregateExpression* aggregate,
                           const Shape& shape)
@@ -2094,7 +2089,8 @@ bool Acc::CanMerge() const {
   const AT t = expression->GetType();
   return (!cold_ || !cold_->buffer_) && !expression->NeedsGroupContext() &&
          OneOf(t, kCount, kSum, kAvg, kMin, kMax, kAnyValue,
-               kApproxCountDistinct, kApproxQuantiles) &&
+               kApproxCountDistinct, kApproxQuantiles, kVarPop, kVarSamp,
+               kStddevPop, kStddevSamp) &&
          (!expression->Distinct() || t == kCount || IsIdempotentDistinct(t));
 }
 
@@ -2199,6 +2195,29 @@ Status Acc::Merge(const Acc& other) {
     }
     return Ok();
   }
+  if (IsVarianceAggregate(t)) {
+    if (other.count == 0) {
+      return Ok();
+    }
+    if (other.count < 0 || !other.cold_) {
+      return Status::kCorrupt;
+    }
+    if (count > INT64_MAX - other.count) {
+      return OverflowErr("aggregate count overflow");
+    }
+    try {
+      ColdState& dst = EnsureCold();
+      WelfordState ws = count > 0 ? WelfordState{.mean = dst.sx, .m2 = dst.sxx}
+                                  : WelfordState{};
+      ws.Merge(&count, other.count,
+               WelfordState{.mean = other.cold_->sx, .m2 = other.cold_->sxx});
+      dst.sx = ws.mean;
+      dst.sxx = ws.m2;
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
+    }
+    return Ok();
+  }
   return OneOf(t, kSum, kAvg) ? MergeSumAvg(other, t == kAvg)
                               : MergeExtreme(*this, t == kMin, other.count,
                                              other.saw_nan_, other.extreme);
@@ -2214,7 +2233,8 @@ bool Acc::CanSerializePartial() const noexcept {
   }
   return (!expression->Distinct() || IsIdempotentDistinct(core_type_)) &&
          OneOf(core_type_, kCount, kCountIf, kSum, kAvg, kMin, kMax,
-               kLogicalAnd, kLogicalOr, kBitAnd, kBitOr, kBitXor, kAnyValue);
+               kLogicalAnd, kLogicalOr, kBitAnd, kBitOr, kBitXor, kAnyValue,
+               kVarPop, kVarSamp, kStddevPop, kStddevSamp);
 }
 
 Status Acc::SerializePartialState(std::string* dst) const {
@@ -2265,6 +2285,15 @@ Status Acc::SerializePartialState(std::string* dst) const {
   if (OneOf(core_type_, kCount, kCountIf)) {
     AppendPods(dst, count);
     return Ok();
+  }
+  if (IsVarianceAggregate(core_type_)) {
+    if (count > 0 && !cold_) {
+      return Status::kCorrupt;
+    }
+    const WelfordState ws =
+        (count > 0 && cold_) ? WelfordState{.mean = cold_->sx, .m2 = cold_->sxx}
+                             : WelfordState{};
+    return SerializeWelfordPartial(count, ws, dst);
   }
   if (OneOf(core_type_, kSum, kAvg)) {
     const bool is_wide =
@@ -2331,6 +2360,29 @@ Status Acc::MergeSerializedPartialState(SV* src, const Shape& shape) {
     int64_t rhs_cnt = 0;
     RETURN_IF_FAIL(ReadPods(src, &rhs_cnt));
     count += rhs_cnt;
+    return Ok();
+  }
+  if (IsVarianceAggregate(core_type_)) {
+    int64_t rhs_cnt = 0;
+    WelfordState rhs_ws{};
+    RETURN_IF_FAIL(DeserializeWelfordPartial(src, &rhs_cnt, &rhs_ws));
+    if (rhs_cnt == 0) {
+      return Ok();
+    }
+    if (count > INT64_MAX - rhs_cnt) {
+      return OverflowErr("aggregate count overflow");
+    }
+    try {
+      ColdState& dst_cold = EnsureCold();
+      WelfordState ws =
+          count > 0 ? WelfordState{.mean = dst_cold.sx, .m2 = dst_cold.sxx}
+                    : WelfordState{};
+      ws.Merge(&count, rhs_cnt, rhs_ws);
+      dst_cold.sx = ws.mean;
+      dst_cold.sxx = ws.m2;
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
+    }
     return Ok();
   }
   if (OneOf(core_type_, kSum, kAvg)) {
@@ -2443,6 +2495,75 @@ void Acc::SetWideNumeric(const WideNumericSum& w) {
   total_is_numeric = true;
   int_total = 0;
   sum_is_uint64 = false;
+}
+
+Status Acc::SetWelford(int64_t n, const WelfordState& w) {
+  if (n < 0) return Status::kCorrupt;
+  count = n;
+  if (n == 0) {
+    if (cold_) {
+      cold_->sx = EF{0};
+      cold_->sxx = EF{0};
+    }
+    return Ok();
+  }
+  try {
+    ColdState& dst = EnsureCold();
+    dst.sx = w.mean;
+    dst.sxx = w.m2;
+  } catch (const std::bad_alloc&) {
+    count = 0;
+    return Status::kMemoryLimitExceeded;
+  }
+  return Ok();
+}
+
+Status SerializeWelfordPartial(int64_t count, const WelfordState& w,
+                               std::string* dst) {
+  if (dst == nullptr) {
+    return InvalidArg("aggregate partial destination must not be null");
+  }
+  if (count < 0) {
+    return Status::kCorrupt;
+  }
+  constexpr size_t kEfBytes = platform::kExtendedFloatEncodedBytes;
+  std::array<char, sizeof(int64_t) + 2 * kEfBytes> buf{};
+  std::memcpy(buf.data(), &count, sizeof(count));
+  const EF mean = count > 0 ? w.mean : EF{0};
+  const EF m2 = count > 0 ? w.m2 : EF{0};
+  platform::EncodeExtendedFloat(mean, buf.data() + sizeof(count));
+  platform::EncodeExtendedFloat(m2, buf.data() + sizeof(count) + kEfBytes);
+  try {
+    dst->append(buf.data(), buf.size());
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+  return Ok();
+}
+
+Status DeserializeWelfordPartial(SV* src, int64_t* count_out,
+                                 WelfordState* w_out) {
+  constexpr size_t kEfBytes = platform::kExtendedFloatEncodedBytes;
+  constexpr size_t kNeed = sizeof(int64_t) + 2 * kEfBytes;
+  if (src == nullptr || count_out == nullptr || w_out == nullptr ||
+      src->size() < kNeed) {
+    return StatusError(StatusCode::kCorrupt,
+                       "truncated partial aggregate state");
+  }
+  int64_t cnt = 0;
+  std::memcpy(&cnt, src->data(), sizeof(cnt));
+  EF mean{0};
+  EF m2{0};
+  if (cnt < 0 ||
+      !platform::DecodeExtendedFloat(src->data() + sizeof(cnt), &mean) ||
+      !platform::DecodeExtendedFloat(src->data() + sizeof(cnt) + kEfBytes,
+                                     &m2)) {
+    return Status::kCorrupt;
+  }
+  src->remove_prefix(kNeed);
+  *count_out = cnt;
+  *w_out = cnt > 0 ? WelfordState{.mean = mean, .m2 = m2} : WelfordState{};
+  return Ok();
 }
 
 StatusOr<Value> Acc::TryFinishTotal(AT t) const {

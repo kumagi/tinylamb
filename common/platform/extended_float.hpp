@@ -7,7 +7,9 @@
 #include <cfloat>
 #include <cmath>
 #include <compare>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -113,6 +115,41 @@ class SoftExtended {
   friend SoftExtended Sqrt(SoftExtended x);
   [[nodiscard]] bool IsNaN() const { return kind_ == Kind::kNaN; }
   [[nodiscard]] bool IsInf() const { return kind_ == Kind::kInf; }
+
+  static constexpr size_t kEncodedBytes = 13;
+
+  void Encode(char* dst) const noexcept {
+    const auto flags = static_cast<uint8_t>(static_cast<uint8_t>(kind_) |
+                                            (negative_ ? 4U : 0U));
+    const uint64_t mant = kind_ == Kind::kFinite ? mantissa_ : 0ULL;
+    const int32_t exp = kind_ == Kind::kFinite ? (exponent_ + 64) : 0;
+    dst[0] = static_cast<char>(flags);
+    std::memcpy(dst + 1, &mant, sizeof(mant));
+    std::memcpy(dst + 9, &exp, sizeof(exp));
+  }
+
+  [[nodiscard]] static bool Decode(const char* src,
+                                   SoftExtended* out) noexcept {
+    const auto flags = static_cast<uint8_t>(src[0]);
+    if (flags >= 8U) return false;
+    const auto kind = static_cast<Kind>(flags & 3U);
+    const bool neg = (flags & 4U) != 0U;
+    uint64_t mant = 0;
+    int32_t exp = 0;
+    std::memcpy(&mant, src + 1, sizeof(mant));
+    std::memcpy(&exp, src + 9, sizeof(exp));
+    if (kind != Kind::kFinite) {
+      if (mant != 0ULL || exp != 0) return false;
+      *out = Make(kind, neg);
+      return true;
+    }
+    if ((mant >> 63) == 0ULL || exp < kMinExponent + 1 ||
+        exp > kMaxExponent + 1) {
+      return false;
+    }
+    *out = Make(Kind::kFinite, neg, mant, exp - 64);
+    return true;
+  }
 
  private:
   enum class Kind : uint8_t { kZero, kFinite, kInf, kNaN };
@@ -449,6 +486,98 @@ inline bool IsNaN(long double x) { return std::isnan(x); }
 inline bool IsNaN(SoftExtended x) { return x.IsNaN(); }
 inline bool IsInf(long double x) { return std::isinf(x); }
 inline bool IsInf(SoftExtended x) { return x.IsInf(); }
+
+// Padding-free canonical encoding for ExtendedFloat (in-process spill/partial
+// state). Layout: byte 0 = flags (bits 0..1: 0=zero, 1=finite, 2=inf, 3=nan;
+// bit 2: negative), normalized uint64_t high mantissa (bit 63 set when finite),
+// optional low uint64_t mantissa when LDBL_MANT_DIG > 64, then int32_t binary
+// exponent where value = mantissa * 2^(exp - 64).
+inline constexpr bool kNativeExtendedHasLowMantissa =
+    kExtendedFloatIsNative && (LDBL_MANT_DIG > 64);
+inline constexpr size_t kExtendedFloatEncodedBytes =
+    kNativeExtendedHasLowMantissa ? 21 : SoftExtended::kEncodedBytes;
+
+inline void EncodeExtendedFloat(SoftExtended x, char* dst) noexcept {
+  x.Encode(dst);
+}
+
+inline void EncodeExtendedFloat(long double x, char* dst) noexcept {
+  const bool neg = std::signbit(x);
+  uint8_t flags = neg ? 4U : 0U;
+  uint64_t mant_hi = 0;
+  uint64_t mant_lo = 0;
+  int32_t exp = 0;
+  if (std::isnan(x)) {
+    flags |= 3U;
+  } else if (std::isinf(x)) {
+    flags |= 2U;
+  } else if (x != 0.0L) {
+    flags |= 1U;
+    int raw_exp = 0;
+    const long double frac = std::frexp(std::fabs(x), &raw_exp);
+    const long double scaled_hi = std::ldexp(frac, 64);
+    mant_hi = static_cast<uint64_t>(scaled_hi);
+    if constexpr (kNativeExtendedHasLowMantissa) {
+      mant_lo = static_cast<uint64_t>(
+          std::ldexp(scaled_hi - static_cast<long double>(mant_hi), 64));
+    }
+    exp = static_cast<int32_t>(raw_exp);
+  }
+  dst[0] = static_cast<char>(flags);
+  std::memcpy(dst + 1, &mant_hi, sizeof(mant_hi));
+  size_t off = 9;
+  if constexpr (kNativeExtendedHasLowMantissa) {
+    std::memcpy(dst + off, &mant_lo, sizeof(mant_lo));
+    off += sizeof(mant_lo);
+  } else {
+    (void)mant_lo;
+  }
+  std::memcpy(dst + off, &exp, sizeof(exp));
+}
+
+[[nodiscard]] inline bool DecodeExtendedFloat(const char* src,
+                                              SoftExtended* out) noexcept {
+  return SoftExtended::Decode(src, out);
+}
+
+[[nodiscard]] inline bool DecodeExtendedFloat(const char* src,
+                                              long double* out) noexcept {
+  const auto flags = static_cast<uint8_t>(src[0]);
+  if (flags >= 8U) return false;
+  const uint8_t kind = flags & 3U;
+  const bool neg = (flags & 4U) != 0U;
+  uint64_t mant_hi = 0;
+  uint64_t mant_lo = 0;
+  int32_t exp = 0;
+  std::memcpy(&mant_hi, src + 1, sizeof(mant_hi));
+  size_t off = 9;
+  if constexpr (kNativeExtendedHasLowMantissa) {
+    std::memcpy(&mant_lo, src + off, sizeof(mant_lo));
+    off += sizeof(mant_lo);
+  }
+  std::memcpy(&exp, src + off, sizeof(exp));
+  if (kind != 1U) {
+    if (mant_hi != 0ULL || mant_lo != 0ULL || exp != 0) return false;
+    const long double mag =
+        kind == 3U ? std::numeric_limits<long double>::quiet_NaN()
+                   : (kind == 2U ? std::numeric_limits<long double>::infinity()
+                                 : 0.0L);
+    *out = neg ? -mag : mag;
+    return true;
+  }
+  constexpr int32_t kMinExp = LDBL_MIN_EXP - LDBL_MANT_DIG + 1;
+  constexpr int32_t kMaxExp = LDBL_MAX_EXP;
+  if ((mant_hi >> 63) == 0ULL || exp < kMinExp || exp > kMaxExp) {
+    return false;
+  }
+  long double m = static_cast<long double>(mant_hi);
+  if constexpr (kNativeExtendedHasLowMantissa) {
+    m += std::ldexp(static_cast<long double>(mant_lo), -64);
+  }
+  const long double val = std::ldexp(m, static_cast<int>(exp) - 64);
+  *out = neg ? -val : val;
+  return true;
+}
 
 }  // namespace tinylamb::platform
 

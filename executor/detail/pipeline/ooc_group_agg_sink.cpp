@@ -524,6 +524,10 @@ Status AccumulateDirectColumnCell(const AggregateExpression* agg, AggAcc* state,
       case AT::kBitXor:
       case AT::kLogicalAnd:
       case AT::kLogicalOr:
+      case AT::kVarPop:
+      case AT::kVarSamp:
+      case AT::kStddevPop:
+      case AT::kStddevSamp:
         return Status::kSuccess;
       default:
         return state->Add(Value());
@@ -1331,6 +1335,7 @@ StatusOr<Row> PackAggTableGroup(
 }
 
 static_assert(sizeof(relational_detail::WideNumericSum) <= sizeof(ExactF64Sum));
+static_assert(sizeof(relational_detail::WelfordState) <= sizeof(ExactF64Sum));
 constexpr size_t kSumStorageBytes = sizeof(ExactF64Sum) + 2 * sizeof(void*);
 
 constexpr platform::UInt128 ComputePow10_38() noexcept {
@@ -1351,8 +1356,9 @@ size_t SumStorage(const std::vector<const AggregateExpression*>& aggs,
     const auto i = updates.empty() ? index : updates[index];
     if (!aggs[i]) continue;
     const auto op = aggs[i]->GetType();
-    if ((op == AT::kAvg || op == AT::kSum) &&
-        (types.empty() || types[i] != VT::kInt64))
+    if (((op == AT::kAvg || op == AT::kSum) &&
+         (types.empty() || types[i] != VT::kInt64)) ||
+        relational_detail::IsVarianceAggregate(op))
       bytes += kSumStorageBytes;
   }
   return bytes;
@@ -1818,6 +1824,7 @@ StatusOr<bool> TryBulkAccumulateColumn(
            agg_type == AT::kMin || agg_type == AT::kMax ||
            agg_type == AT::kAnyValue || agg_type == AT::kBitAnd ||
            agg_type == AT::kBitOr || agg_type == AT::kBitXor ||
+           relational_detail::IsVarianceAggregate(agg_type) ||
            !selected.empty();
   }
   if (col.col_type == VT::kNumeric &&
@@ -6925,6 +6932,7 @@ struct OocGroupAggSink::CompactState {
   static constexpr uint8_t kKindVarChar = 11U;
   static constexpr uint8_t kKindTimestamp = 12U;
   static constexpr uint8_t kKindDatetime = 13U;
+  static constexpr uint8_t kKindWelford = 14U;
 
   [[nodiscard]] static constexpr uint8_t IntExtremeKind(ValueType t) noexcept {
     if (t == VT::kDate) return kKindDate;
@@ -6941,6 +6949,11 @@ struct OocGroupAggSink::CompactState {
   // Pointers in state records borrow stable addresses until reset.
   std::deque<ExactF64Sum> sums;
   std::deque<relational_detail::WideNumericSum> wide_numerics;
+  std::deque<relational_detail::WelfordState> welfords;
+
+  [[nodiscard]] size_t SideStorageSlots() const noexcept {
+    return sums.size() + wide_numerics.size() + welfords.size();
+  }
 
   [[nodiscard]] static bool CompactAdmissibleChildType(AggregationType at,
                                                        VT ct) noexcept {
@@ -7359,6 +7372,54 @@ struct OocGroupAggSink::CompactState {
                   sizeof(int64_t));
     AggStateLayout::StoreI64(rec, f.value_offset, std::bit_cast<int64_t>(p));
   }
+  [[nodiscard]] static relational_detail::WelfordState* LoadWelford(
+      const uint8_t* rec, const AggFieldLayout& f) noexcept {
+    static_assert(sizeof(relational_detail::WelfordState*) == sizeof(int64_t));
+    return std::bit_cast<relational_detail::WelfordState*>(
+        AggStateLayout::LoadI64(rec, f.value_offset));
+  }
+  static void StoreWelford(uint8_t* rec, const AggFieldLayout& f,
+                           relational_detail::WelfordState* p) noexcept {
+    static_assert(sizeof(relational_detail::WelfordState*) == sizeof(int64_t));
+    AggStateLayout::StoreI64(rec, f.value_offset, std::bit_cast<int64_t>(p));
+  }
+  [[nodiscard]] static StatusOr<platform::ExtendedFloat> ReadVarianceScalar(
+      const CompactAggInputView& av, size_t r) {
+    if (av.col_type == VT::kNumeric) {
+      Numeric128 nv;
+      RETURN_IF_FAIL(ReadNumericAt(av, r, &nv));
+      return static_cast<platform::ExtendedFloat>(nv.ToDouble());
+    }
+    if (av.i64 != nullptr && av.is_unsigned) {
+      return static_cast<platform::ExtendedFloat>(
+          static_cast<uint64_t>(av.i64[r]));
+    }
+    if (av.i64 != nullptr) {
+      return static_cast<platform::ExtendedFloat>(av.i64[r]);
+    }
+    return static_cast<platform::ExtendedFloat>(av.DoubleAt(r));
+  }
+  Status AddWelfordValue(uint8_t* rec, const AggFieldLayout& f,
+                         platform::ExtendedFloat x) {
+    const uint8_t cur_k = GetKind(rec, f);
+    relational_detail::WelfordState* ws = nullptr;
+    int64_t cnt = 0;
+    if (cur_k == kKindEmpty) {
+      try {
+        ws = &welfords.emplace_back();
+      } catch (const std::bad_alloc&) {
+        return Status::kMemoryLimitExceeded;
+      }
+      StoreWelford(rec, f, ws);
+      SetKind(rec, f, kKindWelford);
+    } else {
+      ws = LoadWelford(rec, f);
+      cnt = AggStateLayout::LoadI64(rec, f.count_offset);
+    }
+    ws->Add(&cnt, x);
+    AggStateLayout::StoreI64(rec, f.count_offset, cnt);
+    return Status::kSuccess;
+  }
   [[nodiscard]] static relational_detail::WideNumericSum LoadAsWideNumeric(
       const uint8_t* rec, const AggFieldLayout& f, uint8_t kind) noexcept {
     if (kind == kKindWideNumeric) return *LoadWideNumeric(rec, f);
@@ -7574,6 +7635,10 @@ struct OocGroupAggSink::CompactState {
           specs[i].polymorphic = true;
           specs[i].needs_scale = true;
         }
+      } else if (relational_detail::IsVarianceAggregate(at)) {
+        specs[i].kind = JitStageAggKind::kMinInt64;
+        specs[i].meta_kind_byte = kKindWelford;
+        specs[i].needs_count = true;
       } else {
         specs[i].polymorphic = true;
       }
@@ -7593,6 +7658,12 @@ struct OocGroupAggSink::CompactState {
         }
         return true;
       }
+      if (relational_detail::IsVarianceAggregate(av.agg_type)) {
+        return f.has_count &&
+               ((av.col_type == VT::kInt64 && av.i64 != nullptr) ||
+                (av.col_type == VT::kDouble && av.f64 != nullptr) ||
+                (av.col_type == VT::kNumeric && HasReadableNumericStorage(av)));
+      }
       return f.has_scale ? (av.col_type == VT::kNumeric &&
                             HasReadableNumericStorage(av))
                          : (av.col_type != VT::kNumeric && !av.is_unsigned);
@@ -7611,6 +7682,10 @@ struct OocGroupAggSink::CompactState {
         return av.f64 != nullptr && av.col_type == VT::kDouble;
       case kKindVarChar:
         return av.slices != nullptr && av.col_type == VT::kVarChar;
+      case kKindWelford:
+        return (av.col_type == VT::kInt64 && av.i64 != nullptr) ||
+               (av.col_type == VT::kDouble && av.f64 != nullptr) ||
+               (av.col_type == VT::kNumeric && HasReadableNumericStorage(av));
       default:
         return false;
     }
@@ -8192,6 +8267,7 @@ struct OocGroupAggSink::CompactState {
     std::vector<uint64_t>().swap(state_words);
     sums.clear();
     wide_numerics.clear();
+    welfords.clear();
     std::ranges::fill(initialized_sums, 0);
     std::vector<BucketEntry>().swap(buckets);
     std::string().swap(str_arena);
@@ -8947,6 +9023,15 @@ struct OocGroupAggSink::CompactState {
     switch (agg->GetType()) {
       case AT::kCount:
         return Value(count);
+      case AT::kVarPop:
+      case AT::kVarSamp:
+      case AT::kStddevPop:
+      case AT::kStddevSamp:
+        if (count == 0 || kind != kKindWelford) {
+          return Value();
+        }
+        return relational_detail::FinishVarianceValue(agg->GetType(), count,
+                                                      *LoadWelford(rec, f));
       case AT::kAvg:
         if (count == 0) {
           return Value();
@@ -9173,6 +9258,43 @@ struct OocGroupAggSink::CompactState {
       if (df.has_count) {
         AggStateLayout::StoreI64(dst_rec, df.count_offset, 1);
       }
+      return Status::kSuccess;
+    }
+    if (relational_detail::IsVarianceAggregate(t)) {
+      if (sk == kKindEmpty || src_cnt == 0) {
+        return Status::kSuccess;
+      }
+      if (!df.has_count || !sf.has_count || !df.has_value || !sf.has_value ||
+          sk != kKindWelford) {
+        return Status::kCorrupt;
+      }
+      const relational_detail::WelfordState* src_ws =
+          other.LoadWelford(src_rec, sf);
+      if (src_ws == nullptr) {
+        return Status::kCorrupt;
+      }
+      if (dk == kKindEmpty || dst_cnt == 0) {
+        relational_detail::WelfordState* dst_ws = nullptr;
+        try {
+          dst_ws = &welfords.emplace_back(*src_ws);
+        } catch (const std::bad_alloc&) {
+          return Status::kMemoryLimitExceeded;
+        }
+        StoreWelford(dst_rec, df, dst_ws);
+        SetKind(dst_rec, df, kKindWelford);
+        AggStateLayout::StoreI64(dst_rec, df.count_offset, src_cnt);
+        return Status::kSuccess;
+      }
+      if (dk != kKindWelford) {
+        return Status::kCorrupt;
+      }
+      relational_detail::WelfordState* dst_ws = LoadWelford(dst_rec, df);
+      if (dst_ws == nullptr) {
+        return Status::kCorrupt;
+      }
+      int64_t merged_cnt = dst_cnt;
+      dst_ws->Merge(&merged_cnt, src_cnt, *src_ws);
+      AggStateLayout::StoreI64(dst_rec, df.count_offset, merged_cnt);
       return Status::kSuccess;
     }
     // Workers can latch different input types for a dynamically typed
@@ -9761,6 +9883,17 @@ struct OocGroupAggSink::CompactState {
       }
       return EncodeSpillValue(val, dst);
     }
+    if (agg != nullptr &&
+        relational_detail::IsVarianceAggregate(agg->GetType())) {
+      const int64_t count = GetEffectiveCount(rec, f, kind);
+      if (kind == kKindWelford && count > 0) {
+        const relational_detail::WelfordState* ws = LoadWelford(rec, f);
+        if (ws == nullptr) return Status::kCorrupt;
+        return relational_detail::SerializeWelfordPartial(count, *ws, dst);
+      }
+      return relational_detail::SerializeWelfordPartial(
+          0, relational_detail::WelfordState{}, dst);
+    }
     const int64_t count = GetEffectiveCount(rec, f, kind);
     const platform::Int128 int_total =
         f.has_high
@@ -10131,6 +10264,16 @@ struct OocGroupAggSink::CompactState {
       }
       return EncodeSpillValue(val, blob);
     }
+    if (agg != nullptr &&
+        relational_detail::IsVarianceAggregate(agg->GetType())) {
+      relational_detail::WelfordState ws{};
+      int64_t cnt = 0;
+      if (!is_null) {
+        ASSIGN_OR_RETURN(platform::ExtendedFloat, x, ReadVarianceScalar(av, r));
+        ws.Add(&cnt, x);
+      }
+      return relational_detail::SerializeWelfordPartial(cnt, ws, blob);
+    }
     if (!is_null) {
       switch (av.agg_type) {
         case AT::kCount:
@@ -10450,6 +10593,9 @@ struct OocGroupAggSink::CompactState {
     if (t == AT::kAnyValue) {
       return sk != kKindEmpty && dk == kKindEmpty && sk == kKindVarChar &&
              !IsInlineString(AggStateLayout::LoadI64(src_rec, sf.value_offset));
+    }
+    if (relational_detail::IsVarianceAggregate(t)) {
+      return dk == kKindEmpty;
     }
     if (t == AT::kSum || t == AT::kAvg) {
       if (sk == kKindExact || dk == kKindExact || sk == kKindWideNumeric ||
@@ -10859,6 +11005,45 @@ struct OocGroupAggSink::CompactState {
             }
             break;
           }
+          case AT::kVarPop:
+          case AT::kVarSamp:
+          case AT::kStddevPop:
+          case AT::kStddevSamp: {
+            bool any_valid = false;
+            const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
+            const AggregationType at = agg->GetType();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint8_t* rec = GroupPtr(gids[base + i]);
+              const uint8_t kind = GetKind(rec, f);
+              const int64_t cnt = GetEffectiveCount(rec, f, kind);
+              double val = 0.0;
+              const bool valid = kind == kKindWelford && cnt > 0 &&
+                                 relational_detail::FinishVarianceDouble(
+                                     at, cnt, *LoadWelford(rec, f), &val);
+              null_buf[i] = valid ? 0U : 1U;
+              dbl_buf[i] = valid ? val : 0.0;
+              any_valid |= valid;
+            }
+            if (!any_valid) {
+              ASSIGN_OR_RETURN(TileColumnView, cv,
+                               MakeSchemaNullCol(sc, count, arena));
+              cols.push_back(cv);
+            } else if (sc.Type() == VT::kDouble || sc.Type() == VT::kNull) {
+              ASSIGN_OR_RETURN(TileColumnView, cv,
+                               EmitFlatDoubleCol(arena, dbl_buf.data(),
+                                                 null_buf.data(), count));
+              cols.push_back(cv);
+            } else {
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  EmitValuesTileCol(
+                      arena, sc, count, [&](uint32_t i) -> StatusOr<Value> {
+                        return null_buf[i] != 0 ? Value() : Value(dbl_buf[i]);
+                      }));
+              cols.push_back(cv);
+            }
+            break;
+          }
           case AT::kAnyValue: {
             const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
             if (!f.has_tag && f.static_kind == kKindVarChar) {
@@ -11147,6 +11332,18 @@ struct OocGroupAggSink::CompactState {
     switch (agg->GetType()) {
       case AT::kCount:
         break;
+      case AT::kVarPop:
+      case AT::kVarSamp:
+      case AT::kStddevPop:
+      case AT::kStddevSamp:
+        if (kind == kKindWelford && dst->count > 0) {
+          const relational_detail::WelfordState* ws = LoadWelford(rec, f);
+          if (ws == nullptr) return Status::kCorrupt;
+          RETURN_IF_FAIL(dst->SetWelford(dst->count, *ws));
+        } else {
+          dst->count = 0;
+        }
+        break;
       case AT::kSum:
       case AT::kAvg:
         if (kind == kKindInt64) {
@@ -11400,6 +11597,32 @@ struct OocGroupAggSink::CompactState {
           }
           const double va = SlotAverage(ra, f, ka, ca);
           const double vb = SlotAverage(rb, f, kb, cb);
+          if (const int c = cmp_f64(va, vb, tk.ascending); c != 0) {
+            return c;
+          }
+          break;
+        }
+        case AT::kVarPop:
+        case AT::kVarSamp:
+        case AT::kStddevPop:
+        case AT::kStddevSamp: {
+          double va = 0.0;
+          double vb = 0.0;
+          const bool a_valid =
+              ka == kKindWelford && ca > 0 &&
+              relational_detail::FinishVarianceDouble(agg->GetType(), ca,
+                                                      *LoadWelford(ra, f), &va);
+          const bool b_valid =
+              kb == kKindWelford && cb > 0 &&
+              relational_detail::FinishVarianceDouble(agg->GetType(), cb,
+                                                      *LoadWelford(rb, f), &vb);
+          if (!a_valid || !b_valid) {
+            if (const int nc = cmp_null(!a_valid, !b_valid, tk.nulls_first);
+                nc != 0) {
+              return nc;
+            }
+            break;
+          }
           if (const int c = cmp_f64(va, vb, tk.ascending); c != 0) {
             return c;
           }
@@ -12172,7 +12395,8 @@ bool CanMergeCompactPartialAggs(
     if (agg == nullptr) continue;
     const AT at = agg->GetType();
     if (at != AT::kCount && at != AT::kSum && at != AT::kAvg &&
-        at != AT::kMin && at != AT::kMax && at != AT::kAnyValue) {
+        at != AT::kMin && at != AT::kMax && at != AT::kAnyValue &&
+        !relational_detail::IsVarianceAggregate(at)) {
       return false;
     }
     if ((!LambAggregateTraits::SimpleRawInput(*agg) &&
@@ -12740,7 +12964,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
     const size_t sum_slots_per_group = sum_storage_bytes_ / kSumStorageBytes;
     auto trim_unused_sums = [&]() noexcept -> bool {
       if (sum_slots_per_group == 0) return false;
-      const size_t actual = state_.sums.size() + state_.wide_numerics.size();
+      const size_t actual = state_.SideStorageSlots();
       if (charged_sum_slots_ <= actual) return false;
       size_t release_bytes = std::min(
           mem_bytes_, (charged_sum_slots_ - actual) * kSumStorageBytes);
@@ -12866,7 +13090,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
         }
       }
       {
-        const size_t actual = state_.sums.size() + state_.wide_numerics.size();
+        const size_t actual = state_.SideStorageSlots();
         const size_t sum_extra =
             actual > charged_sum_slots_
                 ? (actual - charged_sum_slots_) * kSumStorageBytes
@@ -12946,6 +13170,27 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
     std::memset(tmp_rec, 0, tmp_state_.state_layout.record_bytes);
     tmp_state_.sums.clear();
     tmp_state_.wide_numerics.clear();
+    tmp_state_.welfords.clear();
+    if (relational_detail::IsVarianceAggregate(at)) {
+      int64_t rhs_cnt = 0;
+      relational_detail::WelfordState rhs_ws{};
+      RETURN_IF_FAIL(
+          relational_detail::DeserializeWelfordPartial(sv, &rhs_cnt, &rhs_ws));
+      if (rhs_cnt > 0) {
+        relational_detail::WelfordState* slot = nullptr;
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() -> Status {
+              slot = &tmp_state_.welfords.emplace_back(rhs_ws);
+              return Status::kSuccess;
+            },
+            "compact leaf welford state out of memory",
+            SC::kMemoryLimitExceeded));
+        CS::StoreWelford(tmp_rec, f, slot);
+        tmp_state_.SetKind(tmp_rec, f, CS::kKindWelford);
+      }
+      AggStateLayout::StoreI64(tmp_rec, f.count_offset, rhs_cnt);
+      return state_.MergeSlot(agg, dst_rec, f, tmp_state_, tmp_rec, f);
+    }
     if (at == AT::kSum || at == AT::kAvg) {
       int64_t rhs_cnt = 0;
       platform::Int128 int_total = 0;
@@ -13754,7 +13999,7 @@ void OocGroupAggSink::ResetAllMemBytes() noexcept {
 
 size_t OocGroupAggSink::TrimUnusedSumStorage(bool flush_cache) noexcept {
   if (!compact_active_ || compact_ == nullptr) return 0;
-  const size_t actual = compact_->sums.size() + compact_->wide_numerics.size();
+  const size_t actual = compact_->SideStorageSlots();
   if (charged_sum_slots_ <= actual) return 0;
   size_t release_bytes =
       std::min(mem_bytes_, (charged_sum_slots_ - actual) * kSumStorageBytes);
@@ -13791,7 +14036,7 @@ OocGroupAggSink::SumTrimStats OocGroupAggSink::SumTrimStatsForTest()
 
 bool OocGroupAggSink::SyncCompactSumStorage() noexcept {
   if (!compact_active_ || compact_ == nullptr) return true;
-  const size_t actual = compact_->sums.size() + compact_->wide_numerics.size();
+  const size_t actual = compact_->SideStorageSlots();
   const size_t sum_delta =
       actual > charged_sum_slots_
           ? (actual - charged_sum_slots_) * kSumStorageBytes
@@ -13957,11 +14202,20 @@ Status OocGroupAggSink::TryActivateGroupJoin(PipelineContext* /*ctx*/,
   const size_t domain = bn + (group_join_allow_null_pad_ ? 1U : 0U);
   const size_t rec_bytes = compact_->state_layout.record_bytes;
   const size_t words_per_group = rec_bytes / sizeof(uint64_t);
+  size_t var_sum_storage = 0;
+  for (const size_t u : compact_->layout.updates) {
+    if (u < aggregates_.size() && aggregates_[u] != nullptr &&
+        relational_detail::IsVarianceAggregate(aggregates_[u]->GetType())) {
+      var_sum_storage = SaturatingAddBytes(var_sum_storage, kSumStorageBytes);
+    }
+  }
+  const size_t per_slot_bytes = SaturatingAddBytes(rec_bytes, var_sum_storage);
   if (rec_bytes == 0 || words_per_group == 0 ||
-      domain > std::numeric_limits<size_t>::max() / rec_bytes) {
+      domain > std::numeric_limits<size_t>::max() / per_slot_bytes) {
     return Status::kSuccess;
   }
-  const size_t state_bytes = SaturatingAddBytes(domain * rec_bytes, domain);
+  const size_t state_bytes =
+      SaturatingAddBytes(domain * per_slot_bytes, domain);
   if ((budget_bytes_ > 0 &&
        WillAddExceed(mem_bytes_, state_bytes, budget_bytes_)) ||
       (grant_cache_.has_value() && !grant_cache_->Reserve(state_bytes))) {
@@ -14260,6 +14514,7 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(PipelineContext* ctx,
         group_join_state_->state_layout.fields[group_join_state_->SlotIndex(a)];
     if (ctype == VT::kInt64 && col.is_unsigned &&
         !(v.agg_type == AT::kAnyValue && f.has_tag) &&
+        !relational_detail::IsVarianceAggregate(v.agg_type) &&
         f.static_kind != CompactState::kKindUInt64) {
       RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
       return Status::kSuccess;
@@ -14267,11 +14522,12 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(PipelineContext* ctx,
     const bool is_sum_avg = (v.agg_type == AT::kSum || v.agg_type == AT::kAvg);
     const bool is_min_max = (v.agg_type == AT::kMin || v.agg_type == AT::kMax);
     const bool is_any_val = (v.agg_type == AT::kAnyValue);
-    if (is_sum_avg || is_min_max || is_any_val) {
+    const bool is_var = relational_detail::IsVarianceAggregate(v.agg_type);
+    if (is_sum_avg || is_min_max || is_any_val || is_var) {
       const bool int_ok =
           ctype == VT::kInt64 || ((is_min_max || is_any_val) &&
                                   (ctype == VT::kDate || ctype == VT::kTime));
-      const bool num_ok = ctype == VT::kNumeric && f.has_scale &&
+      const bool num_ok = ctype == VT::kNumeric && (f.has_scale || is_var) &&
                           CompactState::HasReadableNumericStorage(v);
       const bool str_ok =
           is_any_val && ctype == VT::kVarChar && v.slices != nullptr;
@@ -14332,7 +14588,9 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(PipelineContext* ctx,
          compact_agg_views_[a].agg_type == AT::kAvg ||
          compact_agg_views_[a].agg_type == AT::kMin ||
          compact_agg_views_[a].agg_type == AT::kMax ||
-         compact_agg_views_[a].agg_type == AT::kAnyValue) &&
+         compact_agg_views_[a].agg_type == AT::kAnyValue ||
+         relational_detail::IsVarianceAggregate(
+             compact_agg_views_[a].agg_type)) &&
         group_join_state_->agg_expected_types[a] == VT::kNull) {
       group_join_state_->agg_expected_types[a] = compact_agg_views_[a].col_type;
     }
@@ -14380,6 +14638,15 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(PipelineContext* ctx,
                 rec, f.count_offset,
                 AggStateLayout::LoadI64(rec, f.count_offset) + 1);
             break;
+          case AT::kVarPop:
+          case AT::kVarSamp:
+          case AT::kStddevPop:
+          case AT::kStddevSamp: {
+            ASSIGN_OR_RETURN(platform::ExtendedFloat, x,
+                             CompactState::ReadVarianceScalar(av, ar));
+            RETURN_IF_FAIL(group_join_state_->AddWelfordValue(rec, f, x));
+            break;
+          }
           case AT::kSum:
           case AT::kAvg:
             if (av.is_partial_bytes) {
@@ -16632,6 +16899,7 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
     const size_t u = updates[s];
     if (aggregates_[u] == nullptr ||
         aggregates_[u]->GetType() == AT::kAnyValue ||
+        relational_detail::IsVarianceAggregate(aggregates_[u]->GetType()) ||
         agg_direct_slots_[u].volatile_child || sl.fields[s].has_tag ||
         (child_stages_ && child_stages_->keys[u] != SIZE_MAX) ||
         (!agg_direct_slots_[u].is_count_star &&
@@ -19107,7 +19375,7 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
     auto* self = static_cast<OocGroupAggSink*>(raw);
     auto& sums = self->compact_->sums;
     const size_t before = sums.size();
-    const size_t actual = before + self->compact_->wide_numerics.size();
+    const size_t actual = self->compact_->SideStorageSlots();
     if (need > std::numeric_limits<size_t>::max() - actual) return false;
     const size_t after = actual + need;
     size_t delta = 0;
@@ -19829,7 +20097,7 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
     auto* self = static_cast<OocGroupAggSink*>(raw);
     auto& sums = self->compact_->sums;
     const size_t before = sums.size();
-    const size_t actual = before + self->compact_->wide_numerics.size();
+    const size_t actual = self->compact_->SideStorageSlots();
     if (need > std::numeric_limits<size_t>::max() - actual) return false;
     const size_t after = actual + need;
     size_t delta = 0;
@@ -20814,6 +21082,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         compact_->state_layout.fields[compact_->SlotIndex(a)];
     if (ctype == VT::kInt64 && col.is_unsigned &&
         !(v.agg_type == AT::kAnyValue && f.has_tag) &&
+        !relational_detail::IsVarianceAggregate(v.agg_type) &&
         f.static_kind != CompactState::kKindUInt64) {
       return demote();
     }
@@ -20823,11 +21092,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const bool is_sum_avg = (v.agg_type == AT::kSum || v.agg_type == AT::kAvg);
     const bool is_min_max = (v.agg_type == AT::kMin || v.agg_type == AT::kMax);
     const bool is_any_val = (v.agg_type == AT::kAnyValue);
-    if (is_sum_avg || is_min_max || is_any_val) {
+    const bool is_var = relational_detail::IsVarianceAggregate(v.agg_type);
+    if (is_sum_avg || is_min_max || is_any_val || is_var) {
       const bool int_ok =
           ctype == VT::kInt64 || ((is_min_max || is_any_val) &&
                                   (ctype == VT::kDate || ctype == VT::kTime));
-      const bool num_ok = ctype == VT::kNumeric && f.has_scale &&
+      const bool num_ok = ctype == VT::kNumeric && (f.has_scale || is_var) &&
                           CompactState::HasReadableNumericStorage(v);
       const bool str_ok =
           is_any_val && ctype == VT::kVarChar && v.slices != nullptr;
@@ -20892,7 +21162,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
            compact_agg_views_[a].agg_type == AT::kAvg ||
            compact_agg_views_[a].agg_type == AT::kMin ||
            compact_agg_views_[a].agg_type == AT::kMax ||
-           compact_agg_views_[a].agg_type == AT::kAnyValue) &&
+           compact_agg_views_[a].agg_type == AT::kAnyValue ||
+           relational_detail::IsVarianceAggregate(
+               compact_agg_views_[a].agg_type)) &&
           compact_->agg_expected_types[a] == VT::kNull) {
         compact_->agg_expected_types[a] = compact_agg_views_[a].col_type;
       }
@@ -21352,6 +21624,17 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               rec, f.count_offset,
               AggStateLayout::LoadI64(rec, f.count_offset) + weight);
           break;
+        case AT::kVarPop:
+        case AT::kVarSamp:
+        case AT::kStddevPop:
+        case AT::kStddevSamp: {
+          ASSIGN_OR_RETURN(platform::ExtendedFloat, x,
+                           CompactState::ReadVarianceScalar(av, r));
+          for (uint32_t k = 0; k < weight; ++k) {
+            RETURN_IF_FAIL(compact_->AddWelfordValue(rec, f, x));
+          }
+          break;
+        }
         case AT::kSum:
         case AT::kAvg:
           if (av.is_partial_bytes) {
@@ -21776,7 +22059,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     auto* self = static_cast<OocGroupAggSink*>(raw);
     auto& sums = self->compact_->sums;
     const size_t before = sums.size();
-    const size_t actual = before + self->compact_->wide_numerics.size();
+    const size_t actual = self->compact_->SideStorageSlots();
     if (need > std::numeric_limits<size_t>::max() - actual) return false;
     const size_t after = actual + need;
     size_t delta = 0;
@@ -21996,6 +22279,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         std::ranges::none_of(updates, [&](size_t a) {
           const auto& v = compact_agg_views_[a];
           return v.is_partial_bytes || v.agg_type == AT::kAvg ||
+                 relational_detail::IsVarianceAggregate(v.agg_type) ||
                  (v.agg_type == AT::kSum && v.f64);
         });
     auto equivalent = [&](size_t left, size_t right) {
@@ -23844,6 +24128,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       const bool repeatable = std::ranges::none_of(updates, [&](size_t a) {
         const auto& v = compact_agg_views_[a];
         return v.is_partial_bytes || v.agg_type == AT::kAvg ||
+               relational_detail::IsVarianceAggregate(v.agg_type) ||
                (v.agg_type == AT::kSum && v.f64);
       });
       if (!repeatable) return false;
@@ -25308,7 +25593,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   }
 
   // Non-combinable grouped aggregates (e.g. COUNT(DISTINCT), STRING_AGG,
-  // ARRAY_AGG, STDDEV): buffer raw rows up to budget, spilling into
+  // ARRAY_AGG, COVAR_POP): buffer raw rows up to budget, spilling into
   // RecursivePartitioner once budget is exceeded.
   if (!partition_.Partitioned() && always_spill) {
     RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
@@ -28580,142 +28865,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     }
     size_t non_combinable_agg_bytes = 0;
     if (!all_combinable_) {
-      // A non-mergeable state still admits parallelism across groups. Route
-      // rows stably so that each group sees exactly its original input order
-      // (including the floating-point update order of online moments).
-      const size_t rows = raw_rows_.size();
-      const size_t parts = ctx ? std::min(ctx->permitted_dop, rows / 4096) : 0;
-      const bool fixed =
-          parts > 1 && PipelineGroupTable::FitsGroupIds(rows, 0) &&
-          all_aggregates_direct_ && !group_keys_.empty() &&
-          !having_predicate_ && !output_limit_ &&
-          std::ranges::all_of(group_key_slots_,
-                              [](auto slot) { return slot.has_value(); }) &&
-          std::ranges::all_of(aggregates_, [](const AggregateExpression* agg) {
-            if (!agg) return true;
-            const AT type = agg->GetType();
-            return LambAggregateTraits::Simple(*agg) && !agg->SecondaryArg() &&
-                   agg->TrailingArgs().empty() && !agg->HavingCondition() &&
-                   (type == AT::kCount || type == AT::kAvg ||
-                    type == AT::kSum || type == AT::kVarPop ||
-                    type == AT::kVarSamp || type == AT::kStddevPop ||
-                    type == AT::kStddevSamp);
-          });
-      if (fixed && !ctx->grant.SpillRequested()) {
-        // Admit the worst case before modifying any row. Each group owns
-        // at most one key from its input row. Include the tail block of
-        // each worker table and both the output values and the routing IDs.
-        using Wide = platform::UInt128;
-        // A case-insensitive key also retains its source-case display row,
-        // which is another copy of the key and one map entry.
-        const bool keeps_display =
-            std::ranges::any_of(raw_rows_, [&](const Row& row) {
-              return std::ranges::any_of(group_key_slots_, [&](auto slot) {
-                return *slot < row.Count() &&
-                       ValueNeedsCasePreservation(row[*slot]);
-              });
-            });
-        const Wide display_bytes =
-            keeps_display ? Wide{mem_bytes_} + Wide{rows} * 64 : Wide{0};
-        const Wide bytes =
-            2 * Wide{mem_bytes_} + display_bytes +
-            Wide{rows} * (EstimateAggGroupCost(0, aggregates_, 128) +
-                          aggregates_.size() *
-                              (AggAcc::ColdStateBytes() + sizeof(Value))) +
-            Wide{parts} * (512 * sizeof(AggAcc) + 4096);
-        QueryMemoryGrant::LocalBatchCache scratch(&ctx->grant, 0);
-        if (bytes + mem_bytes_ <= SIZE_MAX &&
-            (!budget_bytes_ || bytes + mem_bytes_ <= budget_bytes_) &&
-            scratch.Reserve(static_cast<size_t>(bytes))) {
-          ObserveOocPeakMemory(mem_bytes_ + static_cast<size_t>(bytes),
-                               &last_reported_peak_bytes_);
-          // All inputs were allocated by the producer. Keep their ownership
-          // there, avoiding concurrent frees into one allocator arena.
-          std::vector<Row> winners(rows);
-          std::vector<uint32_t> links(rows);
-          RETURN_IF_FAIL(
-              RunParallelScoped(ctx, parts, [&](size_t part) -> Status {
-                Row key;
-                for (size_t i = rows * part / parts;
-                     i < rows * (part + 1) / parts; ++i) {
-                  if ((i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-                  RETURN_IF_FAIL(ExtractCanonicalGroupKeys(raw_rows_[i], &key));
-                  links[i] = static_cast<uint32_t>(
-                      HashGroupKeyForPartition(key) % parts);
-                }
-                return Status::kSuccess;
-              }));
-          std::vector<uint32_t> heads(parts, UINT32_MAX);
-          for (size_t i = rows; i-- > 0;) {
-            if ((i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-            links[i] = std::exchange(heads[links[i]], static_cast<uint32_t>(i));
-          }
-          // Serial execution consumes all rows before finishing groups.
-          // Keep the earliest SQL error in that order, irrespective of
-          // scheduler completion order or partition number.
-          struct FoldError {
-            uint64_t position{UINT64_MAX};
-            Status status{Status::kSuccess};
-          };
-          std::vector<FoldError> errors(parts);
-          RETURN_IF_FAIL(
-              RunParallelScoped(ctx, parts, [&](size_t part) -> Status {
-                PipelineGroupTable table(&input_schema_, &aggregates_);
-                std::vector<uint32_t> first;
-                Row key;
-                Row display_key;
-                size_t step = 0;
-                for (uint32_t i = heads[part]; i != UINT32_MAX; i = links[i]) {
-                  if ((step++ & 4095U) == 0)
-                    RETURN_IF_FAIL(CheckOocCancel(ctx));
-                  bool has_display = false;
-                  RETURN_IF_FAIL(ExtractCanonicalGroupKeys(
-                      raw_rows_[i], &key, &display_key, &has_display));
-                  ASSIGN_OR_RETURN(
-                      size_t, gid,
-                      table.FindOrCreateWithDisplay(
-                          key.values_,
-                          has_display ? &display_key.values_ : nullptr));
-                  if (gid == first.size()) first.push_back(i);
-                  Status st = table.Accumulate(gid, raw_rows_[i]);
-                  if (!st.ok()) {
-                    errors[part] = {i, std::move(st)};
-                    return Status::kSuccess;
-                  }
-                }
-                // Use the first row index for each group. This preserves
-                // first appearance order even when partitions finish out of
-                // order.
-                for (size_t g = 0; g < first.size(); ++g) {
-                  if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-                  auto result = table.Finish(g);
-                  if (!result.HasValue()) {
-                    errors[part] = {uint64_t{rows} + first[g],
-                                    result.GetStatus()};
-                    return Status::kSuccess;
-                  }
-                  winners[first[g]] = result.MoveValue();
-                }
-                return Status::kSuccess;
-              }));
-          RETURN_IF_FAIL(std::ranges::min_element(errors, std::less<>{},
-                                                  &FoldError::position)
-                             ->status);
-          std::vector<Row>().swap(raw_rows_);
-          size_t groups = 0;
-          for (size_t i = 0; i < rows; ++i) {
-            if ((i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-            if (!winners[i].Count()) continue;
-            if (groups != i) winners[groups] = std::move(winners[i]);
-            ++groups;
-          }
-          return FinalizeBufferedOutput(
-              ctx, mem_bytes_, groups,
-              [&](size_t g) -> StatusOr<std::optional<Row>> {
-                return std::optional<Row>(std::move(winners[g]));
-              });
-        }
-      }
       // Keep agg_table_'s accumulated working set charged in grant_cache_
       // until agg_table_.reset() below instead of releasing the grant to 0 B
       // while DISTINCT sets / collection accumulators are still live (OOC-04).

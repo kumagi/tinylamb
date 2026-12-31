@@ -1698,7 +1698,9 @@ LambAggregateTraits LambAggregateTraits::Analyze(const AggregateExpression& agg,
         (floating || integer) && (kind == A::kSum || kind == A::kAvg);
     out.shared_transition = out.exact_input ? A::kSum : kind;
   }
-  if (kind == A::kAvg) return out;
+  if (kind == A::kAvg || kind == A::kVarPop || kind == A::kVarSamp ||
+      kind == A::kStddevPop || kind == A::kStddevSamp)
+    return out;
   if (!direct && !CountStar(agg))
     out.use = Use::kEvaluatedRuns;
   else if (extreme || kind == A::kAnyValue || kind == A::kCount ||

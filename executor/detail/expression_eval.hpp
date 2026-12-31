@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -186,6 +187,86 @@ struct WideNumericSum {
   [[nodiscard]] double ToDouble() const noexcept;
 };
 
+[[nodiscard]] constexpr bool IsVarianceAggregate(
+    AggregationType type) noexcept {
+  return type == AggregationType::kVarPop ||
+         type == AggregationType::kVarSamp ||
+         type == AggregationType::kStddevPop ||
+         type == AggregationType::kStddevSamp;
+}
+
+// Shared Welford / Chan parallel moment state for VAR_*/STDDEV_* (the non-null
+// count is stored alongside it by the caller).
+struct WelfordState {
+  platform::ExtendedFloat mean{0};
+  platform::ExtendedFloat m2{0};
+
+  void Add(int64_t* count, platform::ExtendedFloat x) {
+    const int64_t n = *count + 1;
+    *count = n;
+    const platform::ExtendedFloat delta = x - mean;
+    mean += delta / static_cast<platform::ExtendedFloat>(n);
+    m2 += delta * (x - mean);
+  }
+
+  // Caller must ensure *dst_count <= INT64_MAX - src_count.
+  void Merge(int64_t* dst_count, int64_t src_count, const WelfordState& src) {
+    if (src_count <= 0) return;
+    if (*dst_count == 0) {
+      *this = src;
+      *dst_count = src_count;
+      return;
+    }
+    const int64_t total = *dst_count + src_count;
+    const auto n_a = static_cast<platform::ExtendedFloat>(*dst_count);
+    const auto n_b = static_cast<platform::ExtendedFloat>(src_count);
+    const auto n = static_cast<platform::ExtendedFloat>(total);
+    const platform::ExtendedFloat delta = src.mean - mean;
+    if (platform::IsNaN(delta) || platform::IsInf(delta)) {
+      const platform::ExtendedFloat nan{
+          std::numeric_limits<double>::quiet_NaN()};
+      mean = nan;
+      m2 = nan;
+    } else {
+      const platform::ExtendedFloat weight = (n_a * n_b) / n;
+      mean += delta * (n_b / n);
+      m2 += src.m2 + delta * delta * weight;
+    }
+    *dst_count = total;
+  }
+};
+
+[[nodiscard]] inline bool FinishVarianceDouble(AggregationType type, int64_t n,
+                                               const WelfordState& w,
+                                               double* out) {
+  const bool samp =
+      type == AggregationType::kVarSamp || type == AggregationType::kStddevSamp;
+  if (n < (samp ? 2 : 1)) {
+    return false;
+  }
+  const platform::ExtendedFloat clamped =
+      w.m2 < platform::ExtendedFloat{0} ? platform::ExtendedFloat{0} : w.m2;
+  const platform::ExtendedFloat var =
+      clamped / static_cast<platform::ExtendedFloat>(samp ? (n - 1) : n);
+  const bool take_sqrt = type == AggregationType::kStddevPop ||
+                         type == AggregationType::kStddevSamp;
+  *out = static_cast<double>(take_sqrt ? platform::Sqrt(var) : var);
+  return true;
+}
+
+[[nodiscard]] inline Value FinishVarianceValue(AggregationType type, int64_t n,
+                                               const WelfordState& w) {
+  double out = 0.0;
+  return FinishVarianceDouble(type, n, w, &out) ? Value(out) : Value();
+}
+
+[[nodiscard]] Status SerializeWelfordPartial(int64_t count,
+                                             const WelfordState& w,
+                                             std::string* dst);
+[[nodiscard]] Status DeserializeWelfordPartial(std::string_view* src,
+                                               int64_t* count_out,
+                                               WelfordState* w_out);
+
 struct AggregateAccumulator {
   struct Shape {
     bool distinct_mode{false};
@@ -193,7 +274,6 @@ struct AggregateAccumulator {
     bool needs_buffer{false};
     std::string resolved_element_type;
   };
-  [[nodiscard]] static size_t ColdStateBytes() noexcept;
   static Shape AnalyzeShape(const AggregateExpression* aggregate,
                             const Schema* input_schema);
   explicit AggregateAccumulator(const AggregateExpression* aggregate,
@@ -239,6 +319,7 @@ struct AggregateAccumulator {
   // SUM and AVG can read the same merged transition in either output order.
   [[nodiscard]] StatusOr<Value> TryFinishTotal(AggregationType output) const;
   void SetWideNumeric(const WideNumericSum& w);
+  [[nodiscard]] Status SetWelford(int64_t n, const WelfordState& w);
   [[nodiscard]] bool IsDone() const;
 
   [[nodiscard]] size_t ApproxDistinctRetainedBytesForTest() const noexcept;

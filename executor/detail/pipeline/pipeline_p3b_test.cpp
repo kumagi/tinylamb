@@ -2011,7 +2011,9 @@ TEST(PipelineP3bTest, RawGroupFoldPreservesOrderAcrossPartitions) {
                                    ColumnValueExp("v")),
             AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("v"))},
         result);
+    ASSERT_TRUE(sink.SupportsParallelConsume());
     ASSERT_EQ(sink.Init(&ctx, 1), Status::kSuccess);
+    EXPECT_TRUE(sink.CompactCapableForTest());
     for (int i = 0; i < 9; ++i) {
       DataChunk chunk(schema);
       for (int j = 0; j < 1024; ++j) {
@@ -2024,6 +2026,7 @@ TEST(PipelineP3bTest, RawGroupFoldPreservesOrderAcrossPartitions) {
     OocQueryMetrics metrics;
     OocQueryScope scope(&metrics);
 
+    ASSERT_EQ(sink.Combine(&ctx), Status::kSuccess);
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                           sink.Finalize(&ctx));
     ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
@@ -2043,7 +2046,7 @@ TEST(PipelineP3bTest, RawGroupFoldPreservesOrderAcrossPartitions) {
       reference = std::move(rows);
     else {
       EXPECT_EQ(rows, reference);
-      EXPECT_GT(metrics.Snapshot().op_peak_bytes, 4ULL << 20);
+      EXPECT_LT(metrics.Snapshot().op_peak_bytes, 4ULL << 20);
     }
   }
 }
@@ -12065,6 +12068,514 @@ TEST(PipelineP3bTest, DistinctFinalizeReleasesIndexAndBudgetsParallelMerge) {
   EXPECT_FALSE(sp_tot);
   EXPECT_GT(u_fin, 0U);
   EXPECT_LT(u_fin, u_comb);
+}
+
+TEST(PipelineP3bTest, VarianceAndStddevAccumulatorMergeAndPartialSerdes) {
+  using relational_detail::AggregateAccumulator;
+  using relational_detail::WelfordState;
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::array<AggregationType, 4> kKinds = {
+      AggregationType::kStddevSamp, AggregationType::kStddevPop,
+      AggregationType::kVarSamp, AggregationType::kVarPop};
+  const std::vector<std::vector<Value>> kCases = {
+      {},
+      {Value(), Value()},
+      {Value(int64_t{42})},
+      {Value(42.0)},
+      {Value(int64_t{50}), Value(), Value(int64_t{60}), Value(int64_t{70})},
+      {Value(7.5), Value(7.5), Value(7.5), Value(7.5)},
+      {Value(int64_t{INT64_MAX}), Value(int64_t{INT64_MAX - 1}),
+       Value(int64_t{INT64_MAX - 2})},
+      {Value(1e16 + 1.0), Value(1e16 + 2.0), Value(1e16 + 3.0)},
+      {Value(1.0), Value(2.2e304), Value(-2.2e304)},
+      {Value(inf)},
+      {Value(-inf)},
+      {Value(nan)},
+      {Value(inf), Value(-inf)},
+      {Value(inf), Value(inf)},
+      {Value(1.0), Value(inf)},
+      {Value(1.0), Value(nan)},
+      {Value(-0.0), Value(-0.0), Value(0.0)},
+      {Value(int64_t{1}).WithUnsigned(), Value(int64_t{2}).WithUnsigned(),
+       Value(int64_t{-1}).WithUnsigned()},
+      {Value::Numeric(Numeric128::FromInt64(1025, 2)),
+       Value::Numeric(Numeric128::FromInt64(1575, 2)),
+       Value::Numeric(Numeric128::FromInt64(2125, 2))},
+  };
+  auto expect_value_close = [](const Value& actual, const Value& expected) {
+    ASSERT_EQ(actual.IsNull(), expected.IsNull());
+    if (expected.IsNull()) return;
+    ASSERT_EQ(actual.type, ValueType::kDouble);
+    ASSERT_EQ(expected.type, ValueType::kDouble);
+    const double a = actual.value.double_value;
+    const double e = expected.value.double_value;
+    if (std::isnan(e)) {
+      EXPECT_TRUE(std::isnan(a)) << "actual=" << a;
+    } else if (std::isinf(e)) {
+      EXPECT_EQ(a, e);
+    } else {
+      EXPECT_NEAR(a, e, 1e-11 * std::max(1.0, std::abs(e)));
+    }
+  };
+
+  for (const AggregationType kind : kKinds) {
+    const AggregateExpression expr(kind, ColumnValueExp("x"));
+    AggregateAccumulator probe(&expr);
+    EXPECT_TRUE(probe.CanMerge());
+    EXPECT_TRUE(probe.CanSerializePartial());
+
+    for (const auto& vals : kCases) {
+      AggregateAccumulator serial(&expr);
+      for (const Value& v : vals) ASSERT_SUCCESS(serial.Add(v));
+      ASSIGN_OR_ASSERT_FAIL(Value, expected, serial.TryFinish());
+
+      for (size_t split = 0; split <= vals.size(); ++split) {
+        AggregateAccumulator left(&expr);
+        AggregateAccumulator right(&expr);
+        for (size_t i = 0; i < split; ++i) ASSERT_SUCCESS(left.Add(vals[i]));
+        for (size_t i = split; i < vals.size(); ++i)
+          ASSERT_SUCCESS(right.Add(vals[i]));
+
+        std::string left_wire;
+        std::string right_wire;
+        ASSERT_SUCCESS(left.SerializePartialState(&left_wire));
+        ASSERT_SUCCESS(right.SerializePartialState(&right_wire));
+
+        ASSERT_SUCCESS(left.Merge(right));
+        ASSIGN_OR_ASSERT_FAIL(Value, merged, left.TryFinish());
+        expect_value_close(merged, expected);
+
+        AggregateAccumulator restored(&expr);
+        std::string_view lsv(left_wire);
+        std::string_view rsv(right_wire);
+        ASSERT_SUCCESS(restored.MergeSerializedPartialState(&lsv));
+        ASSERT_SUCCESS(restored.MergeSerializedPartialState(&rsv));
+        EXPECT_TRUE(lsv.empty());
+        EXPECT_TRUE(rsv.empty());
+        ASSIGN_OR_ASSERT_FAIL(Value, ser_val, restored.TryFinish());
+        expect_value_close(ser_val, expected);
+      }
+    }
+
+    auto p_expr =
+        std::make_shared<AggregateExpression>(kind, ColumnValueExp("x"));
+    auto c_expr =
+        std::make_shared<AggregateExpression>(kind, ColumnValueExp("x"));
+    auto f_expr =
+        std::make_shared<AggregateExpression>(kind, ColumnValueExp("x"));
+    p_expr->SetPartialMode(PartialAggMode::kPartial);
+    c_expr->SetPartialMode(PartialAggMode::kCombine);
+    f_expr->SetPartialMode(PartialAggMode::kFinal);
+    AggregateAccumulator p0(p_expr.get());
+    AggregateAccumulator p1(p_expr.get());
+    AggregateAccumulator p_empty(p_expr.get());
+    ASSERT_SUCCESS(p0.Add(Value(10.0)));
+    ASSERT_SUCCESS(p0.Add(Value(20.0)));
+    ASSERT_SUCCESS(p1.Add(Value(30.0)));
+    ASSIGN_OR_ASSERT_FAIL(Value, b0, p0.TryFinish());
+    ASSIGN_OR_ASSERT_FAIL(Value, b1, p1.TryFinish());
+    ASSIGN_OR_ASSERT_FAIL(Value, b_empty, p_empty.TryFinish());
+    EXPECT_TRUE(b_empty.IsNull());
+    AggregateAccumulator comb(c_expr.get());
+    ASSERT_SUCCESS(comb.Add(b0));
+    ASSERT_SUCCESS(comb.Add(b_empty));
+    ASSIGN_OR_ASSERT_FAIL(Value, bc, comb.TryFinish());
+    AggregateAccumulator fin(f_expr.get());
+    ASSERT_SUCCESS(fin.Add(bc));
+    ASSERT_SUCCESS(fin.Add(b1));
+    ASSIGN_OR_ASSERT_FAIL(Value, final_val, fin.TryFinish());
+    AggregateAccumulator ref(&expr);
+    for (double v : {10.0, 20.0, 30.0}) ASSERT_SUCCESS(ref.Add(Value(v)));
+    ASSIGN_OR_ASSERT_FAIL(Value, ref_val, ref.TryFinish());
+    expect_value_close(final_val, ref_val);
+
+    const AggregateExpression distinct_expr(kind, ColumnValueExp("x"),
+                                            /*distinct=*/true);
+    const AggregateAccumulator distinct_acc(&distinct_expr);
+    EXPECT_FALSE(distinct_acc.CanMerge());
+    EXPECT_FALSE(distinct_acc.CanSerializePartial());
+
+    AggregateAccumulator bad(&expr);
+    std::string_view truncated("abc", 3);
+    EXPECT_EQ(bad.MergeSerializedPartialState(&truncated).GetCode(),
+              StatusCode::kCorrupt);
+    std::string neg_cnt(
+        sizeof(int64_t) + 2 * platform::kExtendedFloatEncodedBytes, '\0');
+    const int64_t minus_one = -1;
+    std::memcpy(neg_cnt.data(), &minus_one, sizeof(minus_one));
+    std::string_view neg_sv(neg_cnt);
+    EXPECT_EQ(bad.MergeSerializedPartialState(&neg_sv).GetCode(),
+              StatusCode::kCorrupt);
+    std::string bad_flags = neg_cnt;
+    const int64_t one = 1;
+    std::memcpy(bad_flags.data(), &one, sizeof(one));
+    bad_flags[sizeof(int64_t)] = static_cast<char>(0x0F);
+    std::string_view bad_flags_sv(bad_flags);
+    EXPECT_EQ(bad.MergeSerializedPartialState(&bad_flags_sv).GetCode(),
+              StatusCode::kCorrupt);
+
+    AggregateAccumulator ovf(&expr);
+    WelfordState ws{};
+    int64_t cnt = 0;
+    ws.Add(&cnt, platform::ExtendedFloat{1.0});
+    ASSERT_SUCCESS(ovf.SetWelford(INT64_MAX, ws));
+    AggregateAccumulator rhs(&expr);
+    ASSERT_SUCCESS(rhs.Add(Value(2.0)));
+    EXPECT_EQ(ovf.Merge(rhs).GetCode(), StatusCode::kIsInfinity);
+  }
+}
+
+TEST(PipelineP3bTest, VarianceAndStddevCompactParallelRadixAndSpill) {
+  using relational_detail::AggregateAccumulator;
+  const Schema schema(
+      "t",
+      {Column("k", ValueType::kInt64), Column("vi", ValueType::kInt64),
+       Column("vd", ValueType::kDouble), Column("vn", ValueType::kNumeric)});
+  const Schema out_schema(
+      "o",
+      {Column("k", ValueType::kInt64), Column("ssi", ValueType::kDouble),
+       Column("spi", ValueType::kDouble), Column("vsi", ValueType::kDouble),
+       Column("vpi", ValueType::kDouble), Column("ssd", ValueType::kDouble),
+       Column("vsn", ValueType::kDouble)});
+  auto make_aggs = []() -> std::vector<Expression> {
+    return {
+        AggregateExpressionExp(AggregationType::kStddevSamp,
+                               ColumnValueExp("vi")),
+        AggregateExpressionExp(AggregationType::kStddevPop,
+                               ColumnValueExp("vi")),
+        AggregateExpressionExp(AggregationType::kVarSamp, ColumnValueExp("vi")),
+        AggregateExpressionExp(AggregationType::kVarPop, ColumnValueExp("vi")),
+        AggregateExpressionExp(AggregationType::kStddevSamp,
+                               ColumnValueExp("vd")),
+        AggregateExpressionExp(AggregationType::kVarSamp,
+                               ColumnValueExp("vn"))};
+  };
+  constexpr size_t kWorkers = 8;
+  constexpr size_t kGroups = 4999;
+  constexpr size_t kRows = 20000;
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const auto aggs_ref = make_aggs();
+  std::unordered_map<int64_t, std::vector<AggregateAccumulator>> expected;
+  std::vector<Row> all_rows;
+  all_rows.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    const int64_t k = static_cast<int64_t>(i % kGroups);
+    Value vi;
+    Value vd;
+    Value vn;
+    if (k == 0) {
+      vi = Value();
+      vd = Value();
+      vn = Value();
+    } else if (k == 1 && i >= kGroups) {
+      continue;
+    } else if (k == 2) {
+      vi = Value(int64_t{INT64_MAX - static_cast<int64_t>(i / kGroups)});
+      vd = Value(i == 2 ? inf : 3.0);
+      vn = Value::Numeric(
+          Numeric128::FromInt64(100 + static_cast<int64_t>(i), 2));
+    } else if (k == 3) {
+      vi = Value(int64_t{5});
+      vd = Value(i == 3 ? nan : -0.0);
+      vn = Value();
+    } else if (i % 5 != 0) {
+      vi = Value(static_cast<int64_t>((i * 37) % 1000) - 500);
+      vd = Value(static_cast<double>(vi.value.int_value) * 0.25);
+      vn = Value::Numeric(
+          Numeric128::FromInt64(vi.value.int_value * 100 + 25, 2));
+    }
+    all_rows.push_back(Row({Value(k), vi, vd, vn}));
+    auto it = expected.find(k);
+    if (it == expected.end()) {
+      std::vector<AggregateAccumulator> accs;
+      accs.reserve(aggs_ref.size());
+      for (const auto& e : aggs_ref) {
+        accs.emplace_back(&e->AsAggregateExpression());
+      }
+      it = expected.emplace(k, std::move(accs)).first;
+    }
+    ASSERT_SUCCESS(it->second[0].Add(vi));
+    ASSERT_SUCCESS(it->second[1].Add(vi));
+    ASSERT_SUCCESS(it->second[2].Add(vi));
+    ASSERT_SUCCESS(it->second[3].Add(vi));
+    ASSERT_SUCCESS(it->second[4].Add(vd));
+    ASSERT_SUCCESS(it->second[5].Add(vn));
+  }
+  auto expect_row_close = [](const Value& actual, const Value& ref) {
+    ASSERT_EQ(actual.IsNull(), ref.IsNull());
+    if (ref.IsNull()) return;
+    ASSERT_EQ(actual.type, ValueType::kDouble);
+    const double a = actual.value.double_value;
+    const double e = ref.value.double_value;
+    if (std::isnan(e)) {
+      EXPECT_TRUE(std::isnan(a));
+    } else if (std::isinf(e)) {
+      EXPECT_EQ(a, e);
+    } else {
+      EXPECT_NEAR(a, e, 1e-10 * std::max(1.0, std::abs(e)));
+    }
+  };
+  struct Mode {
+    size_t workers;
+    size_t budget;
+    bool always_spill;
+    bool expect_spill;
+  };
+  const std::array<Mode, 4> kModes = {{
+      {1, size_t{64} << 20, false, false},
+      {kWorkers, size_t{64} << 20, false, false},
+      {4, size_t{512} << 10, false, true},
+      {2, size_t{64} << 20, true, true},
+  }};
+
+  for (const Mode& mode : kModes) {
+    TestKnobsGuard knobs(mode.budget, mode.always_spill);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(mode.budget));
+    PipelineContext ctx(nullptr, std::move(grant), mode.workers);
+    OocGroupAggSink sink(schema, {ColumnValueExp("k")}, make_aggs(),
+                         out_schema);
+    ASSERT_TRUE(sink.SupportsParallelConsume());
+    ASSERT_SUCCESS(sink.Init(&ctx, mode.workers));
+    ASSERT_TRUE(sink.CompactCapableForTest());
+
+    OocQueryMetrics metrics;
+    uint64_t row_conversions = 0;
+    std::unordered_map<int64_t, Row> actual;
+    {
+      OocQueryScope scope(&metrics);
+      ASSERT_SUCCESS(RunParallelTasks(mode.workers, [&](size_t wi) -> Status {
+        DataChunk chunk(schema, kDefaultVectorSize);
+        for (size_t i = wi; i < all_rows.size(); i += mode.workers) {
+          chunk.Append(all_rows[i]);
+          if (chunk.Size() == kDefaultVectorSize) {
+            RETURN_IF_FAIL(TestConsumeChunk(sink, &ctx, wi, chunk));
+            chunk.Reset();
+          }
+        }
+        if (chunk.Size() > 0) {
+          RETURN_IF_FAIL(TestConsumeChunk(sink, &ctx, wi, chunk));
+        }
+        return Status::kSuccess;
+      }));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                            sink.Finalize(&ctx));
+      if (!mode.expect_spill && mode.workers > 1) {
+        EXPECT_TRUE(source->SupportsParallelPull());
+      }
+      ASSERT_SUCCESS(source->Open(&ctx));
+      DataChunk output;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, got,
+                              TestNextChunk(*source, &ctx, &output, 256));
+        if (!got) break;
+        for (size_t i = 0; i < output.Size(); ++i) {
+          Row r = output.RowAt(i);
+          actual.emplace(r[0].value.int_value, std::move(r));
+        }
+      }
+      row_conversions = metrics.Snapshot().row_conversions;
+      source.reset();
+    }
+
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    if (mode.expect_spill) {
+      EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    } else {
+      EXPECT_EQ(row_conversions, 0U);
+    }
+    ASSERT_EQ(actual.size(), expected.size());
+    for (auto& [k, accs] : expected) {
+      const auto it = actual.find(k);
+      ASSERT_NE(it, actual.end());
+      for (size_t a = 0; a < accs.size(); ++a) {
+        ASSIGN_OR_ASSERT_FAIL(Value, ref, accs[a].TryFinish());
+        expect_row_close(it->second[1 + a], ref);
+      }
+    }
+  }
+}
+
+TEST(PipelineP3bTest, VarianceAndStddevQ39ShapeUngroupedAndModifiers) {
+  const Schema q39_in(
+      "inv",
+      {Column("w_name", ValueType::kVarChar), Column("w_sk", ValueType::kInt64),
+       Column("i_sk", ValueType::kInt64), Column("d_moy", ValueType::kInt64),
+       Column("qty", ValueType::kInt64)});
+  const Schema q39_out(
+      "o",
+      {Column("w_name", ValueType::kVarChar), Column("w_sk", ValueType::kInt64),
+       Column("i_sk", ValueType::kInt64), Column("d_moy", ValueType::kInt64),
+       Column("stdev", ValueType::kDouble),
+       Column("mean", ValueType::kDouble)});
+  const std::vector<Expression> q39_keys = {
+      ColumnValueExp("w_name"), ColumnValueExp("w_sk"), ColumnValueExp("i_sk"),
+      ColumnValueExp("d_moy")};
+  const std::vector<Expression> q39_aggs = {
+      AggregateExpressionExp(AggregationType::kStddevSamp,
+                             ColumnValueExp("qty")),
+      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("qty"))};
+  constexpr size_t kBudget = size_t{64} << 20;
+  TestKnobsGuard knobs(kBudget);
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(kBudget));
+  PipelineContext ctx(nullptr, std::move(grant), 4);
+  OocGroupAggSink q39_sink(q39_in, q39_keys, q39_aggs, q39_out);
+  ASSERT_TRUE(q39_sink.SupportsParallelConsume());
+  ASSERT_SUCCESS(q39_sink.Init(&ctx, 4));
+  ASSERT_TRUE(q39_sink.CompactCapableForTest());
+
+  OocQueryMetrics metrics;
+  size_t out_rows = 0;
+  uint64_t row_conversions = 0;
+  {
+    OocQueryScope scope(&metrics);
+    ASSERT_SUCCESS(RunParallelTasks(4, [&](size_t wi) -> Status {
+      DataChunk chunk(q39_in, kDefaultVectorSize);
+      for (int i = 0; i < 1200; ++i) {
+        const int g = i % 200;
+        chunk.Append(
+            Row({Value("wh_" + std::to_string(g % 5)), Value(int64_t{g % 5}),
+                 Value(int64_t{g}), Value(int64_t{(g % 2) + 1}),
+                 Value(int64_t{(i * 13 + static_cast<int>(wi)) % 97})}));
+        if (chunk.Size() == kDefaultVectorSize) {
+          RETURN_IF_FAIL(TestConsumeChunk(q39_sink, &ctx, wi, chunk));
+          chunk.Reset();
+        }
+      }
+      if (chunk.Size() > 0) {
+        RETURN_IF_FAIL(TestConsumeChunk(q39_sink, &ctx, wi, chunk));
+      }
+      return Status::kSuccess;
+    }));
+    ASSERT_SUCCESS(q39_sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          q39_sink.Finalize(&ctx));
+    ASSERT_SUCCESS(source->Open(&ctx));
+    DataChunk output;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, got,
+                            TestNextChunk(*source, &ctx, &output, 128));
+      if (!got) break;
+      out_rows += output.Size();
+    }
+    row_conversions = metrics.Snapshot().row_conversions;
+    source.reset();
+  }
+
+  EXPECT_EQ(out_rows, 200U);
+  EXPECT_EQ(row_conversions, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+
+  const Schema scalar_in("s", {Column("x", ValueType::kDouble)});
+  const Schema scalar_out("o", {Column("ss", ValueType::kDouble),
+                                Column("sp", ValueType::kDouble)});
+  OocGroupAggSink scalar_sink(
+      scalar_in, {},
+      {AggregateExpressionExp(AggregationType::kStddevSamp,
+                              ColumnValueExp("x")),
+       AggregateExpressionExp(AggregationType::kStddevPop,
+                              ColumnValueExp("x"))},
+      scalar_out);
+  ASSERT_TRUE(scalar_sink.SupportsParallelConsume());
+  ASSERT_SUCCESS(scalar_sink.Init(&ctx, 2));
+  ASSERT_TRUE(scalar_sink.CompactCapableForTest());
+  DataChunk c0(scalar_in);
+  c0.Append(Row({Value(10.0)}));
+  c0.Append(Row({Value(20.0)}));
+  DataChunk c1(scalar_in);
+  c1.Append(Row({Value(30.0)}));
+  ASSERT_SUCCESS(TestConsumeChunk(scalar_sink, &ctx, 0, c0));
+  ASSERT_SUCCESS(TestConsumeChunk(scalar_sink, &ctx, 1, c1));
+  ASSERT_SUCCESS(scalar_sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, scalar_src,
+                        scalar_sink.Finalize(&ctx));
+  ASSERT_SUCCESS(scalar_src->Open(&ctx));
+  DataChunk scalar_res;
+  ASSIGN_OR_ASSERT_FAIL(bool, got_scalar,
+                        TestNextChunk(*scalar_src, &ctx, &scalar_res, 16));
+  ASSERT_TRUE(got_scalar);
+  ASSERT_EQ(scalar_res.Size(), 1U);
+  EXPECT_NEAR(scalar_res.RowAt(0)[0].value.double_value, 10.0, 1e-12);
+  EXPECT_NEAR(scalar_res.RowAt(0)[1].value.double_value,
+              10.0 * std::sqrt(2.0 / 3.0), 1e-12);
+  scalar_src.reset();
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+
+  {
+    auto distinct_agg = std::make_shared<AggregateExpression>(
+        AggregationType::kStddevSamp, ColumnValueExp("x"), /*distinct=*/true);
+    OocGroupAggSink distinct_sink(
+        scalar_in, {}, {distinct_agg},
+        Schema("o", {Column("ss", ValueType::kDouble)}));
+    EXPECT_FALSE(distinct_sink.SupportsParallelConsume());
+    ASSERT_SUCCESS(distinct_sink.Init(&ctx, 2));
+    EXPECT_FALSE(distinct_sink.CompactCapableForTest());
+  }
+
+  auto filter_agg = std::make_shared<AggregateExpression>(
+      AggregationType::kVarSamp, ColumnValueExp("x"));
+  filter_agg->SetWhereFilter(BinaryExpressionExp(ColumnValueExp("x"),
+                                                 BinaryOperation::kGreaterThan,
+                                                 ConstantValueExp(Value(0.0))));
+  OocGroupAggSink filter_sink(scalar_in, {}, {filter_agg},
+                              Schema("o", {Column("vs", ValueType::kDouble)}));
+  EXPECT_TRUE(filter_sink.SupportsParallelConsume());
+  ASSERT_SUCCESS(filter_sink.Init(&ctx, 2));
+  EXPECT_FALSE(filter_sink.CompactCapableForTest());
+  DataChunk f0(scalar_in);
+  f0.Append(Row({Value(-50.0)}));
+  f0.Append(Row({Value(10.0)}));
+  f0.Append(Row({Value(20.0)}));
+  DataChunk f1(scalar_in);
+  f1.Append(Row({Value(-1.0)}));
+  f1.Append(Row({Value(30.0)}));
+  ASSERT_SUCCESS(TestConsumeChunk(filter_sink, &ctx, 0, f0));
+  ASSERT_SUCCESS(TestConsumeChunk(filter_sink, &ctx, 1, f1));
+  ASSERT_SUCCESS(filter_sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, filter_src,
+                        filter_sink.Finalize(&ctx));
+  ASSERT_SUCCESS(filter_src->Open(&ctx));
+  DataChunk filter_res;
+  ASSIGN_OR_ASSERT_FAIL(bool, got_filter,
+                        TestNextChunk(*filter_src, &ctx, &filter_res, 16));
+  ASSERT_TRUE(got_filter);
+  ASSERT_EQ(filter_res.Size(), 1U);
+  EXPECT_NEAR(filter_res.RowAt(0)[0].value.double_value, 100.0, 1e-12);
+  filter_src.reset();
+
+  const Schema u64_in(
+      "u", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema u64_out(
+      "o", {Column("k", ValueType::kInt64), Column("vs", ValueType::kDouble)});
+  OocGroupAggSink u64_sink(
+      u64_in, {ColumnValueExp("k")},
+      {AggregateExpressionExp(AggregationType::kVarSamp, ColumnValueExp("v"))},
+      u64_out);
+  ASSERT_SUCCESS(u64_sink.Init(&ctx, 1));
+  ASSERT_TRUE(u64_sink.CompactCapableForTest());
+  DataChunk uc(u64_in);
+  uc.Append(Row({Value(int64_t{1}), Value(int64_t{1}).WithUnsigned()}));
+  uc.Append(Row({Value(int64_t{1}), Value(int64_t{2}).WithUnsigned()}));
+  uc.Append(Row({Value(int64_t{1}), Value(int64_t{-1}).WithUnsigned()}));
+  ASSERT_SUCCESS(TestConsumeChunk(u64_sink, &ctx, 0, uc));
+  ASSERT_SUCCESS(u64_sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, u64_src,
+                        u64_sink.Finalize(&ctx));
+  ASSERT_SUCCESS(u64_src->Open(&ctx));
+  DataChunk u64_res;
+  ASSIGN_OR_ASSERT_FAIL(bool, got_u64,
+                        TestNextChunk(*u64_src, &ctx, &u64_res, 16));
+  ASSERT_TRUE(got_u64);
+  ASSERT_EQ(u64_res.Size(), 1U);
+  EXPECT_GT(u64_res.RowAt(0)[1].value.double_value, 1.0e20);
+  u64_src.reset();
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
 }  // namespace
