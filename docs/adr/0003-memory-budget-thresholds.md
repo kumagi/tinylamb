@@ -117,6 +117,13 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
   一時的な予算不足後の再試行を判定する。
 
 回収フックは待たない。ラッチは `try_lock` で取り、取れなければその対象を諦める。
+待つのは予約側に限る: `TlcsFile` のフックはスキップしたラッチをスレッドローカルに数え、
+`ReserveColumnarWithReclaim`（`PinBlockColumn` と FOR/BP ピンバッファ用、`TlcsFile` のロック非保持で呼ぶ）は
+失敗した `kColumnar` 予約を、自身の回収パスが他スレッド保持のラッチをスキップしたとき、
+または `ReclaimableColumnarBytesEstimate()` がまだ要求量以上のとき（解放した分を他スレッドに取られた）だけ再試行する
+（最大 64 回、yield / 最大 1 ms スリープのバックオフ、ステートメントタイムアウト・キャンセルで打ち切り）。
+並列ワーカー同士の回収競合だけによる偽の `kMemoryLimitExceeded` を防ぎ、
+本当に追い出せるものが無いパスは従来どおり即座に失敗する。
 
 `kColumnar` 限定回収と回収可能バイト推定:
 

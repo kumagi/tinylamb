@@ -363,6 +363,11 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   size_t EvictDecodedCacheForTest(size_t target_bytes) const noexcept {
     return EvictDecodedCacheForReclaim(target_bytes);
   }
+  // Holds the reclaim bridge latch the way a peer thread mid-eviction does, so
+  // this file's kColumnar reclaim hook skips it.
+  [[nodiscard]] std::unique_lock<std::mutex> HoldReclaimBridgeForTest() const {
+    return std::unique_lock<std::mutex>(cache_reclaim_bridge_->mu);
+  }
   [[nodiscard]] bool HasResidentMmapForTest() const noexcept {
     std::shared_lock lk(resident_mu_);
     return resident_mmap_ != nullptr && resident_mmap_->IsValid();

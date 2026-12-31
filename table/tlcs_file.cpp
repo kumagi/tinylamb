@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -144,6 +146,53 @@ std::optional<uint64_t> ParseU64Env(const char* name, bool trim_tail) noexcept {
   return (ec == std::errc{} && e == s.data() + s.size())
              ? std::optional<uint64_t>(v)
              : std::nullopt;
+}
+
+// Latches a TlcsFile kColumnar reclaim hook skipped on this thread because
+// another thread held them. Hooks never block (docs/lock_order.md), so a pass
+// can come up short while a peer is mid-eviction on the same file; this
+// counter tells that pass apart from one that found nothing to evict.
+thread_local uint64_t tl_contended_reclaim_skips = 0;
+
+void NoteContendedReclaimSkip() noexcept { ++tl_contended_reclaim_skips; }
+
+// kColumnar TryReserveWithReclaim for TlcsFile pins that retries, with bounded
+// backoff, a pass that failed only because of peer threads: some TlcsFile hook
+// skipped a latch another thread held (once that holder finishes, the retry
+// sees its freed bytes or evicts what was skipped), or a peer consumed the
+// bytes this pass freed while evictable cache bytes remain. A pass that found
+// nothing to evict still fails at once. Call with no TlcsFile lock held (as
+// for every TryReserveWithReclaim); hooks never re-enter, so a skipped latch
+// is never held by this thread.
+bool ReserveColumnarWithReclaim(size_t bytes, Status* status_out) {
+  constexpr uint32_t kMaxRetries = 64;
+  constexpr uint32_t kYieldRetries = 2;
+  auto& budget = Budget::Global();
+  for (uint32_t attempt = 0;; ++attempt) {
+    const uint64_t skips_before = tl_contended_reclaim_skips;
+    if (budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, bytes,
+                                     status_out)) {
+      return true;
+    }
+    if (attempt >= kMaxRetries ||
+        (tl_contended_reclaim_skips == skips_before &&
+         budget.ReclaimableColumnarBytesEstimate() < bytes)) {
+      return false;
+    }
+    if (Status st = Transaction::CheckThreadStatementTimeout(); !st.ok()) {
+      if (status_out != nullptr) {
+        *status_out = st;
+      }
+      return false;
+    }
+    if (attempt < kYieldRetries) {
+      std::this_thread::yield();
+    } else {
+      const uint32_t shift = std::min<uint32_t>(attempt - kYieldRetries, 6);
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(std::min<uint32_t>(1000, 25U << shift)));
+    }
+  }
 }
 
 size_t EffectiveColPoolMax() noexcept {
@@ -3188,8 +3237,7 @@ struct TlcsFile::Helper {
   static StatusOr<std::shared_ptr<ChargedByteBuffer>> AllocChargedBytes(
       size_t bytes, const char* oom_msg) {
     Status reserve_st;
-    if (bytes > 0 && !Budget::Global().TryReserveWithReclaim(
-                         MemoryPoolKind::kColumnar, bytes, &reserve_st)) {
+    if (bytes > 0 && !ReserveColumnarWithReclaim(bytes, &reserve_st)) {
       return reserve_st;
     }
     std::shared_ptr<ChargedByteBuffer> buf;
@@ -3418,7 +3466,9 @@ struct TlcsFile::Helper {
         [weak = std::move(weak)](size_t target) -> size_t {
           if (auto br = weak.lock()) {
             std::unique_lock<std::mutex> lk(br->mu, std::try_to_lock);
-            if (lk.owns_lock() && br->self != nullptr) {
+            if (!lk.owns_lock()) {
+              NoteContendedReclaimSkip();
+            } else if (br->self != nullptr) {
               return br->self->EvictDecodedCacheForReclaim(target);
             }
           }
@@ -3631,7 +3681,9 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
   size_t freed = 0;
   {
     std::unique_lock lk(cache_mu_, std::try_to_lock);
-    if (lk.owns_lock() && (cache_bytes_ > 0 || encoded_cache_bytes_ > 0)) {
+    if (!lk.owns_lock()) {
+      NoteContendedReclaimSkip();
+    } else if (cache_bytes_ > 0 || encoded_cache_bytes_ > 0) {
       size_t cf = 0;
       const auto stop = [&] { return cf >= target_bytes; };
       try {
@@ -3657,7 +3709,9 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     size_t dir_freed = 0;
     {
       std::unique_lock lk(dir_cache_mu_, std::try_to_lock);
-      if (lk.owns_lock()) {
+      if (!lk.owns_lock()) {
+        NoteContendedReclaimSkip();
+      } else {
         DrainLru(
             dir_cache_lru_, dir_cache_map_, dir_cache_bytes_, dir_freed,
             [&] { return freed + dir_freed >= target_bytes; },
@@ -3725,7 +3779,11 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
         size_t drained = 0;
         {
           std::unique_lock lk(sh.mu, std::try_to_lock);
-          if (!lk.owns_lock() || sh.bytes == 0) {
+          if (!lk.owns_lock()) {
+            NoteContendedReclaimSkip();
+            break;
+          }
+          if (sh.bytes == 0) {
             break;
           }
           DrainLru(
@@ -3757,7 +3815,9 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     std::shared_ptr<const LSTableStore> old_res;
     {
       std::unique_lock lk(resident_mu_, std::try_to_lock);
-      if (lk.owns_lock() && resident_store_ != nullptr) {
+      if (!lk.owns_lock()) {
+        NoteContendedReclaimSkip();
+      } else if (resident_store_ != nullptr) {
         old_res = std::move(resident_store_);
         SubReclaimableBytes(resident_store_bytes_);
         resident_store_bytes_ = 0;
@@ -3779,7 +3839,9 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     size_t vbf = 0;
     {
       std::unique_lock lk(varchar_bounds_mu_, std::try_to_lock);
-      if (lk.owns_lock() && varchar_bounds_bytes_ > 0) {
+      if (!lk.owns_lock()) {
+        NoteContendedReclaimSkip();
+      } else if (varchar_bounds_bytes_ > 0) {
         dropped_vb.swap(varchar_bounds_cache_);
         vbf = varchar_bounds_bytes_;
         varchar_bounds_bytes_ = 0;
@@ -3797,8 +3859,10 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     size_t pf = 0;
     {
       std::unique_lock lk(parachute_mu_, std::try_to_lock);
-      if (lk.owns_lock() && cached_parachute_ != nullptr &&
-          cached_parachute_.use_count() == 1) {
+      if (!lk.owns_lock()) {
+        NoteContendedReclaimSkip();
+      } else if (cached_parachute_ != nullptr &&
+                 cached_parachute_.use_count() == 1) {
         dropped_p = std::move(cached_parachute_);
         pf = cached_parachute_bytes_;
         cached_parachute_bytes_ = 0;
@@ -4133,8 +4197,7 @@ StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
     }
     const size_t cb = EstimateDecodedChunkBytes(owner->chunk);
     Status reserve_st;
-    if (cb > 0 && !Budget::Global().TryReserveWithReclaim(
-                      MemoryPoolKind::kColumnar, cb, &reserve_st)) {
+    if (cb > 0 && !ReserveColumnarWithReclaim(cb, &reserve_st)) {
       return reserve_st;
     }
     owner->charged_bytes = cb;

@@ -20,7 +20,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -30,9 +32,13 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <mutex>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "common/crc32c.hpp"
@@ -8982,6 +8988,207 @@ TEST(TlcsFileTest, TableIncarnationHintReflectsCachedColumns) {
   payload.reset();
   EXPECT_EQ(inc.EvictIdleColumnsForHeadroom(kBytes), 0U);
   EXPECT_EQ(budget.ReclaimableColumnarBytesEstimate(), 0U);
+}
+
+constexpr uint32_t kPinTestBlockRows = 32768;
+
+const Schema& PinTestSchema() {
+  static const Schema schema(
+      "pin_t",
+      {Column("k", ValueType::kInt64), Column("d", ValueType::kDouble),
+       Column("s", ValueType::kVarChar), Column("n", ValueType::kInt64)});
+  return schema;
+}
+
+std::string PinTestVarchar(int64_t row) {
+  return "s" + std::to_string(row % 977);
+}
+
+// Writes `rows` rows of PinTestSchema() straight into a standalone .tlcs file
+// (no heap inserts) so multi-block files stay cheap to build.
+void WritePinTestTlcs(const std::string& prefix, int64_t rows,
+                      std::string* path) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(ctx, PinTestSchema()));
+  *path = prefix + ".pin.tlcs";
+  int64_t i = 0;
+  auto next = [&](Row& row) -> StatusOr<bool> {
+    if (i == rows) {
+      return false;
+    }
+    row = Row({Value(i), Value(static_cast<double>(i) * 0.5),
+               i % 13 == 0 ? Value() : Value(PinTestVarchar(i)),
+               i % 7 == 0 ? Value() : Value((i * 3) - 5)});
+    ++i;
+    return true;
+  };
+  ASSIGN_OR_ASSERT_FAIL(
+      PendingTlcsCommit, pending,
+      WriteTlcsTempFile(ctx.txn_, table, nullptr, *path + ".tmp", next));
+  std::vector<page_id_t> stub_pids(pending.block_count);
+  std::iota(stub_pids.begin(), stub_pids.end(), page_id_t{1000});
+  ASSERT_SUCCESS(FinalizeTlcsTempFile(pending, stub_pids, 1));
+  ASSERT_SUCCESS(RenameFinalizedTlcsTemp(pending, *path));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+void RemovePinTestTlcs(const std::string& prefix, const std::string& path) {
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  if (auto db = Database::Create(prefix); db.HasValue()) {
+    db.Value()->DeleteAll();
+  }
+}
+
+// Number of cells in `c` (column `col` of block `block_idx`) that differ from
+// the values WritePinTestTlcs generated.
+uint64_t CountPinTestMismatches(const TlcsFile::DecodedColumnChunk& c,
+                                slot_t col, uint32_t block_idx) {
+  uint64_t bad = c.row_count == kPinTestBlockRows ? 0 : 1;
+  const int64_t base = int64_t{block_idx} * kPinTestBlockRows;
+  for (uint32_t r = 0; r < c.row_count && bad == 0; ++r) {
+    const int64_t i = base + r;
+    switch (col) {
+      case 0:
+        bad += c.IsNull(r) || c.IntAt(r) != i ? 1 : 0;
+        break;
+      case 1:
+        bad += c.IsNull(r) || std::bit_cast<double>(c.IntAt(r)) !=
+                                  static_cast<double>(i) * 0.5
+                   ? 1
+                   : 0;
+        break;
+      case 2:
+        bad +=
+            i % 13 == 0
+                ? (c.IsNull(r) ? 0 : 1)
+                : (c.IsNull(r) || c.VarcharAt(r) != PinTestVarchar(i) ? 1 : 0);
+        break;
+      default:
+        bad += i % 7 == 0 ? (c.IsNull(r) ? 0 : 1)
+                          : (c.IsNull(r) || c.IntAt(r) != (i * 3) - 5 ? 1 : 0);
+        break;
+    }
+  }
+  return bad;
+}
+
+TEST(TlcsFileTest, ParallelPinsRetryColumnarReclaimRacingPeers) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const std::string prefix = "tlcs_pin_reclaim_" + RandomString();
+  constexpr uint32_t kBlocks = 16;
+  constexpr size_t kWorkers = 8;
+  constexpr uint32_t kRounds = 4;
+  constexpr slot_t kCols = 4;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(
+      WritePinTestTlcs(prefix, int64_t{kBlocks} * kPinTestBlockRows, &path));
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{6} << 20,
+                      /*check_rss_pressure=*/false);
+  const size_t columnar_before_open = budget.ColumnarUsed();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, PinTestSchema()));
+  ASSERT_EQ(tlcs->BlockCount(), kBlocks);
+  ASSERT_FALSE(tlcs->HasResidentMmapForTest());
+  std::array<uint64_t, kWorkers> pinned{};
+  std::array<uint64_t, kWorkers> oom{};
+  std::array<uint64_t, kWorkers> other_errors{};
+  std::array<uint64_t, kWorkers> mismatches{};
+
+  const Status run = RunParallelTasks(kWorkers, [&](size_t w) {
+    TlcsFile::MmapReadContext ctx;
+    for (uint32_t round = 0; round < kRounds; ++round) {
+      for (uint32_t i = 0; i < kBlocks; ++i) {
+        const auto bi = static_cast<uint32_t>((i + (w * 2)) % kBlocks);
+        for (slot_t col = 0; col < kCols; ++col) {
+          auto pin = tlcs->PinBlockColumn(bi, col, PinTestSchema(), &ctx);
+          if (!pin.HasValue()) {
+            ++(pin.GetStatus().GetCode() == StatusCode::kMemoryLimitExceeded
+                   ? oom[w]
+                   : other_errors[w]);
+            continue;
+          }
+          ++pinned[w];
+          mismatches[w] +=
+              CountPinTestMismatches(*pin.Value().Chunk(), col, bi);
+        }
+      }
+    }
+  });
+  const uint64_t columnar_after_scan = budget.ColumnarUsed();
+  tlcs.reset();
+
+  ASSERT_SUCCESS(run);
+  const auto sum = [](const auto& a) {
+    return std::accumulate(a.begin(), a.end(), uint64_t{0});
+  };
+  EXPECT_EQ(sum(oom), 0U);
+  EXPECT_EQ(sum(other_errors), 0U);
+  EXPECT_EQ(sum(mismatches), 0U);
+  EXPECT_EQ(sum(pinned), uint64_t{kWorkers} * kRounds * kBlocks * kCols);
+  EXPECT_LE(columnar_after_scan, budget.ColumnarPoolLimit());
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before_open);
+}
+
+TEST(TlcsFileTest, PinWaitsOutPeerHoldingReclaimLatchInsteadOfFailing) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const std::string prefix = "tlcs_pin_latch_" + RandomString();
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(
+      WritePinTestTlcs(prefix, int64_t{2} * kPinTestBlockRows, &path));
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{6} << 20,
+                      /*check_rss_pressure=*/false);
+  const size_t columnar_before_open = budget.ColumnarUsed();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, PinTestSchema()));
+  // Stands in for bytes a peer's in-flight eviction is about to release.
+  ProcessMemoryCharge peer_bytes(MemoryPoolKind::kColumnar);
+  ASSERT_TRUE(peer_bytes.TryAdd(
+      budget.ColumnarPoolLimit() - budget.ColumnarUsed(), false));
+  ASSERT_LT(budget.ReclaimableColumnarBytesEstimate(), size_t{64} << 10);
+  std::atomic<int> stage{0};
+  const auto wait_for_stage = [&](int s) {
+    for (int i = 0; i < 5000 && stage.load(std::memory_order_acquire) < s;
+         ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  Status pin_status = Status::kSuccess;
+  uint64_t mismatches = 1;
+
+  const Status run = RunParallelTasks(2, [&](size_t i) {
+    if (i == 0) {
+      const std::unique_lock<std::mutex> peer_latch =
+          tlcs->HoldReclaimBridgeForTest();
+      stage.store(1, std::memory_order_release);
+      wait_for_stage(2);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      peer_bytes.ReleaseAll();
+      return;
+    }
+    wait_for_stage(1);
+    stage.store(2, std::memory_order_release);
+    auto pin = tlcs->PinBlockColumn(1, 2, PinTestSchema());
+    pin_status = pin.GetStatus();
+    if (pin.HasValue()) {
+      mismatches = CountPinTestMismatches(*pin.Value().Chunk(), 2, 1);
+    }
+  });
+  tlcs.reset();
+
+  ASSERT_SUCCESS(run);
+  EXPECT_EQ(stage.load(), 2);
+  EXPECT_SUCCESS(pin_status);
+  EXPECT_EQ(mismatches, 0U);
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before_open);
 }
 
 }  // namespace

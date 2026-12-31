@@ -64,8 +64,9 @@ waiting on an outer one.
 1d. Table / TLCS leaf locks (`table/lstable_bridge.hpp`, `table/tlcs_file.hpp`,
     `table/tlcs_file.cpp`): `LSTableBridge::full_pax_mutex_` (guards lazy
     `GetOrBuildFullPaxChunk` rebuild/cache), `TlcsFile::CacheReclaimBridge::mu`
-    (acquired via `std::try_to_lock` by the `kColumnar` reclaim hook and
-    exclusively on `TlcsFile` close), `TlcsFile::stream_cache_shards_[i].mu`
+    (acquired via `std::try_to_lock` by the `kColumnar` reclaim hook,
+    exclusively on `TlcsFile` close and by `HoldReclaimBridgeForTest`),
+    `TlcsFile::stream_cache_shards_[i].mu`
     (64 cache-line-aligned shards, never nested across shards),
     `TlcsFile::varchar_bounds_mu_`, `TlcsFile::parachute_mu_` (with
     `parachute_cv_` for cold singleflight decode), and `g_tlcs_col_access_mu` (optional
@@ -412,6 +413,16 @@ and `lock-order` jobs.
     `varchar_bounds_mu_`, `parachute_mu_` — executor pool, and JIT reclaim hooks skip
     immediately on a failed `std::try_to_lock`). Reclaim hooks must never
     re-enter `TryReserveWithReclaim`.
+  - Waiting for a contended latch happens on the reserving side, never in a
+    hook: `TlcsFile` hooks count each skipped latch in a thread-local counter,
+    and `ReserveColumnarWithReclaim` (`table/tlcs_file.cpp`, used for
+    `PinBlockColumn` and FOR/BP pin buffers, called with no `TlcsFile` lock
+    held) retries a failed `kColumnar` reservation only when its own pass
+    skipped a latch held by another thread, or when
+    `ReclaimableColumnarBytesEstimate()` still covers the request (a peer took
+    the bytes the pass freed). It makes at most 64 retries with yield / ≤ 1 ms
+    sleep backoff and stops on statement timeout or cancellation. It adds no
+    mutex, condition variable, or lock-order edge.
 - **Columnar-only reclaim, non-reclaiming reservations, `RevokeLentFloor`, and
   `used_bytes` hints (ADR 0003 / ADR 0004)**:
   - `ProcessMemoryBudget::TryReserveReclaimingColumnar` invokes
