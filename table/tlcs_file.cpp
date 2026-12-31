@@ -159,24 +159,28 @@ void NoteContendedReclaimSkip() noexcept { ++tl_contended_reclaim_skips; }
 // kColumnar TryReserveWithReclaim for TlcsFile pins that retries, with bounded
 // backoff, a pass that failed only because of peer threads: some TlcsFile hook
 // skipped a latch another thread held (once that holder finishes, the retry
-// sees its freed bytes or evicts what was skipped), or a peer consumed the
-// bytes this pass freed while evictable cache bytes remain. A pass that found
-// nothing to evict still fails at once. Call with no TlcsFile lock held (as
-// for every TryReserveWithReclaim); hooks never re-enter, so a skipped latch
-// is never held by this thread.
+// sees its freed bytes or evicts what was skipped), or kColumnar bytes were
+// released or reclaimed during the pass (ColumnarReleaseEpoch() moved) yet a
+// peer consumed them while evictable cache bytes remain. A pass that made no
+// such progress (nothing evicted or released, an injected failure, or
+// reclaimable hints the hooks could not act on) fails at once. Call with no
+// TlcsFile lock held (as for every TryReserveWithReclaim); hooks never
+// re-enter, so a skipped latch is never held by this thread.
 bool ReserveColumnarWithReclaim(size_t bytes, Status* status_out) {
   constexpr uint32_t kMaxRetries = 64;
   constexpr uint32_t kYieldRetries = 2;
   auto& budget = Budget::Global();
   for (uint32_t attempt = 0;; ++attempt) {
     const uint64_t skips_before = tl_contended_reclaim_skips;
+    const uint64_t epoch_before = budget.ColumnarReleaseEpoch();
     if (budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, bytes,
                                      status_out)) {
       return true;
     }
-    if (attempt >= kMaxRetries ||
-        (tl_contended_reclaim_skips == skips_before &&
-         budget.ReclaimableColumnarBytesEstimate() < bytes)) {
+    const bool progress = tl_contended_reclaim_skips != skips_before ||
+                          (budget.ColumnarReleaseEpoch() != epoch_before &&
+                           budget.ReclaimableColumnarBytesEstimate() >= bytes);
+    if (attempt >= kMaxRetries || !progress) {
       return false;
     }
     if (Status st = Transaction::CheckThreadStatementTimeout(); !st.ok()) {

@@ -127,10 +127,12 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
 待つのは予約側に限る: `TlcsFile` のフックはスキップしたラッチをスレッドローカルに数え、
 `ReserveColumnarWithReclaim`（`PinBlockColumns` / `PinBlockColumn` と FOR/BP ピンバッファ用、`TlcsFile` のロック非保持で呼ぶ）は
 失敗した `kColumnar` 予約を、自身の回収パスが他スレッド保持のラッチをスキップしたとき、
-または `ReclaimableColumnarBytesEstimate()` がまだ要求量以上のとき（解放した分を他スレッドに取られた）だけ再試行する
+または パス中に `ColumnarReleaseEpoch()` が進み（`kColumnar` の解放か、ステージの回収があった）
+かつ `ReclaimableColumnarBytesEstimate()` がまだ要求量以上のとき（解放した分を他スレッドに取られた）だけ再試行する
 （最大 64 回、yield / 最大 1 ms スリープのバックオフ、ステートメントタイムアウト・キャンセルで打ち切り）。
 並列ワーカー同士の回収競合だけによる偽の `kMemoryLimitExceeded` を防ぎ、
-本当に追い出せるものが無いパスは従来どおり即座に失敗する。
+本当に追い出せるものが無いパス（注入失敗や、フックが追い出せない `used_bytes` ヒント。
+例: 他プールの圧迫下でピンされたキャッシュ）は、推定値が要求量以上でも即座に失敗する。
 
 `kColumnar` 限定回収と回収可能バイト推定:
 

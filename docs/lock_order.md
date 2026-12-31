@@ -423,8 +423,13 @@ and `lock-order` jobs.
     `PinBlockColumns` / `PinBlockColumn` and FOR/BP pin buffers, called with
     no `TlcsFile` lock held) retries a failed `kColumnar` reservation only
     when its own pass skipped a latch held by another thread, or when
+    `ColumnarReleaseEpoch()` advanced during the pass (`kColumnar` bytes were
+    released or a stage reclaimed some) and
     `ReclaimableColumnarBytesEstimate()` still covers the request (a peer took
-    the bytes the pass freed). It makes at most 64 retries with yield / ≤ 1 ms
+    the bytes the pass freed). A pass with neither (an injected failure, or
+    `used_bytes` hints that the hooks could not evict, e.g. a pinned cache
+    under another pool's pressure) fails at once even when the estimate covers
+    the request. It makes at most 64 retries with yield / ≤ 1 ms
     sleep backoff and stops on statement timeout or cancellation. It adds no
     mutex, condition variable, or lock-order edge.
 - **Columnar-only reclaim, non-reclaiming reservations, `RevokeLentFloor`, and

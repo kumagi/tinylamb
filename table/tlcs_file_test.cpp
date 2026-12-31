@@ -9422,5 +9422,103 @@ TEST(TlcsFileTest, PinBlockColumnsCoalescesUnmappedReadsAcrossColumns) {
   EXPECT_EQ(budget.ColumnarUsed(), columnar_before_open);
 }
 
+TEST(TlcsFileTest, PinFailsOnInjectedReserveFailureDespiteWarmStreamCache) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const std::string prefix = "tlcs_pin_inject_" + RandomString();
+  constexpr slot_t kCols = 4;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(
+      WritePinTestTlcs(prefix, int64_t{2} * kPinTestBlockRows, &path));
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  const size_t columnar_before_open = budget.ColumnarUsed();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, PinTestSchema()));
+  ASSERT_FALSE(tlcs->HasResidentMmapForTest());
+  const std::array<slot_t, kCols> cols{0, 1, 2, 3};
+  // The stream cache admits a block's decoded chunks on their second decode.
+  for (int hit = 0; hit < 2; ++hit) {
+    std::array<TlcsFile::BufferPin, kCols> warm;
+    ASSERT_SUCCESS(tlcs->PinBlockColumns(0, cols, PinTestSchema(), warm));
+  }
+  ASSERT_GE(budget.ReclaimableColumnarBytesEstimate(),
+            size_t{kPinTestBlockRows} * sizeof(int64_t));
+  const size_t columnar_warm = budget.ColumnarUsed();
+  budget.SetTestMemoryFailCountdown(1);
+
+  auto injected = tlcs->PinBlockColumn(1, 0, PinTestSchema());
+  const size_t columnar_after_failure = budget.ColumnarUsed();
+  uint64_t retried_mismatches = 1;
+  if (auto retried = tlcs->PinBlockColumn(1, 0, PinTestSchema());
+      retried.HasValue()) {
+    retried_mismatches = CountPinTestMismatches(*retried.Value().Chunk(), 0, 1);
+  }
+  tlcs.reset();
+
+  ASSERT_FALSE(injected.HasValue());
+  EXPECT_EQ(injected.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(columnar_after_failure, columnar_warm);
+  EXPECT_EQ(retried_mismatches, 0U);
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before_open);
+}
+
+TEST(TlcsFileTest, PinFailsFastWhenReclaimableHintsCannotBeEvicted) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const std::string prefix = "tlcs_pin_unevictable_" + RandomString();
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(
+      WritePinTestTlcs(prefix, int64_t{2} * kPinTestBlockRows, &path));
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{6} << 20,
+                      /*check_rss_pressure=*/false);
+  const size_t columnar_before_open = budget.ColumnarUsed();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, PinTestSchema()));
+  ASSERT_FALSE(tlcs->HasResidentMmapForTest());
+  // A cache that advertises its bytes as reclaimable but never gives any back
+  // (e.g. every entry pinned by a running query).
+  auto hint = std::make_shared<std::atomic<size_t>>(0);
+  uint64_t reclaim_passes = 0;
+  std::optional<ScopedReclaimHook> pinned_cache;
+  pinned_cache.emplace(
+      ReclaimStage::kColumnar,
+      [&](size_t) {
+        ++reclaim_passes;
+        return size_t{0};
+      },
+      ReclaimRecency{}, hint);
+  ProcessMemoryCharge pinned(MemoryPoolKind::kColumnar);
+  ASSERT_TRUE(
+      pinned.TryAdd(budget.ColumnarPoolLimit() - budget.ColumnarUsed(), false));
+  hint->store(pinned.Bytes(), std::memory_order_release);
+  ASSERT_GE(budget.ReclaimableColumnarBytesEstimate(),
+            size_t{kPinTestBlockRows} * sizeof(int64_t));
+
+  auto starved = tlcs->PinBlockColumn(1, 0, PinTestSchema());
+  const uint64_t passes = reclaim_passes;
+  hint->store(0, std::memory_order_release);
+  pinned_cache.reset();
+  pinned.ReleaseAll();
+  uint64_t relieved_mismatches = 1;
+  if (auto relieved = tlcs->PinBlockColumn(1, 0, PinTestSchema());
+      relieved.HasValue()) {
+    relieved_mismatches =
+        CountPinTestMismatches(*relieved.Value().Chunk(), 0, 1);
+  }
+  tlcs.reset();
+
+  ASSERT_FALSE(starved.HasValue());
+  EXPECT_EQ(starved.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_GE(passes, 1U);
+  EXPECT_LE(passes, 2U);
+  EXPECT_EQ(relieved_mismatches, 0U);
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before_open);
+}
+
 }  // namespace
 }  // namespace tinylamb
