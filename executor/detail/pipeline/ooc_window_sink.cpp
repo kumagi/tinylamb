@@ -14866,6 +14866,9 @@ Status OocWindowSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
       if (w->sorter != nullptr) {
         RETURN_IF_FAIL(w->sorter->ForceSpillCurrentRun());
       }
+      if (w->partitioner != nullptr) {
+        RETURN_IF_FAIL(w->partitioner->FlushStagedTiles());
+      }
       w->grant_cache->FlushUnusedCache();
     }
     return Status::kSuccess;

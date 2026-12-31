@@ -3197,6 +3197,9 @@ Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx,
   if (!w.spilled && !w.unique_rows.empty()) {
     RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
   }
+  if (w.partitioner != nullptr) {
+    RETURN_IF_FAIL(w.partitioner->FlushStagedTiles());
+  }
   if (w.grant_cache.has_value()) {
     w.grant_cache->FlushUnusedCache();
   }

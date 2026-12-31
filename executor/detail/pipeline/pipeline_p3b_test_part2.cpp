@@ -37682,5 +37682,104 @@ TEST(PipelineP3bTest, SetOpCoordinatorParallelSpillNativePullAndRetryableOom) {
   }
 }
 
+TEST(PipelineP3bTest,
+     OnSpillRequestedFlushesStagedTilesInParallelWindowAndNativeDistinct) {
+  const TestKnobsGuard knobs(/*op_memory_bytes=*/0, /*always_spill=*/false);
+  QueryMemoryCoordinator coord(nullptr);
+  const Schema in_schema(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  DataChunk batch0(in_schema, 16);
+  DataChunk batch1(in_schema, 16);
+  for (int64_t i = 0; i < 16; ++i) {
+    batch0.Append(Row({Value(i), Value(i * 10)}));
+    batch1.Append(Row({Value(16 + i), Value((16 + i) * 10)}));
+  }
+
+  {
+    const Schema out_schema(
+        "w", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+              Column("rn", ValueType::kInt64)});
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = "ROW_NUMBER";
+    call->partition_by = {ColumnValueExp("p")};
+    call->order_by = {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                      .ascending = true,
+                                      .nulls_first = true}};
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{16} << 20, size_t{16} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    size_t baseline = 0;
+    size_t staged = 0;
+    size_t flushed = 0;
+    size_t rows_out = 0;
+    {
+      OocWindowSink sink(in_schema, out_schema, {{"rn", call}}, false, true,
+                         size_t{4} << 20);
+      ASSERT_TRUE(sink.SupportsParallelConsume());
+      ASSERT_SUCCESS(sink.Init(&ctx, 2));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, batch0));
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+      baseline = ctx.grant.UsedBytes();
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, batch1));
+      staged = ctx.grant.UsedBytes();
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+      flushed = ctx.grant.UsedBytes();
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 64));
+        if (!more) break;
+        rows_out += out.Size();
+      }
+    }
+
+    EXPECT_GT(staged, baseline);
+    EXPECT_EQ(flushed, baseline);
+    EXPECT_EQ(rows_out, 32U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{16} << 20, size_t{16} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    size_t baseline = 0;
+    size_t staged = 0;
+    size_t flushed = 0;
+    size_t rows_out = 0;
+    {
+      OocDistinctSink sink(in_schema, std::vector<slot_t>{0});
+      ASSERT_SUCCESS(sink.Init(&ctx, 2));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, batch0));
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+      baseline = ctx.grant.UsedBytes();
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, batch1));
+      staged = ctx.grant.UsedBytes();
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+      flushed = ctx.grant.UsedBytes();
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 64));
+        if (!more) break;
+        rows_out += out.Size();
+      }
+    }
+
+    EXPECT_GT(staged, baseline);
+    EXPECT_EQ(flushed, baseline);
+    EXPECT_EQ(rows_out, 32U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
