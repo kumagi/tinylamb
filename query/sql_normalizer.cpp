@@ -1627,91 +1627,10 @@ bool CteBodyTakesRestriction(Stmt& body, Txn& ctx, vector<Stmt*>* targets,
       }
     };
     if (!body.GroupBy().empty() && IsSetOp(inner)) {
-      const auto& tree = inner.GetSetOperationTree();
-      const auto& kinds = tree ? tree->kinds : inner.SetOperationKinds();
-      const auto& rest = tree ? tree->branches : inner.UnionAll();
-      Stmt* first = tree ? tree->first.get() : &inner;
-      if ((first == nullptr) || rest.empty() || kinds.size() != rest.size() ||
-          rg::any_of(kinds,
-                     [](SetOperationKind k) {
-                       return k != SetOperationKind::kUnionAll &&
-                              k != SetOperationKind::kUnion;
-                     }) ||
-          rg::any_of(rest, [](const auto& b) { return !b; })) {
-        return false;
-      }
-      StrSet gkeys;
-      if (!ExtractGroupKeyNames(body.GroupBy(), true, &gkeys)) {
-        return false;
-      }
-      vector<Stmt*> branches{first};
-      for (const auto& b : rest) {
-        branches.push_back(b.get());
-      }
-      const size_t ncols = first->SelectList().size();
-      if (ncols == 0) {
-        return false;
-      }
-      vector<Str> shared_tbls;
-      StrSet pass;
-      for (size_t bi = 0; bi < branches.size(); ++bi) {
-        auto* br = branches[bi];
-        if (br->Sources().empty() || br->IsGroupAll() ||
-            br->SelectList().size() != ncols ||
-            !IsSimpleBlock(*br, false, false, false, true)) {
-          return false;
-        }
-        vector<Str> bt;
-        for (size_t si = 0; si < br->Sources().size(); ++si) {
-          const auto& is = br->Sources()[si];
-          if (!IsPlainTableSource(is)) {
-            return false;
-          }
-          if (si == 0 || IsInnerOrCross(is.join_type)) {
-            bt.push_back(is.table);
-          } else if (is.join_type != JT::kLeft) {
-            return false;
-          }
-        }
-        StrSet bc;
-        for (size_t ci = 0; ci < ncols; ++ci) {
-          const auto& it = br->SelectList()[ci];
-          if (!IsCol(it.expression)) {
-            continue;
-          }
-          const auto& cn = Col(it.expression);
-          const Str hn = OutName(first->SelectList()[ci]);
-          if (!hn.empty() && cn.schema.empty() && IdEq(cn.name, hn)) {
-            bc.insert(hn);
-          }
-        }
-        if (bi == 0) {
-          shared_tbls = std::move(bt);
-          pass = std::move(bc);
-        } else {
-          std::erase_if(shared_tbls, [&](const Str& t) {
-            return rg::none_of(bt, [&](const Str& u) { return IdEq(u, t); });
-          });
-          std::erase_if(pass, [&](const Str& c) { return !bc.contains(c); });
-        }
-      }
-      if (shared_tbls.empty() || pass.empty()) {
-        return false;
-      }
-      collect_mapped(
-          body, src.alias,
-          [&](const Str& n, const Str& /*oname*/) -> optional<CteOutMapping> {
-            if (gkeys.contains(Low(n)) && pass.contains(n)) {
-              return CteOutMapping{"", "", n};
-            }
-            return nullopt;
-          });
-      if (outputs->empty()) {
-        return false;
-      }
-      *targets = std::move(branches);
-      *tables_out = std::move(shared_tbls);
-      return true;
+      // Handled per-branch in PushSharedCteRestrictions via
+      // try_push_union_branch_restrictions so non-grouped SetOperationTree
+      // heads and branch-qualified column names are rewritten accurately.
+      return false;
     }
     if (!body.GroupBy().empty() || inner.Sources().empty() ||
         inner.GroupBy().empty() || !IsSimpleBlock(inner, true)) {
@@ -2432,7 +2351,9 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
   };
 
   auto try_push_union_branch_restrictions =
-      [&](Stmt& body, const vector<CteRefSite>& sites) -> bool {
+      [&](Stmt& body, const vector<CteRefSite>& sites,
+          const std::unordered_map<Str, Str>* outer_to_inner =
+              nullptr) -> bool {
     if (!body.WithQueries().empty() || body.UnionByName() ||
         !body.OrderBy().empty() || body.HasLimit() || body.Offset() != 0 ||
         !body.DistinctOn().empty() || body.Qualify() || !IsSetOp(body) ||
@@ -2587,7 +2508,16 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
                   all_mapped = false;
                   return e;
                 }
-                const auto oit = branch_outs[bi].find(Low(c.name));
+                Str lookup = Low(c.name);
+                if (outer_to_inner != nullptr) {
+                  const auto mit = outer_to_inner->find(lookup);
+                  if (mit == outer_to_inner->end()) {
+                    all_mapped = false;
+                    return e;
+                  }
+                  lookup = mit->second;
+                }
+                const auto oit = branch_outs[bi].find(lookup);
                 if (oit == branch_outs[bi].end()) {
                   all_mapped = false;
                   return e;
@@ -2713,10 +2643,55 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       if (try_push_max_limit(body, outputs, sites)) {
         cte_changed = true;
       }
-    } else if (IsSetOp(body) &&
-               try_push_union_branch_restrictions(body, sites)) {
-      ++restriction_pushed;
-      cte_changed = true;
+    } else {
+      auto try_push_grouped_union_cte = [&]() -> bool {
+        if (body.GroupBy().empty() || body.Sources().size() != 1 ||
+            !body.Sources().front().query || !IsSimpleBlock(body, true) ||
+            body.IsGroupAll() || body.IsGroupByAll() ||
+            !body.GroupingSets().empty() || !body.GroupingSetKeys().empty()) {
+          return false;
+        }
+        const auto& src = body.Sources().front();
+        if (!IsPlainDerivedSlot(src) || src.join_condition ||
+            !IsSetOp(*src.query)) {
+          return false;
+        }
+        StrSet gkeys;
+        if (!ExtractGroupKeyNames(body.GroupBy(), true, &gkeys)) {
+          return false;
+        }
+        std::unordered_map<Str, Str> outer_to_inner;
+        StrSet seen_names;
+        for (const auto& item : body.SelectList()) {
+          const Str oname = OutName(item);
+          if (oname.empty()) {
+            continue;
+          }
+          const Str okey = Low(oname);
+          if (!seen_names.insert(okey).second) {
+            outer_to_inner.erase(okey);
+            continue;
+          }
+          if (!IsCol(item.expression)) {
+            continue;
+          }
+          const auto& c = Col(item.expression);
+          if ((c.schema.empty() || IdEq(c.schema, src.alias)) &&
+              c.name != "*" && gkeys.contains(Low(c.name))) {
+            outer_to_inner.emplace(okey, Low(c.name));
+          }
+        }
+        if (outer_to_inner.empty()) {
+          return false;
+        }
+        return try_push_union_branch_restrictions(*src.query, sites,
+                                                  &outer_to_inner);
+      };
+      if ((IsSetOp(body) && try_push_union_branch_restrictions(body, sites)) ||
+          try_push_grouped_union_cte()) {
+        ++restriction_pushed;
+        cte_changed = true;
+      }
     }
     if (try_prune_unused_columns(name, body, sites)) {
       cte_changed = true;

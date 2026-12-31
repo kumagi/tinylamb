@@ -1881,6 +1881,40 @@ TEST_F(SelectRewritesTest, PushSharedCteRestrictionsThroughUnionGroupBy) {
     EXPECT_NE(br->WhereClause()->ToString().find("2002"), std::string::npos);
     EXPECT_NE(br->WhereClause()->ToString().find("2001"), std::string::npos);
   }
+  // When SetOperationTree is non-grouped, `inner` itself is the live Branch 0.
+  if (const auto& tree = inner.GetSetOperationTree();
+      tree == nullptr || !tree->grouped) {
+    ASSERT_NE(inner.WhereClause(), nullptr);
+    EXPECT_NE(inner.WhereClause()->ToString().find("2002"), std::string::npos);
+    EXPECT_NE(inner.WhereClause()->ToString().find("2001"), std::string::npos);
+  }
+
+  const std::string qualified_sql =
+      "WITH all_sales AS ("
+      "  SELECT detail.d_year, detail.s_k, SUM(detail.net_v) AS total_v "
+      "  FROM ("
+      "    SELECT d1.d_year, s1.s_k, s1.s_v AS net_v "
+      "    FROM u_s1 AS s1 JOIN u_date AS d1 ON d1.d_sk = s1.s_d "
+      "    UNION ALL "
+      "    SELECT d2.d_year, s2.s_k, s2.s_v AS net_v "
+      "    FROM u_s2 AS s2 JOIN u_date AS d2 ON d2.d_sk = s2.s_d"
+      "  ) AS detail "
+      "  GROUP BY detail.d_year, detail.s_k"
+      ") "
+      "SELECT c.total_v, p.total_v FROM all_sales AS c, all_sales AS p "
+      "WHERE c.s_k = p.s_k AND c.d_year = 2002 AND p.d_year = 2001";
+  auto qstmt = ParseSelect(qualified_sql);
+  ASSERT_NE(qstmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(qstmt.get(), *ctx_), 1U);
+  const SelectStatement& qinner =
+      *qstmt->WithQueries().at("all_sales")->Sources()[0].query;
+  ASSERT_NE(qinner.WhereClause(), nullptr);
+  EXPECT_NE(qinner.WhereClause()->ToString().find("d1.d_year"),
+            std::string::npos);
+  ASSERT_EQ(qinner.UnionAll().size(), 1U);
+  ASSERT_NE(qinner.UnionAll()[0]->WhereClause(), nullptr);
+  EXPECT_NE(qinner.UnionAll()[0]->WhereClause()->ToString().find("d2.d_year"),
+            std::string::npos);
 }
 
 TEST_F(SelectRewritesTest,
