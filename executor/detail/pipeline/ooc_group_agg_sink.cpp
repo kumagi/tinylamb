@@ -1391,6 +1391,66 @@ size_t SumStorage(const std::vector<const AggregateExpression*>& aggs,
   return Value(v);
 }
 
+constexpr int64_t kPackedTsNanosPerSec = 1'000'000'000LL;
+constexpr int64_t kMinPackedTsSec =
+    (std::numeric_limits<int64_t>::min() / kPackedTsNanosPerSec) + 1;
+constexpr int64_t kMaxPackedTsSec =
+    (std::numeric_limits<int64_t>::max() / kPackedTsNanosPerSec) - 1;
+
+[[nodiscard]] bool TryPackTimestampToInt64(TimestampValue ts,
+                                           int64_t* out) noexcept {
+  if (ts.seconds < kMinPackedTsSec || ts.seconds > kMaxPackedTsSec ||
+      ts.nanos < 0 || ts.nanos >= kPackedTsNanosPerSec) {
+    return false;
+  }
+  *out = ts.seconds * kPackedTsNanosPerSec + ts.nanos;
+  return true;
+}
+
+[[nodiscard]] TimestampValue UnpackTimestampFromInt64(int64_t packed) noexcept {
+  int64_t sec = packed / kPackedTsNanosPerSec;
+  int64_t rem = packed % kPackedTsNanosPerSec;
+  if (rem < 0) {
+    --sec;
+    rem += kPackedTsNanosPerSec;
+  }
+  return TimestampValue{sec, static_cast<int32_t>(rem)};
+}
+
+StatusOr<TileColumnView> EmitFlatTimestampCol(TileArena& arena, ValueType vt,
+                                              const int64_t* packed,
+                                              const uint8_t* nulls,
+                                              uint32_t count) {
+  bool has_nulls = false;
+  if (nulls != nullptr) {
+    for (uint32_t i = 0; i < count; ++i) {
+      if (nulls[i] != 0U) {
+        has_nulls = true;
+        break;
+      }
+    }
+  }
+  TileColumnWriter::Options opts;
+  opts.zero_null_bitmap = has_nulls;
+  ASSIGN_OR_RETURN(
+      TileColumnWriter, w,
+      TileColumnWriter::BeginFlat(arena, vt, PhysType::FromLogical(vt), count,
+                                  has_nulls, opts));
+  TimestampValue* dst = w.DataAs<TimestampValue>();
+  uint64_t* bm = has_nulls ? w.NullBitmap() : nullptr;
+  uint32_t null_count = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (has_nulls && nulls[i] != 0U) {
+      tile_detail::SetNullBit(bm, i);
+      dst[i] = TimestampValue{};
+      ++null_count;
+    } else {
+      dst[i] = UnpackTimestampFromInt64(packed[i]);
+    }
+  }
+  return w.Commit(count, null_count);
+}
+
 [[nodiscard]] bool SchemaColMatchesIntOrNull(const Column& col,
                                              ValueType target) noexcept {
   return (col.Type() == target &&
@@ -6948,7 +7008,8 @@ struct OocGroupAggSink::CompactState {
     const bool is_min_max = (at == AT::kMin || at == AT::kMax);
     return ct == VT::kNull || ct == VT::kInt64 || ct == VT::kDouble ||
            ct == VT::kNumeric ||
-           (is_min_max && (ct == VT::kDate || ct == VT::kTime));
+           (is_min_max &&
+            (ct == VT::kDate || ct == VT::kTime || ct == VT::kVarChar));
   }
 
   static void StoreTimestampRaw(uint8_t* rec, const AggFieldLayout& f,
@@ -7550,6 +7611,9 @@ struct OocGroupAggSink::CompactState {
           specs[i].polymorphic = true;
           specs[i].needs_scale = true;
           specs[i].meta_kind_byte = kKindDec128;
+        } else if (static_type == VT::kVarChar) {
+          specs[i].kind = JitStageAggKind::kMinInt64;
+          specs[i].meta_kind_byte = kKindVarChar;
         } else {
           specs[i].polymorphic = true;
         }
@@ -8135,7 +8199,11 @@ struct OocGroupAggSink::CompactState {
     const uint8_t* rec = GroupPtr(g);
     for (size_t i = 0; i < layout.updates.size(); ++i) {
       const AggregateExpression* agg = aggs[layout.updates[i]];
-      if (agg == nullptr || agg->GetType() != AT::kAnyValue) continue;
+      if (agg == nullptr ||
+          (agg->GetType() != AT::kAnyValue && agg->GetType() != AT::kMin &&
+           agg->GetType() != AT::kMax)) {
+        continue;
+      }
       const AggFieldLayout& f = state_layout.fields[i];
       if (GetKind(rec, f) == kKindVarChar) {
         const int64_t h = AggStateLayout::LoadI64(rec, f.value_offset);
@@ -8835,6 +8903,12 @@ struct OocGroupAggSink::CompactState {
     if (key_types[k] == VT::kDouble) {
       return Value(std::bit_cast<double>(raw));
     }
+    if (key_types[k] == VT::kTimestamp) {
+      return Value::Timestamp(UnpackTimestampFromInt64(raw));
+    }
+    if (key_types[k] == VT::kDatetime) {
+      return Value::Datetime(UnpackTimestampFromInt64(raw));
+    }
     return BoxIntLikeValue(key_types[k], raw);
   }
 
@@ -8954,6 +9028,11 @@ struct OocGroupAggSink::CompactState {
         }
         if (count == 0 || kind == kKindEmpty) {
           return Value();
+        }
+        if (kind == kKindVarChar) {
+          std::array<char, 8> sbuf{};
+          return Value(std::string(StoredAggStringView(
+              AggStateLayout::LoadI64(rec, f.value_offset), &sbuf)));
         }
         if (kind == kKindDec128) {
           return Value::Numeric(
@@ -9187,6 +9266,17 @@ struct OocGroupAggSink::CompactState {
           return Status::kMemoryLimitExceeded;
         }
         StoreWideNumeric(dst_rec, df, w);
+      } else if (sk == kKindVarChar) {
+        const int64_t handle =
+            AggStateLayout::LoadI64(src_rec, sf.value_offset);
+        if (IsInlineString(handle)) {
+          AggStateLayout::StoreI64(dst_rec, df.value_offset, handle);
+        } else {
+          ASSIGN_OR_RETURN(
+              int64_t, dst_handle,
+              InternAggStringChecked(other.UnpackArenaString(handle)));
+          AggStateLayout::StoreI64(dst_rec, df.value_offset, dst_handle);
+        }
       } else {
         if (df.has_value && sf.has_value) {
           AggStateLayout::StoreI64(
@@ -9318,6 +9408,27 @@ struct OocGroupAggSink::CompactState {
         const bool is_min = (t == AT::kMin);
         if (dk == kKindNan || sk == kKindNan) {
           SetKind(dst_rec, df, kKindNan);
+          if (df.has_count) {
+            AggStateLayout::StoreI64(dst_rec, df.count_offset,
+                                     dst_cnt + src_cnt);
+          }
+          return Status::kSuccess;
+        }
+        if (dk == kKindVarChar && sk == kKindVarChar) {
+          std::array<char, 8> dbuf{};
+          std::array<char, 8> sbuf{};
+          const int64_t dh = AggStateLayout::LoadI64(dst_rec, df.value_offset);
+          const int64_t sh = AggStateLayout::LoadI64(src_rec, sf.value_offset);
+          const std::string_view da = StoredAggStringView(dh, &dbuf);
+          const std::string_view sb = other.StoredAggStringView(sh, &sbuf);
+          if (is_min ? (sb < da) : (sb > da)) {
+            if (IsInlineString(sh)) {
+              AggStateLayout::StoreI64(dst_rec, df.value_offset, sh);
+            } else {
+              ASSIGN_OR_RETURN(int64_t, dst_handle, InternAggStringChecked(sb));
+              AggStateLayout::StoreI64(dst_rec, df.value_offset, dst_handle);
+            }
+          }
           if (df.has_count) {
             AggStateLayout::StoreI64(dst_rec, df.count_offset,
                                      dst_cnt + src_cnt);
@@ -9704,6 +9815,23 @@ struct OocGroupAggSink::CompactState {
       }
       return EncodeSpillValue(val, dst);
     }
+    if (agg != nullptr &&
+        (agg->GetType() == AT::kMin || agg->GetType() == AT::kMax) &&
+        kind == kKindVarChar) {
+      const int64_t count = GetEffectiveCount(rec, f, kind);
+      auto append_pod = [&](const auto& v) {
+        dst->append(reinterpret_cast<const char*>(&v), sizeof(v));
+      };
+      append_pod(count);
+      append_pod(uint8_t{0});
+      Value extreme;
+      if (count > 0) {
+        std::array<char, 8> sbuf{};
+        extreme = Value(std::string(StoredAggStringView(
+            AggStateLayout::LoadI64(rec, f.value_offset), &sbuf)));
+      }
+      return EncodeSpillValue(extreme, dst);
+    }
     const int64_t count = GetEffectiveCount(rec, f, kind);
     const platform::Int128 int_total =
         f.has_high
@@ -9976,6 +10104,13 @@ struct OocGroupAggSink::CompactState {
                                 kc.null_count > 0 ? kc.nulls.data() : nullptr,
                                 count));
           cols.push_back(std::move(c));
+        } else if (kc.type == VT::kTimestamp || kc.type == VT::kDatetime) {
+          ASSIGN_OR_RETURN(
+              TileColumnView, c,
+              EmitFlatTimestampCol(
+                  arena, kc.type, kc.i64.data(),
+                  kc.null_count > 0 ? kc.nulls.data() : nullptr, count));
+          cols.push_back(std::move(c));
         } else {
           ASSIGN_OR_RETURN(
               TileColumnView, c,
@@ -10114,7 +10249,16 @@ struct OocGroupAggSink::CompactState {
           break;
         case AT::kMin:
         case AT::kMax:
-          if (av.col_type == VT::kNumeric) {
+          if (av.col_type == VT::kVarChar) {
+            auto append_pod = [&](const auto& v) {
+              blob->append(reinterpret_cast<const char*>(&v), sizeof(v));
+            };
+            const int64_t one = 1;
+            append_pod(one);
+            append_pod(uint8_t{0});
+            return EncodeSpillValue(Value(std::string(av.slices[r].View())),
+                                    blob);
+          } else if (av.col_type == VT::kNumeric) {
             RETURN_IF_FAIL(ReadNumericAt(av, r, &dec_val));
             kind = kKindDec128;
             count = 1;
@@ -10385,11 +10529,15 @@ struct OocGroupAggSink::CompactState {
       const uint8_t* src_rec, const AggFieldLayout& sf) noexcept {
     if (agg == nullptr) return false;
     const AggregationType t = agg->GetType();
-    if (t == AT::kCount || t == AT::kMin || t == AT::kMax) return false;
+    if (t == AT::kCount) return false;
     const uint8_t sk = src.GetKind(src_rec, sf);
     const int64_t src_cnt = src.GetEffectiveCount(src_rec, sf, sk);
     if (sk == kKindEmpty && src_cnt == 0) return false;
     const uint8_t dk = dst.GetKind(dst_rec, df);
+    if (t == AT::kMin || t == AT::kMax) {
+      return sk == kKindVarChar &&
+             !IsInlineString(AggStateLayout::LoadI64(src_rec, sf.value_offset));
+    }
     if (t == AT::kAnyValue) {
       return sk != kKindEmpty && dk == kKindEmpty && sk == kKindVarChar &&
              !IsInlineString(AggStateLayout::LoadI64(src_rec, sf.value_offset));
@@ -10605,6 +10753,37 @@ struct OocGroupAggSink::CompactState {
             }
             continue;
           }
+          if (key_types[k] == VT::kTimestamp || key_types[k] == VT::kDatetime) {
+            bool any_valid = false;
+            const auto mask = static_cast<uint16_t>(1U << k);
+            for (uint32_t i = 0; i < count; ++i) {
+              const size_t g = gids[base + i];
+              const bool is_null = (key_nulls[g] & mask) != 0U;
+              null_buf[i] = is_null ? 1U : 0U;
+              int_buf[i] = is_null ? 0 : keys[(g * ng) + k];
+              any_valid |= !is_null;
+            }
+            if (!any_valid) {
+              ASSIGN_OR_RETURN(TileColumnView, cv,
+                               MakeSchemaNullCol(sc, count, arena));
+              cols.push_back(cv);
+            } else if (sc.Type() == key_types[k] || sc.Type() == VT::kNull) {
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  EmitFlatTimestampCol(arena, key_types[k], int_buf.data(),
+                                       null_buf.data(), count));
+              cols.push_back(cv);
+            } else {
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  EmitValuesTileCol(arena, sc, count,
+                                    [&](uint32_t i) -> StatusOr<Value> {
+                                      return KeyValueAt(gids[base + i], k);
+                                    }));
+              cols.push_back(cv);
+            }
+            continue;
+          }
           bool any_valid = false;
           const auto mask = static_cast<uint16_t>(1U << k);
           for (uint32_t i = 0; i < count; ++i) {
@@ -10802,7 +10981,9 @@ struct OocGroupAggSink::CompactState {
             }
             break;
           }
-          case AT::kAnyValue: {
+          case AT::kAnyValue:
+          case AT::kMin:
+          case AT::kMax: {
             const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
             if (!f.has_tag && f.static_kind == kKindVarChar) {
               if ((sc.Type() == VT::kVarChar || sc.Type() == VT::kNull) &&
@@ -10817,9 +10998,13 @@ struct OocGroupAggSink::CompactState {
                 StringSlice* slices = w.DataAs<StringSlice>();
                 uint64_t* bm = w.NullBitmap();
                 uint32_t null_count = 0;
+                const bool is_any = (agg->GetType() == AT::kAnyValue);
                 for (uint32_t i = 0; i < count; ++i) {
                   const uint8_t* rec = GroupPtr(gids[base + i]);
-                  if (GetKind(rec, f) == kKindEmpty) {
+                  const uint8_t kind = GetKind(rec, f);
+                  const int64_t cnt = GetEffectiveCount(rec, f, kind);
+                  if (is_any ? (kind == kKindEmpty)
+                             : (cnt == 0 || kind == kKindEmpty)) {
                     tile_detail::SetNullBit(bm, i);
                     ++null_count;
                   } else {
@@ -10850,9 +11035,7 @@ struct OocGroupAggSink::CompactState {
             }
             [[fallthrough]];
           }
-          case AT::kSum:
-          case AT::kMin:
-          case AT::kMax: {
+          case AT::kSum: {
             const bool is_sum = (agg->GetType() == AT::kSum);
             const bool is_any = (agg->GetType() == AT::kAnyValue);
             const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
@@ -13077,6 +13260,18 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
       tmp_state_.SetKind(tmp_rec, f, CS::kKindNan);
     } else if (rhs_cnt > 0 && !ext.IsNull()) {
       switch (ext.type) {
+        case VT::kVarChar: {
+          if (ext.IsJson() || ext.Collation() != 0 ||
+              ext.value.varchar_value.size() > CS::kMaxArenaStrLen) {
+            return Status::kCorrupt;
+          }
+          ASSIGN_OR_RETURN(
+              int64_t, h,
+              tmp_state_.InternAggStringChecked(ext.value.varchar_value));
+          AggStateLayout::StoreI64(tmp_rec, f.value_offset, h);
+          tmp_state_.SetKind(tmp_rec, f, CS::kKindVarChar);
+          break;
+        }
         case VT::kNumeric:
           CS::StoreNumericRaw(tmp_rec, f, ext.value.numeric_value);
           tmp_state_.SetKind(tmp_rec, f, CS::kKindDec128);
@@ -14092,10 +14287,12 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(PipelineContext* ctx,
         return Status::kSuccess;
       }
       const TileColumnView& tcol = input.Col(cslot);
-      ASSIGN_OR_RETURN(AggregateInputView, borrowed,
-                       BorrowOrFlattenTileColumn(
-                           tcol, v.agg_type != AT::kCount, flatten_arena,
-                           &direct_all_null, v.agg_type == AT::kAnyValue));
+      ASSIGN_OR_RETURN(
+          AggregateInputView, borrowed,
+          BorrowOrFlattenTileColumn(
+              tcol, v.agg_type != AT::kCount, flatten_arena, &direct_all_null,
+              v.agg_type == AT::kAnyValue || v.agg_type == AT::kMin ||
+                  v.agg_type == AT::kMax));
       col = borrowed;
       if (v.agg_type == AT::kAnyValue && !direct_all_null &&
           !tcol.is_heterogeneous &&
@@ -14216,8 +14413,8 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(PipelineContext* ctx,
                                   (ctype == VT::kDate || ctype == VT::kTime));
       const bool num_ok = ctype == VT::kNumeric && f.has_scale &&
                           CompactState::HasReadableNumericStorage(v);
-      const bool str_ok =
-          is_any_val && ctype == VT::kVarChar && v.slices != nullptr;
+      const bool str_ok = (is_any_val || is_min_max) && ctype == VT::kVarChar &&
+                          v.slices != nullptr;
       const bool ts_ok = is_any_val &&
                          (ctype == VT::kTimestamp || ctype == VT::kDatetime) &&
                          f.has_high && agg_ts_ptrs[a] != nullptr;
@@ -14455,6 +14652,30 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(PipelineContext* ctx,
                       rec, f.count_offset,
                       AggStateLayout::LoadI64(rec, f.count_offset) + 1);
                 }
+              }
+            } else if (av.col_type == VT::kVarChar) {
+              const std::string_view sv = av.slices[ar].View();
+              if (cur_k == CompactState::kKindEmpty) {
+                ASSIGN_OR_RETURN(int64_t, h,
+                                 group_join_state_->InternAggStringChecked(sv));
+                AggStateLayout::StoreI64(rec, f.value_offset, h);
+                group_join_state_->SetKind(rec, f, CompactState::kKindVarChar);
+              } else if (cur_k == CompactState::kKindVarChar) {
+                std::array<char, 8> sbuf{};
+                const std::string_view cur =
+                    group_join_state_->StoredAggStringView(
+                        AggStateLayout::LoadI64(rec, f.value_offset), &sbuf);
+                if (is_min ? (sv < cur) : (sv > cur)) {
+                  ASSIGN_OR_RETURN(
+                      int64_t, h,
+                      group_join_state_->InternAggStringChecked(sv));
+                  AggStateLayout::StoreI64(rec, f.value_offset, h);
+                }
+              }
+              if (f.has_count) {
+                AggStateLayout::StoreI64(
+                    rec, f.count_offset,
+                    AggStateLayout::LoadI64(rec, f.count_offset) + 1);
               }
             } else {
               const double val = av.DoubleAt(ar);
@@ -19911,7 +20132,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
       if (is_all_null) {
         if (col_type != VT::kNull && !(is_int_like && !is_unsigned) &&
-            col_type != VT::kDouble && !is_uncollated_varchar) {
+            col_type != VT::kDouble && col_type != VT::kTimestamp &&
+            col_type != VT::kDatetime && !is_uncollated_varchar) {
           return demote();
         }
         key_all_null[k] = true;
@@ -19946,6 +20168,33 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           key_null_bms[k] = TileNullSpan(flat);
           key_has_nulls[k] = flat.HasNulls();
         }
+      } else if ((col_type == VT::kTimestamp || col_type == VT::kDatetime) &&
+                 col.phys_type.kind == PhysTypeKind::kTs128) {
+        TileColumnView flat = col;
+        if (col.encoding != TileEncoding::kFlat) {
+          ASSIGN_OR_RETURN(
+              TileColumnView, flattened,
+              TileView::FlattenColumn(col, nullptr, col.phys_rows,
+                                      flatten_arena, /*copy_strings=*/false));
+          flat = flattened;
+          key_null_bms[k] = TileNullSpan(flat);
+          key_has_nulls[k] = flat.HasNulls();
+        }
+        const TimestampValue* ts = flat.As<TimestampValue>();
+        ASSIGN_OR_RETURN(int64_t*, packed,
+                         flatten_arena.AllocTypedPadded<int64_t>(
+                             flat.phys_rows, /*zero_init=*/false));
+        const bool hn = flat.HasNulls();
+        for (uint32_t r = 0; r < flat.phys_rows; ++r) {
+          if (hn && flat.IsNullPhysical(r)) {
+            packed[r] = 0;
+            continue;
+          }
+          if (!TryPackTimestampToInt64(ts[r], &packed[r])) {
+            return demote();
+          }
+        }
+        key_ptrs[k] = packed;
       } else if (is_uncollated_varchar &&
                  col.phys_type.kind == PhysTypeKind::kSlice16) {
         if (col.encoding == TileEncoding::kDict &&
@@ -20502,10 +20751,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         return demote();
       }
       const TileColumnView& tcol = input.Col(cslot);
-      ASSIGN_OR_RETURN(AggregateInputView, borrowed,
-                       BorrowOrFlattenTileColumn(
-                           tcol, v.agg_type != AT::kCount, flatten_arena,
-                           &direct_all_null, v.agg_type == AT::kAnyValue));
+      ASSIGN_OR_RETURN(
+          AggregateInputView, borrowed,
+          BorrowOrFlattenTileColumn(
+              tcol, v.agg_type != AT::kCount, flatten_arena, &direct_all_null,
+              v.agg_type == AT::kAnyValue || v.agg_type == AT::kMin ||
+                  v.agg_type == AT::kMax));
       col = borrowed;
       if (v.agg_type == AT::kAnyValue && !direct_all_null &&
           !tcol.is_heterogeneous &&
@@ -20640,8 +20891,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                                   (ctype == VT::kDate || ctype == VT::kTime));
       const bool num_ok = ctype == VT::kNumeric && f.has_scale &&
                           CompactState::HasReadableNumericStorage(v);
-      const bool str_ok =
-          is_any_val && ctype == VT::kVarChar && v.slices != nullptr;
+      const bool str_ok = (is_any_val || is_min_max) && ctype == VT::kVarChar &&
+                          v.slices != nullptr;
       const bool ts_ok = is_any_val &&
                          (ctype == VT::kTimestamp || ctype == VT::kDatetime) &&
                          f.has_high && agg_ts_ptrs[a] != nullptr;
@@ -21246,6 +21497,28 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                     rec, f.count_offset,
                     AggStateLayout::LoadI64(rec, f.count_offset) + weight);
               }
+            }
+          } else if (av.col_type == VT::kVarChar) {
+            const std::string_view sv = av.slices[r].View();
+            if (cur_k == CompactState::kKindEmpty) {
+              ASSIGN_OR_RETURN(int64_t, h,
+                               compact_->InternAggStringChecked(sv));
+              AggStateLayout::StoreI64(rec, f.value_offset, h);
+              compact_->SetKind(rec, f, CompactState::kKindVarChar);
+            } else if (cur_k == CompactState::kKindVarChar) {
+              std::array<char, 8> sbuf{};
+              const std::string_view cur = compact_->StoredAggStringView(
+                  AggStateLayout::LoadI64(rec, f.value_offset), &sbuf);
+              if (is_min ? (sv < cur) : (sv > cur)) {
+                ASSIGN_OR_RETURN(int64_t, h,
+                                 compact_->InternAggStringChecked(sv));
+                AggStateLayout::StoreI64(rec, f.value_offset, h);
+              }
+            }
+            if (f.has_count) {
+              AggStateLayout::StoreI64(
+                  rec, f.count_offset,
+                  AggStateLayout::LoadI64(rec, f.count_offset) + weight);
             }
           } else {
             const double val = av.DoubleAt(r);
