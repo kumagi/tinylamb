@@ -3080,12 +3080,20 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
       }
     }
     if (!is_leader) {
-      std::unique_lock flk(flight->mu);
-      flight->cv.wait(flk, [&] { return flight->done; });
-      if (IsStoreUsable(flight->store, table.LayoutGeneration(), first_pid,
+      std::shared_ptr<const LSTableStore> shared_store;
+      {
+        std::unique_lock flk(flight->mu);
+        flight->cv.wait(flk, [&] { return flight->done; });
+        shared_store = flight->store;
+      }
+      // Validate outside flight->mu: physical_snapshot_safe() sweeps MVCC
+      // version chains and must not serialize the other woken followers.
+      // A null/unusable store (leader build failed or was rejected) falls
+      // through to the projection path below, as before.
+      if (IsStoreUsable(shared_store, table.LayoutGeneration(), first_pid,
                         txn.ID(), true) &&
           physical_snapshot_safe()) {
-        return flight->store;
+        return shared_store;
       }
     } else {
       std::shared_ptr<const LSTableStore> built;
