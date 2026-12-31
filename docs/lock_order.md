@@ -240,6 +240,14 @@ waiting on an outer one.
       sources) sits outside per-worker sink state and is never held across
       `QueryMemoryCoordinator` waits. `OocHashBuildSink::ci_index_mu_`
       (`std::shared_mutex`) is a leaf lock protecting lazy CI index creation.
+    - `GroupAggLeafSource` parallel pull `ParallelPull::parent_leaves_mu`
+      (`executor/detail/pipeline/ooc_group_agg_sink.cpp`) is operator-local:
+      lanes claim leaf groups through an atomic index, and the mutex only
+      guards `PartitionLeafSet::DropLeaf` on the parent set once a lane
+      finishes a claimed group. That drop may release grant bytes beneath it
+      (`QueryMemoryGrant::LifetimeAnchor::mu` shared,
+      `QueryMemoryCoordinator::ReleaseSignal::mu`); it is never held across
+      leaf reads, merges, grant reservations, spill I/O, or `source_mu`.
     - `TableIncarnation::columnar_cache_->mu` is a leaf lock (never held across
       `TryReserveWithReclaim` or page latches); `Relation` instances are
       single-owner during materialization and immutable during parallel scans

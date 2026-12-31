@@ -36368,5 +36368,533 @@ TEST(PipelineP3bTest, StarDimVarcharSurrogateB3SqlParity) {
   }
 }
 
+constexpr int64_t kLeafPullGroups = 6000;
+
+Schema LeafPullInputSchema() {
+  return Schema(
+      "t", {Column("s", ValueType::kVarChar), Column("k", ValueType::kInt64),
+            Column("v", ValueType::kInt64), Column("w", ValueType::kVarChar)});
+}
+
+Schema LeafPullOutputSchema(bool generic) {
+  std::vector<Column> cols = {
+      Column("s", ValueType::kVarChar), Column("k", ValueType::kInt64),
+      Column("sum_v", ValueType::kInt64), Column("cnt_v", ValueType::kInt64)};
+  if (generic) cols.emplace_back("xor_v", ValueType::kInt64);
+  return Schema("o", std::move(cols));
+}
+
+// >12-byte VARCHAR keys, NULL keys in both columns and NULL inputs. Rows are
+// split across `workers` producers so root buckets hold multi-producer
+// leaves that must merge together.
+std::unique_ptr<OocGroupAggSink> MakeSpilledLeafAgg(
+    PipelineContext* ctx, size_t workers, bool generic, int64_t groups,
+    std::set<std::string>* keys, Expression having = {}) {
+  const Schema in = LeafPullInputSchema();
+  std::vector<Expression> aggs = {
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("v"))};
+  if (generic) {
+    aggs.push_back(
+        AggregateExpressionExp(AggregationType::kBitXor, ColumnValueExp("v")));
+  }
+  auto sink = std::make_unique<OocGroupAggSink>(
+      in, std::vector<Expression>{ColumnValueExp("s"), ColumnValueExp("k")},
+      aggs, LeafPullOutputSchema(generic));
+  if (having) sink->SetHavingPredicate(std::move(having));
+  EXPECT_SUCCESS(sink->Init(ctx, workers));
+  std::vector<DataChunk> inputs;
+  for (size_t w = 0; w < workers; ++w) inputs.emplace_back(in);
+  for (int64_t i = 0; i < groups * 3; ++i) {
+    const int64_t g = i % groups;
+    const Value s = g % 50 == 0
+                        ? Value()
+                        : Value("leaf-pull-key-" + std::to_string(g % 1500));
+    const Value k = g % 7 == 0 ? Value() : Value(g / 1500);
+    const Value v = i % 11 == 0 ? Value() : Value(i);
+    if (keys != nullptr) {
+      std::ostringstream key;
+      key << s << "|" << k;
+      keys->insert(key.str());
+    }
+    const size_t w = static_cast<size_t>(i) % workers;
+    inputs[w].Append(Row({s, k, v, Value("w" + std::to_string(i % 97))}));
+    if (inputs[w].Size() >= 1000) {
+      EXPECT_SUCCESS(TestConsumeChunk(*sink, ctx, w, inputs[w]));
+      inputs[w].Reset(in, 1024);
+    }
+  }
+  for (size_t w = 0; w < workers; ++w) {
+    if (inputs[w].Size() > 0) {
+      EXPECT_SUCCESS(TestConsumeChunk(*sink, ctx, w, inputs[w]));
+    }
+  }
+  EXPECT_SUCCESS(sink->Combine(ctx));
+  return sink;
+}
+
+std::vector<std::string> DrainLeafSourceSerial(PipelineSource& src,
+                                               PipelineContext* ctx) {
+  std::vector<std::string> rows;
+  EXPECT_SUCCESS(src.Open(ctx));
+  TileArena arena = MakePipelineWireArena();
+  for (;;) {
+    TileView tile;
+    StatusOr<bool> got = src.NextTile(ctx, arena, &tile, 256);
+    EXPECT_TRUE(got.HasValue()) << got.GetStatus();
+    if (!got.HasValue() || !got.Value()) break;
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      rows.push_back(tile.RowAt(r).ToString());
+    }
+    arena.Reset();
+  }
+  std::ranges::sort(rows);
+  return rows;
+}
+
+struct LeafPullResult {
+  std::vector<std::string> rows;
+  std::vector<size_t> lane_rows;
+  std::vector<Status> lane_status;
+  size_t max_used{0};
+};
+
+struct LeafPullOptions {
+  bool open = true;
+  // Mimics wrappers that drain lanes without ReleaseParallelWorker.
+  bool release = true;
+  // Fails this lane with an expired deadline before the others run.
+  std::optional<size_t> expired_lane;
+};
+
+LeafPullResult DrainLeafSourceParallel(PipelineSource& src,
+                                       PipelineContext* ctx, size_t lanes,
+                                       const LeafPullOptions& opts = {}) {
+  LeafPullResult out;
+  std::vector<std::vector<std::string>> per_lane(lanes);
+  std::vector<size_t> max_used(lanes, 0);
+  out.lane_status.assign(lanes, Status::kSuccess);
+  if (opts.open) EXPECT_SUCCESS(src.OpenParallel(ctx, lanes));
+  auto drain_lane = [&](size_t w) {
+    std::optional<Transaction::ScopedThreadStatementDeadline> expired;
+    if (opts.expired_lane == w) expired.emplace(int64_t{1});
+    TileArena arena = MakePipelineWireArena();
+    for (;;) {
+      TileView tile;
+      StatusOr<bool> got = src.NextTileParallel(ctx, w, arena, &tile, 256);
+      if (!got.HasValue()) {
+        out.lane_status[w] = got.GetStatus();
+        break;
+      }
+      if (!got.Value()) break;
+      max_used[w] = std::max(max_used[w], ctx->grant.UsedBytes());
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        per_lane[w].push_back(tile.RowAt(r).ToString());
+      }
+      arena.Reset();
+    }
+    if (opts.release) src.ReleaseParallelWorker(w);
+  };
+  if (opts.expired_lane.has_value()) drain_lane(*opts.expired_lane);
+  EXPECT_SUCCESS(RunParallelTasks(lanes, [&](size_t w) {
+    if (opts.expired_lane != w) drain_lane(w);
+  }));
+  for (size_t w = 0; w < lanes; ++w) {
+    out.lane_rows.push_back(per_lane[w].size());
+    out.rows.insert(out.rows.end(), per_lane[w].begin(), per_lane[w].end());
+    out.max_used = std::max(out.max_used, max_used[w]);
+  }
+  std::ranges::sort(out.rows);
+  return out;
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullMatchesSerialDrain) {
+  constexpr size_t kLanes = 4;
+  constexpr size_t kProducers = 4;
+  constexpr int64_t kGroups = 40000;
+  // 2 MiB per producer spills while consuming, so root buckets hold leaves
+  // of several producers that one lane must merge together.
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  for (bool generic : {false, true}) {
+    SCOPED_TRACE(generic);
+    QueryMemoryCoordinator coordinator(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, serial_grant,
+                          coordinator.AcquireGrant(size_t{64} << 20));
+    PipelineContext serial_ctx(nullptr, std::move(serial_grant), kProducers);
+    std::set<std::string> keys;
+    auto serial_sink =
+        MakeSpilledLeafAgg(&serial_ctx, kProducers, generic, kGroups, &keys);
+    ASSERT_EQ(serial_sink->CompactCapableForTest(), !generic);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, serial_src,
+                          serial_sink->Finalize(&serial_ctx));
+    const std::vector<std::string> serial =
+        DrainLeafSourceSerial(*serial_src, &serial_ctx);
+    serial_src.reset();
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(size_t{64} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), kLanes);
+    auto sink = MakeSpilledLeafAgg(&ctx, kProducers, generic, kGroups, nullptr);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    ASSERT_TRUE(src->SupportsParallelPull());
+    const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+
+    const LeafPullResult parallel = DrainLeafSourceParallel(*src, &ctx, kLanes);
+    const size_t consumers_after = ctx.grant.ActiveConsumerCount();
+    src.reset();
+
+    ASSERT_TRUE(max_lanes.has_value());
+    EXPECT_EQ(sink->OutputGroupsSnapshot(), serial.size());
+    EXPECT_EQ(consumers_after, 0U);
+    EXPECT_GE(*max_lanes, kLanes);
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    for (const Status& st : parallel.lane_status) EXPECT_SUCCESS(st);
+    EXPECT_GE(std::ranges::count_if(parallel.lane_rows,
+                                    [](size_t n) { return n > 0; }),
+              2);
+    EXPECT_EQ(serial.size(), keys.size());
+    EXPECT_EQ(parallel.rows, serial);
+    EXPECT_LE(parallel.max_used, ctx.grant.GrantedBytes());
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(serial_ctx.grant.UsedBytes(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullSerializesTightBudgets) {
+  constexpr size_t kLanes = 4;
+  constexpr int64_t kGroups = 40000;
+  const TestKnobsGuard knobs(size_t{256} << 10, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, serial_grant,
+                        coordinator.AcquireGrant(size_t{32} << 20));
+  PipelineContext serial_ctx(nullptr, std::move(serial_grant), 2);
+  std::set<std::string> keys;
+  auto serial_sink =
+      MakeSpilledLeafAgg(&serial_ctx, 2, /*generic=*/false, kGroups, &keys);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, serial_src,
+                        serial_sink->Finalize(&serial_ctx));
+  const std::vector<std::string> serial =
+      DrainLeafSourceSerial(*serial_src, &serial_ctx);
+  serial_src.reset();
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{32} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  auto sink = MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kGroups, nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  const uint64_t spilled_at_finalize = ctx.spill_store.Stats().bytes_written;
+  ASSERT_TRUE(src->SupportsParallelPull());
+
+  const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+  const LeafPullResult parallel = DrainLeafSourceParallel(*src, &ctx, kLanes);
+  src.reset();
+
+  EXPECT_EQ(max_lanes, std::optional<size_t>(1));
+  EXPECT_GT(ctx.spill_store.Stats().bytes_written, spilled_at_finalize);
+  for (const Status& st : parallel.lane_status) EXPECT_SUCCESS(st);
+  EXPECT_GT(parallel.lane_rows[0], 0U);
+  for (size_t w = 1; w < kLanes; ++w) EXPECT_EQ(parallel.lane_rows[w], 0U);
+  EXPECT_EQ(serial.size(), keys.size());
+  EXPECT_EQ(parallel.rows, serial);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullPropagatesLaneErrors) {
+  constexpr size_t kLanes = 4;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  std::set<std::string> keys;
+  auto sink =
+      MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kLeafPullGroups, &keys);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+
+  const LeafPullResult parallel =
+      DrainLeafSourceParallel(*src, &ctx, kLanes, {.expired_lane = size_t{1}});
+  const size_t consumers_after = ctx.grant.ActiveConsumerCount();
+  src.reset();
+
+  EXPECT_EQ(parallel.lane_status[1].GetCode(), StatusCode::kQueryCanceled);
+  for (size_t w : {0, 2, 3}) EXPECT_SUCCESS(parallel.lane_status[w]);
+  EXPECT_GT(keys.size(), 0U);
+  EXPECT_TRUE(parallel.rows.empty());
+  EXPECT_TRUE(sink->HasDeferredGroupCount());
+  EXPECT_EQ(consumers_after, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullRetriesLaneAfterMemoryLimit) {
+  constexpr size_t kLanes = 2;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, serial_grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext serial_ctx(nullptr, std::move(serial_grant), 2);
+  auto serial_sink = MakeSpilledLeafAgg(&serial_ctx, 2, /*generic=*/false,
+                                        kLeafPullGroups, nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, serial_src,
+                        serial_sink->Finalize(&serial_ctx));
+  const std::vector<std::string> serial =
+      DrainLeafSourceSerial(*serial_src, &serial_ctx);
+  serial_src.reset();
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  auto sink =
+      MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kLeafPullGroups, nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+  ASSERT_SUCCESS(src->OpenParallel(&ctx, kLanes));
+  const size_t room = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+  ASSERT_TRUE(ctx.grant.TryConsume(room));
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  const StatusOr<bool> refused =
+      src->NextTileParallel(&ctx, 0, arena, &tile, 256);
+  ctx.grant.ReleaseConsumed(room);
+
+  const LeafPullResult parallel =
+      DrainLeafSourceParallel(*src, &ctx, kLanes, {.open = false});
+  src.reset();
+
+  ASSERT_FALSE(refused.HasValue());
+  EXPECT_EQ(refused.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  for (const Status& st : parallel.lane_status) EXPECT_SUCCESS(st);
+  EXPECT_EQ(parallel.rows, serial);
+  EXPECT_EQ(sink->OutputGroupsSnapshot(), serial.size());
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullReleasesLanesAtEof) {
+  constexpr size_t kLanes = 4;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  // HAVING rejects every group, so the count must still be published at EOF.
+  auto sink = MakeSpilledLeafAgg(
+      &ctx, 2, /*generic=*/false, kLeafPullGroups, nullptr,
+      BinaryExpressionExp(ColumnValueExp("cnt_v"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{0}))));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+  ASSERT_TRUE(sink->HasDeferredGroupCount());
+
+  const LeafPullResult parallel =
+      DrainLeafSourceParallel(*src, &ctx, kLanes, {.release = false});
+  const size_t consumers_after = ctx.grant.ActiveConsumerCount();
+  const size_t used_after = ctx.grant.UsedBytes();
+  src.reset();
+
+  for (const Status& st : parallel.lane_status) EXPECT_SUCCESS(st);
+  EXPECT_TRUE(parallel.rows.empty());
+  EXPECT_EQ(sink->OutputGroupsSnapshot(), 0U);
+  EXPECT_EQ(consumers_after, 0U);
+  EXPECT_EQ(used_after, 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafSourceKeepsSubqueryHavingSerial) {
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 2);
+  auto sink = MakeSpilledLeafAgg(
+      &ctx, 2, /*generic=*/false, kLeafPullGroups, nullptr,
+      BinaryExpressionExp(
+          ColumnValueExp("cnt_v"), BinaryOperation::kGreaterThan,
+          QueryExpressionExp(std::make_shared<SelectStatement>())));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+
+  const bool parallel = src->SupportsParallelPull();
+  const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+  src.reset();
+
+  EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+  EXPECT_FALSE(parallel);
+  EXPECT_EQ(max_lanes, std::optional<size_t>(1));
+}
+
+TEST(PipelineP3bTest, GroupAggLeafSourceKeepsRawCollectionStateSerial) {
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  const Schema in = LeafPullInputSchema();
+  // MODE keeps every input value and cannot merge partial states, so the
+  // leaves hold raw rows whose group state lanes would cap at B_op / lanes.
+  OocGroupAggSink sink(
+      in, std::vector<Expression>{ColumnValueExp("s"), ColumnValueExp("k")},
+      std::vector<Expression>{
+          AggregateExpressionExp(AggregationType::kMode, ColumnValueExp("v"))},
+      Schema("o",
+             {Column("s", ValueType::kVarChar), Column("k", ValueType::kInt64),
+              Column("mode_v", ValueType::kInt64)}));
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  DataChunk input(in);
+  for (int64_t i = 0; i < 3 * kLeafPullGroups; ++i) {
+    input.Append(
+        Row({Value("leaf-pull-key-" + std::to_string(i % 1500)),
+             Value(i % kLeafPullGroups / 1500), Value(i % 5), Value("w")}));
+    if (input.Size() >= 1000) {
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
+      input.Reset(in, 1024);
+    }
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+
+  const bool parallel = src->SupportsParallelPull();
+  const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+  const std::vector<std::string> rows = DrainLeafSourceSerial(*src, &ctx);
+  src.reset();
+
+  EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+  EXPECT_TRUE(parallel);
+  EXPECT_EQ(max_lanes, std::optional<size_t>(1));
+  EXPECT_EQ(rows.size(), 1500U * 4U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafSourceKeepsLimitsAndSingleLeavesSerial) {
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  const Schema in = LeafPullInputSchema();
+  const std::vector<Expression> aggs = {
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("v"))};
+  for (bool limited : {false, true}) {
+    SCOPED_TRACE(limited);
+    OocGroupAggSink sink(
+        in, std::vector<Expression>{ColumnValueExp("s"), ColumnValueExp("k")},
+        aggs, LeafPullOutputSchema(false));
+    if (limited) sink.SetOutputLimit(10);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk input(in);
+    const int64_t groups = limited ? 5000 : 1;
+    for (int64_t i = 0; i < 5000; ++i) {
+      input.Append(Row({Value("leaf-pull-key-" + std::to_string(i % groups)),
+                        Value(int64_t{1}), Value(i), Value("w")}));
+      if (input.Size() >= 1000) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
+        input.Reset(in, 1024);
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+
+    const bool parallel = src->SupportsParallelPull();
+    const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+    const std::vector<std::string> rows = DrainLeafSourceSerial(*src, &ctx);
+    src.reset();
+
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    EXPECT_FALSE(parallel);
+    EXPECT_EQ(max_lanes, std::optional<size_t>(1));
+    EXPECT_EQ(rows.size(), limited ? 10U : 1U);
+    if (!limited) {
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_NE(rows[0].find("12497500"), std::string::npos) << rows[0];
+    }
+  }
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullRunsUnderPipelineRunner) {
+  constexpr int64_t kGroups = 40000;
+  const Schema in = LeafPullInputSchema();
+  const Schema agg_out = LeafPullOutputSchema(false);
+  std::vector<Row> rows;
+  std::set<std::string> keys;
+  for (int64_t i = 0; i < 3 * kGroups; ++i) {
+    const int64_t g = i % kGroups;
+    const Value s = g % 50 == 0
+                        ? Value()
+                        : Value("leaf-pull-key-" + std::to_string(g % 1500));
+    const Value k = g % 7 == 0 ? Value() : Value(g / 1500);
+    std::ostringstream key;
+    key << s << "|" << k;
+    keys.insert(key.str());
+    rows.push_back(Row({s, k, i % 11 == 0 ? Value() : Value(i), Value("w")}));
+  }
+  // Spilled leaves feed a parallel sort stage, so the runner opens the leaf
+  // source for parallel pull and multiplexes its lanes over the pool.
+  auto run = [&](size_t dop, std::vector<std::string>* out) {
+    const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+    const ScopedEnvVar threads("TINYLAMB_MAX_THREADS", dop == 1 ? "1" : "4");
+    auto agg_sink = std::make_shared<OocGroupAggSink>(
+        in, std::vector<Expression>{ColumnValueExp("s"), ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+            AggregateExpressionExp(AggregationType::kCount,
+                                   ColumnValueExp("v"))},
+        agg_out, "LeafPullAgg");
+    auto agg_src = std::make_shared<DeferredPipelineSource>("AggOut");
+    auto sort_sink = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{{.expression = ColumnValueExp("s"),
+                                           .ascending = true,
+                                           .nulls_first = true,
+                                           .column_slot = 0},
+                                          {.expression = ColumnValueExp("k"),
+                                           .ascending = true,
+                                           .nulls_first = true,
+                                           .column_slot = 1}},
+        agg_out);
+    auto sort_src = std::make_shared<DeferredPipelineSource>("SortOut");
+    PipelineGraph g;
+    g.output_schema = agg_out;
+    g.requested_dop = dop;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Agg",
+                      .source = std::make_shared<RowVectorSource>(rows),
+                      .operators = {},
+                      .sink = agg_sink,
+                      .output_binding = agg_src});
+    g.stages.push_back(PipelineStage{.id = 1,
+                                     .name = "Sort",
+                                     .source = agg_src,
+                                     .operators = {},
+                                     .sink = sort_sink,
+                                     .output_binding = sort_src});
+    g.stages.push_back(PipelineStage{.id = 2,
+                                     .name = "Root",
+                                     .source = sort_src,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 20));
+    PipelineRunner runner(nullptr, std::move(g), std::move(grant));
+    for (;;) {
+      TileView tile;
+      if (runner.NextTile(&tile) == 0) break;
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        out->push_back(tile.RowAt(r).ToString());
+      }
+    }
+    ASSERT_SUCCESS(runner.GetStatus());
+  };
+  std::vector<std::string> serial;
+  run(1, &serial);
+
+  std::vector<std::string> parallel;
+  run(4, &parallel);
+
+  EXPECT_EQ(serial.size(), keys.size());
+  EXPECT_EQ(parallel, serial);
+}
+
 }  // namespace
 }  // namespace tinylamb

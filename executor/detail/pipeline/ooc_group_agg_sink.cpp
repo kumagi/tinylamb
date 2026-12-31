@@ -2544,6 +2544,13 @@ class
         std::ranges::all_of(topk_hint_->keys, [&](const auto& key) {
           return key.agg_output_slot < output_schema_.ColumnCount();
         });
+    auto has_query = [](const Expression& e) {
+      return e && relational_detail::ContainsQuery(e);
+    };
+    has_query_expr_ =
+        has_query(having_predicate_) ||
+        (!partial_mode_ && (std::ranges::any_of(group_keys_, has_query) ||
+                            std::ranges::any_of(aggregate_owners_, has_query)));
   }
 
   ~GroupAggLeafSource() override { ReleaseResources(); }
@@ -2712,6 +2719,10 @@ class
       }
 
       if (leaf_idx_ >= leaves_.leaves.size()) {
+        if (parent_ != nullptr) {
+          ASSIGN_OR_RETURN(bool, claimed, parent_->ClaimLeafGroup(this));
+          if (claimed) continue;
+        }
         if (use_leaf_topk_ && !topk_emitted_) {
           topk_emitted_ = true;
           if (!topk_heap_.empty()) {
@@ -2735,47 +2746,13 @@ class
       }
 
       const size_t current_leaf = leaf_idx_;
-      size_t group_end = current_leaf + 1;
-      if (leaves_.leaves[current_leaf].has_root_bucket) {
-        const uint32_t rb = leaves_.leaves[current_leaf].root_bucket;
-        const uint32_t p0 = leaves_.leaves[current_leaf].producer_id;
-        bool multi_producer = false;
-        while (group_end < leaves_.leaves.size() &&
-               leaves_.leaves[group_end].has_root_bucket &&
-               leaves_.leaves[group_end].root_bucket == rb) {
-          if (leaves_.leaves[group_end].producer_id != p0) {
-            multi_producer = true;
-          }
-          ++group_end;
-        }
-        // Children produced by a single RecursivePartitioner are already
-        // key-disjoint; never regroup them back into an oversized bucket (R-1).
-        if (!multi_producer) {
-          group_end = current_leaf + 1;
-        }
-      }
-      uint64_t group_rows = 0;
-      uint64_t group_bytes = 0;
-      bool any_skew = false;
-      for (size_t li = current_leaf; li < group_end; ++li) {
-        const PartitionLeaf& lf = leaves_.leaves[li];
-        any_skew = any_skew || lf.skew_fallback;
-        group_rows = SaturatingAddBytes(group_rows, lf.row_count);
-        group_bytes = SaturatingAddBytes(group_bytes, lf.estimated_bytes);
-      }
+      const size_t group_end = LeafGroupEnd(current_leaf);
+      const LeafGroupSize group_size =
+          MeasureLeafGroup(current_leaf, group_end);
+      const uint64_t group_rows = group_size.rows;
+      const bool any_skew = group_size.any_skew;
+      const uint64_t admission_bytes = group_size.admission_bytes;
       const size_t op_budget = EffectiveLeafBudgetBytes();
-      // A raw or packed row adds at most one key. Use the sorted, one-key
-      // reducer if a leaf (or shared-radix bucket) cannot prove that all its
-      // IDs fit. Partial COUNT(DISTINCT) sets expand ~5x from serialized disk
-      // bytes (8B int -> 40B hash entry) when rebuilt in memory (NA-2).
-      constexpr uint64_t kDistinctMemToDiskFactor = 5;
-      const uint64_t admission_bytes =
-          (partial_mode_ && has_distinct_state_agg_)
-              ? (group_bytes > std::numeric_limits<uint64_t>::max() /
-                                   kDistinctMemToDiskFactor
-                     ? std::numeric_limits<uint64_t>::max()
-                     : group_bytes * kDistinctMemToDiskFactor)
-              : group_bytes;
       // When a multi-producer root-bucket union exceeds op_budget without a
       // genuine skew fallback, recursively re-partition past the root bits so
       // sub-buckets stay on hash/compact merge instead of external sort (R-1).
@@ -2997,7 +2974,289 @@ class
            "/" + std::to_string(outputs_.size()) + "]";
   }
 
+  // Leaf groups are key-disjoint, so lanes merge and emit them independently
+  // and the output stays unordered as in the serial drain. LIMIT counts rows
+  // across lanes and stays serial. Per-lane top-K heaps keep a superset of the
+  // global top-K for the consuming TopN, as the per-partition merge does.
+  // Subqueries evaluate through the pulling thread's relational context,
+  // which lane threads do not inherit, so they stay serial too.
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return parent_ == nullptr && parallel_ == nullptr &&
+           !output_limit_.has_value() && !has_query_expr_ && leaf_idx_ == 0 &&
+           leaves_.leaves.size() > 1;
+  }
+
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* /*ctx*/) override {
+    return SupportsParallelPull()
+               ? ParallelLaneLimit(std::numeric_limits<size_t>::max())
+               : size_t{1};
+  }
+
+  Status OpenParallel(PipelineContext* /*ctx*/, size_t worker_count) override {
+    if (!SupportsParallelPull()) {
+      return StatusError(SC::kInvalidArgument,
+                         "GroupAggLeafSource cannot pull in parallel");
+    }
+    // Lanes split the operator budget so concurrent groups stay within B_op.
+    const size_t lane_count =
+        ParallelLaneLimit(std::max<size_t>(1, worker_count));
+    const size_t op_budget = EffectiveLeafBudgetBytes();
+    const size_t lane_budget =
+        op_budget == 0 ? 0 : std::max<size_t>(1, op_budget / lane_count);
+    EnsureConsumerGuard();
+    return RunAllocSafe([&]() -> Status {
+      auto pull = std::make_unique<ParallelPull>();
+      for (size_t begin = 0; begin < leaves_.leaves.size();) {
+        const size_t end = LeafGroupEnd(begin);
+        pull->groups.emplace_back(begin, end);
+        pull->max_group_leaves = std::max(pull->max_group_leaves, end - begin);
+        begin = end;
+      }
+      pull->released = std::make_unique<std::atomic<uint8_t>[]>(lane_count);
+      pull->lanes.reserve(lane_count);
+      for (size_t i = 0; i < lane_count; ++i) {
+        pull->lanes.push_back(std::make_unique<GroupAggLeafSource>(
+            LaneKey{}, *this, lane_budget));
+      }
+      parallel_ = std::move(pull);
+      return Status::kSuccess;
+    });
+  }
+
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override {
+    out->Reset();
+    if (parallel_ == nullptr) {
+      return StatusError(SC::kInvalidArgument,
+                         "GroupAggLeafSource parallel pull is not open");
+    }
+    ParallelPull& pull = *parallel_;
+    if (worker_id >= pull.lanes.size() || pull.lanes[worker_id] == nullptr) {
+      return false;
+    }
+    if (pull.failed.load(std::memory_order_acquire)) {
+      ReleaseParallelWorker(worker_id);
+      return false;
+    }
+    StatusOr<bool> got =
+        pull.lanes[worker_id]->NextTile(ctx, arena, out, max_rows);
+    if (!got.HasValue()) {
+      // The runner reclaims memory and retries a pull that failed with
+      // kMemoryLimitExceeded; the lane keeps its claim for that retry. Any
+      // other error ends the drain.
+      if (got.GetStatus().GetCode() != SC::kMemoryLimitExceeded) {
+        pull.failed.store(true, std::memory_order_release);
+      }
+      return got;
+    }
+    if (got.Value()) {
+      pull.emitted.fetch_add(out->Size(), std::memory_order_relaxed);
+    } else if (max_rows > 0) {
+      // Wrappers that open this source for parallel pull may never call
+      // ReleaseParallelWorker; release the lane at its EOF.
+      pull.eof_lanes.fetch_add(1, std::memory_order_acq_rel);
+      ReleaseParallelWorker(worker_id);
+    }
+    return got;
+  }
+
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    if (parallel_ == nullptr || worker_id >= parallel_->lanes.size()) return;
+    ParallelPull& pull = *parallel_;
+    if (pull.released[worker_id].exchange(1, std::memory_order_acq_rel) != 0) {
+      return;
+    }
+    if (GroupAggLeafSource* lane = pull.lanes[worker_id].get()) {
+      // Free the lane's rows and segments before releasing their charges.
+      lane->ReleaseResources();
+      lane->leaves_.DropAll();
+      FinishLaneClaim(lane);
+      pull.lanes[worker_id].reset();
+    }
+    if (pull.finished.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+        pull.lanes.size()) {
+      // Only a drain in which every lane reached EOF publishes its count.
+      if (output_groups_ != nullptr &&
+          !pull.failed.load(std::memory_order_acquire) &&
+          pull.eof_lanes.load(std::memory_order_acquire) == pull.lanes.size()) {
+        output_groups_->store(pull.emitted.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+      }
+      leaves_.DropAll();
+      consumer_guard_.reset();
+    }
+  }
+
+  struct LaneKey {
+    explicit LaneKey() = default;
+  };
+  // A parallel-pull lane: a private serial drain over the leaf groups it
+  // claims from `parent`, sharing the parent's read-only configuration.
+  GroupAggLeafSource(LaneKey /*key*/, GroupAggLeafSource& parent,
+                     size_t lane_budget)
+      : store_(parent.store_),
+        leaves_(parent.store_),
+        input_schema_(parent.input_schema_),
+        output_schema_(parent.output_schema_),
+        group_keys_(parent.group_keys_),
+        group_key_slots_(parent.group_key_slots_),
+        aggregate_owners_(parent.aggregate_owners_),
+        aggregates_(parent.aggregates_),
+        outputs_(parent.outputs_),
+        having_predicate_(parent.having_predicate_),
+        having_conjuncts_(parent.having_conjuncts_),
+        topk_hint_(parent.topk_hint_),
+        use_leaf_topk_(parent.use_leaf_topk_),
+        shapes_(parent.shapes_),
+        partial_mode_(parent.partial_mode_),
+        compact_only_(parent.compact_only_),
+        layout_(parent.layout_),
+        has_collection_agg_(parent.has_collection_agg_),
+        single_distinct_child_slot_(parent.single_distinct_child_slot_),
+        shared_distinct_agg_indices_(parent.shared_distinct_agg_indices_),
+        shared_distinct_skip_mask_(parent.shared_distinct_skip_mask_),
+        skew_strip_aggregates_(parent.skew_strip_aggregates_),
+        skew_table_aggregates_(parent.skew_table_aggregates_),
+        has_distinct_state_agg_(parent.has_distinct_state_agg_),
+        budget_bytes_(lane_budget),
+        grant_(parent.grant_),
+        label_(parent.label_),
+        parent_(&parent) {
+    if (grant_ != nullptr) {
+      leaf_grant_cache_.emplace(grant_,
+                                ComputeOocGrantRefillBytes(budget_bytes_));
+      topk_grant_cache_.emplace(grant_,
+                                ComputeOocGrantRefillBytes(budget_bytes_));
+    }
+  }
+
  private:
+  struct LeafGroupSize {
+    uint64_t rows{0};
+    uint64_t admission_bytes{0};
+    bool any_skew{false};
+  };
+
+  // Leaves of one root bucket from different producers hold the same keys and
+  // merge together. Children produced by a single RecursivePartitioner are
+  // already key-disjoint; never regroup them back into an oversized bucket
+  // (R-1).
+  [[nodiscard]] size_t LeafGroupEnd(size_t begin) const noexcept {
+    const std::vector<PartitionLeaf>& leaves = leaves_.leaves;
+    size_t end = begin + 1;
+    if (!leaves[begin].has_root_bucket) return end;
+    const uint32_t rb = leaves[begin].root_bucket;
+    const uint32_t p0 = leaves[begin].producer_id;
+    bool multi_producer = false;
+    while (end < leaves.size() && leaves[end].has_root_bucket &&
+           leaves[end].root_bucket == rb) {
+      multi_producer = multi_producer || leaves[end].producer_id != p0;
+      ++end;
+    }
+    return multi_producer ? end : begin + 1;
+  }
+
+  // A raw or packed row adds at most one key. Use the sorted, one-key reducer
+  // if a leaf (or shared-radix bucket) cannot prove that all its IDs fit.
+  // Partial COUNT(DISTINCT) sets expand ~5x from serialized disk bytes (8B int
+  // -> 40B hash entry) when rebuilt in memory (NA-2).
+  [[nodiscard]] LeafGroupSize MeasureLeafGroup(size_t begin,
+                                               size_t end) const noexcept {
+    LeafGroupSize size;
+    uint64_t bytes = 0;
+    for (size_t li = begin; li < end; ++li) {
+      const PartitionLeaf& lf = leaves_.leaves[li];
+      size.any_skew = size.any_skew || lf.skew_fallback;
+      size.rows = SaturatingAddBytes(size.rows, lf.row_count);
+      bytes = SaturatingAddBytes(bytes, lf.estimated_bytes);
+    }
+    constexpr uint64_t kDistinctMemToDiskFactor = 5;
+    size.admission_bytes = (partial_mode_ && has_distinct_state_agg_)
+                               ? (bytes > std::numeric_limits<uint64_t>::max() /
+                                              kDistinctMemToDiskFactor
+                                      ? std::numeric_limits<uint64_t>::max()
+                                      : bytes * kDistinctMemToDiskFactor)
+                               : bytes;
+    return size;
+  }
+
+  // Each lane gets B_op / lanes and must still admit every group the serial
+  // drain would merge in memory; otherwise lanes would re-partition or sort
+  // groups the serial drain hashes, so tight budgets serialize instead.
+  [[nodiscard]] size_t ParallelLaneLimit(size_t requested) const noexcept {
+    constexpr uint64_t kMinLaneBudgetBytes = uint64_t{1} << 20;
+    const size_t op_budget = EffectiveLeafBudgetBytes();
+    size_t groups = 0;
+    uint64_t widest = 0;
+    bool oversized = false;
+    for (size_t begin = 0; begin < leaves_.leaves.size(); ++groups) {
+      const size_t end = LeafGroupEnd(begin);
+      const LeafGroupSize size = MeasureLeafGroup(begin, end);
+      if (op_budget == 0 || size.admission_bytes <= op_budget) {
+        widest = std::max(widest, size.admission_bytes);
+      }
+      oversized = oversized || size.any_skew ||
+                  (op_budget > 0 && size.admission_bytes > op_budget);
+      begin = end;
+    }
+    // The skew and raw-row paths reject one group's collection or DISTINCT
+    // state above the lane's budget share, which the serial drain admits.
+    if ((has_collection_agg_ || has_distinct_state_agg_) &&
+        (!partial_mode_ || oversized)) {
+      return 1;
+    }
+    size_t lanes = std::min(requested, groups);
+    if (op_budget > 0) {
+      lanes = static_cast<size_t>(std::min<uint64_t>(
+          lanes, op_budget / std::max(kMinLaneBudgetBytes, widest)));
+    }
+    return std::max<size_t>(1, lanes);
+  }
+
+  // Moves the next unclaimed leaf group into `lane`. Spilled segments and
+  // in-memory rows move; an in-memory leaf's grant charge stays in this set's
+  // caches until `FinishLaneClaim`. The lane's capacity is reserved before
+  // claiming, so a retried allocation failure never loses a group.
+  StatusOr<bool> ClaimLeafGroup(GroupAggLeafSource* lane) {
+    ParallelPull& pull = *parallel_;
+    lane->leaves_.DropAll();
+    lane->leaf_idx_ = 0;
+    FinishLaneClaim(lane);
+    if (pull.failed.load(std::memory_order_acquire)) return false;
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      lane->leaves_.leaves.reserve(pull.max_group_leaves);
+      return Status::kSuccess;
+    }));
+    const size_t g = pull.next_group.fetch_add(1, std::memory_order_relaxed);
+    if (g >= pull.groups.size()) return false;
+    const auto [begin, end] = pull.groups[g];
+    for (size_t li = begin; li < end; ++li) {
+      PartitionLeaf& src = leaves_.leaves[li];
+      PartitionLeaf leaf = std::move(src);
+      src.segment_id = kInvalidSpillSegmentId;
+      leaf.cache_index = -1;
+      lane->leaves_.leaves.push_back(std::move(leaf));
+    }
+    lane->claimed_group_ = g;
+    return true;
+  }
+
+  // Releases the parent-held charges of the lane's finished group. Lanes
+  // touch disjoint leaves, but in-memory leaves share this set's caches.
+  // Claimed entries no longer own segments, so no spill I/O runs under the
+  // lock.
+  void FinishLaneClaim(GroupAggLeafSource* lane) noexcept {
+    if (lane->claimed_group_ == kNoClaim) return;
+    const auto [begin, end] = parallel_->groups[lane->claimed_group_];
+    lane->claimed_group_ = kNoClaim;
+    std::scoped_lock lock(parallel_->parent_leaves_mu);
+    for (size_t li = begin; li < end; ++li) {
+      leaves_.DropLeaf(li);
+    }
+  }
+
   StatusOr<Row> FinishLeaf(PipelineGroupTable& table, size_t group) const {
     if (outputs_.empty()) return table.Finish(group);
     return FinishGroup(table, group, outputs_, layout_->states);
@@ -3185,13 +3444,14 @@ class
   }
 
   void EnsureConsumerGuard() {
-    if (grant_ != nullptr && !consumer_guard_.has_value()) {
+    if (parent_ == nullptr && grant_ != nullptr &&
+        !consumer_guard_.has_value()) {
       consumer_guard_.emplace(grant_);
     }
   }
 
   void ReleaseResources() noexcept {
-    if (output_groups_ != nullptr &&
+    if (output_groups_ != nullptr && parallel_ == nullptr &&
         (leaf_idx_ >= leaves_.leaves.size() || LimitReached())) {
       output_groups_->store(emitted_groups_, std::memory_order_relaxed);
     }
@@ -4280,6 +4540,26 @@ class
   Value prev_distinct_val_;
   bool have_prev_distinct_{false};
   std::shared_ptr<std::atomic<size_t>> output_groups_;
+
+  struct ParallelPull {
+    std::vector<std::pair<size_t, size_t>> groups;
+    size_t max_group_leaves{0};
+    std::vector<std::unique_ptr<GroupAggLeafSource>> lanes;
+    std::unique_ptr<std::atomic<uint8_t>[]> released;
+    std::atomic<size_t> next_group{0};
+    std::atomic<size_t> finished{0};
+    std::atomic<size_t> eof_lanes{0};
+    std::atomic<size_t> emitted{0};
+    std::atomic<bool> failed{false};
+    // Guards `DropLeaf` on the parent set (see `FinishLaneClaim`). Held only
+    // for those grant releases, never across leaf reads, merges or reserves.
+    std::mutex parent_leaves_mu;
+  };
+  static constexpr size_t kNoClaim = std::numeric_limits<size_t>::max();
+  std::unique_ptr<ParallelPull> parallel_;
+  bool has_query_expr_{false};
+  GroupAggLeafSource* parent_{nullptr};
+  size_t claimed_group_{kNoClaim};
 };
 
 }  // namespace
