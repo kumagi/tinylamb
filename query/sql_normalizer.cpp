@@ -1177,6 +1177,13 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
     sources[on_idx].join_condition =
         AndExpr(sources[on_idx].join_condition, *rb_where);
   } else {
+    // Merging a potentially raising inner WHERE with an outer WHERE via AND
+    // lets EvaluateConjunctsTolerant suppress the inner error on FALSE rows.
+    if (m.where && *rb_where &&
+        !SafeToReduceEvaluationCountWithSchema(inner->WhereClause(),
+                                               base_schema)) {
+      return false;
+    }
     m.where = AndExpr(*rb_where, std::move(m.where));
   }
   sources[index].table = base.table;
