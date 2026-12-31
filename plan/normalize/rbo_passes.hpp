@@ -30,7 +30,8 @@ struct RboOptions {
   std::unordered_set<std::string> disabled_passes{};
   size_t max_rounds{8};
   // Optional mutable CTE registry so decorrelation can share D across multiple
-  // instantiation sites via kCteAnchor/kCteProducer/kCteConsumer.
+  // instantiation sites and multi-ref UNION ALL CTE specialization can share
+  // expensive multi-consumer branches via kCteAnchor/kCteProducer/kCteConsumer.
   plan_ir::CteRegistry* cte_registry{nullptr};
   // Optional callback proving single-column inclusion `child.col ⊆ parent.col`
   // (with non-null child values and unique parent key) from the active

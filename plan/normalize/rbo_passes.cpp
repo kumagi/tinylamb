@@ -14263,7 +14263,8 @@ void PushGroupKeyConjunctsThroughProjAgg(const Memo& m, NodePtr& node,
 
 size_t OptimizeCteAnchorNode(const Memo& m,
                              const std::vector<AntiAncestor>& ancestors,
-                             NodePtr& node, RboRoundState& state) {
+                             NodePtr& node, RboRoundState& state,
+                             plan_ir::CteRegistry* cte_registry = nullptr) {
   if (!node || node->expr.operation != LO::kCteAnchor ||
       node->kids.size() != 2 || !node->kids[0] || !node->kids[1] ||
       node->kids[0]->expr.operation != LO::kCteProducer ||
@@ -14450,8 +14451,10 @@ size_t OptimizeCteAnchorNode(const Memo& m,
     struct SpecDecision {
       int surviving_branch{-1};  // -1 = empty (0 branches survive)
       Expr residual_pred{};
+      Expr consumer_residual{};
       Expr orig_filter{};
       Str alias{};
+      bool aligned{false};
     };
     std::vector<SpecDecision> decisions;
     bool all_specialized = branches_ok;
@@ -14468,6 +14471,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
           break;
         }
         const Expr cfilter = FoldPureConstCmpOperands(cons.scan_filter);
+        const std::vector<Expr> orig_conjs = SplitConjuncts(cfilter);
         const Expr tr = TranslateConsumerExprToProducer(
             m, cfilter, cons.relations[0], prod_body);
         if (!tr || ExpressionContainsQuery(tr) || ContainsParameterSlot(tr)) {
@@ -14476,6 +14480,8 @@ size_t OptimizeCteAnchorNode(const Memo& m,
         }
         int surv = -1;
         Expr surv_pred;
+        Expr surv_orig_pred;
+        bool surv_aligned = false;
         bool multi = false;
         for (size_t bi = 0; bi < prod_body.kids.size(); ++bi) {
           const LogicalNode& br = *prod_body.kids[bi];
@@ -14485,12 +14491,22 @@ size_t OptimizeCteAnchorNode(const Memo& m,
             all_specialized = false;
             break;
           }
+          const std::vector<Expr> rm_conjs = SplitConjuncts(*rm);
+          const bool aligned = (rm_conjs.size() == orig_conjs.size());
           bool eliminated = false;
           std::vector<Expr> kept_conjs;
-          for (const Expr& raw_c : SplitConjuncts(*rm)) {
+          std::vector<Expr> kept_orig_conjs;
+          for (size_t k = 0; k < rm_conjs.size(); ++k) {
+            const Expr& raw_c = rm_conjs[k];
             if (!raw_c) {
               continue;
             }
+            const auto keep_one = [&]() {
+              kept_conjs.push_back(raw_c);
+              if (aligned && orig_conjs[k]) {
+                kept_orig_conjs.push_back(orig_conjs[k]);
+              }
+            };
             Expr eval_c = raw_c;
             if (br.expr.operation == LO::kProjection &&
                 !br.expr.target_list.empty()) {
@@ -14499,13 +14515,13 @@ size_t OptimizeCteAnchorNode(const Memo& m,
                   rw_c && *rw_c) {
                 eval_c = *rw_c;
               } else {
-                kept_conjs.push_back(raw_c);
+                keep_one();
                 continue;
               }
             }
             eval_c = FoldPureConstCmpOperands(eval_c);
             if (!rd::SafePlannerExpression(m, eval_c)) {
-              kept_conjs.push_back(raw_c);
+              keep_one();
               continue;
             }
             if (auto simp =
@@ -14518,7 +14534,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               break;
             }
             if (!is_bool_const(eval_c, true)) {
-              kept_conjs.push_back(raw_c);
+              keep_one();
             }
           }
           if (eliminated) {
@@ -14529,18 +14545,29 @@ size_t OptimizeCteAnchorNode(const Memo& m,
             break;
           }
           surv = static_cast<int>(bi);
+          surv_aligned = aligned;
           if (!kept_conjs.empty()) {
             surv_pred = CombineConjuncts(kept_conjs);
+          }
+          if (aligned) {
+            if (!kept_orig_conjs.empty()) {
+              surv_orig_pred = CombineConjuncts(kept_orig_conjs);
+            }
+          } else {
+            surv_orig_pred = cons.scan_filter;
           }
         }
         if (!all_specialized || multi) {
           all_specialized = false;
           break;
         }
-        decisions.push_back(SpecDecision{.surviving_branch = surv,
-                                         .residual_pred = std::move(surv_pred),
-                                         .orig_filter = cons.scan_filter,
-                                         .alias = cons.relations[0]});
+        decisions.push_back(
+            SpecDecision{.surviving_branch = surv,
+                         .residual_pred = std::move(surv_pred),
+                         .consumer_residual = std::move(surv_orig_pred),
+                         .orig_filter = cons.scan_filter,
+                         .alias = cons.relations[0],
+                         .aligned = surv_aligned});
       }
     }
     if (all_specialized && meta_may_throw) {
@@ -14600,57 +14627,36 @@ size_t OptimizeCteAnchorNode(const Memo& m,
           (*consumers[ci])->scan_filter = std::move(decisions[ci].orig_filter);
         }
       } else {
-        static std::atomic<uint64_t> spec_seq{0};
-        for (size_t ci = 0; ci < consumers.size(); ++ci) {
-          NodePtr& cons = *consumers[ci];
-          const SpecDecision& dec = decisions[ci];
-          if (dec.surviving_branch < 0) {
-            Schema cons_sc = cons->expr.output_schema;
-            if (cons_sc.ColumnCount() == 0) {
-              if (const auto* meta = m.Ctes().Find(cid);
-                  meta != nullptr && meta->output_schema.ColumnCount() > 0) {
-                std::vector<Column> qcols;
-                qcols.reserve(meta->output_schema.ColumnCount());
-                for (size_t i = 0; i < meta->output_schema.ColumnCount(); ++i) {
-                  Column col = meta->output_schema.GetColumn(i);
-                  col.Name() = Col(dec.alias, col.Name().name);
-                  qcols.push_back(std::move(col));
-                }
-                cons_sc = Schema(dec.alias, std::move(qcols));
-              }
-            }
-            NodePtr empty_src = MakeLogicalNode(
-                LE{.operation = LO::kValues, .output_schema = cons_sc}, {},
-                {dec.alias}, "cte-spec-empty-src:");
-            NodePtr empty_node = MakeEmpty(
-                std::move(empty_src), cons->branch_local, cons->sample_barrier);
-            empty_node->expr.output_schema = std::move(cons_sc);
-            cons = std::move(empty_node);
-            continue;
+        // Snapshot original CTE metadata before any `cte_registry->Register`
+        // call, which may reallocate `m.Ctes()`.
+        Str orig_cte_name = node->expr.cte_name;
+        Schema orig_cte_schema;
+        if (const auto* meta = m.Ctes().Find(cid)) {
+          if (orig_cte_name.empty()) {
+            orig_cte_name = meta->name;
           }
-          const LogicalNode& br =
-              *prod_body.kids[static_cast<size_t>(dec.surviving_branch)];
-          StrSet br_rels;
-          collect_rels(collect_rels, br, &br_rels);
-          const uint64_t tag_id =
-              spec_seq.fetch_add(1, std::memory_order_relaxed);
-          std::unordered_map<Str, Str> rel_map;
-          rel_map.reserve(br_rels.size() * 2);
-          for (const Str& r : br_rels) {
-            rel_map.emplace(r, "__cte_sp_" + std::to_string(tag_id) + "_" + r);
+          orig_cte_schema = meta->output_schema;
+        }
+        if (orig_cte_name.empty()) {
+          orig_cte_name = "$cte_" + std::to_string(cid);
+        }
+        const auto prune_and_push_branch =
+            [&](NodePtr& cloned, const Expr& push_pred, StrSet keep_out,
+                bool branch_local, const Schema* seed_schema) -> bool {
+          if (seed_schema != nullptr &&
+              seed_schema->ColumnCount() == names->size() && cloned &&
+              cloned->expr.operation == LO::kProjection &&
+              cloned->expr.target_list.size() == names->size() &&
+              cloned->expr.output_schema.ColumnCount() !=
+                  cloned->expr.target_list.size()) {
+            cloned->expr.output_schema = *seed_schema;
           }
-          // Keep original relation aliases while pushing residual filters and
-          // pruning outputs so Memo-backed schema checks (SafePlannerExpression
-          // / SafePlannerPushdownExpression / OuterJoinReduceRec) resolve every
-          // table occurrence; the fresh `__cte_sp_*` aliases are not registered
-          // in `m` until ImportLogicalTreeIntoMemo runs after Stage 1b.
-          NodePtr cloned = CloneRenamedLogicalNode(br, {});
-          if (dec.residual_pred) {
-            Expr rpred = FoldPureConstCmpOperands(dec.residual_pred);
+          if (push_pred) {
+            Expr rpred = FoldPureConstCmpOperands(push_pred);
             cloned = MakeSelNode(std::move(cloned), std::move(rpred),
-                                 "cte-spec-filter:", cons->branch_local);
+                                 "cte-spec-filter:", branch_local);
           }
-          PushGroupKeyConjunctsThroughProjAgg(m, cloned, cons->branch_local,
+          PushGroupKeyConjunctsThroughProjAgg(m, cloned, branch_local,
                                               "cte-spec-gcol:");
           for (size_t round = 0; round < 4; ++round) {
             const size_t pushed = OuterJoinReduceRec(m, cloned) +
@@ -14665,7 +14671,6 @@ size_t OptimizeCteAnchorNode(const Memo& m,
           // Prune unused output columns of `cloned` and any PK-determined
           // unused GROUP BY columns on an immediate kProjection ->
           // kAggregation.
-          StrSet keep_out = per_consumer_used[ci];
           bool prune_ok = true;
           NodePtr* pslot = &cloned;
           while (*pslot && (*pslot)->expr.operation == LO::kSelection &&
@@ -14682,7 +14687,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
             }
             pslot = &(*pslot)->kids[0];
           }
-          bool cons_pruned = false;
+          bool pruned = false;
           if (prune_ok && *pslot &&
               (*pslot)->expr.operation == LO::kProjection &&
               (*pslot)->expr.target_list.size() >= 2 &&
@@ -14723,7 +14728,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
                     Str(pnode.expr.output_schema.Name()), std::move(kept_sc));
               }
               pnode.is_base_group = false;
-              cons_pruned = true;
+              pruned = true;
             }
             // If immediately over kAggregation, drop unused non-PK GROUP BY
             // columns belonging to inner-joined relations whose single-column
@@ -14893,13 +14898,351 @@ size_t OptimizeCteAnchorNode(const Memo& m,
                                    std::move(next_sc));
                       }
                       agg.is_base_group = false;
-                      cons_pruned = true;
+                      pruned = true;
                     }
                   }
                 }
               }
             }
           }
+          return pruned;
+        };
+
+        const auto branch_has_expensive_op = [](auto&& self,
+                                                const LogicalNode& n) -> bool {
+          const LO op = n.expr.operation;
+          if (rd::IsSetOp(op) ||
+              rd::OneOf(op, LO::kAggregation, LO::kJoin, LO::kOuterJoin,
+                        LO::kSemiJoin, LO::kAntiJoin, LO::kCrossJoin,
+                        LO::kDistinct, LO::kWindow, LO::kSort, LO::kTopN)) {
+            return true;
+          }
+          return rg::any_of(
+              n.kids, [&](const NodePtr& k) { return k && self(self, *k); });
+        };
+        const auto branch_base_scan_rows = [&](auto&& self,
+                                               const LogicalNode& n,
+                                               StrSet* seen_rels) -> double {
+          if (n.expr.operation == LO::kScan && n.relations.size() == 1) {
+            if (seen_rels->insert(n.relations[0]).second) {
+              const double r = m.UnfilteredRelationRows(n.relations[0]);
+              return (std::isfinite(r) && r > 0.0) ? r : 0.0;
+            }
+            return 0.0;
+          }
+          double sum = 0.0;
+          for (const NodePtr& k : n.kids) {
+            if (k) {
+              sum += self(self, *k, seen_rels);
+            }
+          }
+          return sum;
+        };
+        constexpr double kMinSharedBranchRows = 1024.0;
+        const bool orig_schema_matches =
+            orig_cte_schema.ColumnCount() == names->size() && [&]() {
+              for (size_t i = 0; i < names->size(); ++i) {
+                if (!IdentifierEquals(orig_cte_schema.GetColumn(i).Name().name,
+                                      (*names)[i])) {
+                  return false;
+                }
+              }
+              return true;
+            }();
+        std::vector<std::vector<size_t>> branch_consumers(
+            prod_body.kids.size());
+        for (size_t ci = 0; ci < consumers.size(); ++ci) {
+          if (decisions[ci].surviving_branch >= 0) {
+            branch_consumers[static_cast<size_t>(
+                                 decisions[ci].surviving_branch)]
+                .push_back(ci);
+          }
+        }
+        std::vector<uint8_t> share_branch(prod_body.kids.size(), 0);
+        for (size_t bi = 0; bi < prod_body.kids.size(); ++bi) {
+          if (cte_registry == nullptr || branch_consumers[bi].size() < 2) {
+            continue;
+          }
+          const LogicalNode& br = *prod_body.kids[bi];
+          if (br.expr.operation != LO::kProjection ||
+              br.expr.target_list.size() != names->size() ||
+              (br.expr.output_schema.ColumnCount() != names->size() &&
+               !orig_schema_matches) ||
+              !branch_has_expensive_op(branch_has_expensive_op, br)) {
+            continue;
+          }
+          bool names_match = true;
+          for (size_t j = 0; j < names->size(); ++j) {
+            const NE& bo = (*branch_outs[bi])[j];
+            const Str bn =
+                !bo.name.empty()
+                    ? bo.name
+                    : (rd::IsCol(bo.expression) ? rd::ColOf(bo.expression).name
+                                                : Str{});
+            if (!IdentifierEquals(bn, (*names)[j])) {
+              names_match = false;
+              break;
+            }
+          }
+          if (!names_match) {
+            continue;
+          }
+          StrSet seen_scan_rels;
+          if (branch_base_scan_rows(branch_base_scan_rows, br,
+                                    &seen_scan_rels) >= kMinSharedBranchRows) {
+            share_branch[bi] = 1;
+          }
+        }
+
+        static std::atomic<uint64_t> spec_seq{0};
+        StrSet used_branch_rels;
+        collect_rels(collect_rels, *node->kids[1], &used_branch_rels);
+        struct SharedBranchAnchor {
+          plan_ir::CteId cid{plan_ir::kInvalidCteId};
+          Str name{};
+          NodePtr prod{};
+          bool pruned{false};
+        };
+        std::vector<SharedBranchAnchor> created_anchors;
+        for (size_t bi = 0; bi < prod_body.kids.size(); ++bi) {
+          if (share_branch[bi] == 0) {
+            continue;
+          }
+          const LogicalNode& br = *prod_body.kids[bi];
+          const auto& bcons = branch_consumers[bi];
+          std::vector<std::pair<Str, Expr>> unique_res;
+          StrSet seen_res;
+          bool all_have_res = true;
+          bool all_res_safe = true;
+          bool all_aligned = true;
+          for (const size_t ci : bcons) {
+            const SpecDecision& dec = decisions[ci];
+            all_aligned &= dec.aligned;
+            if (!dec.residual_pred) {
+              all_have_res = false;
+              break;
+            }
+            const bool res_safe =
+                rd::SafePlannerExpression(m, dec.residual_pred) ||
+                (dec.consumer_residual &&
+                 rd::SafePlannerExpression(m, dec.consumer_residual));
+            all_res_safe &= res_safe;
+            const Expr canon = rd::CanonicalizeConjuncts(dec.residual_pred);
+            Str rid = rd::ExpressionIdentity(canon ? canon : dec.residual_pred);
+            if (seen_res.insert(rid).second) {
+              unique_res.emplace_back(std::move(rid), dec.residual_pred);
+            }
+          }
+          Expr disj_pred;
+          bool exact_single_residual = false;
+          if (all_have_res && !unique_res.empty()) {
+            rg::sort(unique_res, [](const auto& a, const auto& b) {
+              return a.first < b.first;
+            });
+            if (unique_res.size() == 1 && all_res_safe) {
+              disj_pred = unique_res[0].second;
+              exact_single_residual = true;
+            } else if (unique_res.size() >= 2) {
+              std::vector<Expr> gk_terms;
+              gk_terms.reserve(unique_res.size());
+              bool all_have_gk = true;
+              bool any_dropped = false;
+              for (const auto& [rid, r] : unique_res) {
+                std::vector<Expr> gk;
+                std::vector<Expr> keep;
+                if (!SplitProjAggGroupKeyConjuncts(
+                        m, r, br, /*rewrite_to_agg_input=*/false, &gk, &keep) ||
+                    gk.empty()) {
+                  all_have_gk = false;
+                  break;
+                }
+                any_dropped |= !keep.empty();
+                gk_terms.push_back(CombineConjuncts(gk));
+              }
+              if (all_have_gk && any_dropped && !gk_terms.empty()) {
+                disj_pred = gk_terms[0];
+                for (size_t i = 1; i < gk_terms.size(); ++i) {
+                  disj_pred = BinaryExpressionExp(std::move(disj_pred), BO::kOr,
+                                                  gk_terms[i]);
+                }
+              } else if (all_res_safe) {
+                disj_pred = unique_res[0].second;
+                for (size_t i = 1; i < unique_res.size(); ++i) {
+                  disj_pred = BinaryExpressionExp(std::move(disj_pred), BO::kOr,
+                                                  unique_res[i].second);
+                }
+              }
+            }
+            if (disj_pred) {
+              ExpressionRewriter rw_or(ExpressionRuleSet::Default());
+              if (auto simp =
+                      rw_or.TryRewrite(disj_pred, RewriteContext::kPredicate);
+                  simp.HasValue() && simp.Value() != nullptr) {
+                disj_pred = simp.MoveValue();
+              }
+              if (EvalConstPred(disj_pred) == ConstTruth::kTrue) {
+                disj_pred.reset();
+              }
+            }
+          }
+          const bool clear_consumer_filters =
+              exact_single_residual && all_aligned;
+          StrSet keep_out;
+          for (const size_t ci : bcons) {
+            keep_out.insert(per_consumer_used[ci].begin(),
+                            per_consumer_used[ci].end());
+            if (!clear_consumer_filters && decisions[ci].consumer_residual) {
+              for (const Col& tc :
+                   decisions[ci].consumer_residual->TouchedColumns()) {
+                keep_out.insert(AsciiToLower(tc.name));
+              }
+            }
+          }
+          NodePtr shared_body = CloneRenamedLogicalNode(br, {});
+          const Schema* seed_ptr =
+              orig_schema_matches ? &orig_cte_schema : nullptr;
+          bool shared_pruned =
+              prune_and_push_branch(shared_body, disj_pred, std::move(keep_out),
+                                    /*branch_local=*/false, seed_ptr);
+          StrSet br_rels;
+          collect_rels(collect_rels, *shared_body, &br_rels);
+          const bool collides = rg::any_of(br_rels, [&](const Str& r) {
+            return used_branch_rels.contains(r);
+          });
+          if (collides) {
+            const uint64_t tag_id =
+                spec_seq.fetch_add(1, std::memory_order_relaxed);
+            std::unordered_map<Str, Str> rel_map;
+            rel_map.reserve(br_rels.size() * 2);
+            for (const Str& r : br_rels) {
+              const Str renamed =
+                  "__cte_sp_" + std::to_string(tag_id) + "_" + r;
+              used_branch_rels.insert(renamed);
+              rel_map.emplace(r, renamed);
+            }
+            shared_body = CloneRenamedLogicalNode(*shared_body, rel_map);
+          } else {
+            used_branch_rels.insert(br_rels.begin(), br_rels.end());
+          }
+          Schema shared_schema;
+          const LogicalNode* snode = shared_body.get();
+          while (snode != nullptr && snode->expr.operation == LO::kSelection &&
+                 snode->kids.size() == 1) {
+            snode = snode->kids[0].get();
+          }
+          if (snode != nullptr && snode->expr.output_schema.ColumnCount() > 0) {
+            shared_schema = snode->expr.output_schema;
+          } else if (orig_schema_matches) {
+            shared_schema = orig_cte_schema;
+            if (shared_body->expr.output_schema.ColumnCount() == 0) {
+              shared_body->expr.output_schema = shared_schema;
+            }
+            shared_pruned = false;
+          }
+          Str new_name = orig_cte_name + "$br_" + std::to_string(bi);
+          const auto name_taken = [&](const Str& cand) {
+            for (plan_ir::CteId id = 0; id < cte_registry->Count(); ++id) {
+              if (const auto* existing = cte_registry->Find(id);
+                  existing != nullptr &&
+                  IdentifierEquals(existing->name, cand)) {
+                return true;
+              }
+            }
+            return false;
+          };
+          while (name_taken(new_name)) {
+            new_name = orig_cte_name + "$br_" + std::to_string(bi) + "_" +
+                       std::to_string(
+                           spec_seq.fetch_add(1, std::memory_order_relaxed));
+          }
+          plan_ir::CteMeta new_meta;
+          new_meta.name = new_name;
+          new_meta.is_recursive = is_recursive;
+          new_meta.is_volatile = is_volatile;
+          new_meta.has_sample = has_sample;
+          new_meta.may_throw_must_preserve = meta_may_throw;
+          new_meta.output_schema = shared_schema;
+          const plan_ir::CteId new_cid =
+              cte_registry->Register(std::move(new_meta));
+          StrVec prod_rels = shared_body->relations;
+          std::vector<NodePtr> pkids;
+          pkids.push_back(std::move(shared_body));
+          NodePtr new_prod = MakeLogicalNode(
+              LE{.operation = LO::kCteProducer,
+                 .output_schema = shared_schema,
+                 .cte_name = new_name,
+                 .cte_id = new_cid},
+              std::move(pkids), std::move(prod_rels), "cte-spec-shared-prod:");
+          for (const size_t ci : bcons) {
+            NodePtr& cons = *consumers[ci];
+            cons->expr.cte_id = new_cid;
+            cons->expr.cte_name = new_name;
+            cons->scan_filter = clear_consumer_filters
+                                    ? Expr{}
+                                    : decisions[ci].consumer_residual;
+            cons->is_base_group = false;
+            if (shared_pruned) {
+              cons->expr.output_schema = Schema{};
+              cons->rbo_flags |= kRboCteColPruned;
+            }
+          }
+          created_anchors.push_back(
+              SharedBranchAnchor{.cid = new_cid,
+                                 .name = std::move(new_name),
+                                 .prod = std::move(new_prod),
+                                 .pruned = shared_pruned});
+        }
+
+        for (size_t ci = 0; ci < consumers.size(); ++ci) {
+          NodePtr& cons = *consumers[ci];
+          const SpecDecision& dec = decisions[ci];
+          if (dec.surviving_branch < 0) {
+            Schema cons_sc = cons->expr.output_schema;
+            if (cons_sc.ColumnCount() == 0 &&
+                orig_cte_schema.ColumnCount() > 0) {
+              std::vector<Column> qcols;
+              qcols.reserve(orig_cte_schema.ColumnCount());
+              for (size_t i = 0; i < orig_cte_schema.ColumnCount(); ++i) {
+                Column col = orig_cte_schema.GetColumn(i);
+                col.Name() = Col(dec.alias, col.Name().name);
+                qcols.push_back(std::move(col));
+              }
+              cons_sc = Schema(dec.alias, std::move(qcols));
+            }
+            NodePtr empty_src = MakeLogicalNode(
+                LE{.operation = LO::kValues, .output_schema = cons_sc}, {},
+                {dec.alias}, "cte-spec-empty-src:");
+            NodePtr empty_node = MakeEmpty(
+                std::move(empty_src), cons->branch_local, cons->sample_barrier);
+            empty_node->expr.output_schema = std::move(cons_sc);
+            cons = std::move(empty_node);
+            continue;
+          }
+          if (share_branch[static_cast<size_t>(dec.surviving_branch)] != 0) {
+            continue;
+          }
+          const LogicalNode& br =
+              *prod_body.kids[static_cast<size_t>(dec.surviving_branch)];
+          StrSet br_rels;
+          collect_rels(collect_rels, br, &br_rels);
+          const uint64_t tag_id =
+              spec_seq.fetch_add(1, std::memory_order_relaxed);
+          std::unordered_map<Str, Str> rel_map;
+          rel_map.reserve(br_rels.size() * 2);
+          for (const Str& r : br_rels) {
+            const Str renamed = "__cte_sp_" + std::to_string(tag_id) + "_" + r;
+            used_branch_rels.insert(renamed);
+            rel_map.emplace(r, renamed);
+          }
+          // Keep original relation aliases while pushing residual filters and
+          // pruning outputs so Memo-backed schema checks (SafePlannerExpression
+          // / SafePlannerPushdownExpression / OuterJoinReduceRec) resolve every
+          // table occurrence; the fresh `__cte_sp_*` aliases are not registered
+          // in `m` until ImportLogicalTreeIntoMemo runs after Stage 1b.
+          NodePtr cloned = CloneRenamedLogicalNode(br, {});
+          const bool cons_pruned = prune_and_push_branch(
+              cloned, dec.residual_pred, per_consumer_used[ci],
+              cons->branch_local, /*seed_schema=*/nullptr);
           cloned = CloneRenamedLogicalNode(*cloned, rel_map);
           cons->kids.push_back(std::move(cloned));
           cons->is_base_group = false;
@@ -14910,7 +15253,25 @@ size_t OptimizeCteAnchorNode(const Memo& m,
         }
         const bool bl = node->branch_local;
         const bool sb = node->sample_barrier;
-        node = std::move(node->kids[1]);
+        NodePtr wrapped = std::move(node->kids[1]);
+        for (size_t i = created_anchors.size(); i-- > 0;) {
+          SharedBranchAnchor& sba = created_anchors[i];
+          StrVec scope_rels = wrapped->relations;
+          std::vector<NodePtr> akids;
+          akids.push_back(std::move(sba.prod));
+          akids.push_back(std::move(wrapped));
+          NodePtr new_anchor =
+              MakeLogicalNode(LE{.operation = LO::kCteAnchor,
+                                 .cte_name = std::move(sba.name),
+                                 .cte_id = sba.cid},
+                              std::move(akids), std::move(scope_rels),
+                              "cte-spec-shared-anchor:");
+          if (sba.pruned) {
+            new_anchor->rbo_flags |= kRboCteColPruned;
+          }
+          wrapped = std::move(new_anchor);
+        }
+        node = std::move(wrapped);
         PropagateFlags(*node, bl, sb);
         return 1;
       }
@@ -15280,10 +15641,12 @@ size_t OptimizeCteAnchorNode(const Memo& m,
   return rw;
 }
 
-size_t SimplifySetopsUnnestCteRec(
-    const Memo& m, NodePtr& node, bool sample_safe,
-    std::vector<AntiAncestor>& ancestors,
-    RboRoundState& state) {  // NOLINT(misc-no-recursion)
+size_t SimplifySetopsUnnestCteRec(const Memo& m, NodePtr& node,
+                                  bool sample_safe,
+                                  std::vector<AntiAncestor>& ancestors,
+                                  RboRoundState& state,
+                                  plan_ir::CteRegistry* cte_registry =
+                                      nullptr) {  // NOLINT(misc-no-recursion)
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
@@ -15291,7 +15654,7 @@ size_t SimplifySetopsUnnestCteRec(
   for (size_t i = 0; i < node->kids.size(); ++i) {
     ancestors.push_back(AntiAncestor{.node = node.get(), .child_idx = i});
     rw += SimplifySetopsUnnestCteRec(m, node->kids[i], sample_safe, ancestors,
-                                     state);
+                                     state, cte_registry);
     ancestors.pop_back();
   }
   const LO op = node->expr.operation;
@@ -15962,7 +16325,7 @@ size_t SimplifySetopsUnnestCteRec(
   // Reverse-topological Orca CTE RBO (dead prune, 1-ref inline, column prune,
   // safe disjunctive predicate pushdown).
   if (node->expr.operation == LO::kCteAnchor) {
-    rw += OptimizeCteAnchorNode(m, ancestors, node, state);
+    rw += OptimizeCteAnchorNode(m, ancestors, node, state, cte_registry);
   }
   return rw;
 }
@@ -17676,10 +18039,11 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
     return rw;
   });
   add("simplify_setops_unnest_cte",
-      [state, sample_safe](LogicalTree& t) -> StatusOr<size_t> {
+      [state, sample_safe, cte_registry = options.cte_registry](
+          LogicalTree& t) -> StatusOr<size_t> {
         std::vector<AntiAncestor> ancestors;
         return SimplifySetopsUnnestCteRec(ContextMemo(t), t.root, sample_safe,
-                                          ancestors, *state);
+                                          ancestors, *state, cte_registry);
       });
   return pm;
 }
