@@ -16,7 +16,6 @@
 #include <utility>
 
 #include "common/hash.hpp"
-#include "common/scope_exit.hpp"
 
 namespace tinylamb {
 namespace detail {
@@ -151,7 +150,7 @@ class FlatHashMap {
               size_type initial_capacity = 0, Hash hash = Hash(),
               KeyEqual equal = KeyEqual())
       : hash_(std::move(hash)), equal_(std::move(equal)) {
-    ScopeExit rollback([this]() noexcept { DestroyOccupied(); });
+    RollbackGuard rollback([this]() noexcept { DestroyOccupied(); });
     reserve(std::max(initial_capacity, init.size()));
     for (const auto& item : init) {
       emplace(item.first, item.second);
@@ -162,7 +161,7 @@ class FlatHashMap {
     if (o.size_ == 0) {
       return;
     }
-    ScopeExit rollback([this]() noexcept { DestroyOccupied(); });
+    RollbackGuard rollback([this]() noexcept { DestroyOccupied(); });
     RehashTo(CapacityForCount(o.size_));
     for (size_type i = 0; i < o.capacity_; ++i) {
       if (IsOccupied(o.ctrl_[i])) {
@@ -441,7 +440,7 @@ class FlatHashMap {
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     auto new_slots = std::make_unique<Slot[]>(new_cap);
     size_type moved = 0;
-    ScopeExit rollback([&]() noexcept {
+    RollbackGuard rollback([&]() noexcept {
       DestroyOccupiedIn(new_ctrl.get(), new_slots.get(), new_cap);
       size_ -= moved;
       tombstones_ += moved;
@@ -499,6 +498,23 @@ class FlatHashMap {
       idx = (idx + 1) & mask;
     }
   }
+
+  template <class Fn>
+  struct RollbackGuard {
+    explicit RollbackGuard(Fn fn) noexcept : fn_(std::move(fn)) {}
+    RollbackGuard(const RollbackGuard&) = delete;
+    RollbackGuard& operator=(const RollbackGuard&) = delete;
+    ~RollbackGuard() noexcept {
+      if (active_) {
+        fn_();
+      }
+    }
+    void Release() noexcept { active_ = false; }
+
+   private:
+    Fn fn_;
+    bool active_{true};
+  };
 
   static void DestroyOccupiedIn(const uint8_t* ctrl, Slot* slots,
                                 size_type cap) noexcept {
