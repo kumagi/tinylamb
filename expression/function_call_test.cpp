@@ -3961,5 +3961,75 @@ TEST(FunctionCallTest, FormatRejectsDigitsAfterStarAndWidthOverflow) {
   EXPECT_TRUE(valid_null.Value().IsNull());
 }
 
+TEST(FunctionCallTest, KllQuantilesExtractRejectsInvalidAndHugeBounds) {
+  auto to_hex = [](std::string_view raw) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (unsigned char c : raw) {
+      out.push_back(kHex[c >> 4]);
+      out.push_back(kHex[c & 0x0F]);
+    }
+    return out;
+  };
+  auto append_le64 = [](std::string* dst, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+      dst->push_back(static_cast<char>((v >> (i * 8)) & 0xFFU));
+    }
+  };
+  auto append_le32 = [](std::string* dst, uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+      dst->push_back(static_cast<char>((v >> (i * 8)) & 0xFFU));
+    }
+  };
+  std::string raw("TLHX1");
+  raw.push_back('\x01');
+  append_le64(&raw, 100);
+  append_le64(&raw, 2);
+  for (const int64_t v : {int64_t{30}, int64_t{10}}) {
+    append_le32(&raw, sizeof(v));
+    raw.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  }
+  const Value sketch(to_hex(raw));
+
+  std::string corrupt("TLHX1");
+  corrupt.push_back('\x01');
+  append_le64(&corrupt, 100);
+  append_le64(&corrupt, 1'000'000'000ULL);
+  const Value corrupt_sketch(to_hex(corrupt));
+
+  for (const Value& bad :
+       {Value(), Value(2.5), Value(int64_t{0}), Value(int64_t{-1}),
+        Value(int64_t{0}).WithUnsigned(),
+        Value(int64_t{100'001}).WithUnsigned(),
+        Value(std::numeric_limits<int64_t>::max()),
+        Value(int64_t{1'000'000'000'000LL}),
+        Value(static_cast<int64_t>(std::numeric_limits<uint64_t>::max()))
+            .WithUnsigned()}) {
+    EXPECT_EQ(ExecuteFunction("kll_quantiles.extract_int64", {sketch, bad})
+                  .GetStatus()
+                  .GetCode(),
+              StatusCode::kInvalidArgument);
+  }
+  EXPECT_EQ(ExecuteFunction("kll_quantiles.extract_int64",
+                            {corrupt_sketch, Value(int64_t{2})})
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+
+  const auto null_sk =
+      ExecuteFunction("kll_quantiles.extract_int64", {Value(), Value(2)});
+  ASSERT_TRUE(null_sk.HasValue());
+  EXPECT_TRUE(null_sk.Value().IsNull());
+
+  const auto ok =
+      ExecuteFunction("kll_quantiles.extract_int64", {sketch, Value(2)});
+  ASSERT_TRUE(ok.HasValue()) << ok.GetStatus();
+  ASSERT_TRUE(ok.Value().IsArray());
+  EXPECT_EQ(ok.Value().ArrayElements(),
+            (std::vector<Value>{Value(int64_t{10}), Value(int64_t{30}),
+                                Value(int64_t{30})}));
+}
+
 }  // namespace
 }  // namespace tinylamb

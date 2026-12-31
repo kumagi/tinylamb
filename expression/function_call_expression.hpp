@@ -86,6 +86,11 @@ class FunctionCallExpression;
 
 [[nodiscard]] StatusOr<Value> ExecuteFunction(const std::string& name,
                                               const std::vector<Value>& values);
+// Maximum quantile count accepted by KLL_QUANTILES.EXTRACT_* (matches
+// APPROX_QUANTILES's bound).
+inline constexpr int64_t kMaxKllQuantiles = 100'000;
+[[nodiscard]] StatusOr<Value> TryExtractSketchQuantiles(const Value& sketch,
+                                                        int64_t number);
 [[nodiscard]] StatusOr<Value> ExecuteFunctionById(
     ScalarFunctionId id, const std::string& name,
     const std::vector<Value>& values, EvaluationContext* context = nullptr);

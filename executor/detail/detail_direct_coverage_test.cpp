@@ -1605,6 +1605,16 @@ TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
   }
   EXPECT_FALSE(
       TryExtractSketchQuantilesStatic(Value("deadbeef"), 1).HasValue());
+  for (const int64_t bad_num :
+       {int64_t{0}, int64_t{-1}, std::numeric_limits<int64_t>::min(),
+        int64_t{100'001}, int64_t{1'000'000'000'000LL},
+        std::numeric_limits<int64_t>::max()}) {
+    EXPECT_EQ(TryExtractSketchQuantilesStatic(hll_sketches[0], bad_num)
+                  .GetStatus()
+                  .GetCode(),
+              StatusCode::kInvalidArgument)
+        << bad_num;
+  }
 
   // ColumnTypeTracker & WindowColTypeSummary treat kInterval as non-uniform.
   std::vector<std::vector<ColumnTypeTracker>> per_worker(1);

@@ -29,6 +29,7 @@
 #include "executor/detail/relational_sort_limit.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/json_text.hpp"
 #include "expression/rewrite.hpp"
 #include "type/date.hpp"
@@ -1536,72 +1537,7 @@ std::string SketchBytesOf(const Value& sketch) {
 
 StatusOr<Value> TryExtractSketchQuantilesStatic(const Value& sketch,
                                                 int64_t number) {
-  int tc = 0;
-  int64_t prec = 0;
-  std::vector<std::string> entries;
-  if (!DecodeSketch(SketchBytesOf(sketch), &tc, &prec, &entries)) {
-    return InvalidArg("Invalid or incompatible sketch");
-  }
-  VV values;
-  values.reserve(entries.size());
-  for (std::string& e : entries) {
-    if (tc == 7 || tc == 8) {
-      SV sv(e);
-      int64_t sec = 0;
-      int32_t ns = 0;
-      if (e.size() != sizeof(sec) + sizeof(ns) ||
-          ReadPods(&sv, &sec, &ns) != Ok()) {
-        return InvalidArg("Invalid or incompatible sketch");
-      }
-      const TimestampValue ts{.seconds = sec, .nanos = ns, .reserved = 0};
-      if (!ts.IsValid()) {
-        return InvalidArg("Invalid or incompatible sketch");
-      }
-      values.push_back(tc == 7 ? Value::Timestamp(ts) : Value::Datetime(ts));
-    } else if (tc == 9) {
-      if (e.size() != sizeof(int64_t)) {
-        return InvalidArg("Invalid or incompatible sketch");
-      }
-      StatusOr<Value> parsed = Value::TryTimeFromNanos(UnpackPod<int64_t>(e));
-      if (!parsed.HasValue()) {
-        return InvalidArg("Invalid or incompatible sketch");
-      }
-      values.push_back(parsed.MoveValue());
-    } else if (tc == 10) {
-      SV sv(e);
-      int64_t months = 0, days = 0, nanos = 0;
-      if (e.size() != 3 * sizeof(int64_t) ||
-          ReadPods(&sv, &months, &days, &nanos) != Ok()) {
-        return InvalidArg("Invalid or incompatible sketch");
-      }
-      values.push_back(Value::Interval(
-          IntervalValue{.months = months, .days = days, .nanos = nanos}));
-    } else {
-      values.push_back(OneOf(tc, 1, 2) ? Value(UnpackPod<int64_t>(e))
-                       : tc == 3       ? Value(UnpackPod<double>(e))
-                       : tc == 6 ? Value::DateFromDays(UnpackPod<int64_t>(e))
-                                 : Value(std::move(e)));
-    }
-  }
-  std::sort(values.begin(), values.end(), OrderByLess);
-  const auto n = static_cast<int64_t>(values.size());
-  VV picked;
-  picked.reserve(static_cast<size_t>(number) + 1);
-  for (int64_t i = 0; i <= number; ++i) {
-    picked.push_back(n == 0 ? Value()
-                            : values[static_cast<size_t>(
-                                  std::min<int64_t>((i * n) / number, n - 1))]);
-  }
-  const char* et = tc == 1    ? "INT64"
-                   : tc == 2  ? "UINT64"
-                   : tc == 3  ? "DOUBLE"
-                   : tc == 6  ? "DATE"
-                   : tc == 7  ? "TIMESTAMP"
-                   : tc == 8  ? "DATETIME"
-                   : tc == 9  ? "TIME"
-                   : tc == 10 ? "INTERVAL"
-                              : "STRING";
-  return Value::Array(std::move(picked), et);
+  return TryExtractSketchQuantiles(sketch, number);
 }
 
 void ApproxDistinctHll::Add(const Value& value) {
@@ -1743,8 +1679,8 @@ std::vector<Value> ApproxQuantilesKll::ExtractQuantiles(
   picked.reserve(static_cast<size_t>(num_quantiles) + 1);
   picked.push_back(min_val);
   for (int64_t i = 1; i < num_quantiles; ++i) {
-    const uint64_t target =
-        (static_cast<uint64_t>(i) * acc) / static_cast<uint64_t>(num_quantiles);
+    const auto target = static_cast<uint64_t>(
+        (static_cast<UInt128>(i) * acc) / static_cast<UInt128>(num_quantiles));
     const auto it = std::upper_bound(
         items.begin(), items.end(), target,
         [](uint64_t t, const auto& wv) { return t < wv.second; });

@@ -4963,9 +4963,8 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
     if (av.size() != 2) {
       return ErrArg("KLL_QUANTILES.EXTRACT requires 2 arguments");
     }
-    const Value& sketch = av[0];
     const Value& number = av[1];
-    if (number.IsNull() || (IsInt(number) && Iv(number) < 1)) {
+    if (number.IsNull()) {
       return ErrArg(
           "The second argument to KLL_QUANTILES.EXTRACT must be positive");
     }
@@ -4973,88 +4972,20 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
       return ErrArg(
           "The second argument to KLL_QUANTILES.EXTRACT must be an INT64");
     }
-    if (sketch.IsNull()) {
-      return Value();
-    }
-    const string_view bytes =
-        (sketch.type == VT::kVarChar || sketch.type == VT::kBytes)
-            ? string_view(sketch.value.varchar_value)
-            : string_view();
-    if (bytes.size() % 2 != 0 || bytes.size() < 44) {
-      return ErrArg("Invalid or incompatible sketch");
-    }
-    string raw(bytes.size() / 2, '\0');
-    for (size_t i = 0; i < bytes.size(); i += 2) {
-      uint8_t byte = 0;
-      const char* p = bytes.data() + i;
-      if (auto [end, ec] = std::from_chars(p, p + 2, byte, 16);
-          ec != std::errc{} || end != p + 2) {
-        return ErrArg("Invalid or incompatible sketch");
+    if (number.IsUnsigned()) {
+      const uint64_t u = Uv(number);
+      if (u == 0) {
+        return ErrArg(
+            "The second argument to KLL_QUANTILES.EXTRACT must be positive");
       }
-      raw[i / 2] = static_cast<char>(byte);
-    }
-    string_view sv(raw);
-    if (!sv.starts_with("TLHX1") || sv.size() < 22) {
-      return ErrArg("Invalid or incompatible sketch");
-    }
-    sv.remove_prefix(5);
-    const uint8_t tc = static_cast<uint8_t>(sv[0]);
-    sv.remove_prefix(1);
-    uint64_t p_le = 0, cnt_le = 0;
-    std::memcpy(&p_le, sv.data(), 8);
-    sv.remove_prefix(8);
-    std::memcpy(&cnt_le, sv.data(), 8);
-    sv.remove_prefix(8);
-    const uint64_t cnt = le64toh(cnt_le);
-    Vals values;
-    values.reserve(static_cast<size_t>(std::min<uint64_t>(cnt, 1U << 20)));
-    for (uint64_t i = 0; i < cnt; ++i) {
-      if (sv.size() < 4) {
-        return ErrArg("Invalid or incompatible sketch");
+      if (u > static_cast<uint64_t>(kMaxKllQuantiles)) {
+        return ErrArg(
+            "The second argument to KLL_QUANTILES.EXTRACT cannot be greater "
+            "than 100000");
       }
-      uint32_t len_le = 0;
-      std::memcpy(&len_le, sv.data(), 4);
-      sv.remove_prefix(4);
-      const uint32_t len = le32toh(len_le);
-      if (len > sv.size()) {
-        return ErrArg("Invalid or incompatible sketch");
-      }
-      string_view e = sv.substr(0, len);
-      sv.remove_prefix(len);
-      if ((tc == 1 || tc == 2) && e.size() == sizeof(int64_t)) {
-        int64_t iv = 0;
-        std::memcpy(&iv, e.data(), sizeof(iv));
-        values.emplace_back(iv);
-      } else if (tc == 3 && e.size() == sizeof(double)) {
-        double dv = 0;
-        std::memcpy(&dv, e.data(), sizeof(dv));
-        values.push_back(Value(dv));
-      } else if (tc == 6 && e.size() == sizeof(int64_t)) {
-        int64_t dv = 0;
-        std::memcpy(&dv, e.data(), sizeof(dv));
-        values.push_back(Value::DateFromDays(dv));
-      } else {
-        values.emplace_back(string(e));
-      }
+      return TryExtractSketchQuantiles(av[0], static_cast<int64_t>(u));
     }
-    std::sort(values.begin(), values.end(), [](const Value& a, const Value& b) {
-      return CompareForOrderBy(a, b) < 0;
-    });
-    const int64_t n = static_cast<int64_t>(values.size());
-    const int64_t num = Iv(number);
-    Vals picked;
-    picked.reserve(static_cast<size_t>(num) + 1);
-    for (int64_t i = 0; i <= num; ++i) {
-      picked.push_back(n == 0 ? Value()
-                              : values[static_cast<size_t>(
-                                    std::min<int64_t>((i * n) / num, n - 1))]);
-    }
-    const char* et = tc == 1   ? "INT64"
-                     : tc == 2 ? "UINT64"
-                     : tc == 3 ? "DOUBLE"
-                     : tc == 6 ? "DATE"
-                               : "STRING";
-    return Value::Array(std::move(picked), et);
+    return TryExtractSketchQuantiles(av[0], Iv(number));
   }
   RET_IF(auto udf = TryEvaluateSqlScalarFunction(name, av, context),
          std::move(*udf));
@@ -6545,6 +6476,158 @@ bool FunctionCallExpression::IsSafeForSampleEval(int max_depth) const {
     }
   }
   return true;
+}
+
+StatusOr<Value> TryExtractSketchQuantiles(const Value& sketch, int64_t number) {
+  if (number < 1) {
+    return ErrArg(
+        "The second argument to KLL_QUANTILES.EXTRACT must be positive");
+  }
+  if (number > kMaxKllQuantiles) {
+    return ErrArg(
+        "The second argument to KLL_QUANTILES.EXTRACT cannot be greater than "
+        "100000");
+  }
+  if (sketch.IsNull()) {
+    return Value();
+  }
+  const std::string owned_bytes =
+      (sketch.type == ValueType::kVarChar || sketch.type == ValueType::kBytes)
+          ? std::string()
+          : sketch.AsString();
+  const std::string_view bytes =
+      (sketch.type == ValueType::kVarChar || sketch.type == ValueType::kBytes)
+          ? std::string_view(sketch.value.varchar_value)
+          : std::string_view(owned_bytes);
+  if (bytes.size() % 2 != 0 || bytes.size() < 44) {
+    return ErrArg("Invalid or incompatible sketch");
+  }
+  std::string raw(bytes.size() / 2, '\0');
+  for (size_t i = 0; i < bytes.size(); i += 2) {
+    uint8_t byte = 0;
+    const char* p = bytes.data() + i;
+    if (auto [end, ec] = std::from_chars(p, p + 2, byte, 16);
+        ec != std::errc{} || end != p + 2) {
+      return ErrArg("Invalid or incompatible sketch");
+    }
+    raw[i / 2] = static_cast<char>(byte);
+  }
+  std::string_view sv(raw);
+  if (!sv.starts_with("TLHX1") || sv.size() < 22) {
+    return ErrArg("Invalid or incompatible sketch");
+  }
+  sv.remove_prefix(5);
+  const uint8_t tc = static_cast<uint8_t>(sv[0]);
+  sv.remove_prefix(1);
+  uint64_t p_le = 0, cnt_le = 0;
+  std::memcpy(&p_le, sv.data(), 8);
+  sv.remove_prefix(8);
+  std::memcpy(&cnt_le, sv.data(), 8);
+  sv.remove_prefix(8);
+  const uint64_t cnt = le64toh(cnt_le);
+  if (cnt > sv.size() / 4) {
+    return ErrArg("Invalid or incompatible sketch");
+  }
+  std::vector<Value> values;
+  values.reserve(static_cast<size_t>(cnt));
+  for (uint64_t i = 0; i < cnt; ++i) {
+    if (sv.size() < 4) {
+      return ErrArg("Invalid or incompatible sketch");
+    }
+    uint32_t len_le = 0;
+    std::memcpy(&len_le, sv.data(), 4);
+    sv.remove_prefix(4);
+    const uint32_t len = le32toh(len_le);
+    if (len > sv.size()) {
+      return ErrArg("Invalid or incompatible sketch");
+    }
+    const std::string_view e = sv.substr(0, len);
+    sv.remove_prefix(len);
+    if (tc == 1 || tc == 2) {
+      if (e.size() != sizeof(int64_t)) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      int64_t iv = 0;
+      std::memcpy(&iv, e.data(), sizeof(iv));
+      values.emplace_back(iv);
+    } else if (tc == 3) {
+      if (e.size() != sizeof(double)) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      double dv = 0;
+      std::memcpy(&dv, e.data(), sizeof(dv));
+      values.emplace_back(dv);
+    } else if (tc == 6) {
+      if (e.size() != sizeof(int64_t)) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      int64_t dv = 0;
+      std::memcpy(&dv, e.data(), sizeof(dv));
+      values.push_back(Value::DateFromDays(dv));
+    } else if (tc == 7 || tc == 8) {
+      int64_t sec = 0;
+      int32_t ns = 0;
+      if (e.size() != sizeof(sec) + sizeof(ns)) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      std::memcpy(&sec, e.data(), sizeof(sec));
+      std::memcpy(&ns, e.data() + sizeof(sec), sizeof(ns));
+      const TimestampValue ts{.seconds = sec, .nanos = ns, .reserved = 0};
+      if (!ts.IsValid()) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      values.push_back(tc == 7 ? Value::Timestamp(ts) : Value::Datetime(ts));
+    } else if (tc == 9) {
+      if (e.size() != sizeof(int64_t)) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      int64_t nanos = 0;
+      std::memcpy(&nanos, e.data(), sizeof(nanos));
+      StatusOr<Value> parsed = Value::TryTimeFromNanos(nanos);
+      if (!parsed.HasValue()) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      values.push_back(parsed.MoveValue());
+    } else if (tc == 10) {
+      int64_t months = 0, days = 0, nanos = 0;
+      if (e.size() != 3 * sizeof(int64_t)) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      std::memcpy(&months, e.data(), sizeof(months));
+      std::memcpy(&days, e.data() + sizeof(int64_t), sizeof(days));
+      std::memcpy(&nanos, e.data() + (2 * sizeof(int64_t)), sizeof(nanos));
+      values.push_back(Value::Interval(
+          IntervalValue{.months = months, .days = days, .nanos = nanos}));
+    } else {
+      values.emplace_back(std::string(e));
+    }
+  }
+  std::sort(values.begin(), values.end(), [](const Value& a, const Value& b) {
+    return CompareForOrderBy(a, b) < 0;
+  });
+  const uint64_t n = static_cast<uint64_t>(values.size());
+  const uint64_t num = static_cast<uint64_t>(number);
+  std::vector<Value> picked;
+  picked.reserve(static_cast<size_t>(num) + 1);
+  for (uint64_t i = 0; i <= num; ++i) {
+    if (n == 0) {
+      picked.emplace_back();
+    } else {
+      const auto pos =
+          static_cast<uint64_t>((static_cast<platform::UInt128>(i) * n) / num);
+      picked.push_back(values[static_cast<size_t>(std::min(pos, n - 1))]);
+    }
+  }
+  const char* et = tc == 1    ? "INT64"
+                   : tc == 2  ? "UINT64"
+                   : tc == 3  ? "DOUBLE"
+                   : tc == 6  ? "DATE"
+                   : tc == 7  ? "TIMESTAMP"
+                   : tc == 8  ? "DATETIME"
+                   : tc == 9  ? "TIME"
+                   : tc == 10 ? "INTERVAL"
+                              : "STRING";
+  return Value::Array(std::move(picked), et);
 }
 
 #undef RET_IF

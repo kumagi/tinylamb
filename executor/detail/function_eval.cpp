@@ -296,25 +296,6 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         ASSIGN_OR_RETURN(Value, argument_value, eval(argument));
         arguments.push_back(std::move(argument_value));
       }
-      if (name_view.starts_with("kll_quantiles.extract_")) {
-        if (arguments.size() != 2) {
-          return err_arg("KLL_QUANTILES.EXTRACT requires 2 arguments");
-        }
-        const Value& sketch = arguments[0];
-        const Value& number = arguments[1];
-        if (number.IsNull() ||
-            (number.type == ValueType::kInt64 && number.value.int_value < 1)) {
-          return err_arg(
-              "The second argument to KLL_QUANTILES.EXTRACT must be positive");
-        }
-        if (number.type != ValueType::kInt64) {
-          return err_arg(
-              "The second argument to KLL_QUANTILES.EXTRACT must be an INT64");
-        }
-        return sketch.IsNull() ? Value()
-                               : TryExtractSketchQuantilesStatic(
-                                     sketch, number.value.int_value);
-      }
       if (fn_id == ScalarFunctionId::kConcat && arguments.empty()) {
         return Value(std::string());
       }
