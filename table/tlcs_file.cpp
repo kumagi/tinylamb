@@ -7444,36 +7444,124 @@ void StageImportBlock(const Schema& schema, ImportBlock&& ib,
   }
 }
 
-void FeedImportStatsAndSynopsis(const StagedImportBlock& sb, WriteAccum& ctx) {
-  const slot_t cc = ctx.pc.schema.ColumnCount();
-  const uint32_t n = sb.rows;
-  for (uint32_t r = 0; r < n; ++r) {
-    ctx.stats.BeginRow();
-    for (slot_t c = 0; c < cc; ++c) {
-      const WriterColBuf& col = sb.cols[c];
-      if (IsIntLikeType(col.type)) {
-        const int64_t iv = col.ints[r];
-        ctx.stats.AddInt(c, iv, /*is_unsigned=*/false);
-        ctx.states[c].synopsis.AddInt(iv);
-      } else if (col.type == ValueType::kDouble) {
-        ctx.stats.AddDouble(c, std::bit_cast<double>(col.ints[r]));
-      } else {
-        const uint32_t b0 = r > 0 ? col.vends[r - 1] : 0U;
-        const char* base =
-            col.vbytes.empty()
-                ? ""
-                : reinterpret_cast<const char*>(col.vbytes.data());
-        ctx.stats.AddVarChar(c, std::string_view(base + b0, col.vends[r] - b0),
-                             /*is_json=*/false);
+Row MaterializeImportRow(const Schema& schema, const StagedImportBlock& sb,
+                         uint32_t r) {
+  const slot_t cc = schema.ColumnCount();
+  std::vector<Value> cells;
+  cells.reserve(cc);
+  for (slot_t c = 0; c < cc; ++c) {
+    const WriterColBuf& col = sb.cols[c];
+    if (IsIntLikeType(col.type)) {
+      Value v(col.ints[r]);
+      v.type = col.type;
+      cells.push_back(std::move(v));
+    } else if (col.type == ValueType::kDouble) {
+      cells.emplace_back(std::bit_cast<double>(col.ints[r]));
+    } else {
+      const uint32_t b0 = r > 0 ? col.vends[r - 1] : 0U;
+      const char* base = col.vbytes.empty()
+                             ? ""
+                             : reinterpret_cast<const char*>(col.vbytes.data());
+      Value v(std::string(base + b0, col.vends[r] - b0));
+      if (const uint8_t coll = schema.GetColumn(c).GetCollation(); coll != 0) {
+        v.SetCollation(coll);
       }
+      cells.push_back(std::move(v));
     }
-    ctx.stats.EndRow();
   }
+  return Row(std::move(cells));
+}
+
+void FeedImportColumnStatsAndSynopsis(const StagedImportBlock& sb, slot_t c,
+                                      WriteAccum& ctx, bool feed_stats) {
+  const WriterColBuf& col = sb.cols[c];
+  const uint32_t n = sb.rows;
+  if (IsIntLikeType(col.type)) {
+    const std::span<const int64_t> vals(col.ints.data(), n);
+    if (feed_stats) {
+      ctx.stats.AddIntBlock(c, vals, /*nulls=*/nullptr, /*is_unsigned=*/false);
+    }
+    StreamingColSynopsis& syn = ctx.states[c].synopsis;
+    for (uint32_t r = 0; r < n; ++r) {
+      syn.AddInt(vals[r]);
+    }
+    return;
+  }
+  if (!feed_stats) {
+    return;
+  }
+  if (col.type == ValueType::kDouble) {
+    constexpr uint32_t kChunk = 1024U;
+    std::array<double, kChunk> buf{};
+    for (uint32_t off = 0; off < n; off += kChunk) {
+      const uint32_t cnt = std::min(kChunk, n - off);
+      std::memcpy(buf.data(), col.ints.data() + off,
+                  static_cast<size_t>(cnt) * sizeof(double));
+      ctx.stats.AddDoubleBlock(c, std::span<const double>(buf.data(), cnt),
+                               /*nulls=*/nullptr);
+    }
+    return;
+  }
+  const char* base = col.vbytes.empty()
+                         ? ""
+                         : reinterpret_cast<const char*>(col.vbytes.data());
+  ctx.stats.AddVarCharBlock(c, base,
+                            std::span<const uint32_t>(col.vends.data(), n),
+                            /*nulls=*/nullptr, /*is_json=*/false);
+}
+
+void FeedImportRowSampleRange(std::span<const StagedImportBlock> blocks,
+                              WriteAccum& ctx) {
+  std::vector<StreamingStatsCollector::SamplePick> picks;
+  for (const StagedImportBlock& sb : blocks) {
+    picks.clear();
+    ctx.stats.AdvanceRowSample(sb.rows, &picks);
+    for (const auto& pick : picks) {
+      ctx.stats.StoreRowSample(
+          pick.slot, pick.phys_ord,
+          MaterializeImportRow(ctx.pc.schema, sb,
+                               static_cast<uint32_t>(pick.row_offset)));
+    }
+  }
+}
+
+Status FeedImportAutoExtendedRange(std::span<const StagedImportBlock> blocks,
+                                   WriteAccum& ctx,
+                                   const std::atomic<bool>* cancel) {
+  for (const StagedImportBlock& sb : blocks) {
+    for (uint32_t r = 0; r < sb.rows; ++r) {
+      if ((r & 255U) == 0) {
+        if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+          return Status::kSuccess;
+        }
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
+      ctx.stats.AddAutoExtendedRow(MaterializeImportRow(ctx.pc.schema, sb, r));
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status FeedImportStatsAndSynopsis(const StagedImportBlock& sb,
+                                  WriteAccum& ctx) {
+  ctx.stats.RefreshBudget();
+  const bool feed_stats = !ctx.stats.BudgetExceeded();
+  const slot_t cc = ctx.pc.schema.ColumnCount();
+  for (slot_t c = 0; c < cc; ++c) {
+    FeedImportColumnStatsAndSynopsis(sb, c, ctx, feed_stats);
+  }
+  const std::span<const StagedImportBlock> one(&sb, 1U);
+  FeedImportRowSampleRange(one, ctx);
+  if (feed_stats && ctx.stats.HasAutoExtendedStats()) {
+    RETURN_IF_FAIL(FeedImportAutoExtendedRange(one, ctx, nullptr));
+  }
+  ctx.stats.RefreshBudget();
+  return Status::kSuccess;
 }
 
 Status FlushStagedBlockSerial(StagedImportBlock& sb, WriteAccum& ctx) {
   try {
-    FeedImportStatsAndSynopsis(sb, ctx);
+    RETURN_IF_FAIL(FeedImportStatsAndSynopsis(sb, ctx));
     ctx.cols.swap(sb.cols);
     ctx.cur_rows = sb.rows;
     sb = StagedImportBlock{};
@@ -7491,128 +7579,222 @@ Status EncodeAndWriteImportSubWave(std::vector<StagedImportBlock>& staged,
   const slot_t cc = ctx.pc.schema.ColumnCount();
   std::vector<EncodedImportBlock> encoded;
   std::vector<PaxColumnSchemeHint> hint_snapshot;
-  std::vector<Status> enc_err;
+  std::vector<Status> dict_err;
   std::vector<Meta> metas;
+  const size_t dict_team = std::min(workers, size_t{cc});
   try {
     encoded.resize(sub_len);
     for (EncodedImportBlock& eb : encoded) {
       eb.cols.resize(cc);
     }
     hint_snapshot.resize(cc);
-    enc_err.resize(sub_len, Status::kSuccess);
+    dict_err.resize(dict_team, Status::kSuccess);
     metas.resize(cc);
-    std::vector<uint8_t> dict_scratch;
-    for (size_t k = 0; k < sub_len; ++k) {
-      const StagedImportBlock& sb = staged[sub + k];
-      for (slot_t c = 0; c < cc; ++c) {
-        EncodedImportCol& ec = encoded[k].cols[c];
-        InitColumnMeta(sb.cols[c], ctx.states[c].decimal, &ec.meta);
-        if (TryEncodeColumnWithDict(sb.cols[c], sb.rows, ctx.wopt,
-                                    ctx.states[c], dict_scratch, &ec.meta,
-                                    &ec.prefer_rle, &ec.force_pax)) {
-          ec.dict_encoded = true;
-          ec.meta.encoding = Enc::kNarrowDict;
-          if (!(ec.meta.is_const_code && !ctx.wopt.disable_comp)) {
-            ec.data.swap(dict_scratch);
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+
+  // Phase 1: dictionary encoding runs concurrently across distinct columns;
+  // each column visits blocks `0..sub_len-1` in strict physical order so
+  // `ctx.states[c].dict` matches serial ingestion identically.
+  if (dict_team > 0) {
+    std::atomic<size_t> next_c{0};
+    std::atomic<bool> dict_cancel{false};
+    const Status dict_par_st = RunParallelTasks(dict_team, [&](size_t wid) {
+      std::vector<uint8_t> dict_scratch;
+      while (!dict_cancel.load(std::memory_order_relaxed)) {
+        const size_t c_idx = next_c.fetch_add(1, std::memory_order_relaxed);
+        if (c_idx >= cc) {
+          break;
+        }
+        if (Status st = Transaction::CheckThreadStatementTimeout(); !st.ok()) {
+          dict_err[wid] = std::move(st);
+          dict_cancel.store(true, std::memory_order_relaxed);
+          break;
+        }
+        const auto c = static_cast<slot_t>(c_idx);
+        try {
+          for (size_t k = 0; k < sub_len; ++k) {
+            if (dict_cancel.load(std::memory_order_relaxed)) {
+              break;
+            }
+            const StagedImportBlock& sb = staged[sub + k];
+            EncodedImportCol& ec = encoded[k].cols[c];
+            InitColumnMeta(sb.cols[c], ctx.states[c].decimal, &ec.meta);
+            if (TryEncodeColumnWithDict(sb.cols[c], sb.rows, ctx.wopt,
+                                        ctx.states[c], dict_scratch, &ec.meta,
+                                        &ec.prefer_rle, &ec.force_pax)) {
+              ec.dict_encoded = true;
+              ec.meta.encoding = Enc::kNarrowDict;
+              if (!(ec.meta.is_const_code && !ctx.wopt.disable_comp)) {
+                ec.data.swap(dict_scratch);
+              }
+            }
           }
+          hint_snapshot[c] = ctx.states[c].pax_hint;
+        } catch (const std::bad_alloc&) {
+          dict_err[wid] = Status::kMemoryLimitExceeded;
+          dict_cancel.store(true, std::memory_order_relaxed);
+          break;
         }
       }
+    });
+    for (const Status& st : dict_err) {
+      RETURN_IF_FAIL(st);
     }
+    RETURN_IF_FAIL(dict_par_st);
+  }
+
+  ctx.stats.RefreshBudget();
+  const bool feed_stats = !ctx.stats.BudgetExceeded();
+  const bool feed_auto_ext = feed_stats && ctx.stats.HasAutoExtendedStats();
+
+  struct EncodePair {
+    size_t k{0};
+    slot_t c{0};
+  };
+  std::vector<slot_t> col_order;
+  std::vector<uint64_t> col_weight;
+  std::vector<EncodePair> encode_pairs;
+  std::vector<Status> task_err;
+  try {
+    col_order.resize(cc);
+    std::iota(col_order.begin(), col_order.end(), slot_t{0});
+    col_weight.assign(cc, 0ULL);
     for (slot_t c = 0; c < cc; ++c) {
-      hint_snapshot[c] = ctx.states[c].pax_hint;
+      const ValueType vt = ctx.pc.schema.GetColumn(c).Type();
+      if (vt == ValueType::kVarChar) {
+        uint64_t bytes = 1ULL;
+        for (size_t k = 0; k < sub_len; ++k) {
+          bytes += staged[sub + k].cols[c].vbytes.size();
+        }
+        col_weight[c] = (uint64_t{2} << 48U) + bytes;
+      } else if (vt == ValueType::kInt64) {
+        col_weight[c] = uint64_t{1} << 48U;
+      }
+    }
+    // Dispatch heaviest columns first (LPT) so variable-width VARCHAR stats do
+    // not sit at the tail behind lighter columns and non-dict encodes.
+    std::ranges::stable_sort(col_order, [&](slot_t a, slot_t b) {
+      return col_weight[a] > col_weight[b];
+    });
+    encode_pairs.reserve(SatMul(sub_len, size_t{cc}));
+    for (size_t k = 0; k < sub_len; ++k) {
+      for (slot_t c = 0; c < cc; ++c) {
+        if (!encoded[k].cols[c].dict_encoded) {
+          encode_pairs.push_back(EncodePair{.k = k, .c = c});
+        }
+      }
     }
   } catch (const std::bad_alloc&) {
     return Status::kMemoryLimitExceeded;
   }
 
-  const size_t enc_team = std::min(workers, sub_len + 1);
-  std::atomic<size_t> next_k{0};
+  const size_t col_task_end = cc;
+  const size_t ext_task_idx = col_task_end;
+  const size_t sample_task_idx = ext_task_idx + (feed_auto_ext ? 1U : 0U);
+  const size_t enc_task_base = sample_task_idx + 1U;
+  const size_t total_tasks = enc_task_base + encode_pairs.size();
+  const size_t enc_team = std::min(workers, total_tasks);
+  try {
+    task_err.resize(enc_team, Status::kSuccess);
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+  const std::span<const StagedImportBlock> sub_blocks(staged.data() + sub,
+                                                      sub_len);
+  std::atomic<size_t> next_task{0};
   std::atomic<bool> cancel{false};
-  Status stats_err = Status::kSuccess;
   const Status par_st = RunParallelTasks(enc_team, [&](size_t worker_id) {
-    if (worker_id == 0) {
-      try {
-        for (size_t k = 0; k < sub_len; ++k) {
-          if (cancel.load(std::memory_order_relaxed)) {
-            return;
-          }
-          if (Status st = Transaction::CheckThreadStatementTimeout();
-              !st.ok()) {
-            stats_err = std::move(st);
-            cancel.store(true, std::memory_order_relaxed);
-            return;
-          }
-          FeedImportStatsAndSynopsis(staged[sub + k], ctx);
-        }
-      } catch (const std::bad_alloc&) {
-        stats_err = Status::kMemoryLimitExceeded;
-        cancel.store(true, std::memory_order_relaxed);
-        return;
-      }
-    }
     std::vector<uint8_t> s1;
     std::vector<uint8_t> s2;
     while (!cancel.load(std::memory_order_relaxed)) {
-      const size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
-      if (k >= sub_len) {
+      const size_t tid = next_task.fetch_add(1, std::memory_order_relaxed);
+      if (tid >= total_tasks) {
         break;
       }
       if (Status st = Transaction::CheckThreadStatementTimeout(); !st.ok()) {
-        enc_err[k] = std::move(st);
+        task_err[worker_id] = std::move(st);
         cancel.store(true, std::memory_order_relaxed);
         break;
       }
-      const StagedImportBlock& sb = staged[sub + k];
       try {
-        for (slot_t c = 0; c < cc; ++c) {
-          if (cancel.load(std::memory_order_relaxed)) {
-            break;
-          }
-          EncodedImportCol& ec = encoded[k].cols[c];
-          if (ec.dict_encoded) {
-            continue;
-          }
-          const WriterColBuf& col = sb.cols[c];
-          PaxColumnSchemeHint local_hint = hint_snapshot[c];
-          auto emit = [&](Enc enc, const void* dp, uint64_t ds,
-                          const void* ap = nullptr, uint64_t as = 0) -> Status {
-            ec.meta.encoding = enc;
-            if (ds > 0) {
-              if (enc == Enc::kVarChar && dp == col.vbytes.data()) {
-                ec.use_raw_vbytes = true;
-              } else {
-                const auto* p = static_cast<const uint8_t*>(dp);
-                ec.data.assign(p, p + static_cast<size_t>(ds));
+        if (tid < col_task_end) {
+          const slot_t c = col_order[tid];
+          for (size_t k = 0; k < sub_len; ++k) {
+            if (cancel.load(std::memory_order_relaxed)) {
+              return;
+            }
+            if (k > 0) {
+              if (Status st = Transaction::CheckThreadStatementTimeout();
+                  !st.ok()) {
+                task_err[worker_id] = std::move(st);
+                cancel.store(true, std::memory_order_relaxed);
+                return;
               }
             }
-            if (as > 0) {
-              const auto* p = static_cast<const uint8_t*>(ap);
-              ec.aux.assign(p, p + static_cast<size_t>(as));
-            }
-            return Status::kSuccess;
-          };
-          if (Status st = EncodeColumnNonDict(
-                  col, sb.rows, ctx.states[c].decimal, ctx.wopt, ec.prefer_rle,
-                  ec.force_pax, &local_hint, s1, s2, &ec.meta, emit);
-              !st.ok()) {
-            enc_err[k] = std::move(st);
-            cancel.store(true, std::memory_order_relaxed);
-            break;
+            FeedImportColumnStatsAndSynopsis(staged[sub + k], c, ctx,
+                                             feed_stats);
           }
-          ec.hint_after = local_hint;
+          continue;
         }
+        if (feed_auto_ext && tid == ext_task_idx) {
+          if (Status st = FeedImportAutoExtendedRange(sub_blocks, ctx, &cancel);
+              !st.ok()) {
+            task_err[worker_id] = std::move(st);
+            cancel.store(true, std::memory_order_relaxed);
+            return;
+          }
+          continue;
+        }
+        if (tid == sample_task_idx) {
+          FeedImportRowSampleRange(sub_blocks, ctx);
+          continue;
+        }
+        const EncodePair pair = encode_pairs[tid - enc_task_base];
+        const StagedImportBlock& sb = staged[sub + pair.k];
+        EncodedImportCol& ec = encoded[pair.k].cols[pair.c];
+        const WriterColBuf& col = sb.cols[pair.c];
+        PaxColumnSchemeHint local_hint = hint_snapshot[pair.c];
+        auto emit = [&](Enc enc, const void* dp, uint64_t ds,
+                        const void* ap = nullptr, uint64_t as = 0) -> Status {
+          ec.meta.encoding = enc;
+          if (ds > 0) {
+            if (enc == Enc::kVarChar && dp == col.vbytes.data()) {
+              ec.use_raw_vbytes = true;
+            } else {
+              const auto* p = static_cast<const uint8_t*>(dp);
+              ec.data.assign(p, p + static_cast<size_t>(ds));
+            }
+          }
+          if (as > 0) {
+            const auto* p = static_cast<const uint8_t*>(ap);
+            ec.aux.assign(p, p + static_cast<size_t>(as));
+          }
+          return Status::kSuccess;
+        };
+        if (Status st =
+                EncodeColumnNonDict(col, sb.rows, ctx.states[pair.c].decimal,
+                                    ctx.wopt, ec.prefer_rle, ec.force_pax,
+                                    &local_hint, s1, s2, &ec.meta, emit);
+            !st.ok()) {
+          task_err[worker_id] = std::move(st);
+          cancel.store(true, std::memory_order_relaxed);
+          break;
+        }
+        ec.hint_after = local_hint;
       } catch (const std::bad_alloc&) {
-        enc_err[k] = Status::kMemoryLimitExceeded;
+        task_err[worker_id] = Status::kMemoryLimitExceeded;
         cancel.store(true, std::memory_order_relaxed);
         break;
       }
     }
   });
-  for (size_t k = 0; k < sub_len; ++k) {
-    RETURN_IF_FAIL(enc_err[k]);
+  for (const Status& st : task_err) {
+    RETURN_IF_FAIL(st);
   }
-  RETURN_IF_FAIL(stats_err);
   RETURN_IF_FAIL(par_st);
+  ctx.stats.RefreshBudget();
 
   const bool collect_parachute =
       ctx.parachute != nullptr && !ctx.parachute->Empty();

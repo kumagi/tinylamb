@@ -419,6 +419,115 @@ uint64_t HashFullValue(const Value& value,
   return SplitMix64Finalizer(0);
 }
 
+// Inline equivalent of StatsHashValueV9 for 12-byte scalar payloads
+// (kInt64, kDate, kTime, and canonicalized kDouble bits).
+[[nodiscard]] constexpr uint64_t HashScalar12V9(ValueType vt, bool is_unsigned,
+                                                uint64_t payload,
+                                                uint64_t seed) noexcept {
+  constexpr uint64_t kMul = 0xC6A4A7935BD1E995ULL;
+  const uint64_t hdr = static_cast<uint64_t>(static_cast<uint8_t>(vt)) |
+                       (static_cast<uint64_t>(is_unsigned ? 1U : 0U) << 8U);
+  uint64_t w = hdr | (payload << 32U);
+  w *= kMul;
+  w ^= w >> 47U;
+  w *= kMul;
+  uint64_t h = (seed ^ (uint64_t{12} * kMul)) ^ w;
+  h *= kMul;
+  h ^= (payload >> 32U);
+  h *= kMul;
+  return SplitMix64Finalizer(h);
+}
+
+[[nodiscard]] constexpr int CompareIntWithSign(int64_t a, bool au, int64_t b,
+                                               bool bu) noexcept {
+  if (au || bu) {
+    if (!au && a < 0) {
+      return -1;
+    }
+    if (!bu && b < 0) {
+      return 1;
+    }
+    const uint64_t ua = U64(a);
+    const uint64_t ub = U64(b);
+    return ua < ub ? -1 : (ua > ub ? 1 : 0);
+  }
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+// Exact strictly-open (0, 1) IEEE-754 binary64 draw using 52 random bits plus
+// the exact 53rd half-ULP bit (never rounds to 0.0 or 1.0).
+[[nodiscard]] inline double UniformOpen01(std::mt19937_64& rng) noexcept {
+  constexpr double kInv2Pow52 = 1.0 / 4503599627370496.0;
+  const uint64_t u = rng() >> 12U;
+  return (static_cast<double>(u) + 0.5) * kInv2Pow52;
+}
+
+// Deterministic Li (1994) Algorithm L geometric-skip reservoir sampler:
+// O(k * (1 + log(n / k))) RNG draws instead of O(n), producing an exact uniform
+// sample without replacement identical across row-major and block callers.
+struct ReservoirSkipState {
+  double w{1.0};
+  uint64_t next_pick{0};  // 1-based `seen` index; 0 means not yet armed.
+  bool fallback_alg_r{false};
+
+  void MarkMerged() noexcept {
+    w = 1.0;
+    next_pick = 0;
+    fallback_alg_r = true;
+  }
+
+  void ArmNext(uint64_t cur_seen, size_t cap, std::mt19937_64& rng) noexcept {
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    if (cur_seen >= kMaxU64 - 1ULL) {
+      next_pick = kMaxU64;
+      return;
+    }
+    const double u1 = UniformOpen01(rng);
+    w *= std::exp(std::log(u1) / static_cast<double>(cap));
+    if (!(w > 0.0 && w < 1.0)) {
+      next_pick = kMaxU64;
+      return;
+    }
+    const double denom = std::log1p(-w);
+    if (!(denom < 0.0)) {
+      next_pick = kMaxU64;
+      return;
+    }
+    const double u2 = UniformOpen01(rng);
+    const double skip_d = std::floor(std::log(u2) / denom);
+    const uint64_t max_skip = kMaxU64 - cur_seen - 1ULL;
+    if (!(skip_d >= 0.0)) {
+      next_pick = cur_seen + 1ULL;
+    } else if (skip_d >= static_cast<double>(max_skip)) {
+      next_pick = kMaxU64;
+    } else {
+      next_pick = cur_seen + 1ULL + static_cast<uint64_t>(skip_d);
+    }
+  }
+
+  // Returns replacement slot in [0, cap - 1] when 1-based `seen` (> cap) is
+  // picked, or `cap` when skipped.
+  [[nodiscard]] size_t TryPick(uint64_t seen, size_t cap,
+                               std::mt19937_64& rng) noexcept {
+    if (fallback_alg_r) {
+      const uint64_t slot = platform::UniformInt<uint64_t>(rng, 0, seen - 1ULL);
+      return slot < cap ? static_cast<size_t>(slot) : cap;
+    }
+    if (next_pick == 0) {
+      ArmNext(seen - 1ULL, cap, rng);
+    }
+    if (seen != next_pick || seen == std::numeric_limits<uint64_t>::max()) {
+      return cap;
+    }
+    const auto slot =
+        static_cast<size_t>(platform::UniformInt<uint64_t>(rng, 0, cap - 1U));
+    if (seen < std::numeric_limits<uint64_t>::max()) {
+      ArmNext(seen, cap, rng);
+    }
+    return slot;
+  }
+};
+
 uint64_t ValueWidthBytes(const Value& value) {
   switch (value.type) {
     case ValueType::kVarChar:
@@ -1390,7 +1499,84 @@ struct CompactLpCounter {
 
 // Bounded, parallel-mergeable bigram document-frequency collector for kVarChar.
 struct BigramCollector {
+  // Pure-ASCII bigrams have b0 in [0x00, 0x7F] and b1 in [0x00, 0x7F] | {0xFF}.
+  static constexpr size_t kAsciiSlots = 128U * 129U;
+  static constexpr uint16_t kAsciiEmpty = 0xFFFFU;
+  static constexpr size_t kAsciiStackMaxBytes = 128U;
+  static constexpr uint64_t kAsciiPromoteThreshold = 256U;
+
   explicit BigramCollector(uint8_t width_log2) : cms_width_log2(width_log2) {}
+
+  [[nodiscard]] static bool IsAsciiBigram(std::string_view g) noexcept {
+    if (g.size() != 2U) {
+      return false;
+    }
+    const auto b0 = static_cast<unsigned char>(g[0]);
+    const auto b1 = static_cast<unsigned char>(g[1]);
+    return b0 < 0x80U && (b1 < 0x80U || b1 == 0xFFU);
+  }
+
+  [[nodiscard]] static uint16_t PackAsciiBigram(std::string_view g) noexcept {
+    return static_cast<uint16_t>(
+        (static_cast<uint16_t>(static_cast<unsigned char>(g[0])) << 8U) |
+        static_cast<unsigned char>(g[1]));
+  }
+
+  [[nodiscard]] static constexpr size_t AsciiSlot(uint16_t code) noexcept {
+    const auto b0 = static_cast<size_t>(code >> 8U);
+    const auto b1 = static_cast<size_t>(code & 0xFFU);
+    return (b0 * 129U) + (b1 == 0xFFU ? 128U : b1);
+  }
+
+  [[nodiscard]] size_t TrackedCount() const noexcept {
+    return counts.size() + ascii_entries.size();
+  }
+
+  void EnsureAsciiIndex() {
+    if (ascii_index != nullptr) {
+      return;
+    }
+    auto idx = std::make_unique<std::array<uint16_t, kAsciiSlots>>();
+    idx->fill(kAsciiEmpty);
+    FlatHashMap<std::string, uint64_t> remaining;
+    std::vector<std::pair<uint16_t, uint64_t>> entries;
+    entries.reserve(counts.size());
+    for (const auto& [g, df] : counts) {
+      if (IsAsciiBigram(g)) {
+        const uint16_t code = PackAsciiBigram(g);
+        (*idx)[AsciiSlot(code)] = static_cast<uint16_t>(entries.size());
+        entries.emplace_back(code, df);
+      } else {
+        remaining.emplace(g, df);
+      }
+    }
+    ascii_index = std::move(idx);
+    ascii_entries = std::move(entries);
+    counts = std::move(remaining);
+  }
+
+  void AddAsciiGramCount(uint16_t code, uint64_t delta) {
+    const size_t slot = AsciiSlot(code);
+    const uint16_t pos = (*ascii_index)[slot];
+    if (pos != kAsciiEmpty) {
+      ascii_entries[pos].second += delta;
+      return;
+    }
+    const char buf[2] = {static_cast<char>(code >> 8U),
+                         static_cast<char>(code & 0xFFU)};
+    const std::string_view sv(buf, 2U);
+    if (TrackedCount() < kMaxTrackedBigrams) {
+      (*ascii_index)[slot] = static_cast<uint16_t>(ascii_entries.size());
+      ascii_entries.emplace_back(code, delta);
+      if (overflow_hll.has_value()) {
+        overflow_hll->AddHash(StatsHash64V9(sv, kBigramCmsSeed[0]));
+      }
+      return;
+    }
+    EnsureOverflow();
+    overflow_hll->AddHash(StatsHash64V9(sv, kBigramCmsSeed[0]));
+    AddToCms(&overflow_cms, sv, delta);
+  }
 
   void AddDoc(std::string_view val, bool indexed) {
     const size_t cap =
@@ -1398,6 +1584,62 @@ struct BigramCollector {
     if (val.size() > cap) {
       val = val.substr(0, Utf8SafePrefixLength(val, cap));
       had_truncated_doc = true;
+    }
+    if (val.size() <= kAsciiStackMaxBytes) {
+      std::array<uint16_t, kAsciiStackMaxBytes> codes{};
+      size_t ncodes = 0;
+      uint16_t prev = 0x100U;
+      bool pure_ascii = true;
+      for (const char ch : val) {
+        const auto b = static_cast<unsigned char>(ch);
+        if (b >= 0x80U) [[unlikely]] {
+          pure_ascii = false;
+          break;
+        }
+        if (b == ' ' || (b >= '\t' && b <= '\r')) {
+          if (prev != 0x100U) {
+            codes[ncodes++] = static_cast<uint16_t>(prev | 0xFFU);
+            prev = 0x100U;
+          }
+        } else {
+          const uint8_t lo =
+              (b >= 'A' && b <= 'Z') ? static_cast<uint8_t>(b + 32U) : b;
+          if (prev != 0x100U) {
+            codes[ncodes++] = static_cast<uint16_t>(prev | lo);
+          }
+          prev = static_cast<uint16_t>(static_cast<uint16_t>(lo) << 8U);
+        }
+      }
+      if (pure_ascii) {
+        if (prev != 0x100U) {
+          codes[ncodes++] = static_cast<uint16_t>(prev | 0xFFU);
+        }
+        if (ncodes == 0) {
+          return;
+        }
+        auto end_it = codes.begin() + static_cast<std::ptrdiff_t>(ncodes);
+        std::sort(codes.begin(), end_it);
+        ncodes = static_cast<size_t>(std::unique(codes.begin(), end_it) -
+                                     codes.begin());
+        if (ascii_index == nullptr &&
+            total_gram_docs >= kAsciiPromoteThreshold) {
+          EnsureAsciiIndex();
+        }
+        total_gram_docs += ncodes;
+        if (ascii_index != nullptr) {
+          for (size_t i = 0; i < ncodes; ++i) {
+            AddAsciiGramCount(codes[i], 1);
+          }
+        } else {
+          std::string gram(2U, '\0');
+          for (size_t i = 0; i < ncodes; ++i) {
+            gram[0] = static_cast<char>(codes[i] >> 8U);
+            gram[1] = static_cast<char>(codes[i] & 0xFFU);
+            AddGramCount(gram, 1);
+          }
+        }
+        return;
+      }
     }
     const std::vector<std::string> grams = fulltext::BodyBigrams(val);
     for (const std::string& g : grams) {
@@ -1410,11 +1652,15 @@ struct BigramCollector {
   }
 
   void AddGramCount(const std::string& g, uint64_t delta) {
+    if (ascii_index != nullptr && IsAsciiBigram(g)) {
+      AddAsciiGramCount(PackAsciiBigram(g), delta);
+      return;
+    }
     if (auto it = counts.find(g); it != counts.end()) {
       it->second += delta;
       return;
     }
-    if (counts.size() < kMaxTrackedBigrams) {
+    if (TrackedCount() < kMaxTrackedBigrams) {
       counts.emplace(g, delta);
       if (overflow_hll.has_value()) {
         overflow_hll->AddHash(StatsHash64V9(g, kBigramCmsSeed[0]));
@@ -1432,6 +1678,12 @@ struct BigramCollector {
       overflow_hll.emplace();
       for (const auto& [k, _] : counts) {
         overflow_hll->AddHash(StatsHash64V9(k, kBigramCmsSeed[0]));
+      }
+      for (const auto& [code, _] : ascii_entries) {
+        const char buf[2] = {static_cast<char>(code >> 8U),
+                             static_cast<char>(code & 0xFFU)};
+        overflow_hll->AddHash(
+            StatsHash64V9(std::string_view(buf, 2U), kBigramCmsSeed[0]));
       }
     }
   }
@@ -1469,10 +1721,26 @@ struct BigramCollector {
     for (const auto& [g, df] : other.counts) {
       AddGramCount(g, df);
     }
+    if (!other.ascii_entries.empty()) {
+      if (ascii_index != nullptr) {
+        for (const auto& [code, df] : other.ascii_entries) {
+          AddAsciiGramCount(code, df);
+        }
+      } else {
+        std::string gram(2U, '\0');
+        for (const auto& [code, df] : other.ascii_entries) {
+          gram[0] = static_cast<char>(code >> 8U);
+          gram[1] = static_cast<char>(code & 0xFFU);
+          AddGramCount(gram, df);
+        }
+      }
+    }
   }
 
   [[nodiscard]] size_t MemoryBytes() const noexcept {
     return sizeof(*this) + counts.MemoryBytes() +
+           (ascii_index != nullptr ? sizeof(*ascii_index) : 0) +
+           (ascii_entries.capacity() * sizeof(std::pair<uint16_t, uint64_t>)) +
            (overflow_cms.capacity() * sizeof(uint64_t)) +
            (overflow_hll.has_value() ? overflow_hll->MemoryBytes() : 0);
   }
@@ -1485,10 +1753,10 @@ struct BigramCollector {
     }
     auto out = std::make_shared<BigramDfStats>();
     out->doc_count = scaled_doc_count;
+    const size_t tracked = TrackedCount();
     const size_t est_distinct =
-        overflow_hll.has_value()
-            ? std::max(counts.size(), overflow_hll->Estimate())
-            : counts.size();
+        overflow_hll.has_value() ? std::max(tracked, overflow_hll->Estimate())
+                                 : tracked;
     out->distinct_grams = static_cast<uint32_t>(
         std::min<size_t>(est_distinct, std::numeric_limits<uint32_t>::max()));
     out->total_gram_docs =
@@ -1500,10 +1768,17 @@ struct BigramCollector {
             : total_gram_docs;
 
     std::vector<std::pair<std::string, uint64_t>> items;
-    items.reserve(counts.size());
+    items.reserve(tracked);
     for (const auto& [g, df] : counts) {
       if (df > 0) {
         items.emplace_back(g, df);
+      }
+    }
+    for (const auto& [code, df] : ascii_entries) {
+      if (df > 0) {
+        const char buf[2] = {static_cast<char>(code >> 8U),
+                             static_cast<char>(code & 0xFFU)};
+        items.emplace_back(std::string(buf, 2U), df);
       }
     }
     const bool need_cms =
@@ -1571,6 +1846,8 @@ struct BigramCollector {
   bool had_truncated_doc{false};
   uint64_t total_gram_docs{0};
   FlatHashMap<std::string, uint64_t> counts;
+  std::unique_ptr<std::array<uint16_t, kAsciiSlots>> ascii_index;
+  std::vector<std::pair<uint16_t, uint64_t>> ascii_entries;
   std::vector<uint64_t> overflow_cms;
   std::optional<HllSketch> overflow_hll;
 };
@@ -2302,6 +2579,194 @@ class ColumnCollector {
     RecordTrackedString(val, json_val, pos);
   }
 
+  void AddIntBlock(std::span<const int64_t> vals, const uint8_t* nulls,
+                   bool is_unsigned) {
+    CHECK_MSG(type_ == ValueType::kInt64 || type_ == ValueType::kDate ||
+                  type_ == ValueType::kTime,
+              "column statistics type mismatch");
+    if (vals.empty()) {
+      return;
+    }
+    const bool unsigned_val = is_unsigned && type_ == ValueType::kInt64;
+    if (is_vector_) [[unlikely]] {
+      for (size_t r = 0; r < vals.size(); ++r) {
+        if (nulls != nullptr && nulls[r] != 0) {
+          ++null_count_;
+          continue;
+        }
+        Value v(vals[r]);
+        v.type = type_;
+        if (unsigned_val) {
+          v.SetUnsigned();
+        }
+        Add(v);
+      }
+      return;
+    }
+    if (nulls == nullptr) {
+      if (unsigned_val) {
+        AddIntBlockImpl<false, true>(vals, nullptr);
+      } else {
+        AddIntBlockImpl<false, false>(vals, nullptr);
+      }
+    } else if (unsigned_val) {
+      AddIntBlockImpl<true, true>(vals, nulls);
+    } else {
+      AddIntBlockImpl<true, false>(vals, nulls);
+    }
+  }
+
+  void AddDoubleBlock(std::span<const double> vals, const uint8_t* nulls) {
+    CHECK_MSG(type_ == ValueType::kDouble, "column statistics type mismatch");
+    if (vals.empty()) {
+      return;
+    }
+    if (is_vector_) [[unlikely]] {
+      for (size_t r = 0; r < vals.size(); ++r) {
+        if (nulls != nullptr && nulls[r] != 0) {
+          ++null_count_;
+        } else {
+          Add(Value(vals[r]));
+        }
+      }
+      return;
+    }
+    if (nulls == nullptr) {
+      AddDoubleBlockImpl<false>(vals, nullptr);
+    } else {
+      AddDoubleBlockImpl<true>(vals, nulls);
+    }
+  }
+
+  void AddVarCharBlock(const char* bytes, std::span<const uint32_t> ends,
+                       const uint8_t* nulls, bool is_json) {
+    if (type_ != ValueType::kVarChar && type_ != ValueType::kBytes) {
+      LOG(FATAL) << "column statistics type mismatch";
+    }
+    if (ends.empty()) {
+      return;
+    }
+    const char* base = bytes != nullptr ? bytes : "";
+    const bool json_val = is_json && type_ == ValueType::kVarChar;
+    const bool ci = IsCaseInsensitiveVarChar();
+    const bool enum_ranks =
+        type_ == ValueType::kVarChar && HasComplianceEnumRanks();
+    auto cmp_sv = [&](std::string_view a, std::string_view b) -> int {
+      if (type_ == ValueType::kVarChar && (ci || enum_ranks)) {
+        return CompareVarCharForOrderBy(a, b, ci);
+      }
+      const int c = a.compare(b);
+      return static_cast<int>(c > 0) - static_cast<int>(c < 0);
+    };
+    bool local_has_first = has_first_;
+    bool set_first = false;
+    std::string_view first_sv;
+    bool local_first_trunc = false;
+    bool local_has_prev = has_prev_;
+    bool saw_any = false;
+    std::string_view prev_sv = local_has_prev
+                                   ? std::string_view(prev_.value.varchar_value)
+                                   : std::string_view{};
+    bool local_prev_trunc = prev_truncated_;
+    uint32_t prev_end = 0;
+    for (size_t r = 0; r < ends.size(); ++r) {
+      const uint32_t end = ends[r];
+      const uint32_t b0 = prev_end;
+      prev_end = end;
+      if (nulls != nullptr && nulls[r] != 0) {
+        ++null_count_;
+        continue;
+      }
+      const std::string_view val(base + b0, end - b0);
+      const uint64_t pos = U64(non_null_count_);
+      ++non_null_count_;
+      total_width_bytes_ += val.size();
+      if (json_val) {
+        ++json_count_;
+      }
+      uint64_t h = 0;
+      if (json_val) {
+        h = SplitMix64Finalizer(
+            HashCombine64(0x4A534F4E00000001ULL, StatsHashBytes64(val)));
+      } else if (is_vector_ && type_ == ValueType::kBytes) {
+        h = SplitMix64Finalizer(StatsHashBytes64(val) ^ 0x564543544f525631ULL);
+      } else {
+        h = ci ? HashFoldedVarChar(val) : StatsHashBytes64(val);
+      }
+      hll_.AddHash(h);
+      if (is_vector_) {
+        order_ambiguous_ = true;
+        rle_.valid = false;
+        any_omitted_ = true;
+        lp_sketch_.reset();
+        lp_cm_width_ = 0;
+        continue;
+      }
+      if (type_ == ValueType::kVarChar) {
+        if (json_val) {
+          EnsureComposite().AddJson(val);
+        } else {
+          RecordBigram(val);
+        }
+      }
+      const bool ord_trunc = val.size() > kMaxOrderTrackBytes;
+      const std::string_view ord_sv =
+          ord_trunc ? val.substr(0, type_ == ValueType::kVarChar
+                                        ? Utf8SafePrefixLength(
+                                              val, kMaxOrderTrackBytes)
+                                        : kMaxOrderTrackBytes)
+                    : val;
+      if (!local_has_first) {
+        first_sv = ord_sv;
+        local_first_trunc = ord_trunc;
+        local_has_first = true;
+        set_first = true;
+        rle_.InitFirst();
+      }
+      if (local_has_prev) {
+        ++total_pairs_;
+        if (local_prev_trunc || ord_trunc) {
+          const size_t m = std::min(prev_sv.size(), ord_sv.size());
+          const bool shorter_trunc =
+              (prev_sv.size() == m && local_prev_trunc) ||
+              (ord_sv.size() == m && ord_trunc);
+          if (shorter_trunc &&
+              cmp_sv(prev_sv.substr(0, m), ord_sv.substr(0, m)) == 0) {
+            order_ambiguous_ = true;
+            rle_.valid = false;
+          } else {
+            const int cmp = cmp_sv(prev_sv, ord_sv);
+            if (cmp <= 0) {
+              ++ordered_pairs_;
+            }
+            rle_.Step(cmp, true);
+          }
+        } else {
+          const int cmp = cmp_sv(prev_sv, ord_sv);
+          if (cmp <= 0) {
+            ++ordered_pairs_;
+          }
+          rle_.Step(cmp, false);
+        }
+      }
+      prev_sv = ord_sv;
+      local_prev_trunc = ord_trunc;
+      local_has_prev = true;
+      saw_any = true;
+      RecordTrackedString(val, json_val, pos);
+    }
+    if (set_first) {
+      AssignVarCharValue(&first_, first_sv);
+      first_truncated_ = local_first_trunc;
+      has_first_ = true;
+    }
+    if (saw_any) {
+      AssignVarCharValue(&prev_, prev_sv);
+      prev_truncated_ = local_prev_trunc;
+      has_prev_ = true;
+    }
+  }
+
   // Merge `other` (strictly following `*this` in scan/physical order).
   void MergeOrdered(ColumnCollector&& other) {
     null_count_ += other.null_count_;
@@ -2461,6 +2926,9 @@ class ColumnCollector {
       item.pos += U64(n1);
     }
     MergeUniformReservoir(&sample_, t1, &other.sample_, t2, sample_cap_, &rng_);
+    if (tracked_count_ >= sample_cap_) {
+      sample_skip_.MarkMerged();
+    }
     RecomputeSampleHeapBytes();
   }
 
@@ -3436,41 +3904,384 @@ class ColumnCollector {
     return *composite_;
   }
 
+  template <bool HasNulls, bool Unsigned>
+  void AddIntBlockImpl(std::span<const int64_t> vals, const uint8_t* nulls) {
+    const uint64_t hll_tag =
+        type_ == ValueType::kInt64
+            ? (Unsigned ? 0x5549363400000001ULL : 0x494E363400000001ULL)
+            : (type_ == ValueType::kDate ? 0x4441544500000001ULL
+                                         : 0x54494D4500000001ULL);
+    auto make_val = [&](int64_t iv) {
+      Value v(iv);
+      v.type = type_;
+      if constexpr (Unsigned) {
+        v.SetUnsigned();
+      }
+      return v;
+    };
+    bool local_has_first = has_first_;
+    bool set_first = false;
+    int64_t first_iv = 0;
+    bool local_has_prev = has_prev_;
+    bool saw_any = false;
+    int64_t prev_iv = local_has_prev ? prev_.value.int_value : 0;
+    bool prev_u =
+        local_has_prev && type_ == ValueType::kInt64 && prev_.IsUnsigned();
+    bool have_lo_cap = false;
+    int64_t lo_max = 0;
+    bool lo_max_u = false;
+    if (lowest_.size() == kBoundaryValueCount) {
+      have_lo_cap = true;
+      lo_max = lowest_.back().value.value.int_value;
+      lo_max_u =
+          type_ == ValueType::kInt64 && lowest_.back().value.IsUnsigned();
+    }
+    bool have_hi_cap = false;
+    int64_t hi_min = 0;
+    bool hi_min_u = false;
+    if (highest_.size() == kBoundaryValueCount) {
+      have_hi_cap = true;
+      hi_min = highest_.back().value.value.int_value;
+      hi_min_u =
+          type_ == ValueType::kInt64 && highest_.back().value.IsUnsigned();
+    }
+    const bool is_int64 = type_ == ValueType::kInt64;
+    size_t added_nn = 0;
+    for (size_t r = 0; r < vals.size(); ++r) {
+      if constexpr (HasNulls) {
+        if (nulls[r] != 0) {
+          ++null_count_;
+          continue;
+        }
+      }
+      const int64_t iv = vals[r];
+      const uint64_t u = U64(iv);
+      const uint64_t pos = U64(non_null_count_);
+      ++non_null_count_;
+      ++added_nn;
+      hll_.AddHash(
+          SplitMix64Finalizer(HashCombine64(hll_tag, SplitMix64Finalizer(u))));
+      if (!local_has_first) {
+        first_iv = iv;
+        local_has_first = true;
+        set_first = true;
+        rle_.InitFirst();
+      }
+      if (local_has_prev) {
+        ++total_pairs_;
+        const int cmp = (!Unsigned && !prev_u)
+                            ? (prev_iv < iv ? -1 : (prev_iv > iv ? 1 : 0))
+                            : CompareIntWithSign(prev_iv, prev_u, iv, Unsigned);
+        if (cmp <= 0) {
+          ++ordered_pairs_;
+        }
+        rle_.Step(cmp, false);
+      }
+      prev_iv = iv;
+      prev_u = Unsigned;
+      local_has_prev = true;
+      saw_any = true;
+      ++tracked_count_;
+      const bool lo_outside =
+          have_lo_cap &&
+          ((!Unsigned && !lo_max_u)
+               ? (lo_max < iv)
+               : (CompareIntWithSign(lo_max, lo_max_u, iv, Unsigned) < 0));
+      if (!lo_outside) [[unlikely]] {
+        UpdateBoundary<true>(make_val(iv), 1, false);
+        if (lowest_.size() == kBoundaryValueCount) {
+          have_lo_cap = true;
+          lo_max = lowest_.back().value.value.int_value;
+          lo_max_u = is_int64 && lowest_.back().value.IsUnsigned();
+        }
+      }
+      const bool hi_outside =
+          have_hi_cap &&
+          ((!Unsigned && !hi_min_u)
+               ? (iv < hi_min)
+               : (CompareIntWithSign(iv, Unsigned, hi_min, hi_min_u) < 0));
+      if (!hi_outside) [[unlikely]] {
+        UpdateBoundary<false>(make_val(iv), 1, false);
+        if (highest_.size() == kBoundaryValueCount) {
+          have_hi_cap = true;
+          hi_min = highest_.back().value.value.int_value;
+          hi_min_u = is_int64 && highest_.back().value.IsUnsigned();
+        }
+      }
+      if (is_int64 && !sketch_disabled_ && non_null_count_ > sample_cap_) {
+        EnsureSketch();
+        if (!sketch_disabled_ && sketch_) {
+          UpdateSketchKey(u);
+        }
+      }
+      if (lp_cm_width_ > 0 && tracked_count_ > sample_cap_) {
+        EnsureLpSketch();
+        lp_sketch_->Add(HashScalar12V9(type_, Unsigned, u, kMcvHashSeed));
+      }
+      if (sample_.size() < sample_cap_) [[unlikely]] {
+        PushSampleItem(make_val(iv), false, false, 0, 0, pos);
+      } else {
+        const size_t slot =
+            sample_skip_.TryPick(tracked_count_, sample_cap_, rng_);
+        if (slot < sample_cap_) [[unlikely]] {
+          ReplaceSampleItem(slot, make_val(iv), false, false, 0, 0, pos);
+        }
+      }
+    }
+    if constexpr (Unsigned) {
+      unsigned_count_ += added_nn;
+    }
+    total_width_bytes_ += static_cast<uint64_t>(added_nn) * sizeof(int64_t);
+    if (set_first) {
+      first_ = make_val(first_iv);
+      first_truncated_ = false;
+      has_first_ = true;
+    }
+    if (saw_any) {
+      prev_ = make_val(prev_iv);
+      prev_truncated_ = false;
+      has_prev_ = true;
+    }
+  }
+
+  template <bool HasNulls>
+  void AddDoubleBlockImpl(std::span<const double> vals, const uint8_t* nulls) {
+    bool local_has_first = has_first_;
+    bool set_first = false;
+    double first_d = 0.0;
+    bool local_has_prev = has_prev_;
+    bool saw_any = false;
+    double prev_d = local_has_prev ? prev_.value.double_value : 0.0;
+    bool prev_nan = local_has_prev && std::isnan(prev_d);
+    bool have_lo_cap = lowest_.size() == kBoundaryValueCount;
+    double lo_max = have_lo_cap ? lowest_.back().value.value.double_value : 0.0;
+    bool have_hi_cap = highest_.size() == kBoundaryValueCount;
+    double hi_min =
+        have_hi_cap ? highest_.back().value.value.double_value : 0.0;
+    size_t added_nn = 0;
+    for (size_t r = 0; r < vals.size(); ++r) {
+      if constexpr (HasNulls) {
+        if (nulls[r] != 0) {
+          ++null_count_;
+          continue;
+        }
+      }
+      const double d = vals[r];
+      const bool cur_nan = std::isnan(d);
+      const uint64_t bits =
+          cur_nan ? 0x7FF8000000000000ULL
+                  : (d == 0.0 ? 0ULL : std::bit_cast<uint64_t>(d));
+      const uint64_t pos = U64(non_null_count_);
+      ++non_null_count_;
+      ++added_nn;
+      hll_.AddHash(SplitMix64Finalizer(
+          HashCombine64(0x4636340000000001ULL, SplitMix64Finalizer(bits))));
+      if (!local_has_first) {
+        first_d = d;
+        local_has_first = true;
+        set_first = true;
+        rle_.InitFirst();
+      }
+      if (local_has_prev) {
+        ++total_pairs_;
+        const int cmp = (prev_nan || cur_nan)
+                            ? ((prev_nan && cur_nan) ? 0 : (prev_nan ? -1 : 1))
+                            : (prev_d < d ? -1 : (prev_d > d ? 1 : 0));
+        if (cmp <= 0) {
+          ++ordered_pairs_;
+        }
+        rle_.Step(cmp, false);
+      }
+      prev_d = d;
+      prev_nan = cur_nan;
+      local_has_prev = true;
+      saw_any = true;
+      if (cur_nan) [[unlikely]] {
+        ++nan_count_;
+        const auto p = static_cast<long double>(pos);
+        const long double delta = p - nan_pos_mean_;
+        nan_pos_mean_ += delta / static_cast<long double>(nan_count_);
+        nan_pos_m2_ += delta * (p - nan_pos_mean_);
+        continue;
+      }
+      ++tracked_count_;
+      if (!(have_lo_cap && lo_max < d)) [[unlikely]] {
+        UpdateBoundary<true>(Value(d), 1, false);
+        if (lowest_.size() == kBoundaryValueCount) {
+          have_lo_cap = true;
+          lo_max = lowest_.back().value.value.double_value;
+        }
+      }
+      if (!(have_hi_cap && d < hi_min)) [[unlikely]] {
+        UpdateBoundary<false>(Value(d), 1, false);
+        if (highest_.size() == kBoundaryValueCount) {
+          have_hi_cap = true;
+          hi_min = highest_.back().value.value.double_value;
+        }
+      }
+      if (lp_cm_width_ > 0 && tracked_count_ > sample_cap_) {
+        EnsureLpSketch();
+        lp_sketch_->Add(
+            HashScalar12V9(ValueType::kDouble, false, bits, kMcvHashSeed));
+      }
+      if (sample_.size() < sample_cap_) [[unlikely]] {
+        PushSampleItem(Value(d), false, false, 0, 0, pos);
+      } else {
+        const size_t slot =
+            sample_skip_.TryPick(tracked_count_, sample_cap_, rng_);
+        if (slot < sample_cap_) [[unlikely]] {
+          ReplaceSampleItem(slot, Value(d), false, false, 0, 0, pos);
+        }
+      }
+    }
+    total_width_bytes_ += static_cast<uint64_t>(added_nn) * sizeof(int64_t);
+    if (set_first) {
+      first_ = Value(first_d);
+      first_truncated_ = false;
+      has_first_ = true;
+    }
+    if (saw_any) {
+      prev_ = Value(prev_d);
+      prev_truncated_ = false;
+      has_prev_ = true;
+    }
+  }
+
+  template <bool Lowest>
+  void UpdateBoundaryString(std::string_view sv, bool truncated, bool ci) {
+    auto& buf = Lowest ? lowest_ : highest_;
+    auto cmp_sv = [&](std::string_view a, std::string_view b) -> int {
+      if (ci) {
+        return CompareVarCharForOrderBy(a, b, true);
+      }
+      const int c = a.compare(b);
+      return static_cast<int>(c > 0) - static_cast<int>(c < 0);
+    };
+    if (buf.size() == kBoundaryValueCount) {
+      const std::string_view back_sv = buf.back().value.value.varchar_value;
+      const bool outside =
+          Lowest ? (cmp_sv(back_sv, sv) < 0) : (cmp_sv(sv, back_sv) < 0);
+      if (outside) {
+        return;
+      }
+    }
+    for (size_t i = 0; i < buf.size(); ++i) {
+      const int cmp = cmp_sv(sv, buf[i].value.value.varchar_value);
+      if (cmp == 0) {
+        ++buf[i].count;
+        buf[i].truncated = buf[i].truncated || truncated;
+        return;
+      }
+      const bool before = Lowest ? (cmp < 0) : (cmp > 0);
+      if (before) {
+        buf.insert(buf.begin() + static_cast<std::ptrdiff_t>(i),
+                   ValueFrequency{.value = MakeVarCharValue(sv),
+                                  .count = 1,
+                                  .truncated = truncated});
+        if (buf.size() > kBoundaryValueCount) {
+          buf.pop_back();
+        }
+        return;
+      }
+    }
+    if (buf.size() < kBoundaryValueCount) {
+      buf.push_back(ValueFrequency{
+          .value = MakeVarCharValue(sv), .count = 1, .truncated = truncated});
+    }
+  }
+
   void RecordTrackedString(std::string_view raw, bool is_json, uint64_t pos) {
     if (raw.size() > kStoredStringPrefixLength) {
       any_truncated_ = true;
     }
     const bool ci = IsCaseInsensitiveVarChar() && !is_json;
-    if (raw.size() <= kStoredMcvMaxBytes) {
-      Value tracked = MakeVarCharValue(raw);
-      if (is_json) {
-        tracked.SetJson();
-      }
-      RecordTracked(tracked, false, false, 0, 0, pos);
-      return;
-    }
     std::string folded;
-    std::string_view src = raw;
-    if (ci) {
-      folded = FoldCaseForCollation(raw);
-      src = folded;
+    std::string_view tracked_sv = raw;
+    bool truncated = false;
+    bool has_full_hash = false;
+    uint32_t flen = 0;
+    uint64_t fhash = 0;
+    if (raw.size() > kStoredMcvMaxBytes) {
+      std::string_view src = raw;
+      if (ci) {
+        folded = FoldCaseForCollation(raw);
+        src = folded;
+      }
       if (src.size() <= kStoredMcvMaxBytes) {
-        Value tracked = MakeVarCharValue(src);
-        RecordTracked(tracked, false, false, 0, 0, pos);
-        return;
+        tracked_sv = src;
+      } else {
+        const size_t safe = type_ == ValueType::kVarChar
+                                ? Utf8SafePrefixLength(src, kStoredMcvMaxBytes)
+                                : kStoredMcvMaxBytes;
+        has_full_hash = src.size() <= std::numeric_limits<uint32_t>::max();
+        flen = has_full_hash ? static_cast<uint32_t>(src.size()) : 0;
+        fhash = has_full_hash ? StatsHash64V9(src, kMcvHashSeed) : 0;
+        tracked_sv = src.substr(0, safe);
+        truncated = true;
       }
     }
-    const size_t safe = type_ == ValueType::kVarChar
-                            ? Utf8SafePrefixLength(src, kStoredMcvMaxBytes)
-                            : kStoredMcvMaxBytes;
-    const bool has_hash = src.size() <= std::numeric_limits<uint32_t>::max();
-    const uint32_t flen = has_hash ? static_cast<uint32_t>(src.size()) : 0;
-    const uint64_t fhash = has_hash ? StatsHash64V9(src, kMcvHashSeed) : 0;
-    Value tracked = MakeVarCharValue(src.substr(0, safe));
-    if (is_json) {
-      tracked.SetJson();
+    ++tracked_count_;
+    std::string_view bnd_sv = tracked_sv;
+    bool bnd_trunc = truncated;
+    if (tracked_sv.size() > kStoredStringPrefixLength) {
+      const size_t safe_b =
+          type_ == ValueType::kVarChar
+              ? Utf8SafePrefixLength(tracked_sv, kStoredStringPrefixLength)
+              : kStoredStringPrefixLength;
+      bnd_sv = tracked_sv.substr(0, safe_b);
+      bnd_trunc = true;
     }
-    RecordTracked(tracked, true, has_hash, flen, fhash, pos);
+    const bool fast_bnd =
+        !is_vector_ && !is_json && json_count_ == 0 &&
+        !(type_ == ValueType::kVarChar && HasComplianceEnumRanks());
+    if (fast_bnd) {
+      UpdateBoundaryString<true>(bnd_sv, bnd_trunc, ci);
+      UpdateBoundaryString<false>(bnd_sv, bnd_trunc, ci);
+    } else {
+      Value bnd_val = MakeVarCharValue(bnd_sv);
+      if (is_json) {
+        bnd_val.SetJson();
+      }
+      UpdateBoundary<true>(bnd_val, 1, bnd_trunc);
+      UpdateBoundary<false>(bnd_val, 1, bnd_trunc);
+    }
+    if (lp_cm_width_ > 0 && tracked_count_ > sample_cap_) {
+      EnsureLpSketch();
+      uint64_t lp_h = 0;
+      if (has_full_hash) {
+        lp_h = LpStringKeyHash(fhash, flen, is_json);
+      } else if (ci) {
+        if (folded.empty() && !tracked_sv.empty()) {
+          folded = FoldCaseForCollation(tracked_sv);
+        }
+        const std::string_view lp_src =
+            tracked_sv.empty() ? tracked_sv : std::string_view(folded);
+        lp_h = LpStringKeyHash(StatsHash64V9(lp_src, kMcvHashSeed),
+                               lp_src.size(), false);
+      } else {
+        lp_h = LpStringKeyHash(StatsHash64V9(tracked_sv, kMcvHashSeed),
+                               tracked_sv.size(), is_json);
+      }
+      lp_sketch_->Add(lp_h);
+    }
+    auto make_tracked = [&]() {
+      Value v = MakeVarCharValue(tracked_sv);
+      if (is_json) {
+        v.SetJson();
+      }
+      return v;
+    };
+    if (sample_.size() < sample_cap_) [[unlikely]] {
+      PushSampleItem(make_tracked(), truncated, has_full_hash, flen, fhash,
+                     pos);
+    } else {
+      const size_t slot =
+          sample_skip_.TryPick(tracked_count_, sample_cap_, rng_);
+      if (slot < sample_cap_) [[unlikely]] {
+        ReplaceSampleItem(slot, make_tracked(), truncated, has_full_hash, flen,
+                          fhash, pos);
+      }
+    }
   }
 
   void RecordTracked(const Value& tracked, bool truncated, bool has_full_hash,
@@ -3713,6 +4524,39 @@ class ColumnCollector {
     }
   }
 
+  void PushSampleItem(Value value, bool truncated, bool has_full_hash,
+                      uint32_t full_len, uint64_t full_hash, uint64_t pos) {
+    if (sample_.size() == sample_.capacity()) {
+      // Grow geometrically up to sample_cap_ instead of eagerly reserving
+      // 16,384 entries per column per worker on the first row.
+      const size_t next_cap =
+          std::min(sample_cap_, std::max<size_t>(64, sample_.capacity() * 2));
+      sample_.reserve(next_cap);
+    }
+    sample_heap_bytes_ += ValueHeapBytes(value);
+    sample_.push_back(SampleItem{.value = std::move(value),
+                                 .pos = pos,
+                                 .full_hash = full_hash,
+                                 .full_len = full_len,
+                                 .truncated = truncated,
+                                 .has_full_hash = has_full_hash});
+  }
+
+  void ReplaceSampleItem(size_t slot, Value value, bool truncated,
+                         bool has_full_hash, uint32_t full_len,
+                         uint64_t full_hash, uint64_t pos) {
+    const size_t old_b = ValueHeapBytes(sample_[slot].value);
+    const size_t new_b = ValueHeapBytes(value);
+    sample_heap_bytes_ =
+        (sample_heap_bytes_ >= old_b ? sample_heap_bytes_ - old_b : 0) + new_b;
+    sample_[slot] = SampleItem{.value = std::move(value),
+                               .pos = pos,
+                               .full_hash = full_hash,
+                               .full_len = full_len,
+                               .truncated = truncated,
+                               .has_full_hash = has_full_hash};
+  }
+
   void Sample(const Value& value, bool truncated, bool has_full_hash,
               uint32_t full_len, uint64_t full_hash, uint64_t pos) {
     if (type_ == ValueType::kInt64 && !sketch_disabled_ &&
@@ -3727,36 +4571,13 @@ class ColumnCollector {
       lp_sketch_->Add(ComputeLpHash(value, has_full_hash, full_len, full_hash));
     }
     if (sample_.size() < sample_cap_) {
-      if (sample_.size() == sample_.capacity()) {
-        // Grow geometrically up to sample_cap_ instead of eagerly reserving
-        // 16,384 entries per column per worker on the first row.
-        const size_t next_cap =
-            std::min(sample_cap_, std::max<size_t>(64, sample_.capacity() * 2));
-        sample_.reserve(next_cap);
-      }
-      sample_heap_bytes_ += ValueHeapBytes(value);
-      sample_.push_back(SampleItem{.value = value,
-                                   .pos = pos,
-                                   .full_hash = full_hash,
-                                   .full_len = full_len,
-                                   .truncated = truncated,
-                                   .has_full_hash = has_full_hash});
+      PushSampleItem(value, truncated, has_full_hash, full_len, full_hash, pos);
       return;
     }
-    const auto slot =
-        platform::UniformInt<uint64_t>(rng_, 0, tracked_count_ - 1);
+    const size_t slot = sample_skip_.TryPick(tracked_count_, sample_cap_, rng_);
     if (slot < sample_cap_) {
-      const size_t old_b = ValueHeapBytes(sample_[slot].value);
-      const size_t new_b = ValueHeapBytes(value);
-      sample_heap_bytes_ =
-          (sample_heap_bytes_ >= old_b ? sample_heap_bytes_ - old_b : 0) +
-          new_b;
-      sample_[slot] = SampleItem{.value = value,
-                                 .pos = pos,
-                                 .full_hash = full_hash,
-                                 .full_len = full_len,
-                                 .truncated = truncated,
-                                 .has_full_hash = has_full_hash};
+      ReplaceSampleItem(slot, value, truncated, has_full_hash, full_len,
+                        full_hash, pos);
     }
   }
 
@@ -3788,6 +4609,7 @@ class ColumnCollector {
   std::unique_ptr<CompositeCollector> composite_;
   std::mt19937_64 rng_{// NOLINT(cert-msc32-c,cert-msc51-cpp)
                        kStatsRngSeed ^ 0x9E3779B97F4A7C15ULL};
+  ReservoirSkipState sample_skip_;
   ValueType type_;
   uint8_t collation_{0};
   bool is_vector_{false};
@@ -23035,12 +23857,13 @@ struct StreamingStatsCollector::Impl {
       }
     }
   }
-  void CheckBudget() {
-    if (!budget_exceeded && (row_count == 1 || (row_count & 255U) == 0)) {
+  void CheckBudget(bool force = false) {
+    if (!budget_exceeded.load(std::memory_order_relaxed) &&
+        (force || row_count == 1 || (row_count & 255U) == 0)) {
       const size_t rss_hard = ProcessMemoryBudget::Global().RssHardLimit();
       if (rss_hard > 0 &&
           ProcessMemoryBudget::Global().TotalUsed() >= rss_hard) {
-        budget_exceeded = true;
+        budget_exceeded.store(true, std::memory_order_relaxed);
         pending_sample_active = false;
         pending_ext_active = false;
         return;
@@ -23058,7 +23881,7 @@ struct StreamingStatsCollector::Impl {
         needed = SatAddSize(needed, cc.MemoryBytes());
       }
       if (!mem.SyncTo(needed, /*allow_reclaim=*/false)) {
-        budget_exceeded = true;
+        budget_exceeded.store(true, std::memory_order_relaxed);
         pending_sample_active = false;
         pending_ext_active = false;
       }
@@ -23069,7 +23892,7 @@ struct StreamingStatsCollector::Impl {
       return;
     }
     pending_ext_active = false;
-    if (budget_exceeded || !has_auto_ext) {
+    if (budget_exceeded.load(std::memory_order_relaxed) || !has_auto_ext) {
       return;
     }
     for (size_t ci = 0; ci < auto_ext.cond_lp.size(); ++ci) {
@@ -23122,13 +23945,14 @@ struct StreamingStatsCollector::Impl {
   size_t pending_sample_slot{0};
   uint64_t row_sample_seen{0};
   std::mt19937_64 row_rng{kStatsRngSeed ^ 0x517CC1B727220A95ULL};
+  ReservoirSkipState row_skip;
   StatsMemoryTracker mem{ResolveStatsGrant(nullptr)};
   uint64_t row_count{0};
   bool pending_sample_active{false};
   bool pending_ext_active{false};
   bool has_auto_ext{false};
   bool has_vector_columns{false};
-  bool budget_exceeded{false};
+  std::atomic<bool> budget_exceeded{false};
 };
 
 StreamingStatsCollector::StreamingStatsCollector(const Schema& schema)
@@ -23147,7 +23971,7 @@ void StreamingStatsCollector::AddRow(const Row& row) {
   impl_->pending_sample_active = false;
   ++impl_->row_count;
   impl_->CheckBudget();
-  if (impl_->budget_exceeded) {
+  if (impl_->budget_exceeded.load(std::memory_order_relaxed)) {
     return;
   }
   const size_t n = std::min(row.Count(), impl_->collectors.size());
@@ -23178,12 +24002,12 @@ void StreamingStatsCollector::AddRow(const Row& row) {
       compacted.phys_ord = impl_->row_count;
       impl_->StoreSampleRow(impl_->row_sample.size(), std::move(compacted));
     } else {
-      const uint64_t slot = platform::UniformInt<uint64_t>(
-          impl_->row_rng, 0, impl_->row_sample_seen - 1);
+      const size_t slot = impl_->row_skip.TryPick(
+          impl_->row_sample_seen, impl_->row_sample_cap, impl_->row_rng);
       if (slot < impl_->row_sample_cap) {
         SampledRow compacted = CompactRowForSample(row, impl_->is_vector_col);
         compacted.phys_ord = impl_->row_count;
-        impl_->StoreSampleRow(static_cast<size_t>(slot), std::move(compacted));
+        impl_->StoreSampleRow(slot, std::move(compacted));
       }
     }
   }
@@ -23197,7 +24021,7 @@ void StreamingStatsCollector::BeginRow() {
   impl_->pending_sample_active = false;
   ++impl_->row_count;
   impl_->CheckBudget();
-  if (impl_->budget_exceeded) {
+  if (impl_->budget_exceeded.load(std::memory_order_relaxed)) {
     return;
   }
   if (impl_->has_auto_ext) {
@@ -23219,11 +24043,8 @@ void StreamingStatsCollector::BeginRow() {
   if (impl_->row_sample.size() < impl_->row_sample_cap) {
     slot = impl_->row_sample.size();
   } else {
-    const uint64_t pick = platform::UniformInt<uint64_t>(
-        impl_->row_rng, 0, impl_->row_sample_seen - 1);
-    if (pick < impl_->row_sample_cap) {
-      slot = static_cast<size_t>(pick);
-    }
+    slot = impl_->row_skip.TryPick(impl_->row_sample_seen,
+                                   impl_->row_sample_cap, impl_->row_rng);
   }
   if (slot < impl_->row_sample_cap) {
     impl_->pending_sample_active = true;
@@ -23242,7 +24063,7 @@ void StreamingStatsCollector::EndRow() {
     return;
   }
   impl_->pending_sample_active = false;
-  if (impl_->budget_exceeded) {
+  if (impl_->budget_exceeded.load(std::memory_order_relaxed)) {
     return;
   }
   impl_->StoreSampleRow(
@@ -23255,14 +24076,16 @@ void StreamingStatsCollector::EndRow() {
 }
 
 void StreamingStatsCollector::AddNull(slot_t col) {
-  if (impl_ && !impl_->budget_exceeded && col < impl_->collectors.size()) {
+  if (impl_ && !impl_->budget_exceeded.load(std::memory_order_relaxed) &&
+      col < impl_->collectors.size()) {
     impl_->collectors[col].AddNull();
   }
 }
 
 void StreamingStatsCollector::AddInt(slot_t col, int64_t val,
                                      bool is_unsigned) {
-  if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size()) {
+  if (!impl_ || impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      col >= impl_->collectors.size()) {
     return;
   }
   Value v(val);
@@ -23280,7 +24103,8 @@ void StreamingStatsCollector::AddInt(slot_t col, int64_t val,
 }
 
 void StreamingStatsCollector::AddDouble(slot_t col, double val) {
-  if (impl_ && !impl_->budget_exceeded && col < impl_->collectors.size()) {
+  if (impl_ && !impl_->budget_exceeded.load(std::memory_order_relaxed) &&
+      col < impl_->collectors.size()) {
     const Value v(val);
     if (impl_->pending_sample_active) {
       impl_->pending_sample_cells[col] = v;
@@ -23293,7 +24117,8 @@ void StreamingStatsCollector::AddDouble(slot_t col, double val) {
 }
 
 void StreamingStatsCollector::AddTimestamp(slot_t col, TimestampValue val) {
-  if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size()) {
+  if (!impl_ || impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      col >= impl_->collectors.size()) {
     return;
   }
   val.reserved = 0;
@@ -23313,7 +24138,8 @@ void StreamingStatsCollector::AddTimestamp(slot_t col, TimestampValue val) {
 }
 
 void StreamingStatsCollector::AddNumeric(slot_t col, const Numeric128& val) {
-  if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size() ||
+  if (!impl_ || impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      col >= impl_->collectors.size() ||
       impl_->types[col] != ValueType::kNumeric) {
     return;
   }
@@ -23329,7 +24155,8 @@ void StreamingStatsCollector::AddNumeric(slot_t col, const Numeric128& val) {
 
 void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val,
                                          bool is_json) {
-  if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size()) {
+  if (!impl_ || impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      col >= impl_->collectors.size()) {
     return;
   }
   auto make_cell = [&]() -> Value {
@@ -23365,6 +24192,145 @@ void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val,
     }
   }
   impl_->collectors[col].AddVarChar(val, is_json);
+}
+
+void StreamingStatsCollector::AddIntBlock(slot_t col,
+                                          std::span<const int64_t> vals,
+                                          const uint8_t* nulls,
+                                          bool is_unsigned) {
+  if (!impl_ || impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      col >= impl_->collectors.size() || vals.empty()) {
+    return;
+  }
+  impl_->collectors[col].AddIntBlock(vals, nulls, is_unsigned);
+}
+
+void StreamingStatsCollector::AddDoubleBlock(slot_t col,
+                                             std::span<const double> vals,
+                                             const uint8_t* nulls) {
+  if (!impl_ || impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      col >= impl_->collectors.size() || vals.empty()) {
+    return;
+  }
+  impl_->collectors[col].AddDoubleBlock(vals, nulls);
+}
+
+void StreamingStatsCollector::AddVarCharBlock(slot_t col, const char* bytes,
+                                              std::span<const uint32_t> ends,
+                                              const uint8_t* nulls,
+                                              bool is_json) {
+  if (!impl_ || impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      col >= impl_->collectors.size() || ends.empty()) {
+    return;
+  }
+  impl_->collectors[col].AddVarCharBlock(bytes, ends, nulls, is_json);
+}
+
+void StreamingStatsCollector::AdvanceRowSample(size_t rows,
+                                               std::vector<SamplePick>* picks) {
+  if (!impl_ || rows == 0) {
+    return;
+  }
+  const uint64_t base_row = impl_->row_count;
+  impl_->row_count += rows;
+  if (impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      impl_->row_sample_cap == 0) {
+    return;
+  }
+  const size_t cap = impl_->row_sample_cap;
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  const uint64_t start_seen = impl_->row_sample_seen;
+  const uint64_t max_add = kMaxU64 - start_seen;
+  const uint64_t end_seen =
+      rows > max_add ? kMaxU64 : start_seen + static_cast<uint64_t>(rows);
+  uint64_t seen = start_seen;
+  size_t filled = impl_->row_sample.size();
+  size_t offset = 0;
+  while (offset < rows && filled < cap) {
+    ++seen;
+    if (picks != nullptr) {
+      picks->push_back(SamplePick{
+          .row_offset = offset,
+          .slot = filled,
+          .phys_ord = base_row + offset + 1ULL,
+      });
+    }
+    ++filled;
+    ++offset;
+  }
+  if (offset < rows) {
+    if (impl_->row_skip.next_pick == 0) {
+      impl_->row_skip.ArmNext(seen, cap, impl_->row_rng);
+    }
+    while (impl_->row_skip.next_pick <= end_seen &&
+           impl_->row_skip.next_pick < kMaxU64) {
+      const uint64_t pick_seen = impl_->row_skip.next_pick;
+      const auto slot = static_cast<size_t>(
+          platform::UniformInt<uint64_t>(impl_->row_rng, 0, cap - 1U));
+      const auto rel = static_cast<size_t>(pick_seen - start_seen - 1ULL);
+      if (picks != nullptr) {
+        picks->push_back(SamplePick{
+            .row_offset = rel,
+            .slot = slot,
+            .phys_ord = base_row + rel + 1ULL,
+        });
+      }
+      if (pick_seen < std::numeric_limits<uint64_t>::max()) {
+        impl_->row_skip.ArmNext(pick_seen, cap, impl_->row_rng);
+      } else {
+        break;
+      }
+    }
+  }
+  impl_->row_sample_seen = end_seen;
+}
+
+void StreamingStatsCollector::StoreRowSample(size_t slot, uint64_t phys_ord,
+                                             Row row) {
+  if (!impl_ || impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      row.Count() != impl_->collectors.size() ||
+      slot >= impl_->row_sample_cap) {
+    return;
+  }
+  SampledRow compacted = CompactRowForSample(row, impl_->is_vector_col);
+  compacted.phys_ord = phys_ord;
+  impl_->StoreSampleRow(slot, std::move(compacted));
+}
+
+bool StreamingStatsCollector::HasAutoExtendedStats() const noexcept {
+  return impl_ ? impl_->has_auto_ext : false;
+}
+
+void StreamingStatsCollector::AddAutoExtendedRow(const Row& row) {
+  if (!impl_ || !impl_->has_auto_ext ||
+      impl_->budget_exceeded.load(std::memory_order_relaxed) ||
+      row.Count() != impl_->collectors.size()) {
+    return;
+  }
+  for (size_t ci = 0; ci < impl_->auto_ext.cond_lp.size(); ++ci) {
+    const CondLpSpec& cs = impl_->auto_ext.cond_lp[ci];
+    const Value& kv = row[cs.key_col];
+    if (kv.IsNull()) {
+      continue;
+    }
+    const uint64_t kh = cs.key_unique_no_double
+                            ? 0ULL
+                            : StatsHashValueV9(kv, cs.key_coll, kMcvHashSeed);
+    impl_->cond_lp[ci].Add(row[cs.cond_col], cs.cond_coll, cs.cond_is_unsigned,
+                           kh);
+  }
+  for (size_t ci = 0; ci < impl_->auto_ext.cs2.size(); ++ci) {
+    impl_->cs2[ci].AddRow(row, impl_->auto_ext.cs2[ci]);
+  }
+}
+
+void StreamingStatsCollector::RefreshBudget() {
+  if (!impl_) {
+    return;
+  }
+  impl_->FlushPendingExt();
+  impl_->pending_sample_active = false;
+  impl_->CheckBudget(/*force=*/true);
 }
 
 size_t EstimateBlockSampledGeeNdv(size_t scanned_non_null,
@@ -23409,7 +24375,7 @@ uint64_t StreamingStatsCollector::RowCount() const noexcept {
 }
 
 bool StreamingStatsCollector::BudgetExceeded() const noexcept {
-  return impl_ ? impl_->budget_exceeded : false;
+  return impl_ ? impl_->budget_exceeded.load(std::memory_order_acquire) : false;
 }
 
 bool StreamingStatsCollector::HasVectorColumns() const noexcept {
@@ -23430,7 +24396,7 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
 }
 
 std::string StreamingStatsCollector::FinishEncoded() const {
-  if (!impl_ || impl_->budget_exceeded) {
+  if (!impl_ || impl_->budget_exceeded.load(std::memory_order_relaxed)) {
     return {};
   }
   impl_->FlushPendingExt();

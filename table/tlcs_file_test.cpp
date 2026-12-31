@@ -10237,5 +10237,353 @@ TEST(TlcsFileTest, ParallelImportChunksRawVarCharEdgeCountsAndSubWaves) {
   EXPECT_EQ(po.Chunk()->IntAt(0), 42);
 }
 
+TEST(TlcsFileTest, StreamingStatsColumnParallelMatchesAddRowByteForByte) {
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema(
+      "stats_col_par",
+      {Column("i", ValueType::kInt64), u_col, Column("dt", ValueType::kDate),
+       Column("tm", ValueType::kTime), Column("d", ValueType::kDouble),
+       Column("s", ValueType::kVarChar), ci_col,
+       Column("b", ValueType::kBytes)});
+  constexpr size_t kRows = 17500;
+  constexpr std::array<size_t, 7> kBlockSizes = {1,    17,    2048, 13,
+                                                 5000, 10000, 421};
+  std::vector<int64_t> i_vals(kRows);
+  std::vector<int64_t> u_vals(kRows);
+  std::vector<int64_t> dt_vals(kRows);
+  std::vector<int64_t> tm_vals(kRows);
+  std::vector<double> d_vals(kRows);
+  std::vector<std::string> s_vals(kRows);
+  std::vector<std::string> ci_vals(kRows);
+  std::vector<std::string> b_vals(kRows);
+  std::vector<uint8_t> d_nulls(kRows, 0);
+  std::vector<uint8_t> s_nulls(kRows, 0);
+  const std::string wide_ascii(280, 'W');
+  const std::string utf8_64 = std::string(63, 'a') + "\xC3\xA9" + "_tail";
+  const std::string long_160 = "Alpha Beta Gamma " + std::string(145, 'z');
+  const std::string nul_str = std::string("a\0b", 3);
+  for (size_t r = 0; r < kRows; ++r) {
+    if (r == 0) {
+      i_vals[r] = std::numeric_limits<int64_t>::min();
+      u_vals[r] = static_cast<int64_t>(std::numeric_limits<uint64_t>::max());
+    } else if (r == 1) {
+      i_vals[r] = std::numeric_limits<int64_t>::max();
+      u_vals[r] = 0;
+    } else {
+      i_vals[r] = static_cast<int64_t>((r * 37U) % 2000U) - 500;
+      u_vals[r] = static_cast<int64_t>((uint64_t{1} << 63U) + (r % 500U));
+    }
+    dt_vals[r] = 19000 + static_cast<int64_t>(r / 100U);
+    tm_vals[r] = static_cast<int64_t>((r % 86400U) * 1'000'000'000ULL);
+    if ((r >= 2066U && r < 2079U) || r % 97U == 0U) {
+      d_nulls[r] = 1;
+      s_nulls[r] = 1;
+    }
+    if (r % 31U == 0U) {
+      d_vals[r] = -0.0;
+    } else if (r % 31U == 1U) {
+      d_vals[r] = 0.0;
+    } else if (r % 53U == 0U || r % 53U == 1U) {
+      d_vals[r] = std::numeric_limits<double>::quiet_NaN();
+    } else if (r == 5U) {
+      d_vals[r] = -std::numeric_limits<double>::infinity();
+    } else if (r == 6U) {
+      d_vals[r] = std::numeric_limits<double>::infinity();
+    } else {
+      d_vals[r] = static_cast<double>(r % 1000U) * 0.125 - 25.0;
+    }
+    switch (r % 11U) {
+      case 0:
+        s_vals[r].clear();
+        break;
+      case 1:
+        s_vals[r] = "X";
+        break;
+      case 2:
+        s_vals[r] = "  \t\n ";
+        break;
+      case 3:
+        s_vals[r] = wide_ascii + std::to_string(r);
+        break;
+      case 4:
+        s_vals[r] = utf8_64;
+        break;
+      case 5:
+        s_vals[r] = long_160;
+        break;
+      case 6:
+        s_vals[r] = nul_str;
+        break;
+      default:
+        s_vals[r] = std::format("Word{} MiXeD {}", r % 193U, r % 17U);
+        break;
+    }
+    ci_vals[r] =
+        (r % 7U == 0U)
+            ? ("HTTP://HOST/" + std::string(260, 'Q') + std::to_string(r % 3U))
+            : ((r % 2U == 0U) ? "Alpha" : "aLpHa");
+    b_vals[r] = (r % 13U == 0U) ? std::string{} : (nul_str + "bin");
+  }
+  auto make_row = [&](size_t r) {
+    std::vector<Value> cells;
+    cells.reserve(8);
+    cells.emplace_back(i_vals[r]);
+    cells.push_back(Value(u_vals[r]).WithUnsigned());
+    Value dv_dt(dt_vals[r]);
+    dv_dt.type = ValueType::kDate;
+    cells.push_back(dv_dt);
+    Value dv_tm(tm_vals[r]);
+    dv_tm.type = ValueType::kTime;
+    cells.push_back(dv_tm);
+    cells.push_back(d_nulls[r] != 0 ? Value{} : Value(d_vals[r]));
+    cells.push_back(s_nulls[r] != 0 ? Value{} : Value(std::string(s_vals[r])));
+    Value cv{std::string(ci_vals[r])};
+    cv.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    cells.push_back(std::move(cv));
+    cells.push_back(Value::Bytes(b_vals[r]));
+    return Row(std::move(cells));
+  };
+  StreamingStatsCollector row_major(schema);
+  StreamingStatsCollector col_major(schema);
+
+  for (size_t r = 0; r < kRows; ++r) {
+    row_major.AddRow(make_row(r));
+  }
+  size_t off = 0;
+  for (const size_t len : kBlockSizes) {
+    std::string s_buf;
+    std::string ci_buf;
+    std::string b_buf;
+    std::vector<uint32_t> s_ends;
+    std::vector<uint32_t> ci_ends;
+    std::vector<uint32_t> b_ends;
+    s_ends.reserve(len);
+    ci_ends.reserve(len);
+    b_ends.reserve(len);
+    for (size_t k = 0; k < len; ++k) {
+      if (s_nulls[off + k] == 0) {
+        s_buf.append(s_vals[off + k]);
+      }
+      s_ends.push_back(static_cast<uint32_t>(s_buf.size()));
+      ci_buf.append(ci_vals[off + k]);
+      ci_ends.push_back(static_cast<uint32_t>(ci_buf.size()));
+      b_buf.append(b_vals[off + k]);
+      b_ends.push_back(static_cast<uint32_t>(b_buf.size()));
+    }
+    col_major.RefreshBudget();
+    ASSERT_SUCCESS(RunParallelTasks(9, [&](size_t tid) {
+      switch (tid) {
+        case 0:
+          col_major.AddIntBlock(0, {i_vals.data() + off, len});
+          break;
+        case 1:
+          col_major.AddIntBlock(1, {u_vals.data() + off, len}, nullptr, true);
+          break;
+        case 2:
+          col_major.AddIntBlock(2, {dt_vals.data() + off, len});
+          break;
+        case 3:
+          col_major.AddIntBlock(3, {tm_vals.data() + off, len});
+          break;
+        case 4:
+          col_major.AddDoubleBlock(4, {d_vals.data() + off, len},
+                                   d_nulls.data() + off);
+          break;
+        case 5:
+          col_major.AddVarCharBlock(5, s_buf.empty() ? nullptr : s_buf.data(),
+                                    s_ends, s_nulls.data() + off);
+          break;
+        case 6:
+          col_major.AddVarCharBlock(6, ci_buf.data(), ci_ends);
+          break;
+        case 7:
+          col_major.AddVarCharBlock(7, b_buf.empty() ? nullptr : b_buf.data(),
+                                    b_ends);
+          break;
+        default: {
+          std::vector<StreamingStatsCollector::SamplePick> picks;
+          col_major.AdvanceRowSample(len, &picks);
+          for (const auto& pick : picks) {
+            col_major.StoreRowSample(pick.slot, pick.phys_ord,
+                                     make_row(off + pick.row_offset));
+          }
+          break;
+        }
+      }
+    }));
+    col_major.RefreshBudget();
+    off += len;
+  }
+  const std::string row_enc = row_major.FinishEncoded();
+  const std::string col_enc = col_major.FinishEncoded();
+
+  EXPECT_EQ(col_major.RowCount(), kRows);
+  EXPECT_EQ(col_major.RowCount(), row_major.RowCount());
+  ASSERT_FALSE(row_enc.empty());
+  EXPECT_EQ(col_enc, row_enc);
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(col_enc, schema.ColumnCount()));
+  ASSERT_NE(bundle.row_sample, nullptr);
+  EXPECT_EQ(bundle.row_sample->rows.size(), kDefaultRowSampleRows);
+  EXPECT_GT(bundle.columns[4].NullCount(), 13U);
+  EXPECT_GT(bundle.columns[4].NanCount(), 0U);
+  EXPECT_EQ(bundle.columns[4].NullCount() + bundle.columns[4].NonNullCount(),
+            kRows);
+  EXPECT_NE(bundle.columns[5].BigramDf(), nullptr);
+
+  const Schema pk_schema(
+      "stats_col_pk",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("grp", ValueType::kInt64)});
+  StreamingStatsCollector pk_row(pk_schema);
+  StreamingStatsCollector pk_col(pk_schema);
+  constexpr size_t kPkRows = 2500;
+  std::vector<int64_t> pk_ids(kPkRows);
+  std::vector<int64_t> pk_grps(kPkRows);
+  for (size_t r = 0; r < kPkRows; ++r) {
+    pk_ids[r] = static_cast<int64_t>(r);
+    pk_grps[r] = static_cast<int64_t>(r % 7U);
+    pk_row.AddRow(Row({Value(pk_ids[r]), Value(pk_grps[r])}));
+  }
+  ASSERT_TRUE(pk_col.HasAutoExtendedStats());
+  pk_col.RefreshBudget();
+  ASSERT_SUCCESS(RunParallelTasks(4, [&](size_t tid) {
+    if (tid == 0) {
+      pk_col.AddIntBlock(0, pk_ids);
+    } else if (tid == 1) {
+      pk_col.AddIntBlock(1, pk_grps);
+    } else if (tid == 2) {
+      std::vector<StreamingStatsCollector::SamplePick> picks;
+      pk_col.AdvanceRowSample(kPkRows, &picks);
+      for (const auto& pick : picks) {
+        pk_col.StoreRowSample(pick.slot, pick.phys_ord,
+                              Row({Value(pk_ids[pick.row_offset]),
+                                   Value(pk_grps[pick.row_offset])}));
+      }
+    } else {
+      for (size_t r = 0; r < kPkRows; ++r) {
+        pk_col.AddAutoExtendedRow(Row({Value(pk_ids[r]), Value(pk_grps[r])}));
+      }
+    }
+  }));
+  pk_col.RefreshBudget();
+
+  EXPECT_EQ(pk_col.FinishEncoded(), pk_row.FinishEncoded());
+}
+
+TEST(TlcsFileTest,
+     ParallelImportChunksLargeReservoirCollationAndAutoExtMatchesSerial) {
+  Column ci_col("ci_tag", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema(
+      "par_imp_res",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("day", ValueType::kDate), Column("tod", ValueType::kTime),
+       Column("amt", ValueType::kDouble), Column("note", ValueType::kVarChar),
+       ci_col});
+  constexpr size_t kBlocks = 11;
+  constexpr uint32_t kFullRows = 300;
+  constexpr uint32_t kTailRows = 73;
+  auto rows_for = [](size_t b) {
+    return b + 1 == kBlocks ? kTailRows : kFullRows;
+  };
+  auto fill = [&](size_t b, ImportBlock& block) -> Status {
+    const uint32_t n = rows_for(b);
+    block.rows = n;
+    block.columns.assign(6, ImportColumn{});
+    for (uint32_t r = 0; r < n; ++r) {
+      const int64_t gid = static_cast<int64_t>((b * kFullRows) + r);
+      block.columns[0].words.push_back(gid + 1);
+      block.columns[1].words.push_back(19500 + (gid % 365));
+      block.columns[2].words.push_back((gid % 86400) * 1'000'000'000LL);
+      double dv = static_cast<double>(gid) * 0.5 - 100.0;
+      if (gid % 41 == 0) {
+        dv = -0.0;
+      } else if (gid % 67 == 0) {
+        dv = std::numeric_limits<double>::quiet_NaN();
+      } else if (gid == 3) {
+        dv = -std::numeric_limits<double>::infinity();
+      } else if (gid == 4) {
+        dv = std::numeric_limits<double>::infinity();
+      }
+      block.columns[3].words.push_back(std::bit_cast<int64_t>(dv));
+      const std::string note =
+          (gid % 17 == 0)
+              ? std::string{}
+              : ((gid % 23 == 0)
+                     ? (std::string(270, 'N') + std::to_string(gid))
+                     : std::format("Row {} UTF8 \xC3\xA9 payload", gid));
+      block.columns[4].bytes.insert(block.columns[4].bytes.end(), note.begin(),
+                                    note.end());
+      block.columns[4].ends.push_back(
+          static_cast<uint32_t>(block.columns[4].bytes.size()));
+      const std::string_view tag = (gid % 2 == 0) ? "Fast" : "fAsT";
+      block.columns[5].bytes.insert(block.columns[5].bytes.end(), tag.begin(),
+                                    tag.end());
+      block.columns[5].ends.push_back(
+          static_cast<uint32_t>(block.columns[5].bytes.size()));
+    }
+    return Status::kSuccess;
+  };
+  const std::string p1 = "tlcs_res_1_" + RandomString();
+  const std::string p4 = "tlcs_res_4_" + RandomString();
+  const std::string p8 = "tlcs_res_8_" + RandomString();
+  std::string path1;
+  std::string path4;
+  std::string path8;
+  bool bal1 = false;
+  bool bal4 = false;
+  bool bal8 = false;
+  const ScopeExit cleanup([&] {
+    RemovePinTestTlcs(p1, path1);
+    RemovePinTestTlcs(p4, path4);
+    RemovePinTestTlcs(p8, path8);
+  });
+  TlcsImportSource src1{.blocks = kBlocks, .workers = 1, .read = fill};
+  TlcsImportSource src4{.blocks = kBlocks, .workers = 4, .read = fill};
+  TlcsImportSource src8{.blocks = kBlocks, .workers = 8, .read = fill};
+
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(p1, src1, schema, &path1, &bal1));
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(p4, src4, schema, &path4, &bal4));
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(p8, src8, schema, &path8, &bal8));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f1,
+                        TlcsFile::Open(path1, schema));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f4,
+                        TlcsFile::Open(path4, schema));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f8,
+                        TlcsFile::Open(path8, schema));
+
+  EXPECT_TRUE(bal1);
+  EXPECT_TRUE(bal4);
+  EXPECT_TRUE(bal8);
+  ASSERT_TRUE(f1->HasSerializedColumnStats());
+  EXPECT_EQ(f1->SerializedColumnStats(), f4->SerializedColumnStats());
+  EXPECT_EQ(f1->SerializedColumnStats(), f8->SerializedColumnStats());
+  for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+    EXPECT_EQ(f1->DictionaryKind(c), f8->DictionaryKind(c)) << "col=" << c;
+    EXPECT_EQ(f1->Dictionary(c).entries, f8->Dictionary(c).entries)
+        << "col=" << c;
+    EXPECT_EQ(f1->ColumnSynopses()[c].is_identity_1_to_n,
+              f8->ColumnSynopses()[c].is_identity_1_to_n)
+        << "col=" << c;
+    EXPECT_EQ(f1->ColumnSynopses()[c].is_monotonic,
+              f8->ColumnSynopses()[c].is_monotonic)
+        << "col=" << c;
+  }
+  EXPECT_TRUE(f8->ColumnSynopses()[0].is_identity_1_to_n);
+  ASSIGN_OR_ASSERT_FAIL(
+      TlcsStatsBundle, bundle,
+      DecodeTlcsStatsV9(f8->SerializedColumnStats(), schema.ColumnCount()));
+  ASSERT_NE(bundle.row_sample, nullptr);
+  EXPECT_EQ(bundle.row_sample->rows.size(), kDefaultRowSampleRows);
+  EXPECT_NE(bundle.extended_stats, nullptr);
+}
+
 }  // namespace
 }  // namespace tinylamb

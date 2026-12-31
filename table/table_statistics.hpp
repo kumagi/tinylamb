@@ -1197,6 +1197,41 @@ class StreamingStatsCollector {
   void AddTimestamp(slot_t col, TimestampValue val);
   void AddNumeric(slot_t col, const Numeric128& val);
   void AddVarChar(slot_t col, std::string_view val, bool is_json = false);
+
+  struct SamplePick {
+    size_t row_offset{0};
+    size_t slot{0};
+    uint64_t phys_ord{0};
+  };
+
+  // Column-major batch ingestion with exact parity against AddRow /
+  // BeginRow+Add*+EndRow. Distinct columns may be fed concurrently from
+  // separate threads provided each column is fed in strict physical row order
+  // and `RefreshBudget()` / `AddRow()` / `BeginRow()` / `EndRow()` are not
+  // executing concurrently. Call `RefreshBudget()` serially before/after a
+  // parallel batch.
+  void AddIntBlock(slot_t col, std::span<const int64_t> vals,
+                   const uint8_t* nulls = nullptr, bool is_unsigned = false);
+  void AddDoubleBlock(slot_t col, std::span<const double> vals,
+                      const uint8_t* nulls = nullptr);
+  void AddVarCharBlock(slot_t col, const char* bytes,
+                       std::span<const uint32_t> ends,
+                       const uint8_t* nulls = nullptr, bool is_json = false);
+
+  // Advances `RowCount()` and the deterministic Algorithm L row reservoir by
+  // `rows` rows, appending selected entries in ascending `row_offset` order.
+  // Disjoint from per-column `Add*Block` calls; callers must apply every pick
+  // via `StoreRowSample` in ascending order before calling again.
+  void AdvanceRowSample(size_t rows, std::vector<SamplePick>* picks);
+  void StoreRowSample(size_t slot, uint64_t phys_ord, Row row);
+
+  [[nodiscard]] bool HasAutoExtendedStats() const noexcept;
+  // Feeds only auto extended stats (conditional LpNorms / CS2) for one
+  // full-width row; disjoint from `Add*Block` and `AdvanceRowSample`.
+  void AddAutoExtendedRow(const Row& row);
+  // Flushes pending row state and syncs memory budget tracking (serial only).
+  void RefreshBudget();
+
   [[nodiscard]] uint64_t RowCount() const noexcept;
   [[nodiscard]] bool BudgetExceeded() const noexcept;
   [[nodiscard]] bool HasVectorColumns() const noexcept;
