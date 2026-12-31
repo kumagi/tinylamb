@@ -14127,12 +14127,142 @@ bool TryUnwrapSingleRefCteConsumer(const Memo& m,
   return true;
 }
 
+// Static scalar type the hard-throw gate needs to classify arithmetic and
+// aggregates; `type == kNull` is an untyped NULL literal.
+struct CteArgType {
+  VT type{VT::kNull};
+  bool is_unsigned{false};
+  bool is_bool{false};
+  bool is_container{false};
+};
+
+bool IsSignedNumberArg(const CteArgType& t) {
+  return (t.type == VT::kInt64 && !t.is_unsigned && !t.is_bool) ||
+         t.type == VT::kDouble || t.type == VT::kNull;
+}
+
+// Proves the type of columns (Memo schemas), literals, INT64/DOUBLE `+ - * /`,
+// boolean operators, CASE and COALESCE/IFNULL; nullopt for everything else.
+std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
+    const Memo& m, const Expr& e, size_t depth = 0) {
+  if (!e || depth > 64 || ContainsParameterSlot(e)) {
+    return std::nullopt;
+  }
+  const auto merge = [](std::optional<CteArgType>& acc,
+                        const std::optional<CteArgType>& t) {
+    if (!t) {
+      return false;
+    }
+    if (t->type == VT::kNull) {
+      return true;
+    }
+    if (acc && acc->type != VT::kNull &&
+        (acc->type != t->type || acc->is_unsigned != t->is_unsigned ||
+         acc->is_bool != t->is_bool || acc->is_container != t->is_container)) {
+      return false;
+    }
+    acc = t;
+    return true;
+  };
+  switch (e->Type()) {
+    case TT::kConstantValue: {
+      const Value& v = e->AsConstantValue().GetValue();
+      if (v.IsNull()) {
+        return CteArgType{};
+      }
+      return CteArgType{.type = v.type,
+                        .is_unsigned = v.IsUnsigned(),
+                        .is_bool = v.type == VT::kInt64 && v.Collation() == 4,
+                        .is_container = v.IsArray() || v.IsStruct()};
+    }
+    case TT::kColumnValue: {
+      const Column* cm = rd::LookupMemoCol(m, rd::ColOf(e));
+      if (cm == nullptr || cm->IsVector()) {
+        return std::nullopt;
+      }
+      return CteArgType{
+          .type = cm->Type(),
+          .is_unsigned = cm->IsUnsigned(),
+          .is_bool = cm->IsBool(),
+          .is_container = rd::OneOf(cm->Type(), VT::kArray, VT::kStruct)};
+    }
+    case TT::kUnaryExp: {
+      const UO op = e->AsUnaryExpression().Op();
+      return rd::OneOf(op, UO::kNot, UO::kIsNull, UO::kIsNotNull)
+                 ? std::optional<CteArgType>(
+                       CteArgType{.type = VT::kInt64, .is_bool = true})
+                 : std::nullopt;
+    }
+    case TT::kBinaryExp: {
+      const auto& b = e->AsBinaryExpression();
+      const BO op = b.Op();
+      if (rd::OneOf(op, BO::kEquals, BO::kNotEquals, BO::kLessThan,
+                    BO::kLessThanEquals, BO::kGreaterThan,
+                    BO::kGreaterThanEquals, BO::kIsDistinctFrom,
+                    BO::kIsNotDistinctFrom, BO::kAnd, BO::kOr)) {
+        return CteArgType{.type = VT::kInt64, .is_bool = true};
+      }
+      if (!rd::OneOf(op, BO::kAdd, BO::kSubtract, BO::kMultiply, BO::kDivide)) {
+        return std::nullopt;
+      }
+      const auto l = CteExprArgType(m, b.Left(), depth + 1);
+      const auto r = CteExprArgType(m, b.Right(), depth + 1);
+      if (!l || !r || !IsSignedNumberArg(*l) || !IsSignedNumberArg(*r) ||
+          (l->type == VT::kNull && r->type == VT::kNull)) {
+        return std::nullopt;
+      }
+      const bool dbl =
+          op == BO::kDivide || l->type == VT::kDouble || r->type == VT::kDouble;
+      return CteArgType{.type = dbl ? VT::kDouble : VT::kInt64};
+    }
+    case TT::kCaseExp: {
+      const auto& c = e->AsCaseExpression();
+      std::optional<CteArgType> acc;
+      for (const auto& [cond, val] : c.when_clauses_) {
+        if (!merge(acc, CteExprArgType(m, val, depth + 1))) {
+          return std::nullopt;
+        }
+      }
+      if (c.else_clause_ &&
+          !merge(acc, CteExprArgType(m, c.else_clause_, depth + 1))) {
+        return std::nullopt;
+      }
+      return acc ? acc : std::optional<CteArgType>(CteArgType{});
+    }
+    case TT::kFunctionCallExp: {
+      const auto& fn = e->AsFunctionCallExpression();
+      if (!IdentifierEquals(fn.FuncName(), "coalesce") &&
+          !IdentifierEquals(fn.FuncName(), "ifnull")) {
+        return std::nullopt;
+      }
+      std::optional<CteArgType> acc;
+      for (const Expr& arg : fn.Args()) {
+        if (!merge(acc, CteExprArgType(m, arg, depth + 1))) {
+          return std::nullopt;
+        }
+      }
+      return acc;
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
 // Conservative hard-throw gate shared by CTE branch specialization (Step 2.5),
 // multi-ref CTE disjunctive pushdown (Step 4), and cross-GROUP-BY equi-filter
 // propagation. Matches g3's SpecializeDiscriminatedUnionAllCtes /
 // PushSharedCteRestrictions contract: rejects subqueries, parameter slots,
 // volatile calls, CAST, unknown functions, variable divisors, divisor 0 or
-// signed -1, non-finite double divisors, and throwing aggregate sub-clauses.
+// signed -1, DOUBLE divisors with |c| < 1 (or non-finite), and throwing
+// aggregate sub-clauses. Overflowing operators raise too (AGENTS.md 2.2(2)):
+// INT64/UINT64 `+ - *` raise on integer overflow, DOUBLE `+ - *` raise
+// kIsInfinity when finite operands overflow (EvalDoubleArith), SUM raises on
+// INT64/UINT64 overflow and on an infinite DOUBLE total (TryFinishTotal), and
+// DATE/TIMESTAMP/INTERVAL/NUMERIC arithmetic, SUM/AVG(NUMERIC) and MIN/MAX
+// over ARRAY/STRUCT raise as well. So `+ - *` is admitted only where
+// SafePlannerExpression proves it total, SUM never, and aggregates need a
+// proven argument type: AVG over INT64/UINT64/DOUBLE (Int128 / ExactF64Sum),
+// MIN/MAX over a non-container, BIT_* over INT64, LOGICAL_*/COUNTIF over BOOL.
 bool CteExprHasHardThrow(const Memo& m, const Expr& e,
                          size_t depth) {  // NOLINT(misc-no-recursion)
   if (!e) {
@@ -14152,22 +14282,26 @@ bool CteExprHasHardThrow(const Memo& m, const Expr& e,
     case TT::kBinaryExp: {
       const auto& b = e->AsBinaryExpression();
       const BO op = b.Op();
+      // `+ - *` reach here only when SafePlannerExpression could not prove
+      // them total, so they may overflow.
       const bool ok_op = rd::OneOf(
           op, BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
           BO::kGreaterThan, BO::kGreaterThanEquals, BO::kIsDistinctFrom,
-          BO::kIsNotDistinctFrom, BO::kAnd, BO::kOr, BO::kAdd, BO::kSubtract,
-          BO::kMultiply);
+          BO::kIsNotDistinctFrom, BO::kAnd, BO::kOr);
       bool ok_div_const = false;
       if (op == BO::kDivide && rd::IsConst(b.Right()) &&
-          !b.Right()->AsConstantValue().GetValue().IsNull()) {
+          !b.Right()->AsConstantValue().GetValue().IsNull() &&
+          CteExprArgType(m, e).has_value()) {
         const Value& rv = b.Right()->AsConstantValue().GetValue();
+        // Matches the SafePlannerExpression divisor rule (rewrite.cpp): a
+        // finite DOUBLE divisor below 1 can still overflow a finite dividend.
         ok_div_const =
             (rv.type == VT::kInt64 &&
              (rv.IsUnsigned()
                   ? static_cast<uint64_t>(rv.value.int_value) != 0
                   : (rv.value.int_value != 0 && rv.value.int_value != -1))) ||
             (rv.type == VT::kDouble && std::isfinite(rv.value.double_value) &&
-             rv.value.double_value != 0.0);
+             std::abs(rv.value.double_value) >= 1.0);
       }
       return (!ok_op && !ok_div_const) ||
              CteExprHasHardThrow(m, b.Left(), depth + 1) ||
@@ -14185,6 +14319,46 @@ bool CteExprHasHardThrow(const Memo& m, const Expr& e,
                      AT::kBitXor, AT::kLogicalAnd, AT::kLogicalOr,
                      AT::kCountIf)) {
         return true;
+      }
+      const bool star_child =
+          a.Child() && rd::IsCol(a.Child()) && rd::ColOf(a.Child()).name == "*";
+      if (star_child && a.GetType() != AT::kCount) {
+        return true;
+      }
+      if (!star_child && a.GetType() != AT::kCount &&
+          a.GetType() != AT::kAnyValue) {
+        const auto at = CteExprArgType(m, a.Child());
+        if (!at || at->type == VT::kNull) {
+          return true;
+        }
+        switch (a.GetType()) {
+          case AT::kSum:
+            return true;
+          case AT::kAvg:
+            if (!(at->type == VT::kDouble ||
+                  (at->type == VT::kInt64 && !at->is_bool))) {
+              return true;
+            }
+            break;
+          case AT::kMin:
+          case AT::kMax:
+            if (at->is_container) {
+              return true;
+            }
+            break;
+          case AT::kBitAnd:
+          case AT::kBitOr:
+          case AT::kBitXor:
+            if (at->type != VT::kInt64) {
+              return true;
+            }
+            break;
+          default:
+            if (at->type != VT::kInt64 || !at->is_bool) {
+              return true;
+            }
+            break;
+        }
       }
       if ((a.Child() && CteExprHasHardThrow(m, a.Child(), depth + 1)) ||
           (a.WhereFilter() &&

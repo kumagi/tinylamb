@@ -14084,14 +14084,15 @@ TEST(CascadesTest, SpecializedDiscriminatedUnionAllCtePushesFilterBelowJoin) {
 
   // Inner-join + GROUP BY discriminated UNION ALL CTE: d_year = 1999 / 2000
   // must push all the way down into the `d` scan instead of stopping above
-  // HashJoin as `Selection: (__cte_sp_...d_year = ...)`.
+  // HashJoin as `Selection: (__cte_sp_...d_year = ...)`. MAX never raises, so
+  // the branches may be specialized; SUM could overflow (see below).
   constexpr std::string_view kInnerSql =
       "WITH yt AS ("
-      "  SELECT c_id, d_year AS dyear, SUM(s_amt) AS total, 's' AS kind "
+      "  SELECT c_id, d_year AS dyear, MAX(s_amt) AS total, 's' AS kind "
       "  FROM c, s, d WHERE c_sk = s_csk AND s_dsk = d_sk "
       "  GROUP BY c_id, d_year "
       "  UNION ALL "
-      "  SELECT c_id, d_year AS dyear, SUM(w_amt) AS total, 'w' AS kind "
+      "  SELECT c_id, d_year AS dyear, MAX(w_amt) AS total, 'w' AS kind "
       "  FROM c, w, d WHERE c_sk = w_csk AND w_dsk = d_sk "
       "  GROUP BY c_id, d_year"
       ") "
@@ -14113,6 +14114,20 @@ TEST(CascadesTest, SpecializedDiscriminatedUnionAllCtePushesFilterBelowJoin) {
   EXPECT_EQ(inner_rows[0][0], Value(int64_t{100}));
   EXPECT_EQ(inner_rows[0][1], Value(int64_t{50}));
   EXPECT_EQ(inner_rows[0][2], Value(int64_t{80}));
+
+  // With SUM the pruned branch groups could overflow, so the CTE keeps its
+  // full UNION ALL (no `__cte_sp_` specialization) yet returns the same rows.
+  std::string sum_inner(kInnerSql);
+  for (size_t pos = 0; (pos = sum_inner.find("MAX(", pos)) != std::string::npos;
+       pos += 4) {
+    sum_inner.replace(pos, 4, "SUM(");
+  }
+  const std::string sum_inner_plan = explain(sum_inner);
+  EXPECT_EQ(sum_inner_plan.find("__cte_sp_"), std::string::npos)
+      << sum_inner_plan;
+  const std::vector<Row> sum_inner_rows = query_rows(sum_inner);
+  ASSERT_EQ(sum_inner_rows.size(), 1U);
+  EXPECT_EQ(sum_inner_rows[0], inner_rows[0]);
 
   // Non-null-rejecting predicate on the nullable side of a LEFT JOIN must stay
   // above the outer join and preserve unmatched rows (s.s_dsk = 999).

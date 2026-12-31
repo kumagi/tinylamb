@@ -4155,7 +4155,11 @@ TEST(RboSargPropagationTest, CteDisjPushHonorsHardThrowGateAndGroupKeys) {
     cascades::Memo memo;
     const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
                             Column(ColumnName("p", "v"), ValueType::kInt64),
-                            Column(ColumnName("p", "s"), ValueType::kVarChar)});
+                            Column(ColumnName("p", "s"), ValueType::kVarChar),
+                            Column(ColumnName("p", "d"), ValueType::kDouble),
+                            Column(ColumnName("p", "dt"), ValueType::kDate),
+                            Column(ColumnName("p", "n"), ValueType::kNumeric),
+                            Column(ColumnName("p", "arr"), ValueType::kArray)});
     const Schema c_sc("c",
                       {Column(ColumnName("", "k"), ValueType::kInt64),
                        Column(ColumnName("", "total"), ValueType::kInt64)});
@@ -4253,10 +4257,44 @@ TEST(RboSargPropagationTest, CteDisjPushHonorsHardThrowGateAndGroupKeys) {
     return std::tuple{pushed, scan_filtered, scan_text, consumers_kept};
   };
 
-  const auto [sum_pushed, sum_filtered, sum_text, sum_kept] =
-      run_case(AggregateExpressionExp(AggregationType::kSum,
-                                      ColumnValueExp(ColumnName("p", "v"))),
+  const auto col = [](const char* name) {
+    return ColumnValueExp(ColumnName("p", name));
+  };
+  const auto agg = [&](AggregationType t, const char* name) {
+    return AggregateExpressionExp(t, col(name));
+  };
+  const auto [avg_pushed, avg_filtered, avg_text, avg_kept] =
+      run_case(agg(AggregationType::kAvg, "v"),
                /*is_agg=*/true, /*is_volatile=*/false);
+  const auto [max_pushed, max_filtered, max_text, max_kept] =
+      run_case(agg(AggregationType::kMax, "d"),
+               /*is_agg=*/true, /*is_volatile=*/false);
+  const auto [dsum_pushed, dsum_filtered, dsum_text, dsum_kept] =
+      run_case(agg(AggregationType::kSum, "d"),
+               /*is_agg=*/true, /*is_volatile=*/false);
+  const auto [isum_pushed, isum_filtered, isum_text, isum_kept] =
+      run_case(agg(AggregationType::kSum, "v"),
+               /*is_agg=*/true, /*is_volatile=*/false);
+  const auto [nsum_pushed, nsum_filtered, nsum_text, nsum_kept] =
+      run_case(agg(AggregationType::kSum, "n"),
+               /*is_agg=*/true, /*is_volatile=*/false);
+  const auto [amax_pushed, amax_filtered, amax_text, amax_kept] =
+      run_case(agg(AggregationType::kMax, "arr"),
+               /*is_agg=*/true, /*is_volatile=*/false);
+  const auto [small_pushed, small_filtered, small_text, small_kept] = run_case(
+      BinaryExpressionExp(col("d"), BO::kDivide, ConstantValueExp(Value(0.5))),
+      /*is_agg=*/false, /*is_volatile=*/false);
+  const auto [date_pushed, date_filtered, date_text, date_kept] =
+      run_case(BinaryExpressionExp(col("dt"), BO::kAdd,
+                                   ConstantValueExp(Value(int64_t{1}))),
+               /*is_agg=*/false, /*is_volatile=*/false);
+  const auto [iadd_pushed, iadd_filtered, iadd_text, iadd_kept] = run_case(
+      BinaryExpressionExp(col("v"), BO::kAdd, col("k")), /*is_agg=*/false,
+      /*is_volatile=*/false);
+  const auto [dmul_pushed, dmul_filtered, dmul_text, dmul_kept] =
+      run_case(BinaryExpressionExp(col("d"), BO::kMultiply,
+                                   ConstantValueExp(Value(10.0))),
+               /*is_agg=*/false, /*is_volatile=*/false);
   const auto [div_pushed, div_filtered, div_text, div_kept] = run_case(
       BinaryExpressionExp(ConstantValueExp(Value(int64_t{100})), BO::kDivide,
                           ColumnValueExp(ColumnName("p", "v"))),
@@ -4273,12 +4311,28 @@ TEST(RboSargPropagationTest, CteDisjPushHonorsHardThrowGateAndGroupKeys) {
                                       ColumnValueExp(ColumnName("p", "v"))),
                /*is_agg=*/true, /*is_volatile=*/true);
 
-  EXPECT_TRUE(sum_pushed);
-  EXPECT_TRUE(sum_filtered);
-  EXPECT_NE(sum_text.find("1999"), std::string::npos) << sum_text;
-  EXPECT_NE(sum_text.find("2000"), std::string::npos) << sum_text;
-  EXPECT_EQ(sum_text.find("total"), std::string::npos) << sum_text;
-  EXPECT_TRUE(sum_kept);
+  EXPECT_TRUE(avg_pushed);
+  EXPECT_TRUE(avg_filtered);
+  EXPECT_NE(avg_text.find("1999"), std::string::npos) << avg_text;
+  EXPECT_NE(avg_text.find("2000"), std::string::npos) << avg_text;
+  EXPECT_EQ(avg_text.find("total"), std::string::npos) << avg_text;
+  EXPECT_TRUE(avg_kept);
+  EXPECT_TRUE(max_pushed);
+  EXPECT_TRUE(max_filtered);
+  // SUM (INT64 overflow or an infinite DOUBLE total), INT64 + and DOUBLE *
+  // overflow, NUMERIC, DATE arithmetic, MAX over ARRAY, and a DOUBLE divisor
+  // below 1 (1e308 / 0.5) can all raise, so the pruned group or row must stay
+  // evaluated.
+  for (const bool pushed :
+       {dsum_pushed, isum_pushed, nsum_pushed, amax_pushed, small_pushed,
+        date_pushed, iadd_pushed, dmul_pushed}) {
+    EXPECT_FALSE(pushed);
+  }
+  for (const bool filtered :
+       {dsum_filtered, isum_filtered, nsum_filtered, amax_filtered,
+        small_filtered, date_filtered, iadd_filtered, dmul_filtered}) {
+    EXPECT_FALSE(filtered);
+  }
   EXPECT_FALSE(div_pushed);
   EXPECT_FALSE(div_filtered);
   EXPECT_FALSE(neg1_pushed);
@@ -4628,6 +4682,9 @@ TEST(RboSargPropagationTest,
     std::vector<bool> anchor_pruned;
     plan_ir::CteId orig_cid{plan_ir::kInvalidCteId};
   };
+  // A may-throw CTE branch shares only when its aggregate is total (AVG);
+  // SUM can overflow and must keep the full UNION ALL.
+  AggregationType throwing_cte_agg = AggregationType::kAvg;
   const auto run_case = [&](double rows_per_scan, bool with_agg,
                             bool two_per_branch, bool may_throw,
                             bool with_hard_throw, bool omit_second_branch,
@@ -4686,9 +4743,9 @@ TEST(RboSargPropagationTest,
                  NamedExpression("yr", col(rel, "yr")),
                  NamedExpression(
                      "__gw_agg_0",
-                     AggregateExpressionExp(may_throw ? AggregationType::kSum
-                                                      : AggregationType::kCount,
-                                            std::move(val_expr)))},
+                     AggregateExpressionExp(
+                         may_throw ? throwing_cte_agg : AggregationType::kCount,
+                         std::move(val_expr)))},
              .grouping_sets = {col(rel, "k"), col(rel, "yr")}},
           std::move(scan));
       return normalize::MakeUnaryLogicalNode(
@@ -4849,6 +4906,9 @@ TEST(RboSargPropagationTest,
       run_case(5000.0, true, true, true, true, false, false);
   const RunResult uncovered =
       run_case(5000.0, true, true, true, false, true, false);
+  throwing_cte_agg = AggregationType::kSum;
+  const RunResult sum_agg =
+      run_case(5000.0, true, true, true, false, false, false);
 
   for (const RunResult* r : {&shared_sum, &shared_cnt}) {
     ASSERT_EQ(r->anchor_count, 2U);
@@ -4895,6 +4955,8 @@ TEST(RboSargPropagationTest,
   EXPECT_EQ(hard_throw.union_count, 1U);
   EXPECT_EQ(uncovered.anchor_count, 1U);
   EXPECT_EQ(uncovered.union_count, 1U);
+  EXPECT_EQ(sum_agg.anchor_count, 1U);
+  EXPECT_EQ(sum_agg.union_count, 1U);
 }
 
 TEST(RboSargPropagationTest, CteAndGroupByAuditRegressions) {
