@@ -1342,8 +1342,17 @@ TEST(ExpressionTest,
   EXPECT_EQ(
       FunctionCallExp("current_timestamp", {})->Evaluate(row, schema).type,
       ValueType::kTimestamp);
+  EXPECT_EQ(FunctionCallExp("current_timestamp", {ConstantValueExp(Value(1))})
+                ->Evaluate(row, schema)
+                .type,
+            ValueType::kTimestamp);
   EXPECT_THROW(static_cast<void>(FunctionCallExp("current_timestamp",
-                                                 {ConstantValueExp(Value(1))})
+                                                 {ConstantValueExp(Value(10))})
+                                     ->Evaluate(row, schema)),
+               std::runtime_error);
+  EXPECT_THROW(static_cast<void>(FunctionCallExp("current_timestamp",
+                                                 {ConstantValueExp(Value(1)),
+                                                  ConstantValueExp(Value(2))})
                                      ->Evaluate(row, schema)),
                std::runtime_error);
   EXPECT_THROW(static_cast<void>(
