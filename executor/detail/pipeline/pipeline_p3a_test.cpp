@@ -16489,5 +16489,113 @@ TEST(PipelineP3aTest, PublishDynamicFiltersAutoGrowAndRespectsGuards) {
   }
 }
 
+TEST(PipelineP3aTest, DirectSpanCapTightensArrayDensityAboveBaseCap) {
+  using Index = PipelineJoinHashIndex;
+  constexpr uint32_t kBaseSpan =
+      static_cast<uint32_t>(Index::kMaxDirectArraySpan);
+
+  auto make_tile = [](std::vector<int64_t>& keys) -> TileView {
+    TileColumnView col;
+    col.logical_type = ValueType::kInt64;
+    col.phys_type = {.kind = PhysTypeKind::kI64};
+    col.encoding = TileEncoding::kFlat;
+    col.phys_rows = static_cast<uint32_t>(keys.size());
+    col.data = keys.data();
+    TileView tile;
+    tile.SetColumns(static_cast<uint32_t>(keys.size()), {col});
+    return tile;
+  };
+  auto build_mode = [&](std::vector<int64_t>& keys, size_t dop,
+                        bool existence_only,
+                        Index* out_idx = nullptr) -> Index::DirectMode {
+    QueryMemoryCoordinator coord(nullptr);
+    auto grant_or = coord.AcquireGrant(size_t{64} << 20);
+    EXPECT_TRUE(grant_or.HasValue());
+    if (!grant_or.HasValue()) {
+      return Index::DirectMode::kNone;
+    }
+    PipelineContext ctx(nullptr, std::move(grant_or.Value()), dop);
+    Index local_idx;
+    Index& idx = out_idx != nullptr ? *out_idx : local_idx;
+    const TileView tile = make_tile(keys);
+
+    EXPECT_SUCCESS(
+        idx.BuildInt64Parallel(tile, 0, dop, nullptr, &ctx, existence_only));
+
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    return idx.ViewDirectInt64().mode;
+  };
+
+  // At span == kMaxDirectArraySpan, the 4x density gate still admits 2.62x.
+  {
+    std::vector<int64_t> keys(400'000);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      keys[i] = static_cast<int64_t>(i) + 1;
+    }
+    keys.back() = static_cast<int64_t>(kBaseSpan);
+
+    EXPECT_EQ(build_mode(keys, 1, false), Index::DirectMode::kArray);
+
+    keys.back() = static_cast<int64_t>(kBaseSpan) + 1;
+
+    EXPECT_EQ(build_mode(keys, 1, false), Index::DirectMode::kNone);
+  }
+
+  // Above kMaxDirectArraySpan, a 772,920-row non-unique span over [1..2M]
+  // (2.59x) stays on FlatAoS16 with intact duplicate chains, while bitset
+  // (existence_only) remains untouched.
+  {
+    std::vector<int64_t> keys(772'920);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      keys[i] = 1 + static_cast<int64_t>(i % 641'182);
+    }
+    keys[1] = 2'000'000;
+    keys[2] = 1;
+    Index idx;
+
+    const Index::DirectMode mode = build_mode(keys, 2, false, &idx);
+
+    EXPECT_EQ(mode, Index::DirectMode::kNone);
+    size_t ones = 0;
+    for (size_t e = idx.Find(Index::HashInt64(1), 1, {}); e != Index::kNil;
+         e = idx.EntriesData()[e].next) {
+      ++ones;
+    }
+    EXPECT_EQ(ones, 3U);
+    const size_t max_e = idx.Find(Index::HashInt64(2'000'000), 2'000'000, {});
+    ASSERT_NE(max_e, Index::kNil);
+    EXPECT_EQ(idx.EntriesData()[max_e].row, 1U);
+    EXPECT_EQ(idx.Find(Index::HashInt64(1'999'999), 1'999'999, {}),
+              Index::kNil);
+
+    EXPECT_EQ(build_mode(keys, 1, true), Index::DirectMode::kBitset);
+  }
+
+  // Exact 2x boundary and dense primary-key span above kMaxDirectArraySpan.
+  {
+    std::vector<int64_t> just_under(999'999);
+    for (size_t i = 0; i < just_under.size(); ++i) {
+      just_under[i] = static_cast<int64_t>(i) * 2 + 1;
+    }
+    just_under.back() = 2'000'000;
+
+    EXPECT_EQ(build_mode(just_under, 1, false), Index::DirectMode::kNone);
+
+    just_under.back() = 1'999'997;
+    just_under.push_back(2'000'000);
+
+    EXPECT_EQ(build_mode(just_under, 1, false), Index::DirectMode::kArray);
+  }
+
+  {
+    std::vector<int64_t> dense(1'500'000);
+    for (size_t i = 0; i < dense.size(); ++i) {
+      dense[i] = static_cast<int64_t>(i) + 1;
+    }
+
+    EXPECT_EQ(build_mode(dense, 2, false), Index::DirectMode::kArray);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

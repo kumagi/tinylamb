@@ -9928,10 +9928,18 @@ Status PipelineJoinHashIndex::BuildIntegers(
         non_null_count <= UINT64_MAX / 16 &&
         span_u64 <= std::max<uint64_t>(non_null_count * 16, 1024) &&
         bitset_words <= max_bitset_words_from_ht;
+    // Above kMaxDirectArraySpan (4 MiB of uint32_t heads), direct_heads_
+    // spills out of L2/small L3; require >= 50% density (span <= 2 * rows) so
+    // moderately sparse non-unique spans stay on FlatAoS16 instead of paying
+    // large memset and aborted-CAS refill overhead, while dense primary-key
+    // spans keep DirectArray.
+    const uint64_t array_density_mult =
+        span_u64 > kMaxDirectArraySpan ? uint64_t{2} : uint64_t{4};
     const bool can_array =
         !can_bitset && span_minus_1 < array_cap &&
-        non_null_count <= UINT64_MAX / 4 &&
-        span_u64 <= std::max<uint64_t>(non_null_count * 4, 256) &&
+        non_null_count <= UINT64_MAX / array_density_mult &&
+        span_u64 <=
+            std::max<uint64_t>(non_null_count * array_density_mult, 256) &&
         span_u64 <= max_array_slots_from_ht;
     if (can_bitset || can_array) {
       mode_ = KeyMode::kInt64;
