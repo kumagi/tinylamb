@@ -5217,5 +5217,257 @@ TEST(RboSargPropagationTest, RedundantFilterEliminatedAboveUnionDistinct) {
   EXPECT_EQ(run(3), LO::kSelection);
 }
 
+TEST(RboSargPropagationTest, DisjointGroupKeyAggBranchSharingFollowsCostGate) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+
+  const auto eq = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kEquals, std::move(b));
+  };
+  const auto cmp = [](Expression a, BO op, Expression b) {
+    return BinaryExpressionExp(std::move(a), op, std::move(b));
+  };
+  const auto land = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kAnd, std::move(b));
+  };
+  const auto col = [](const std::string& r, const std::string& c) {
+    return ColumnValueExp(ColumnName(r, c));
+  };
+  const auto i64 = [](int64_t v) { return ConstantValueExp(Value(v)); };
+
+  enum class PredMode { kDisjointEq, kOverlapping, kIdentical, kThreeTwoSame };
+  struct CaseResult {
+    size_t anchors{0};
+    size_t leaf_consumers{0};
+    size_t inlined_consumers{0};
+  };
+  const auto run_case = [&](double scan_rows, double k_ndv, bool wide_strings,
+                            bool group_by_yr_only, PredMode mode) {
+    cascades::Memo memo;
+    const ValueType k_type =
+        wide_strings ? ValueType::kVarChar : ValueType::kInt64;
+    const auto make_src_schema = [&](const std::string& rel) {
+      std::vector<Column> cols{Column(ColumnName(rel, "k"), k_type),
+                               Column(ColumnName(rel, "yr"), ValueType::kInt64),
+                               Column(ColumnName(rel, "v"), ValueType::kInt64)};
+      if (wide_strings) {
+        cols.emplace_back(ColumnName(rel, "fn"), ValueType::kVarChar);
+        cols.emplace_back(ColumnName(rel, "ln"), ValueType::kVarChar);
+      }
+      return Schema(rel, std::move(cols));
+    };
+    std::vector<Column> cte_cols{
+        Column(ColumnName("", "k"), k_type),
+        Column(ColumnName("", "yr"), ValueType::kInt64),
+        Column(ColumnName("", "tag"), ValueType::kVarChar),
+        Column(ColumnName("", "total"), ValueType::kInt64)};
+    if (wide_strings) {
+      cte_cols.emplace_back(ColumnName("", "fn"), ValueType::kVarChar);
+      cte_cols.emplace_back(ColumnName("", "ln"), ValueType::kVarChar);
+    }
+    const Schema c_sc("ut", std::move(cte_cols));
+    memo.SetTableSchemas({{"s1", make_src_schema("s1")},
+                          {"s2", make_src_schema("s2")},
+                          {"s_a", c_sc},
+                          {"s_b", c_sc},
+                          {"s_c", c_sc},
+                          {"w_a", c_sc},
+                          {"w_b", c_sc},
+                          {"w_c", c_sc}});
+    memo.SetUnfilteredRelationRows({{"s1", scan_rows}, {"s2", scan_rows}});
+    memo.SetColumnNdvs({{"s1.k", k_ndv}, {"s2.k", k_ndv}});
+    plan_ir::CteMeta meta;
+    meta.name = "yt";
+    meta.output_schema = c_sc;
+    const plan_ir::CteId orig_cid =
+        memo.MutableCtes().Register(std::move(meta));
+
+    const auto make_branch = [&](const std::string& rel, const char* tag) {
+      NodePtr scan = normalize::MakeLogicalNode(
+          LE{.operation = LO::kScan, .table = rel}, {}, {rel});
+      std::vector<Expression> gkeys{col(rel, "yr")};
+      std::vector<NamedExpression> agg_tl{
+          NamedExpression("yr", col(rel, "yr")),
+          NamedExpression("__agg0", AggregateExpressionExp(
+                                        AggregationType::kSum, col(rel, "v")))};
+      std::vector<NamedExpression> proj_tl{
+          NamedExpression("k",
+                          group_by_yr_only ? col(rel, "yr") : col(rel, "k")),
+          NamedExpression("yr", col(rel, "yr")),
+          NamedExpression("tag", ConstantValueExp(Value(tag))),
+          NamedExpression("total", col("", "__agg0"))};
+      if (!group_by_yr_only) {
+        gkeys.push_back(col(rel, "k"));
+        agg_tl.insert(agg_tl.begin(), NamedExpression("k", col(rel, "k")));
+        if (wide_strings) {
+          gkeys.push_back(col(rel, "fn"));
+          gkeys.push_back(col(rel, "ln"));
+          agg_tl.emplace_back("fn", col(rel, "fn"));
+          agg_tl.emplace_back("ln", col(rel, "ln"));
+          proj_tl.emplace_back("fn", col(rel, "fn"));
+          proj_tl.emplace_back("ln", col(rel, "ln"));
+        }
+      }
+      NodePtr agg =
+          normalize::MakeUnaryLogicalNode(LE{.operation = LO::kAggregation,
+                                             .target_list = std::move(agg_tl),
+                                             .grouping_sets = std::move(gkeys)},
+                                          std::move(scan));
+      return normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection, .target_list = std::move(proj_tl)},
+          std::move(agg));
+    };
+    std::vector<NodePtr> ukids;
+    ukids.push_back(make_branch("s1", "s"));
+    ukids.push_back(make_branch("s2", "w"));
+    NodePtr ua = normalize::MakeLogicalNode(LE{.operation = LO::kUnionAll},
+                                            std::move(ukids), {"s1", "s2"});
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "yt", .cte_id = orig_cid},
+        std::move(ua));
+    const auto make_cons = [&](const std::string& alias, const char* tag,
+                               Expression yr_pred, bool pos_total) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "yt",
+                                                .cte_id = orig_cid},
+                                             {}, {alias});
+      Expression f =
+          land(eq(col(alias, "tag"), ConstantValueExp(Value(tag))), yr_pred);
+      if (pos_total) {
+        f = land(std::move(f),
+                 cmp(col(alias, "total"), BO::kGreaterThan, i64(0)));
+      }
+      c->scan_filter = std::move(f);
+      return c;
+    };
+    std::vector<NodePtr> cnodes;
+    std::vector<std::string> aliases;
+    const auto add_branch_consumers = [&](const std::string& pfx,
+                                          const char* tag) {
+      const std::string a = pfx + "_a";
+      const std::string b = pfx + "_b";
+      if (mode == PredMode::kDisjointEq || mode == PredMode::kThreeTwoSame) {
+        cnodes.push_back(make_cons(a, tag, eq(col(a, "yr"), i64(1999)), true));
+        cnodes.push_back(make_cons(b, tag, eq(col(b, "yr"), i64(2000)), false));
+      } else if (mode == PredMode::kOverlapping) {
+        cnodes.push_back(make_cons(
+            a, tag, cmp(col(a, "yr"), BO::kGreaterThanEquals, i64(1999)),
+            true));
+        cnodes.push_back(make_cons(
+            b, tag, cmp(col(b, "yr"), BO::kLessThanEquals, i64(2000)), false));
+      } else {
+        cnodes.push_back(make_cons(a, tag, eq(col(a, "yr"), i64(1999)), true));
+        cnodes.push_back(make_cons(b, tag, eq(col(b, "yr"), i64(1999)), false));
+      }
+      aliases.push_back(a);
+      aliases.push_back(b);
+      if (mode == PredMode::kThreeTwoSame) {
+        const std::string c = pfx + "_c";
+        cnodes.push_back(make_cons(c, tag, eq(col(c, "yr"), i64(1999)), false));
+        aliases.push_back(c);
+      }
+    };
+    add_branch_consumers("s", "s");
+    add_branch_consumers("w", "w");
+    NodePtr cur = std::move(cnodes[0]);
+    std::vector<std::string> cur_rels{aliases[0]};
+    for (size_t i = 1; i < cnodes.size(); ++i) {
+      cur_rels.push_back(aliases[i]);
+      std::sort(cur_rels.begin(), cur_rels.end());
+      std::vector<NodePtr> jkids;
+      jkids.push_back(std::move(cur));
+      jkids.push_back(std::move(cnodes[i]));
+      const char* join_col = group_by_yr_only ? "total" : "k";
+      cur = normalize::MakeLogicalNode(
+          LE{.operation = LO::kJoin,
+             .predicate =
+                 eq(col(aliases[0], join_col), col(aliases[i], join_col)),
+             .join_type = 0},
+          std::move(jkids), cur_rels);
+    }
+    std::vector<NamedExpression> out_tl{
+        NamedExpression("k", col(aliases[0], "k"))};
+    for (const std::string& a : aliases) {
+      out_tl.emplace_back(a + "_tot", col(a, "total"));
+    }
+    if (wide_strings && !group_by_yr_only) {
+      out_tl.emplace_back("fn", col(aliases[1], "fn"));
+      out_tl.emplace_back("ln", col(aliases[1], "ln"));
+    }
+    NodePtr scope = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection, .target_list = std::move(out_tl)},
+        std::move(cur));
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(scope));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(LE{.operation = LO::kCteAnchor,
+                                              .cte_name = "yt",
+                                              .cte_id = orig_cid},
+                                           std::move(akids), cur_rels),
+        .context_memo = &memo};
+
+    normalize::RboOptions opts;
+    opts.cte_registry = &memo.MutableCtes();
+    const auto st = normalize::NormalizeLogicalTree(tree, opts);
+    EXPECT_TRUE(st.HasValue()) << normalize::VerifyLogicalTree(tree);
+
+    CaseResult out;
+    const auto walk = [&](auto&& self,
+                          const normalize::LogicalNode* n) -> void {
+      if (n == nullptr) {
+        return;
+      }
+      if (n->expr.operation == LO::kCteAnchor) {
+        ++out.anchors;
+      } else if (n->expr.operation == LO::kCteConsumer) {
+        if (n->kids.empty()) {
+          ++out.leaf_consumers;
+        } else {
+          ++out.inlined_consumers;
+        }
+      }
+      for (const auto& k : n->kids) {
+        self(self, k.get());
+      }
+    };
+    walk(walk, tree.root.get());
+    return out;
+  };
+
+  const CaseResult wide_high_ndv =
+      run_case(29.0e6, 500000.0, true, false, PredMode::kDisjointEq);
+  const CaseResult narrow_high_ndv =
+      run_case(1.0e6, 200000.0, false, false, PredMode::kDisjointEq);
+  const CaseResult low_ndv_high_red =
+      run_case(16.0e6, 1000.0, false, false, PredMode::kDisjointEq);
+  const CaseResult yr_only =
+      run_case(1.0e6, 500000.0, false, true, PredMode::kDisjointEq);
+  const CaseResult overlapping =
+      run_case(29.0e6, 500000.0, true, false, PredMode::kOverlapping);
+  const CaseResult identical_gk =
+      run_case(29.0e6, 500000.0, true, false, PredMode::kIdentical);
+  const CaseResult three_two_same =
+      run_case(29.0e6, 500000.0, true, false, PredMode::kThreeTwoSame);
+
+  EXPECT_EQ(wide_high_ndv.anchors, 0U);
+  EXPECT_EQ(wide_high_ndv.inlined_consumers, 4U);
+  EXPECT_EQ(narrow_high_ndv.anchors, 0U);
+  EXPECT_EQ(narrow_high_ndv.inlined_consumers, 4U);
+  EXPECT_EQ(low_ndv_high_red.anchors, 2U);
+  EXPECT_EQ(low_ndv_high_red.leaf_consumers, 4U);
+  EXPECT_EQ(yr_only.anchors, 2U);
+  EXPECT_EQ(yr_only.leaf_consumers, 4U);
+  EXPECT_EQ(overlapping.anchors, 2U);
+  EXPECT_EQ(overlapping.leaf_consumers, 4U);
+  EXPECT_EQ(identical_gk.anchors, 2U);
+  EXPECT_EQ(identical_gk.leaf_consumers, 4U);
+  EXPECT_EQ(three_two_same.anchors, 2U);
+  EXPECT_EQ(three_two_same.leaf_consumers, 6U);
+}
+
 }  // namespace
 }  // namespace tinylamb

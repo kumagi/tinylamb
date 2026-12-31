@@ -24,6 +24,7 @@
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/high_utils.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -45,6 +46,7 @@
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/normalize/decorrelate.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/window_plan.hpp"
@@ -14411,6 +14413,275 @@ void PushGroupKeyConjunctsThroughProjAgg(const Memo& m, NodePtr& node,
   }
 }
 
+// Returns false when sharing a `kProjection(kAggregation)` UNION ALL branch
+// across `consumer_residuals.size() >= 2` consumers whose group-key predicates
+// are all pairwise disjoint costs more in spool materialization, re-filtering,
+// and enlarged hash-table/spill working set than the `(K - 1)` base scans it
+// saves. When unpinned group keys lack measured NDV, returns true so sharing
+// remains available to Cascades' per-site `cte_inline_consumer` choice.
+bool ShouldShareDisjointAggBranch(const Memo& m, const LogicalNode& br,
+                                  const StrVec& names,
+                                  const Schema& orig_cte_schema,
+                                  bool orig_schema_matches,
+                                  const std::vector<Expr>& consumer_residuals,
+                                  const StrSet& keep_out) {
+  if (consumer_residuals.size() < 2 || br.expr.operation != LO::kProjection ||
+      br.kids.size() != 1 || !br.kids[0] ||
+      br.kids[0]->expr.operation != LO::kAggregation ||
+      br.kids[0]->kids.size() != 1 || !br.kids[0]->kids[0] ||
+      br.kids[0]->expr.grouping_sets.empty() || br.sample_barrier ||
+      br.kids[0]->sample_barrier) {
+    return true;
+  }
+  const LogicalNode& agg = *br.kids[0];
+  struct ScanInfo {
+    Str alias;
+    Str phys;
+    double rows{0.0};
+  };
+  std::vector<ScanInfo> scans;
+  std::unordered_map<Str, size_t> scan_idx;
+  double scan_rows = 0.0;
+  double max_scan_rows = 0.0;
+  const auto collect_scans = [&](auto&& self,  // NOLINT(misc-no-recursion)
+                                 const LogicalNode& n) -> void {
+    if (n.expr.operation == LO::kScan && n.relations.size() == 1) {
+      const Str& alias = n.relations[0];
+      const Str low = AsciiToLower(alias);
+      if (!scan_idx.contains(low)) {
+        const double raw = m.UnfilteredRelationRows(alias);
+        const double rows = (std::isfinite(raw) && raw > 0.0) ? raw : 0.0;
+        scan_idx.emplace(low, scans.size());
+        scans.push_back(
+            ScanInfo{.alias = alias, .phys = n.expr.table, .rows = rows});
+        scan_rows += rows;
+        max_scan_rows = std::max(max_scan_rows, rows);
+      }
+      return;
+    }
+    for (const NodePtr& k : n.kids) {
+      if (k) {
+        self(self, *k);
+      }
+    }
+  };
+  collect_scans(collect_scans, *agg.kids[0]);
+  if (!(scan_rows > 0.0) || !(max_scan_rows > 0.0)) {
+    return true;
+  }
+  struct ResolvedCol {
+    Str alias;
+    const Column* meta{nullptr};
+  };
+  const auto resolve_col = [&](const Col& c) -> ResolvedCol {
+    if (c.name.empty()) {
+      return {};
+    }
+    if (!c.schema.empty()) {
+      if (const Column* meta = rd::LookupMemoCol(m, c)) {
+        const auto it = scan_idx.find(AsciiToLower(c.schema));
+        return ResolvedCol{
+            .alias = it != scan_idx.end() ? scans[it->second].alias : c.schema,
+            .meta = meta};
+      }
+      return {};
+    }
+    ResolvedCol hit;
+    for (const ScanInfo& si : scans) {
+      if (const Column* meta = rd::LookupMemoCol(m, Col(si.alias, c.name))) {
+        if (hit.meta != nullptr) {
+          return {};
+        }
+        hit = ResolvedCol{.alias = si.alias, .meta = meta};
+      }
+    }
+    return hit;
+  };
+  const auto meta_of = [&](const Col& c) -> const Column* {
+    return resolve_col(c).meta;
+  };
+  struct ColSarg {
+    SargDomain domain;
+    SargSet set;
+    bool ok{true};
+  };
+  using SargMap = std::unordered_map<Str, ColSarg>;
+  std::vector<SargMap> cons_sargs(consumer_residuals.size());
+  for (size_t i = 0; i < consumer_residuals.size(); ++i) {
+    if (!consumer_residuals[i]) {
+      return true;
+    }
+    std::vector<Expr> gk;
+    if (!SplitProjAggGroupKeyConjuncts(m, consumer_residuals[i], br,
+                                       /*rewrite_to_agg_input=*/true, &gk,
+                                       nullptr) ||
+        gk.empty()) {
+      return true;
+    }
+    for (const Expr& gc : gk) {
+      auto at = ParseColumnSargPredicate(gc, meta_of);
+      if (!at) {
+        continue;
+      }
+      const ResolvedCol rc = resolve_col(at->column);
+      const Col canon =
+          rc.meta != nullptr ? Col(rc.alias, rc.meta->Name().name) : at->column;
+      const Str key = PulledColKey(canon);
+      SargSet pred_set = std::move(at->set);
+      if (const auto it = cons_sargs[i].find(key); it == cons_sargs[i].end()) {
+        cons_sargs[i].emplace(
+            key, ColSarg{.domain = at->domain, .set = std::move(pred_set)});
+      } else if (it->second.domain != at->domain) {
+        it->second.ok = false;
+      } else {
+        it->second.set = SargSet::Intersect(it->second.set, pred_set);
+      }
+    }
+    if (cons_sargs[i].empty()) {
+      return true;
+    }
+  }
+  StrSet disjoint_witness_cols;
+  for (size_t i = 0; i < cons_sargs.size(); ++i) {
+    for (size_t j = i + 1; j < cons_sargs.size(); ++j) {
+      bool pair_disjoint = false;
+      for (const auto& [ck, si] : cons_sargs[i]) {
+        if (!si.ok) {
+          continue;
+        }
+        const auto it = cons_sargs[j].find(ck);
+        if (it == cons_sargs[j].end() || !it->second.ok ||
+            it->second.domain != si.domain) {
+          continue;
+        }
+        if (SargSet::Intersect(si.set, it->second.set).IsEmpty()) {
+          pair_disjoint = true;
+          disjoint_witness_cols.insert(ck);
+        }
+      }
+      if (!pair_disjoint) {
+        return true;
+      }
+    }
+  }
+  // Only drop a disjoint-witness column from unpinned NDV when every consumer
+  // constrains that column (so an unconstrained consumer is not masked).
+  StrSet all_constrained_disjoint;
+  for (const Str& ck : disjoint_witness_cols) {
+    const bool in_all = rg::all_of(cons_sargs, [&](const SargMap& sm) {
+      const auto it = sm.find(ck);
+      return it != sm.end() && it->second.ok;
+    });
+    if (in_all) {
+      all_constrained_disjoint.insert(ck);
+    }
+  }
+  const auto max_finite_points = [&](const Str& ck) -> std::optional<double> {
+    size_t max_pts = 0;
+    for (const SargMap& sm : cons_sargs) {
+      const auto it = sm.find(ck);
+      if (it == sm.end() || !it->second.ok) {
+        return std::nullopt;
+      }
+      const auto pts = it->second.set.TryExtractPoints(64);
+      if (!pts) {
+        return std::nullopt;
+      }
+      max_pts = std::max(max_pts, std::max<size_t>(1, pts->size()));
+    }
+    return static_cast<double>(max_pts);
+  };
+  bool has_unpinned_key = false;
+  std::unordered_map<Str, double> rel_max_ndv;
+  for (const Expr& g : agg.expr.grouping_sets) {
+    if (!rd::IsCol(g)) {
+      has_unpinned_key = true;
+      continue;
+    }
+    const ResolvedCol rc = resolve_col(rd::ColOf(g));
+    const Col canon =
+        rc.meta != nullptr ? Col(rc.alias, rc.meta->Name().name) : rd::ColOf(g);
+    const Str ck = PulledColKey(canon);
+    if (all_constrained_disjoint.contains(ck)) {
+      continue;
+    }
+    has_unpinned_key = true;
+    std::optional<double> ndv;
+    if (!canon.schema.empty()) {
+      ndv = m.TryColumnNdv(canon.schema, canon.name);
+      if (!ndv) {
+        if (const auto sit = scan_idx.find(AsciiToLower(canon.schema));
+            sit != scan_idx.end() && !scans[sit->second].phys.empty() &&
+            !IdentifierEquals(scans[sit->second].phys, canon.schema)) {
+          ndv = m.TryColumnNdv(scans[sit->second].phys, canon.name);
+        }
+      }
+    }
+    if (const auto pts = max_finite_points(ck)) {
+      ndv = ndv ? std::min(*ndv, *pts) : *pts;
+    }
+    if (!ndv || !std::isfinite(*ndv) || !(*ndv >= 1.0)) {
+      continue;
+    }
+    double bounded = *ndv;
+    const Str rel_key = AsciiToLower(canon.schema);
+    if (const auto sit = scan_idx.find(rel_key);
+        sit != scan_idx.end() && scans[sit->second].rows > 0.0) {
+      bounded = std::min(bounded, scans[sit->second].rows);
+    }
+    auto [it, ins] = rel_max_ndv.emplace(rel_key, bounded);
+    if (!ins) {
+      it->second = std::max(it->second, bounded);
+    }
+  }
+  const double kb = static_cast<double>(consumer_residuals.size());
+  double unpinned_groups = 1.0;
+  if (has_unpinned_key) {
+    if (rel_max_ndv.empty()) {
+      return true;
+    }
+    for (const auto& [rel_key, ndv] : rel_max_ndv) {
+      unpinned_groups = std::min(max_scan_rows, unpinned_groups * ndv);
+    }
+  }
+  const double shared_groups = std::min(max_scan_rows, kb * unpinned_groups);
+  size_t shared_row_bytes = 16;
+  const Schema* row_sc =
+      br.expr.output_schema.ColumnCount() == names.size()
+          ? &br.expr.output_schema
+          : (orig_schema_matches ? &orig_cte_schema : nullptr);
+  for (size_t j = 0; j < names.size(); ++j) {
+    if (!keep_out.empty() && !keep_out.contains(AsciiToLower(names[j]))) {
+      continue;
+    }
+    shared_row_bytes +=
+        row_sc != nullptr
+            ? plan_detail::EstimateColumnBytes(row_sc->GetColumn(j))
+            : size_t{8};
+  }
+  const auto& w = cost_model::kDefaultWeights;
+  const double saved_scan = (kb - 1.0) * scan_rows * w.tlcs_column_decode;
+  const double width_scale =
+      std::max(1.0, static_cast<double>(shared_row_bytes) / 32.0);
+  const double spool_cost =
+      ((1.0 + kb) * shared_groups * w.seq_row_scan * width_scale) +
+      (kb * shared_groups * w.expr_eval_unit);
+  const double ht_growth_cost =
+      shared_groups * w.hash_build_row * std::log2(kb) * width_scale;
+  const size_t budget_bytes =
+      cascades::DefaultPlannerOperatorMemoryBudgetBytes(1);
+  const double shared_bytes =
+      shared_groups * static_cast<double>(shared_row_bytes);
+  const double spill_cost =
+      (budget_bytes > 0 && std::isfinite(shared_bytes) &&
+       shared_bytes > static_cast<double>(budget_bytes))
+          ? (1.0 + kb) * (shared_bytes - static_cast<double>(budget_bytes)) *
+                w.spill_byte_factor
+          : 0.0;
+  const double extra_cost = spool_cost + ht_growth_cost + spill_cost;
+  return std::isfinite(extra_cost) && saved_scan > extra_cost;
+}
+
 size_t OptimizeCteAnchorNode(const Memo& m,
                              const std::vector<AntiAncestor>& ancestors,
                              NodePtr& node, RboRoundState& state,
@@ -15247,6 +15518,19 @@ size_t OptimizeCteAnchorNode(const Memo& m,
                    decisions[ci].consumer_residual->TouchedColumns()) {
                 keep_out.insert(AsciiToLower(tc.name));
               }
+            }
+          }
+          if (all_have_res && unique_res.size() >= 2) {
+            std::vector<Expr> cons_res;
+            cons_res.reserve(bcons.size());
+            for (const size_t ci : bcons) {
+              cons_res.push_back(decisions[ci].residual_pred);
+            }
+            if (!ShouldShareDisjointAggBranch(m, br, *names, orig_cte_schema,
+                                              orig_schema_matches, cons_res,
+                                              keep_out)) {
+              share_branch[bi] = 0;
+              continue;
             }
           }
           NodePtr shared_body = CloneRenamedLogicalNode(br, {});
