@@ -12678,5 +12678,102 @@ TEST(PipelineP3bTest, SerialWindowTupleAppendOomReturnsStatusAndReleasesGrant) {
   db->DeleteAll();
 }
 
+TEST(PipelineP3bTest, RankingTopKHeapsGrowPastInitialCapacityWithParity) {
+  // limit > 16 grows every per-partition heap past its initial reservation;
+  // the many ties make RANK keep peer suffixes beyond the limit as well.
+  auto db =
+      Database::Create("p3b_topk_heap_grow_" + RandomString()).MoveValue();
+  {
+    auto txn = db->BeginContext();
+    const Schema in_schema(
+        "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+              Column("id", ValueType::kInt64)});
+    const Schema out_schema =
+        in_schema + Schema("w", {Column("rn", ValueType::kInt64)});
+    constexpr size_t kLimit = 40;
+    std::vector<Row> rows;
+    rows.reserve(900);
+    for (int64_t i = 0; i < 900; ++i) {
+      const Value p = (i % 37 == 0) ? Value() : Value(i % 3);
+      rows.push_back(Row({p, Value((i * 7) % 50), Value(i)}));
+    }
+
+    for (const std::string fn : {"ROW_NUMBER", "RANK", "DENSE_RANK"}) {
+      SCOPED_TRACE(fn);
+      auto call = std::make_shared<WindowFunctionCallExpression>();
+      call->function = fn;
+      call->partition_by = {ColumnValueExp("p")};
+      call->order_by = {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                        .ascending = true}};
+      if (fn == "ROW_NUMBER") {
+        call->order_by.push_back(WindowOrderTerm{
+            .expression = ColumnValueExp("id"), .ascending = true});
+      }
+      const std::vector<NamedExpression> outputs{NamedExpression("rn", call)};
+      auto run_case = [&](std::optional<size_t> limit, size_t workers,
+                          bool always_spill) -> std::vector<std::string> {
+        TestKnobsGuard knobs(size_t{4} << 20, always_spill);
+        QueryMemoryCoordinator coord(nullptr);
+        auto grant_or = coord.AcquireGrant(size_t{4} << 20);
+        EXPECT_TRUE(grant_or.HasValue());
+        PipelineContext ctx(&txn, grant_or.MoveValue(), workers);
+        OocWindowSink sink(in_schema, out_schema, outputs,
+                           /*preserve_input_order=*/false,
+                           /*spill_capable_plan=*/true);
+        if (limit.has_value()) {
+          EXPECT_TRUE(sink.TryEnableRankingLimit(0, *limit));
+        }
+        EXPECT_EQ(sink.Init(&ctx, workers), Status::kSuccess);
+        for (size_t base = 0; base < rows.size(); base += 64) {
+          DataChunk chunk(in_schema, 64);
+          for (size_t i = base; i < std::min(rows.size(), base + 64); ++i) {
+            chunk.Append(rows[i]);
+          }
+          EXPECT_EQ(TestConsumeChunk(sink, &ctx, (base / 64) % workers, chunk),
+                    Status::kSuccess);
+        }
+        EXPECT_EQ(sink.Combine(&ctx), Status::kSuccess);
+        auto src_or = sink.Finalize(&ctx);
+        EXPECT_TRUE(src_or.HasValue());
+        if (!src_or.HasValue()) {
+          return {};
+        }
+        auto src = src_or.MoveValue();
+        EXPECT_EQ(src->Open(&ctx), Status::kSuccess);
+        std::vector<std::string> result;
+        DataChunk out;
+        for (;;) {
+          auto got = TestNextChunk(*src, &ctx, &out, 128);
+          EXPECT_TRUE(got.HasValue());
+          if (!got.HasValue() || !got.Value()) break;
+          for (size_t r = 0; r < out.Size(); ++r) {
+            const Row row = out.RowAt(r);
+            if (row[3].AsInt64() <= static_cast<int64_t>(kLimit)) {
+              std::ostringstream os;
+              os << row[0] << '|' << row[1] << '|' << row[2] << '|' << row[3];
+              result.push_back(os.str());
+            }
+          }
+        }
+        src.reset();
+        EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+        std::sort(result.begin(), result.end());
+        return result;
+      };
+
+      const auto expected = run_case(std::nullopt, 1, false);
+      const auto serial = run_case(kLimit, 1, false);
+      const auto parallel = run_case(kLimit, 2, false);
+      const auto spilled = run_case(kLimit, 1, true);
+
+      EXPECT_GT(expected.size(), 3 * kLimit);
+      EXPECT_EQ(serial, expected);
+      EXPECT_EQ(parallel, expected);
+      EXPECT_EQ(spilled, expected);
+    }
+  }
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -8330,6 +8330,62 @@ struct OocWindowSink::RankingTopKState {
     });
   }
 
+  // Charges the `ph->rows` capacity growth that one more push_back needs into
+  // `part_heap_reserved_bytes` before reallocating, so heaps past their
+  // initial min(limit, 16) entries stay accounted. Returns false, charging
+  // nothing, when the budget/grant (or the allocation) cannot cover it.
+  bool TryReserveHeapSlot(
+      PartHeap* ph, size_t* buffered_bytes, size_t in_mem_budget,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+    auto& rows = ph->rows;
+    const size_t cur_cap = rows.capacity();
+    if (rows.size() < cur_cap) {
+      return true;
+    }
+    const size_t max_cap = rows.max_size();
+    const size_t next_cap =
+        cur_cap == 0 ? size_t{1}
+                     : (cur_cap > max_cap / 2 ? max_cap : cur_cap * 2);
+    if (next_cap <= cur_cap || next_cap > SIZE_MAX / sizeof(Entry)) {
+      return false;
+    }
+    const size_t add = (next_cap - cur_cap) * sizeof(Entry);
+    if (!TryReserveBudget(add, in_mem_budget, buffered_bytes, cache)) {
+      return false;
+    }
+    const Status st = RunAllocSafe(
+        [&]() -> Status {
+          rows.reserve(next_cap);
+          return Status::kSuccess;
+        },
+        "ranking topk heap growth failed", SC::kMemoryLimitExceeded);
+    if (!st.ok()) {
+      ReleaseBudget(add, buffered_bytes, cache);
+      return false;
+    }
+    part_heap_reserved_bytes = SaturatingAddSize(
+        part_heap_reserved_bytes, (rows.capacity() - cur_cap) * sizeof(Entry));
+    ReconcilePartMeta(add, buffered_bytes, cache);
+    return true;
+  }
+
+  // Shrinks `ph->rows` and returns the freed capacity to the budget/grant.
+  void ShrinkHeapRows(
+      PartHeap* ph, size_t* buffered_bytes,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) noexcept {
+    auto& rows = ph->rows;
+    const size_t old_cap = rows.capacity();
+    rows.shrink_to_fit();
+    const size_t new_cap = rows.capacity();
+    if (new_cap >= old_cap) {
+      return;
+    }
+    const size_t freed = (old_cap - new_cap) * sizeof(Entry);
+    part_heap_reserved_bytes =
+        part_heap_reserved_bytes > freed ? part_heap_reserved_bytes - freed : 0;
+    ReconcilePartMeta(0, buffered_bytes, cache);
+  }
+
   // Returns false only when inserting/growing `cand` overflows budget/grant
   // (leaving `cand` intact for the caller to spill).
   bool TryPushCandidate(
@@ -8368,6 +8424,9 @@ struct OocWindowSink::RankingTopKState {
       }
     }
     if (!full || keep_boundary) {
+      if (!TryReserveHeapSlot(ph, buffered_bytes, in_mem_budget, cache)) {
+        return false;
+      }
       if (!use_columnar) {
         if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
             (cache->has_value() && !(*cache)->Reserve(rb))) {
@@ -8412,7 +8471,9 @@ struct OocWindowSink::RankingTopKState {
     }
     if (rows.size() > limit) {
       rows.resize(limit);
-      if (rows.capacity() / 2 > limit) rows.shrink_to_fit();
+      if (rows.capacity() / 2 > limit) {
+        ShrinkHeapRows(ph, buffered_bytes, cache);
+      }
     }
     std::pop_heap(rows.begin(), rows.end(), entry_less);
     rows.back() = std::move(*cand);
@@ -8476,6 +8537,9 @@ struct OocWindowSink::RankingTopKState {
         bound != nullptr && EntryPrecedes(*bound, *cand, false)) {
       if (use_columnar) store.ReleaseSlot(cand->col_slot, cand->row_bytes);
       return true;
+    }
+    if (!TryReserveHeapSlot(ph, buffered_bytes, in_mem_budget, cache)) {
+      return false;
     }
     if (!use_columnar) {
       const size_t rb = cand->row_bytes;
@@ -10801,8 +10865,20 @@ Status OocWindowSink::ConsumeRankingTopKState(
         std::push_heap(ph->rows.begin(), ph->rows.end(), entry_less);
         st->CompactArenaIfNeeded(buffered_bytes, grant_cache);
       } else {
-        (void)st->TryPushCandidate(ph, &cand, buffered_bytes, in_mem_budget,
-                                   grant_cache);
+        if (!st->TryPushCandidate(ph, &cand, buffered_bytes, in_mem_budget,
+                                  grant_cache)) {
+          // The heap could not grow: drop the stored slot and spill the row.
+          st->store.ReleaseSlot(cand.col_slot, cand.row_bytes);
+          Row spill_row = input.RowAt(r);
+          RETURN_IF_FAIL(transition_to_ooc());
+          ExternalSorter* sorter = get_sorter();
+          RETURN_IF_FAIL(EncodeRowForGroup(ctx->txn, input_schema,
+                                           std::move(spill_row), base_cols, seq,
+                                           grp, sorter));
+          return AppendTileRangeToSorter(
+              ctx, input_schema, base_cols, grp, input, r + 1, next_seq,
+              seq_step, sorter, *runtime_spilled, worker_spilled);
+        }
         st->CompactArenaIfNeeded(buffered_bytes, grant_cache);
       }
       continue;
@@ -15239,8 +15315,12 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
                                              .fast_i64 = cand.fast_i64,
                                              .fast_f64 = cand.fast_f64,
                                              .fast_kind = cand.fast_kind};
-            (void)st->TryPushCandidate(dst_ph, &dst_cand, &buffered_bytes_,
-                                       in_mem_budget_, &grant_cache_);
+            if (!st->TryPushCandidate(dst_ph, &dst_cand, &buffered_bytes_,
+                                      in_mem_budget_, &grant_cache_)) {
+              // The source slot still holds this row; spill it from there.
+              st->store.ReleaseSlot(dst_cand.col_slot, dst_cand.row_bytes);
+              return spill_remaining(ei, nullptr);
+            }
             st->CompactArenaIfNeeded(&buffered_bytes_, &grant_cache_);
             continue;
           }
