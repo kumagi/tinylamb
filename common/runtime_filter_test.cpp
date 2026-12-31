@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <ranges>
 #include <set>
@@ -26,6 +27,7 @@
 
 #include "common/memory_budget.hpp"
 #include "common/query_parallelism.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/value_type.hpp"
 
@@ -1412,6 +1414,363 @@ TEST(RuntimeFilterTest, BlockedBloomStaticInsertFinalizeWithSetBitsAndDisable) {
       0, static_cast<int64_t>(RuntimeFilterGroup::kMaxDenseSpan) + 1, 1000000,
       &words));
   EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
+TEST(RuntimeFilterTest, BudgetedIntBuilderDemotesToBloomAndZeroLeaks) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{4} << 20));
+  constexpr size_t kCap = 2048;
+  constexpr size_t kTotal = 80'000;
+  constexpr int64_t kStride = 104'729;
+
+  std::shared_ptr<const RuntimeFilterGroup> group;
+  {
+    RuntimeFilterBuilder builder(
+        kCap, RuntimeFilterBudgetConfig{
+                  .grant = &grant,
+                  .bloom_max_bytes = RuntimeFilterBuilder::kMinJoinBloomBytes,
+                  .expected_keys = kTotal,
+                  .allow_auto_grow = false,
+              });
+    for (size_t i = 0; i < kTotal; ++i) {
+      builder.Observe(static_cast<int64_t>(i) * kStride);
+    }
+
+    EXPECT_TRUE(builder.overflowed());
+    EXPECT_TRUE(builder.HasBloom());
+    EXPECT_GT(builder.ChargedBytes(), 0U);
+    EXPECT_LE(builder.ChargedBytes(), RuntimeFilterBuilder::kMinJoinBloomBytes);
+    group = builder.Build(/*allow_reject_all=*/true);
+    EXPECT_EQ(builder.ChargedBytes(), 0U);
+  }
+
+  ASSERT_NE(group, nullptr);
+  EXPECT_TRUE(group->Has(RuntimeFilterKind::kMinMax));
+  EXPECT_TRUE(group->Has(RuntimeFilterKind::kBloom));
+  EXPECT_GT(grant.UsedBytes(), 0U);
+  for (size_t i = 0; i < kTotal; ++i) {
+    ASSERT_FALSE(group->Reject(static_cast<int64_t>(i) * kStride)) << "i=" << i;
+  }
+  size_t rejected = 0;
+  for (size_t i = 0; i < 10'000; ++i) {
+    if (group->Reject((static_cast<int64_t>(i) * kStride) + 1)) {
+      ++rejected;
+    }
+  }
+  EXPECT_GT(rejected, 8'000U);
+  group.reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
+TEST(RuntimeFilterTest, BudgetedIntBuilderCompactsDuplicatesAndParallelSorts) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{2} << 20));
+  constexpr size_t kRows = 120'000;
+  constexpr size_t kDistinct = 300;
+  std::vector<int64_t> skewed(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    skewed[i] = static_cast<int64_t>((i * 17) % kDistinct);
+  }
+
+  std::shared_ptr<const RuntimeFilterGroup> exact;
+  {
+    RuntimeFilterBuilder builder(
+        2048, RuntimeFilterBudgetConfig{
+                  .grant = &grant,
+                  .bloom_max_bytes = RuntimeFilterBuilder::kMinJoinBloomBytes,
+                  .expected_keys = kRows,
+                  .allow_auto_grow = false,
+              });
+    builder.Observe(skewed);
+    EXPECT_FALSE(builder.overflowed());
+    exact = builder.Build(/*allow_reject_all=*/true);
+  }
+
+  ASSERT_NE(exact, nullptr);
+  EXPECT_TRUE(exact->Has(RuntimeFilterKind::kExactSet));
+  EXPECT_EQ(exact->DistinctKeys(), kDistinct);
+  for (size_t i = 0; i < kDistinct; ++i) {
+    EXPECT_FALSE(exact->Reject(static_cast<int64_t>(i)));
+  }
+  EXPECT_TRUE(exact->Reject(static_cast<int64_t>(kDistinct)));
+  exact.reset();
+
+  // Exercise parallel SortUniqueKeys + parallel BlockedBloom insert (>= 65K).
+  std::vector<int64_t> sparse;
+  sparse.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    sparse.push_back(static_cast<int64_t>(i % 70'000) * 1'000'003LL);
+  }
+  std::shared_ptr<const RuntimeFilterGroup> bloom;
+  {
+    RuntimeFilterBuilder builder(
+        kRows, RuntimeFilterBudgetConfig{
+                   .grant = &grant,
+                   .bloom_max_bytes = RuntimeFilterBuilder::kMinJoinBloomBytes,
+                   .expected_keys = kRows,
+                   .allow_auto_grow = false,
+               });
+    builder.Observe(sparse);
+    bloom = builder.Build(/*allow_reject_all=*/true);
+  }
+
+  ASSERT_NE(bloom, nullptr);
+  EXPECT_TRUE(bloom->Has(RuntimeFilterKind::kBloom));
+  EXPECT_EQ(bloom->DistinctKeys(), 70'000U);
+  for (size_t i = 0; i < 70'000; i += 7) {
+    EXPECT_FALSE(bloom->Reject(static_cast<int64_t>(i) * 1'000'003LL));
+  }
+  bloom.reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
+TEST(RuntimeFilterTest, BudgetedIntBuilderTightGrantFallsBackToMinMax) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{256}, size_t{256}));
+  grant.EnableAutoGrow(true);
+
+  std::shared_ptr<const RuntimeFilterGroup> group;
+  {
+    RuntimeFilterBuilder builder(
+        4096, RuntimeFilterBudgetConfig{
+                  .grant = &grant,
+                  .bloom_max_bytes = RuntimeFilterBuilder::kMinJoinBloomBytes,
+                  .expected_keys = 5000,
+                  .allow_auto_grow = false,
+              });
+    for (int64_t i = 0; i < 5000; ++i) {
+      builder.Observe(i * 100);
+    }
+    group = builder.Build(/*allow_reject_all=*/true);
+  }
+
+  EXPECT_EQ(grant.GrantedBytes(), size_t{256});
+  ASSERT_NE(group, nullptr);
+  EXPECT_TRUE(group->Has(RuntimeFilterKind::kMinMax));
+  EXPECT_FALSE(group->Has(RuntimeFilterKind::kBloom));
+  EXPECT_EQ(group->Lo(), 0);
+  EXPECT_EQ(group->Hi(), 499'900);
+  EXPECT_TRUE(group->Reject(-1));
+  EXPECT_FALSE(group->Reject(250'000));
+  group.reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny_grant,
+                        coordinator.AcquireGrant(size_t{4}, size_t{4}));
+  RuntimeFilterBuilder tiny_builder(
+      4096, RuntimeFilterBudgetConfig{
+                .grant = &tiny_grant,
+                .bloom_max_bytes = RuntimeFilterBuilder::kMinJoinBloomBytes,
+                .expected_keys = 100,
+                .allow_auto_grow = false,
+            });
+  tiny_builder.Observe(10);
+  tiny_builder.Observe(50);
+
+  const auto tiny_group = tiny_builder.Build(/*allow_reject_all=*/true);
+
+  ASSERT_NE(tiny_group, nullptr);
+  EXPECT_TRUE(tiny_group->Has(RuntimeFilterKind::kMinMax));
+  EXPECT_FALSE(tiny_group->Has(RuntimeFilterKind::kBloom));
+  EXPECT_TRUE(tiny_group->Reject(9));
+  EXPECT_FALSE(tiny_group->Reject(10));
+  EXPECT_EQ(tiny_grant.UsedBytes(), 0U);
+}
+
+TEST(RuntimeFilterTest, BudgetedStringBuilderDemotesPastExactAndZeroLeaks) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{4} << 20));
+  constexpr size_t kKeys =
+      StringRuntimeFilterBuilder::kMaxTrackedStringKeys + 5'000;
+
+  std::shared_ptr<const RuntimeFilterGroup> group;
+  {
+    StringRuntimeFilterBuilder builder(
+        /*case_insensitive=*/true,
+        RuntimeFilterBudgetConfig{
+            .grant = &grant,
+            .bloom_max_bytes = RuntimeFilterBuilder::kMinJoinBloomBytes,
+            .expected_keys = kKeys,
+            .allow_auto_grow = false,
+        });
+    for (size_t i = 0; i < kKeys; ++i) {
+      builder.Observe("Key_" + std::to_string(i));
+    }
+
+    EXPECT_TRUE(builder.overflowed());
+    EXPECT_TRUE(builder.HasBloom());
+    EXPECT_LE(builder.ChargedBytes(), RuntimeFilterBuilder::kMinJoinBloomBytes);
+    group = builder.Build(/*allow_reject_all=*/true);
+    EXPECT_EQ(builder.ChargedBytes(), 0U);
+  }
+
+  ASSERT_NE(group, nullptr);
+  EXPECT_TRUE(group->HasStringFilter());
+  EXPECT_NE(group->Describe().find("string_blocked_bloom(ci)"),
+            std::string::npos);
+  for (size_t i = 0; i < kKeys; i += 13) {
+    EXPECT_FALSE(group->RejectString("key_" + std::to_string(i)));
+    EXPECT_FALSE(group->RejectString("KEY_" + std::to_string(i)));
+  }
+  size_t rejected = 0;
+  for (size_t i = 0; i < 10'000; ++i) {
+    if (group->RejectString("absent_" + std::to_string(i))) {
+      ++rejected;
+    }
+  }
+  EXPECT_GT(rejected, 8'000U);
+  group.reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
+TEST(RuntimeFilterTest, NullGrantBuilderChargesGlobalBudgetAndReleases) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(/*limit_bytes=*/size_t{4} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  const size_t before = mb.QueryUsed();
+  std::shared_ptr<const RuntimeFilterGroup> group;
+  {
+    RuntimeFilterBuilder builder(
+        1024, RuntimeFilterBudgetConfig{
+                  .grant = nullptr,
+                  .bloom_max_bytes = RuntimeFilterBuilder::kMinJoinBloomBytes,
+                  .expected_keys = 10'000,
+              });
+    for (int64_t i = 0; i < 10'000; ++i) {
+      builder.Observe(i * 100'003LL);
+    }
+    EXPECT_GT(mb.QueryUsed(), before);
+    group = builder.Build(/*allow_reject_all=*/true);
+  }
+
+  ASSERT_NE(group, nullptr);
+  EXPECT_TRUE(group->Has(RuntimeFilterKind::kBloom));
+  EXPECT_FALSE(group->Reject(0));
+  EXPECT_FALSE(group->Reject(9'999LL * 100'003LL));
+  group.reset();
+  EXPECT_EQ(mb.QueryUsed(), before);
+}
+
+TEST(RuntimeFilterTest, StringExactAndBloomStayChargedUntilGroupDestroyed) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{4} << 20));
+
+  std::shared_ptr<const RuntimeFilterGroup> exact;
+  {
+    StringRuntimeFilterBuilder builder(
+        /*case_insensitive=*/true,
+        RuntimeFilterBudgetConfig{
+            .grant = &grant,
+            .bloom_max_bytes = RuntimeFilterBuilder::kMinJoinBloomBytes,
+            .expected_keys = 100,
+            .allow_auto_grow = false,
+        });
+    for (size_t i = 0; i < 100; ++i) {
+      builder.Observe("item_" + std::to_string(i));
+    }
+    exact = builder.Build(/*allow_reject_all=*/true);
+    EXPECT_EQ(builder.ChargedBytes(), 0U);
+  }
+
+  ASSERT_NE(exact, nullptr);
+  EXPECT_GT(grant.UsedBytes(), 0U);
+  EXPECT_FALSE(exact->RejectString("ITEM_42"));
+  EXPECT_TRUE(exact->RejectString("missing"));
+  exact.reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  std::shared_ptr<const RuntimeFilterGroup> classic;
+  {
+    StringRuntimeFilterBuilder builder(
+        /*case_insensitive=*/false, RuntimeFilterBudgetConfig{
+                                        .grant = &grant,
+                                        .bloom_max_bytes = 0,
+                                        .expected_keys = 5000,
+                                        .allow_auto_grow = false,
+                                    });
+    for (size_t i = 0; i < 5000; ++i) {
+      builder.Observe("row_" + std::to_string(i));
+    }
+    classic = builder.Build(/*allow_reject_all=*/true);
+    EXPECT_EQ(builder.ChargedBytes(), 0U);
+  }
+
+  ASSERT_NE(classic, nullptr);
+  EXPECT_GT(grant.UsedBytes(), 0U);
+  EXPECT_FALSE(classic->RejectString("row_1234"));
+  classic.reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
+TEST(RuntimeFilterTest, LegacyBuildersRepeatBuildAndRespectGrantAnchors) {
+  StringRuntimeFilterBuilder sb(/*case_insensitive=*/true);
+  sb.Observe("ALPHA");
+  sb.Observe("");
+  const auto s1 = sb.Build();
+  const auto s2 = sb.Build();
+
+  ASSERT_NE(s1, nullptr);
+  ASSERT_NE(s2, nullptr);
+  EXPECT_EQ(s1->Describe(), s2->Describe());
+  EXPECT_FALSE(s1->RejectString("alpha"));
+  EXPECT_TRUE(s1->RejectString("beta"));
+  s1->RecordRejected(3);
+  EXPECT_EQ(s1->RejectedRows(), 3U);
+  EXPECT_EQ(s2->RejectedRows(), 0U);
+
+  RuntimeFilterBuilder ib;
+  for (int64_t k : {10, 20, 30}) {
+    ib.Observe(k);
+  }
+  const auto i1 = ib.Build();
+  const auto i2 = ib.Build();
+
+  ASSERT_NE(i1, nullptr);
+  ASSERT_NE(i2, nullptr);
+  EXPECT_EQ(i1->Describe(), i2->Describe());
+  EXPECT_FALSE(i2->Reject(20));
+  EXPECT_TRUE(i2->Reject(25));
+
+  QueryMemoryCoordinator coordinator(nullptr);
+  std::optional<QueryMemoryGrant> slot;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, first_grant,
+                        coordinator.AcquireGrant(size_t{1} << 20));
+  slot.emplace(std::move(first_grant));
+  runtime_filter_detail::FilterMemoryCharge old_charge(
+      &*slot, /*allow_auto_grow=*/false);
+  ASSERT_TRUE(old_charge.Reserve(128));
+  RuntimeFilterBuilder stale_ib(
+      128, RuntimeFilterBudgetConfig{
+               .grant = &*slot,
+               .bloom_max_bytes = RuntimeFilterBuilder::kMinJoinBloomBytes,
+               .allow_auto_grow = false,
+           });
+  stale_ib.Observe(7);
+
+  // Replace the grant at the same address so a fresh LifetimeAnchor is minted.
+  slot.reset();
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, second_grant,
+                        coordinator.AcquireGrant(size_t{1} << 20));
+  slot.emplace(std::move(second_grant));
+  runtime_filter_detail::FilterMemoryCharge new_charge(
+      &*slot, /*allow_auto_grow=*/false);
+  EXPECT_EQ(old_charge.TransferTo(new_charge, 128), 0U);
+  for (int64_t i = 0; i < 200; ++i) {
+    stale_ib.Observe(i * 100);
+  }
+  const auto fallback = stale_ib.Build(/*allow_reject_all=*/true);
+
+  ASSERT_NE(fallback, nullptr);
+  EXPECT_FALSE(fallback->Reject(7));
+  EXPECT_FALSE(fallback->Reject(19'900));
+  old_charge.ReleaseAll();
+  EXPECT_EQ(slot->UsedBytes(), 0U);
 }
 
 }  // namespace

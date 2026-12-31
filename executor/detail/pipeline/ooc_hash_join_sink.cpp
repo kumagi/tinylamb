@@ -8485,14 +8485,54 @@ bool AppendTupleKeyValue(const Value& v, ValueType expected, std::string* buf,
 
 static_assert(kMinRptBloomBytes == BlockedBloomRuntimeFilter::kSplitBlockBytes);
 
-size_t ComputeOperatorBloomCapBytes(const PipelineContext* ctx,
-                                    size_t budget_bytes,
-                                    size_t denom) noexcept {
-  if (ctx == nullptr) {
-    return kMaxRptBloomBytes;
-  }
+[[nodiscard]] bool CanAutoGrowJoinRf(const PipelineContext* ctx,
+                                     const JoinCtx& jc) noexcept {
+  return ctx != nullptr && !ctx->grant.Unlimited() &&
+         jc.planned_budget_bytes == 0 && ctx->grant.AllowAutoGrow() &&
+         !ctx->grant.SpillRequested() && !ctx->HasWaveMemoryOverride() &&
+         !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+         ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0;
+}
+
+[[nodiscard]] size_t ComputeJoinBloomCapBytes(const PipelineContext* ctx,
+                                              const JoinCtx& jc,
+                                              size_t denom) noexcept {
   const size_t safe_denom = std::max<size_t>(1, denom);
-  return ClampRptBloomBudgetBytes(budget_bytes / safe_denom);
+  const size_t op_budget = ActiveBudget(jc, ctx, 0);
+  if (op_budget == 0) {
+    return RuntimeFilterBuilder::kMaxJoinBloomBytes;
+  }
+  const size_t ceiling = op_budget / safe_denom;
+  if (ceiling < BlockedBloomRuntimeFilter::kSplitBlockBytes) {
+    return 0;
+  }
+  const size_t target = std::clamp(op_budget / safe_denom / 16U,
+                                   RuntimeFilterBuilder::kMinJoinBloomBytes,
+                                   RuntimeFilterBuilder::kMaxJoinBloomBytes);
+  const size_t capped = std::min(target, ceiling);
+  return capped >= BlockedBloomRuntimeFilter::kSplitBlockBytes
+             ? std::bit_floor(capped)
+             : 0;
+}
+
+[[nodiscard]] RuntimeFilterBuilder MakeJoinRuntimeFilterBuilder(
+    PipelineContext* ctx, const JoinCtx& jc, size_t expected_keys,
+    size_t denom = 1, bool allow_auto_grow = true) noexcept {
+  const size_t safe_denom = std::max<size_t>(1, denom);
+  const size_t op_budget = ActiveBudget(jc, ctx, 0);
+  size_t tracked = RuntimeFilterBuilder::kDefaultJoinTrackedKeys;
+  if (op_budget > 0) {
+    tracked = std::min(tracked, op_budget / safe_denom / 8U / sizeof(int64_t));
+  }
+  return RuntimeFilterBuilder(
+      tracked,
+      RuntimeFilterBudgetConfig{
+          .grant = ctx != nullptr ? &ctx->grant : nullptr,
+          .bloom_max_bytes = ComputeJoinBloomCapBytes(ctx, jc, safe_denom),
+          .expected_keys = expected_keys,
+          .max_tracked_bytes = 0,
+          .allow_auto_grow = allow_auto_grow && CanAutoGrowJoinRf(ctx, jc),
+      });
 }
 
 // Estimated FPR of a `BlockedBloomRuntimeFilter` holding `distinct_keys` in at
@@ -8612,8 +8652,19 @@ StatusOr<std::optional<RfGroupPtr>> BuildStringRuntimeFilter(
     }
   }
   // Always fold ASCII case so probe-only CI collation never drops valid
-  // matches.
-  StringRuntimeFilterBuilder sb(/*case_insensitive=*/true);
+  // matches. Demotes directly to a budgeted BlockedBloom past
+  // kMaxExactStringKeys in a single pass with no 65K cutoff or second scan.
+  const size_t op_budget = ActiveBudget(jc, ctx, 0);
+  StringRuntimeFilterBuilder sb(
+      /*case_insensitive=*/true,
+      RuntimeFilterBudgetConfig{
+          .grant = ctx != nullptr ? &ctx->grant : nullptr,
+          .bloom_max_bytes = ComputeJoinBloomCapBytes(ctx, jc, /*denom=*/4),
+          .expected_keys = bn,
+          .max_tracked_bytes =
+              op_budget > 0 ? std::max<size_t>(1, op_budget / 8U) : 0,
+          .allow_auto_grow = CanAutoGrowJoinRf(ctx, jc),
+      });
   for (size_t i = 0; i < bn; ++i) {
     RETURN_IF_FAIL(PollCancel(ctx, i));
     std::string_view sv;
@@ -8625,42 +8676,12 @@ StatusOr<std::optional<RfGroupPtr>> BuildStringRuntimeFilter(
       sb.ObserveNull();
     } else {
       sb.Observe(sv);
+      if (layout != nullptr && sb.overflowed() && !sb.HasBloom()) {
+        return std::optional<RfGroupPtr>{nullptr};
+      }
     }
   }
-  RfGroupPtr exact_or_bloom = sb.Build(/*allow_reject_all=*/true);
-  if (exact_or_bloom != nullptr || !sb.overflowed()) {
-    return std::optional<RfGroupPtr>{std::move(exact_or_bloom)};
-  }
-  const size_t max_bytes = ComputeOperatorBloomCapBytes(
-      ctx, ctx != nullptr ? ctx->OperatorBudgetBytes() : 0, /*denom=*/4);
-  if (max_bytes == 0) {
-    return std::optional<RfGroupPtr>{nullptr};
-  }
-  auto bb = BlockedBloomRuntimeFilter::CreateBudgeted(
-      bn, max_bytes, ctx != nullptr ? &ctx->grant : nullptr,
-      /*split_block=*/true);
-  if (bb == nullptr) {
-    return std::optional<RfGroupPtr>{nullptr};
-  }
-  for (size_t i = 0; i < bn; ++i) {
-    RETURN_IF_FAIL(PollCancel(ctx, i));
-    std::string_view sv;
-    const FilterCellKind kind = ReadFilterStringCell(jc, layout, i, bcol, &sv);
-    if (kind == FilterCellKind::kMissing) {
-      return std::optional<RfGroupPtr>{std::nullopt};
-    }
-    if (kind == FilterCellKind::kValue) {
-      bb->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
-          sv, /*case_insensitive=*/true));
-    }
-  }
-  if (!bb->FinalizeOrDisable(
-          BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
-    return std::optional<RfGroupPtr>{nullptr};
-  }
-  const size_t distinct_est = bb->DistinctKeys();
-  return std::optional<RfGroupPtr>{RuntimeFilterGroup::FromBlockedBloomString(
-      std::move(bb), /*case_insensitive=*/true, distinct_est)};
+  return std::optional<RfGroupPtr>{sb.Build(/*allow_reject_all=*/true)};
 }
 
 bool AttachPrimaryAndBindings(const OocHashJoinSpec& spec, const RfGroupPtr& rf,
@@ -8794,8 +8815,7 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
       bool ok{true};
       ValueType ct{ValueType::kNull};
       bool saw_null{false};
-      RuntimeFilterBuilder int_builder{
-          RuntimeFilterBuilder::kMaxJoinTrackedKeys};
+      RuntimeFilterBuilder int_builder{0};
       RfGroupPtr rf;
       ValueType eff{ValueType::kNull};
     };
@@ -8839,6 +8859,12 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
     // batch buffer per binding to keep extra scratch memory O(1) per binding.
     if (!int_plan_indices.empty() && bn > 0 && direct_supported) {
       const size_t n_int = int_plan_indices.size();
+      for (const size_t pi : int_plan_indices) {
+        if (plans[pi].ok) {
+          plans[pi].int_builder =
+              MakeJoinRuntimeFilterBuilder(ctx, jc, bn, n_int);
+        }
+      }
       const bool within_tracked =
           bn <= RuntimeFilterBuilder::kMaxJoinTrackedKeys / n_int;
       const size_t max_scratch =
@@ -8857,11 +8883,7 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
           const size_t granted = ctx->grant.GrantedBytes();
           const size_t used = ctx->grant.UsedBytes();
           const size_t avail = granted > used ? (granted - used) : 0;
-          if (max_scratch > avail && jc.planned_budget_bytes == 0 &&
-              ctx->grant.AllowAutoGrow() && !ctx->grant.SpillRequested() &&
-              !ctx->HasWaveMemoryOverride() &&
-              !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
-              ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
+          if (max_scratch > avail && CanAutoGrowJoinRf(ctx, jc)) {
             (void)ctx->grant.TryGrow(max_scratch - avail);
           }
           charged_scratch = ctx->grant.TryConsume(max_scratch);
@@ -8876,7 +8898,7 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
         }
       });
       if (extract_workers == 1) {
-        constexpr size_t kBatch = 4096;
+        constexpr size_t kBatch = 1024;
         struct SerialBuf {
           std::vector<int64_t> keys;
         };
@@ -9090,6 +9112,7 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
       if (bp.ok && (bp.ct == ValueType::kNull || bp.eff == b.probe_type)) {
         bp.rf = bp.int_builder.Build(/*allow_reject_all=*/true);
       }
+      bp.int_builder = RuntimeFilterBuilder{0};
     };
     if (plans.size() >= 2 && bn >= 4096 && dop > 1) {
       RETURN_IF_FAIL(RunParallelTasks(plans.size(), build_one));
@@ -9134,8 +9157,6 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
         largest_domain > StringRuntimeFilterBuilder::kMaxExactStringKeys;
     const bool same =
         !covered && spec.runtime_filter_bindings.size() >= 2 &&
-        jc.BuildRowCount() <=
-            StringRuntimeFilterBuilder::kMaxTrackedStringKeys &&
         primary != nullptr &&
         std::ranges::all_of(spec.runtime_filter_bindings, [&](const auto& b) {
           return target_of(b) == primary;
@@ -9152,7 +9173,18 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
         }
       }
       if (t_cols.size() >= 2) {
-        StringRuntimeFilterBuilder tb(/*case_insensitive=*/false);
+        const size_t op_budget = ActiveBudget(jc, ctx, 0);
+        StringRuntimeFilterBuilder tb(
+            /*case_insensitive=*/false,
+            RuntimeFilterBudgetConfig{
+                .grant = ctx != nullptr ? &ctx->grant : nullptr,
+                .bloom_max_bytes =
+                    ComputeJoinBloomCapBytes(ctx, jc, /*denom=*/4),
+                .expected_keys = bn,
+                .max_tracked_bytes =
+                    op_budget > 0 ? std::max<size_t>(1, op_budget / 8U) : 0,
+                .allow_auto_grow = CanAutoGrowJoinRf(ctx, jc),
+            });
         std::string buf;
         bool ok = direct_supported;
         for (size_t i = 0; i < bn && ok; ++i) {
@@ -9168,43 +9200,12 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
           }
           if (ok) {
             any_null ? tb.ObserveNull() : tb.Observe(buf);
+            if (tb.overflowed() && !tb.HasBloom()) {
+              break;
+            }
           }
         }
         RfGroupPtr trf = ok ? tb.Build(/*allow_reject_all=*/true) : nullptr;
-        if (ok && trf == nullptr && tb.overflowed()) {
-          const size_t max_bytes = ComputeOperatorBloomCapBytes(
-              ctx, ctx != nullptr ? ctx->OperatorBudgetBytes() : 0,
-              /*denom=*/4);
-          auto bb = max_bytes > 0 ? BlockedBloomRuntimeFilter::CreateBudgeted(
-                                        bn, max_bytes,
-                                        ctx != nullptr ? &ctx->grant : nullptr,
-                                        /*split_block=*/true)
-                                  : nullptr;
-          if (bb != nullptr) {
-            for (size_t i = 0; i < bn && ok; ++i) {
-              RETURN_IF_FAIL(PollCancel(ctx, i));
-              buf.clear();
-              bool any_null = false;
-              for (const auto& b : spec.runtime_filter_bindings) {
-                if (ok && b.key_index < build_cols.size() && !any_null) {
-                  ok = AppendFilterCellToTupleKey(
-                      jc, layout, i, build_cols[b.key_index], b.probe_type,
-                      &buf, &any_null);
-                }
-              }
-              if (ok && !any_null) {
-                bb->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
-                    buf, /*case_insensitive=*/false));
-              }
-            }
-            if (ok && bb->FinalizeOrDisable(
-                          BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
-              const size_t distinct_est = bb->DistinctKeys();
-              trf = RuntimeFilterGroup::FromBlockedBloomString(
-                  std::move(bb), /*case_insensitive=*/false, distinct_est);
-            }
-          }
-        }
         if (trf && !trf->empty() &&
             primary->AttachCompositeRuntimeFilter(trf, t_cols, t_types, t_ci)) {
           primary->AttributeRuntimeFilterWriter(spec.join_resource_id);
@@ -11704,7 +11705,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
   size_t merged_bytes = 0;
   bool rf_ok = true;
   Vt rf_type = Vt::kNull;
-  RuntimeFilterBuilder rf_builder;
+  size_t semi_rf_hint = 0;
+  for (const WorkerState& w : workers_) {
+    semi_rf_hint += std::min(w.semi_rf_keys.size(),
+                             std::numeric_limits<size_t>::max() - semi_rf_hint);
+  }
+  RuntimeFilterBuilder rf_builder = MakeJoinRuntimeFilterBuilder(
+      ctx, jc, semi_rf_hint, /*denom=*/1, /*allow_auto_grow=*/false);
   auto release_rf_keys = [](WorkerState& ws, std::optional<BatchCache>& cache) {
     std::vector<int64_t>().swap(ws.semi_rf_keys);
     if (ws.semi_rf_reserved_bytes > 0) {
@@ -13639,7 +13646,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                                                      tuple_dop, prepaid));
     if (jc.tuple_index_ready) {
       jc.finalized = true;
-      RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
+      RuntimeFilterBuilder builder(0);
       RETURN_IF_FAIL(PublishDynamicFilters(ctx, jc, false, Vt::kNull, builder));
       if (KeepBuildUnmatched(spec)) {
         const size_t bn = jc.build_tuple_ptrs.size();
@@ -13663,11 +13670,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     const ValueType kt = BuildSchema(spec).GetColumn(bcols[0]).Type();
     jc.key_mode = KeyMode::kInt64;
     jc.int_key_type = kt;
-    RuntimeFilterBuilder rf_builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
     const bool rf_kind_ok = AllowsProbeDynamicFilter(spec);
     const bool collect_rf = !spec.bypass_optional_rf && spec.dynamic_filter &&
                             !jc.any_null_safe && rf_kind_ok &&
                             bcols.size() == 1 && ProbeCols(spec).size() == 1;
+    RuntimeFilterBuilder rf_builder =
+        collect_rf ? MakeJoinRuntimeFilterBuilder(ctx, jc, bn)
+                   : RuntimeFilterBuilder(0);
     const bool small_rf = !spec.bypass_optional_rf &&
                           spec.kind == JoinKind::kInner && !jc.any_null_safe &&
                           bn <= kSmallBuildThreshold && bcols.size() == 1;
@@ -13700,12 +13709,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       bool, all_same_int,
       DetectInt64KeyMode(ctx, jc.build_rows, bcols, jc.any_null_safe,
                          &jc.key_mode, &jc.int_key_type, &first_t));
-  RuntimeFilterBuilder rf_builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
   const bool rf_kind_ok = AllowsProbeDynamicFilter(spec);
   const bool collect_rf = !spec.bypass_optional_rf && spec.dynamic_filter &&
                           !jc.any_null_safe && rf_kind_ok &&
                           bcols.size() == 1 && ProbeCols(spec).size() == 1 &&
                           all_same_int;
+  RuntimeFilterBuilder rf_builder =
+      collect_rf ? MakeJoinRuntimeFilterBuilder(ctx, jc, jc.build_rows.size())
+                 : RuntimeFilterBuilder(0);
   const bool small_rf =
       !spec.bypass_optional_rf && spec.kind == JoinKind::kInner &&
       !jc.any_null_safe && !jc.build_rows.empty() &&
@@ -15592,7 +15603,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
           const bool use_minmax_only =
               int_ovf || total_keys > RuntimeFilterBuilder::kMaxTrackedKeys;
           RuntimeFilterBuilder ib(
-              use_minmax_only ? 1 : RuntimeFilterBuilder::kMaxTrackedKeys);
+              use_minmax_only ? 1 : RuntimeFilterBuilder::kMaxTrackedKeys,
+              RuntimeFilterBudgetConfig{
+                  .grant = ctx != nullptr ? &ctx->grant : nullptr,
+                  .bloom_max_bytes = 0,
+                  .expected_keys = total_keys,
+                  .max_tracked_bytes = 0,
+                  .allow_auto_grow = false,
+              });
           if (saw_null) {
             ib.ObserveNull();
           }

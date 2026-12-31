@@ -16597,5 +16597,138 @@ TEST(PipelineP3aTest, DirectSpanCapTightensArrayDensityAboveBaseCap) {
   }
 }
 
+TEST(PipelineP3aTest,
+     PublishDynamicFiltersCompositeAndStringBypass65KCutoffWithZeroLeak) {
+  struct RefusingSingleFilterSource final : PipelineSource {
+    std::optional<slot_t> refuse_col;
+    std::shared_ptr<const RuntimeFilterGroup> single_str;
+    std::shared_ptr<const RuntimeFilterGroup> composite;
+
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView* out,
+                            size_t) override {
+      out->Reset();
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+        ValueType vt) override {
+      if (refuse_col.has_value() && *refuse_col == column) {
+        return false;
+      }
+      if (vt == ValueType::kVarChar) {
+        single_str = group;
+      }
+      return true;
+    }
+    bool AttachCompositeRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group,
+        const std::vector<slot_t>&, const std::vector<ValueType>&,
+        const std::vector<bool>&) override {
+      composite = group;
+      return true;
+    }
+    std::string Describe() const override { return "RefusingSingleFilter"; }
+  };
+
+  constexpr size_t kRows =
+      StringRuntimeFilterBuilder::kMaxTrackedStringKeys + 2'000;
+  const ScopedEnvVar no_dyn_bypass("TINYLAMB_DISABLE_RPT_DYNAMIC", "1");
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+
+  {
+    const Schema sc(
+        "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+    auto target = std::make_shared<RefusingSingleFilterSource>();
+    target->refuse_col = 1;
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0, 1};
+    spec.dynamic_filter = true;
+    spec.runtime_filter_bindings = {{0, 0, ValueType::kInt64, target},
+                                    {1, 1, ValueType::kInt64, target}};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build(jc);
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk ch(sc, 1024);
+    for (size_t i = 0; i < kRows; ++i) {
+      ch.Append(Row({Value(static_cast<int64_t>(i)),
+                     Value(static_cast<int64_t>(i % 97))}));
+      if (ch.Size() == 1024) {
+        ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, ch));
+        ch.Reset(sc, 1024);
+      }
+    }
+    if (ch.Size() > 0) {
+      ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, ch));
+    }
+    ASSERT_SUCCESS(build.Combine(&ctx));
+
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+    ASSERT_NE(target->composite, nullptr);
+    EXPECT_NE(target->composite->Describe().find("string_blocked_bloom"),
+              std::string::npos);
+    std::string key;
+    for (size_t i = 0; i < kRows; i += 251) {
+      key.clear();
+      AppendTupleKeyInt64(&key, static_cast<int64_t>(i));
+      AppendTupleKeyInt64(&key, static_cast<int64_t>(i % 97));
+      EXPECT_FALSE(target->composite->RejectString(key)) << "i=" << i;
+    }
+    size_t rejected = 0;
+    for (size_t i = kRows; i < kRows + 5'000; ++i) {
+      key.clear();
+      AppendTupleKeyInt64(&key, static_cast<int64_t>(i));
+      AppendTupleKeyInt64(&key, static_cast<int64_t>(i % 97));
+      if (target->composite->RejectString(key)) {
+        ++rejected;
+      }
+    }
+    EXPECT_GT(rejected, 4'000U);
+  }
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+
+  {
+    const Schema sc("s", {Column("k", ValueType::kVarChar)});
+    auto target = std::make_shared<RefusingSingleFilterSource>();
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    spec.dynamic_filter = true;
+    spec.runtime_filter_probe_target = target;
+    spec.runtime_filter_probe_col = 0;
+    spec.runtime_filter_probe_type = ValueType::kVarChar;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build(jc);
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk ch(sc, 1024);
+    for (size_t i = 0; i < kRows; ++i) {
+      ch.Append(Row({Value("Str_" + std::to_string(i))}));
+      if (ch.Size() == 1024) {
+        ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, ch));
+        ch.Reset(sc, 1024);
+      }
+    }
+    if (ch.Size() > 0) {
+      ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, ch));
+    }
+    ASSERT_SUCCESS(build.Combine(&ctx));
+
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+    ASSERT_NE(target->single_str, nullptr);
+    EXPECT_NE(target->single_str->Describe().find("string_blocked_bloom(ci)"),
+              std::string::npos);
+    for (size_t i = 0; i < kRows; i += 257) {
+      EXPECT_FALSE(target->single_str->RejectString("str_" + std::to_string(i)))
+          << "i=" << i;
+    }
+  }
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

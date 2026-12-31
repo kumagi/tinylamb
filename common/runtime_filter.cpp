@@ -5,16 +5,156 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
+#include <stdexcept>
 #include <utility>
 
 #include "common/hash.hpp"
+#include "common/parallel_work.hpp"
 #include "common/string_util.hpp"
 
 namespace tinylamb {
+
+namespace runtime_filter_detail {
+
+FilterMemoryCharge::FilterMemoryCharge(QueryMemoryGrant* grant,
+                                       bool allow_auto_grow) noexcept
+    : grant_(grant),
+      alive_(grant != nullptr
+                 ? grant->LifetimeToken()
+                 : std::weak_ptr<const QueryMemoryGrant::LifetimeAnchor>{}),
+      allow_auto_grow_(allow_auto_grow) {}
+
+FilterMemoryCharge::FilterMemoryCharge(FilterMemoryCharge&& other) noexcept
+    : grant_(std::exchange(other.grant_, nullptr)),
+      alive_(std::move(other.alive_)),
+      global_(std::move(other.global_)),
+      held_bytes_(std::exchange(other.held_bytes_, 0)),
+      allow_auto_grow_(std::exchange(other.allow_auto_grow_, true)) {}
+
+FilterMemoryCharge& FilterMemoryCharge::operator=(
+    FilterMemoryCharge&& other) noexcept {
+  if (this != &other) {
+    ReleaseAll();
+    grant_ = std::exchange(other.grant_, nullptr);
+    alive_ = std::move(other.alive_);
+    global_ = std::move(other.global_);
+    held_bytes_ = std::exchange(other.held_bytes_, 0);
+    allow_auto_grow_ = std::exchange(other.allow_auto_grow_, true);
+  }
+  return *this;
+}
+
+bool FilterMemoryCharge::Reserve(size_t bytes) noexcept {
+  if (bytes == 0) {
+    return true;
+  }
+  if (bytes > std::numeric_limits<size_t>::max() - held_bytes_) {
+    return false;
+  }
+  if (grant_ == nullptr) {
+    if (!global_.TryAdd(bytes)) {
+      return false;
+    }
+    held_bytes_ += bytes;
+    return true;
+  }
+  const auto anchor = alive_.lock();
+  if (!anchor) {
+    return false;
+  }
+  try {
+    std::shared_lock<std::shared_mutex> lk(anchor->mu);
+    if (!anchor->alive) {
+      return false;
+    }
+    if (!grant_->Unlimited()) {
+      const size_t granted = grant_->GrantedBytes();
+      const size_t used = grant_->UsedBytes();
+      const size_t avail = granted > used ? (granted - used) : 0;
+      if (bytes > avail) {
+        if (allow_auto_grow_ && grant_->AllowAutoGrow() &&
+            !grant_->SpillRequested() &&
+            !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+            ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
+          // Pre-grow the exact deficit so TryConsume does not record a
+          // spurious grant_denial when growth succeeds.
+          (void)grant_->TryGrow(bytes - avail);
+        } else {
+          return false;
+        }
+      }
+    }
+    if (!grant_->TryConsume(bytes)) {
+      return false;
+    }
+    held_bytes_ += bytes;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+void FilterMemoryCharge::Release(size_t bytes) noexcept {
+  const size_t n = std::min(bytes, held_bytes_);
+  if (n == 0) {
+    return;
+  }
+  held_bytes_ -= n;
+  if (grant_ == nullptr) {
+    global_.Release(n);
+    return;
+  }
+  if (const auto anchor = alive_.lock()) {
+    try {
+      std::shared_lock<std::shared_mutex> lk(anchor->mu);
+      if (anchor->alive) {
+        grant_->ReleaseConsumed(n);
+      }
+    } catch (...) {
+    }
+  }
+}
+
+void FilterMemoryCharge::ReleaseAll() noexcept { Release(held_bytes_); }
+
+FilterMemoryCharge FilterMemoryCharge::SpawnChild(
+    bool allow_auto_grow) const noexcept {
+  FilterMemoryCharge child;
+  child.grant_ = grant_;
+  child.alive_ = alive_;
+  child.allow_auto_grow_ = allow_auto_grow;
+  return child;
+}
+
+size_t FilterMemoryCharge::TransferTo(FilterMemoryCharge& dst,
+                                      size_t bytes) noexcept {
+  const size_t n = std::min(bytes, held_bytes_);
+  if (n == 0 || this == &dst || grant_ != dst.grant_ ||
+      n > std::numeric_limits<size_t>::max() - dst.held_bytes_) {
+    return 0;
+  }
+  if (grant_ == nullptr) {
+    const size_t moved = global_.TransferTo(dst.global_, n);
+    held_bytes_ -= moved;
+    dst.held_bytes_ += moved;
+    return moved;
+  }
+  if (alive_.owner_before(dst.alive_) || dst.alive_.owner_before(alive_)) {
+    return 0;
+  }
+  held_bytes_ -= n;
+  dst.held_bytes_ += n;
+  return n;
+}
+
+}  // namespace runtime_filter_detail
+
 namespace {
 
 inline constexpr auto kAcq = std::memory_order_acquire;
@@ -35,6 +175,395 @@ void SortUniqueKeys(std::vector<int64_t>& keys) {
   std::ranges::sort(keys);
   const auto last = std::ranges::unique(keys);
   keys.erase(last.begin(), last.end());
+}
+
+void SortUniqueKeysParallel(
+    std::vector<int64_t>& keys,
+    const runtime_filter_detail::FilterMemoryCharge& account) {
+  constexpr size_t kMinParallelKeys = 65536;
+  constexpr size_t kKeysPerWorker = 32768;
+  const size_t n = keys.size();
+  if (n < kMinParallelKeys) {
+    SortUniqueKeys(keys);
+    return;
+  }
+  const size_t workers = ParallelWorkerCount(n / kKeysPerWorker);
+  if (workers <= 1) {
+    SortUniqueKeys(keys);
+    return;
+  }
+  struct Run {
+    size_t begin{0};
+    size_t end{0};
+  };
+  std::vector<Run> runs;
+  try {
+    runs.resize(workers);
+  } catch (const std::bad_alloc&) {
+    SortUniqueKeys(keys);
+    return;
+  }
+  const size_t stride = (n / workers) + (n % workers != 0 ? 1U : 0U);
+  for (size_t w = 0; w < workers; ++w) {
+    const size_t beg = std::min(n, w * stride);
+    runs[w] = {beg, std::min(n, beg + stride)};
+  }
+  const Status sort_st = RunParallelTasks(workers, [&](size_t w) {
+    const size_t beg = runs[w].begin;
+    const size_t end = runs[w].end;
+    if (beg >= end) {
+      return;
+    }
+    int64_t* first = keys.data() + beg;
+    int64_t* last = keys.data() + end;
+    std::sort(first, last);
+    runs[w].end = beg + static_cast<size_t>(std::unique(first, last) - first);
+  });
+  if (!sort_st.ok()) {
+    SortUniqueKeys(keys);
+    return;
+  }
+  std::erase_if(runs, [](const Run& r) { return r.begin >= r.end; });
+  if (runs.empty()) {
+    keys.clear();
+    return;
+  }
+  size_t total = 0;
+  for (Run& r : runs) {
+    const size_t len = r.end - r.begin;
+    if (r.begin != total) {
+      std::memmove(keys.data() + total, keys.data() + r.begin,
+                   len * sizeof(int64_t));
+    }
+    r.begin = total;
+    r.end = total + len;
+    total += len;
+  }
+  keys.resize(total);
+  if (runs.size() == 1) {
+    return;
+  }
+  // Use budgeted scratch for O(log W) parallel pairwise merge+unique; fall
+  // back to in-place merging when scratch cannot be reserved or allocated.
+  const size_t scratch_bytes = MulSat(total, sizeof(int64_t));
+  runtime_filter_detail::FilterMemoryCharge scratch_charge =
+      account.SpawnChild(/*allow_auto_grow=*/false);
+  std::vector<int64_t> tmp;
+  bool have_tmp = false;
+  if (scratch_bytes < std::numeric_limits<size_t>::max() &&
+      scratch_charge.Reserve(scratch_bytes)) {
+    try {
+      tmp.resize(total);
+      have_tmp = true;
+    } catch (const std::bad_alloc&) {
+      std::vector<int64_t>().swap(tmp);
+      scratch_charge.ReleaseAll();
+    }
+  }
+  if (have_tmp) {
+    std::vector<int64_t>* src = &keys;
+    std::vector<int64_t>* dst = &tmp;
+    bool merge_ok = true;
+    try {
+      while (runs.size() > 1) {
+        const size_t pairs = (runs.size() + 1U) / 2U;
+        std::vector<Run> next_runs(pairs);
+        const Status merge_st = RunParallelTasks(pairs, [&](size_t p) {
+          const Run& a = runs[p * 2U];
+          const size_t out_beg = a.begin;
+          if ((p * 2U) + 1U >= runs.size()) {
+            const size_t len = a.end - a.begin;
+            std::memcpy(dst->data() + out_beg, src->data() + a.begin,
+                        len * sizeof(int64_t));
+            next_runs[p] = {out_beg, out_beg + len};
+            return;
+          }
+          const Run& b = runs[(p * 2U) + 1U];
+          int64_t* out_first = dst->data() + out_beg;
+          int64_t* out_end =
+              std::merge(src->data() + a.begin, src->data() + a.end,
+                         src->data() + b.begin, src->data() + b.end, out_first);
+          out_end = std::unique(out_first, out_end);
+          next_runs[p] = {out_beg,
+                          out_beg + static_cast<size_t>(out_end - out_first)};
+        });
+        if (!merge_st.ok()) {
+          merge_ok = false;
+          break;
+        }
+        runs = std::move(next_runs);
+        std::swap(src, dst);
+      }
+    } catch (const std::bad_alloc&) {
+      merge_ok = false;
+    }
+    if (merge_ok) {
+      const size_t final_len = runs[0].end;
+      if (src == &tmp && final_len > 0) {
+        std::memcpy(keys.data(), tmp.data(), final_len * sizeof(int64_t));
+      }
+      keys.resize(final_len);
+      std::vector<int64_t>().swap(tmp);
+      scratch_charge.ReleaseAll();
+      return;
+    }
+    // Compact surviving runs back into `keys` before freeing `tmp`.
+    size_t restored = 0;
+    for (const Run& r : runs) {
+      const size_t len = r.end - r.begin;
+      if (src == &tmp) {
+        std::memcpy(keys.data() + restored, tmp.data() + r.begin,
+                    len * sizeof(int64_t));
+      } else if (r.begin != restored) {
+        std::memmove(keys.data() + restored, keys.data() + r.begin,
+                     len * sizeof(int64_t));
+      }
+      restored += len;
+    }
+    keys.resize(restored);
+    std::vector<int64_t>().swap(tmp);
+    scratch_charge.ReleaseAll();
+    SortUniqueKeys(keys);
+    return;
+  }
+  while (runs.size() > 1) {
+    size_t out_i = 0;
+    for (size_t i = 0; i + 1 < runs.size(); i += 2) {
+      const Run& a = runs[i];
+      const Run& b = runs[i + 1];
+      std::inplace_merge(keys.data() + a.begin, keys.data() + a.end,
+                         keys.data() + b.end);
+      runs[out_i++] = {a.begin, b.end};
+    }
+    if ((runs.size() & 1U) != 0U) {
+      runs[out_i++] = runs.back();
+    }
+    runs.resize(out_i);
+  }
+  const auto last = std::ranges::unique(keys);
+  keys.erase(last.begin(), last.end());
+}
+
+size_t CountSetBitsParallel(std::span<const uint64_t> words) noexcept {
+  constexpr size_t kMinParallelWords = 16384;
+  constexpr size_t kWordsPerWorker = 8192;
+  const size_t n = words.size();
+  if (n >= kMinParallelWords) {
+    const size_t workers = ParallelWorkerCount(n / kWordsPerWorker);
+    if (workers >= 2) {
+      try {
+        struct alignas(64) CountSlot {
+          size_t value{0};
+        };
+        std::vector<CountSlot> counts(workers);
+        const size_t stride = (n / workers) + (n % workers != 0 ? 1U : 0U);
+        const Status st = RunParallelTasks(workers, [&](size_t w) {
+          const size_t beg = std::min(n, w * stride);
+          const size_t end = std::min(n, beg + stride);
+          size_t local = 0;
+          for (size_t i = beg; i < end; ++i) {
+            local += static_cast<size_t>(std::popcount(words[i]));
+          }
+          counts[w].value = local;
+        });
+        if (st.ok()) {
+          size_t total = 0;
+          for (const CountSlot& c : counts) {
+            total += c.value;
+          }
+          return total;
+        }
+      } catch (const std::bad_alloc&) {
+      }
+    }
+  }
+  size_t total = 0;
+  for (const uint64_t w : words) {
+    total += static_cast<size_t>(std::popcount(w));
+  }
+  return total;
+}
+
+double EstimatedBloomFprForBytes(size_t distinct_keys, size_t bytes,
+                                 bool split_block) noexcept {
+  if (bytes == 0 || distinct_keys == 0) {
+    return 0.0;
+  }
+  const double total_bits = static_cast<double>(MulSat(bytes, size_t{8}));
+  const double probes = split_block ? 8.0 : 3.0;
+  const double fill =
+      -std::expm1((-probes * static_cast<double>(distinct_keys)) / total_bits);
+  if (split_block) {
+    const double f2 = fill * fill;
+    const double f4 = f2 * f2;
+    return f4 * f4;
+  }
+  return fill * fill * fill;
+}
+
+std::unique_ptr<BlockedBloomRuntimeFilter> TryCreateBudgetedBloom(
+    size_t expected_keys, size_t max_bytes,
+    const runtime_filter_detail::FilterMemoryCharge& account,
+    bool allow_auto_grow, bool split_block,
+    size_t min_distinct_for_fpr = 0) noexcept {
+  const size_t min_bytes = split_block
+                               ? BlockedBloomRuntimeFilter::kSplitBlockBytes
+                               : sizeof(uint64_t);
+  size_t try_bytes = BlockedBloomRuntimeFilter::BoundedBytesForKeys(
+      expected_keys, max_bytes, split_block);
+  while (try_bytes >= min_bytes) {
+    if (min_distinct_for_fpr > 0 &&
+        EstimatedBloomFprForBytes(min_distinct_for_fpr, try_bytes,
+                                  split_block) >
+            BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr) {
+      return nullptr;
+    }
+    if (auto bb = BlockedBloomRuntimeFilter::CreateBudgetedWithCharge(
+            expected_keys, try_bytes, account.SpawnChild(allow_auto_grow),
+            split_block)) {
+      return bb;
+    }
+    if (try_bytes == min_bytes) {
+      break;
+    }
+    try_bytes /= 2U;
+  }
+  return nullptr;
+}
+
+void InsertKeysIntoBlockedBloom(
+    std::span<const int64_t> keys, BlockedBloomRuntimeFilter& bloom,
+    const runtime_filter_detail::FilterMemoryCharge& account,
+    size_t distinct_count_to_add) noexcept {
+  const auto dst_span = bloom.MutableBlocks();
+  if (keys.empty() || dst_span.empty()) {
+    return;
+  }
+  uint64_t* dst = dst_span.data();
+  const uint64_t block_mask = bloom.BlockMask();
+  const bool split_block = bloom.IsSplitBlock();
+  const size_t block_words =
+      split_block ? BlockedBloomRuntimeFilter::kSplitBlockWords : size_t{1};
+  const size_t num_blocks = static_cast<size_t>(block_mask) + 1U;
+  // Require at least 8 uint64_t words (64-byte cache line) per partition so
+  // disjoint partition writers never share cache lines or touch atomics.
+  const size_t total_lines = (num_blocks * block_words) / 8U;
+  constexpr size_t kMinParallelKeys = 65536;
+  constexpr size_t kKeysPerWorker = 32768;
+  constexpr size_t kBatch = 16384;
+  const size_t dop = keys.size() >= kMinParallelKeys
+                         ? ParallelWorkerCount(keys.size() / kKeysPerWorker)
+                         : 1U;
+  const size_t num_parts = (dop >= 2U && total_lines >= 2U)
+                               ? std::bit_floor(std::min(dop, total_lines))
+                               : 1U;
+  bool done_parallel = false;
+  if (num_parts >= 2U) {
+    const size_t pp1 = num_parts + 1U;
+    const size_t counts_bytes =
+        MulSat(MulSat(num_parts, pp1), sizeof(uint32_t));
+    const size_t cursor_bytes =
+        MulSat(MulSat(num_parts, num_parts), sizeof(uint32_t));
+    const size_t buf_bytes =
+        MulSat(MulSat(num_parts, kBatch), sizeof(uint64_t));
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    const size_t meta_bytes = counts_bytes > kMaxSz - cursor_bytes
+                                  ? kMaxSz
+                                  : counts_bytes + cursor_bytes;
+    const size_t need =
+        meta_bytes > kMaxSz - buf_bytes ? kMaxSz : meta_bytes + buf_bytes;
+    runtime_filter_detail::FilterMemoryCharge scratch_charge =
+        account.SpawnChild(/*allow_auto_grow=*/false);
+    std::vector<uint32_t> counts;
+    std::vector<uint32_t> cursor;
+    std::vector<uint64_t> buf;
+    if (need < kMaxSz && scratch_charge.Reserve(need)) {
+      bool alloc_ok = false;
+      try {
+        counts.assign(num_parts * pp1, 0U);
+        cursor.resize(num_parts * num_parts);
+        buf.resize(num_parts * kBatch);
+        alloc_ok = true;
+      } catch (const std::bad_alloc&) {
+        std::vector<uint32_t>().swap(counts);
+        std::vector<uint32_t>().swap(cursor);
+        std::vector<uint64_t>().swap(buf);
+        scratch_charge.ReleaseAll();
+      }
+      if (alloc_ok) {
+        const unsigned part_shift = static_cast<unsigned>(
+            std::countr_zero(num_blocks) - std::countr_zero(num_parts));
+        const size_t stride = (keys.size() / num_parts) +
+                              (keys.size() % num_parts != 0 ? 1U : 0U);
+        done_parallel = true;
+        for (size_t off = 0; off < stride; off += kBatch) {
+          const Status p1 = RunParallelTasks(num_parts, [&](size_t s) {
+            const size_t sbeg = std::min(keys.size(), (s * stride) + off);
+            const size_t send =
+                std::min({keys.size(), (s + 1U) * stride, sbeg + kBatch});
+            const size_t take = send - sbeg;
+            uint32_t* cnt = counts.data() + (s * pp1);
+            std::fill(cnt, cnt + pp1, 0U);
+            if (take == 0) {
+              return;
+            }
+            const int64_t* src = keys.data() + sbeg;
+            for (size_t j = 0; j < take; ++j) {
+              const uint64_t h = BlockedBloomRuntimeFilter::MixKey(src[j]);
+              const size_t p =
+                  static_cast<size_t>(((h >> 32U) & block_mask) >> part_shift);
+              ++cnt[p + 1U];
+            }
+            uint32_t* cur = cursor.data() + (s * num_parts);
+            for (size_t p = 0; p < num_parts; ++p) {
+              cur[p] = cnt[p];
+              cnt[p + 1U] += cnt[p];
+            }
+            uint64_t* sbuf = buf.data() + (s * kBatch);
+            for (size_t j = 0; j < take; ++j) {
+              const uint64_t h = BlockedBloomRuntimeFilter::MixKey(src[j]);
+              const size_t p =
+                  static_cast<size_t>(((h >> 32U) & block_mask) >> part_shift);
+              sbuf[cur[p]++] = h;
+            }
+          });
+          if (!p1.ok()) {
+            done_parallel = false;
+            break;
+          }
+          const Status p2 = RunParallelTasks(num_parts, [&](size_t p) {
+            for (size_t s = 0; s < num_parts; ++s) {
+              const uint32_t* cnt = counts.data() + (s * pp1);
+              const uint64_t* sbuf = buf.data() + (s * kBatch);
+              const uint32_t beg = cnt[p];
+              const uint32_t end = cnt[p + 1U];
+              for (uint32_t j = beg; j < end; ++j) {
+                BlockedBloomRuntimeFilter::InsertHashIntoBlocks(
+                    dst, block_mask, split_block, sbuf[j]);
+              }
+            }
+          });
+          if (!p2.ok()) {
+            done_parallel = false;
+            break;
+          }
+        }
+        std::vector<uint32_t>().swap(counts);
+        std::vector<uint32_t>().swap(cursor);
+        std::vector<uint64_t>().swap(buf);
+        scratch_charge.ReleaseAll();
+      }
+    }
+  }
+  if (!done_parallel) {
+    // Bloom bit insertion is idempotent, so finishing serially on a parallel
+    // fallback preserves every key cleanly.
+    for (const int64_t k : keys) {
+      BlockedBloomRuntimeFilter::InsertHashIntoBlocks(
+          dst, block_mask, split_block, BlockedBloomRuntimeFilter::MixKey(k));
+    }
+  }
+  bloom.AddDistinctKeys(distinct_count_to_add);
 }
 
 bool SetDenseBit(std::vector<uint64_t>& bits, int64_t lo,
@@ -298,7 +827,7 @@ size_t BlockedBloomRuntimeFilter::BoundedBytesForKeys(
 BlockedBloomRuntimeFilter::BlockedBloomRuntimeFilter(
     std::vector<uint64_t> blocks, size_t distinct_keys)
     : BlockedBloomRuntimeFilter(std::move(blocks), distinct_keys, false,
-                                QueryMemoryGrant::LocalBatchCache{}) {}
+                                runtime_filter_detail::FilterMemoryCharge{}) {}
 
 namespace {
 double BlockedBloomFprFromSetBits(size_t set_bits, size_t word_count,
@@ -317,8 +846,8 @@ double BlockedBloomFprFromSetBits(size_t set_bits, size_t word_count,
 
 BlockedBloomRuntimeFilter::BlockedBloomRuntimeFilter(
     std::vector<uint64_t> blocks, size_t distinct_keys, bool split_block,
-    QueryMemoryGrant::LocalBatchCache grant_cache)
-    : grant_cache_(std::move(grant_cache)),
+    runtime_filter_detail::FilterMemoryCharge charge)
+    : charge_(std::move(charge)),
       blocks_(std::move(blocks)),
       distinct_keys_(distinct_keys),
       split_block_(split_block) {
@@ -335,7 +864,7 @@ void BlockedBloomRuntimeFilter::DisableAndRelease() noexcept {
   disabled_ = true;
   block_mask_ = 0;
   std::vector<uint64_t>().swap(blocks_);
-  grant_cache_.ReleaseAll();
+  charge_.ReleaseAll();
 }
 
 void BlockedBloomRuntimeFilter::InsertHash(uint64_t hash) noexcept {
@@ -456,14 +985,21 @@ std::unique_ptr<BlockedBloomRuntimeFilter>
 BlockedBloomRuntimeFilter::CreateBudgeted(size_t expected_keys,
                                           size_t max_bytes,
                                           QueryMemoryGrant* grant,
-                                          bool split_block) {
+                                          bool split_block,
+                                          bool allow_auto_grow) {
+  return CreateBudgetedWithCharge(
+      expected_keys, max_bytes,
+      runtime_filter_detail::FilterMemoryCharge(grant, allow_auto_grow),
+      split_block);
+}
+
+std::unique_ptr<BlockedBloomRuntimeFilter>
+BlockedBloomRuntimeFilter::CreateBudgetedWithCharge(
+    size_t expected_keys, size_t max_bytes,
+    runtime_filter_detail::FilterMemoryCharge charge, bool split_block) {
   const size_t alloc_bytes =
       BoundedBytesForKeys(expected_keys, max_bytes, split_block);
-  if (alloc_bytes == 0) {
-    return nullptr;
-  }
-  QueryMemoryGrant::LocalBatchCache cache(grant, /*refill_bytes=*/0);
-  if (grant != nullptr && !cache.Reserve(alloc_bytes)) {
+  if (alloc_bytes == 0 || !charge.Reserve(alloc_bytes)) {
     return nullptr;
   }
   std::vector<uint64_t> blocks;
@@ -471,7 +1007,7 @@ BlockedBloomRuntimeFilter::CreateBudgeted(size_t expected_keys,
     blocks.assign(alloc_bytes / sizeof(uint64_t), 0ULL);
     return std::unique_ptr<BlockedBloomRuntimeFilter>(
         new BlockedBloomRuntimeFilter(std::move(blocks), 0, split_block,
-                                      std::move(cache)));
+                                      std::move(charge)));
   } catch (const std::bad_alloc&) {
     return nullptr;
   }
@@ -567,8 +1103,10 @@ RuntimeFilterGroup::RuntimeFilterGroup(
 
 RuntimeFilterGroup::RuntimeFilterGroup(
     std::vector<std::unique_ptr<RuntimeFilter>> parts,
-    std::vector<uint64_t> prebuilt_dense_bits, int64_t lo, int64_t hi)
+    std::vector<uint64_t> prebuilt_dense_bits, int64_t lo, int64_t hi,
+    runtime_filter_detail::FilterMemoryCharge dense_charge)
     : parts_(std::move(parts)),
+      dense_charge_(std::move(dense_charge)),
       dense_bits_(std::move(prebuilt_dense_bits)),
       lo_(lo),
       hi_(hi),
@@ -582,6 +1120,7 @@ RuntimeFilterGroup::RuntimeFilterGroup(
   if (!has_dense_bits_ || reject_all_) {
     has_dense_bits_ = false;
     std::vector<uint64_t>().swap(dense_bits_);
+    dense_charge_.ReleaseAll();
   }
 }
 
@@ -803,12 +1342,217 @@ std::string RuntimeFilterGroup::Describe() const {
          " bytes=" + std::to_string(MemoryBytes());
 }
 
-void RuntimeFilterBuilder::Observe(int64_t key) {
+RuntimeFilterBuilder::RuntimeFilterBuilder(
+    size_t max_tracked_keys, RuntimeFilterBudgetConfig budget) noexcept
+    : charge_(budget.grant, budget.allow_auto_grow),
+      max_tracked_keys_(max_tracked_keys),
+      max_tracked_bytes_(budget.max_tracked_bytes),
+      bloom_max_bytes_(budget.bloom_max_bytes),
+      expected_keys_(budget.expected_keys),
+      budget_configured_(budget.grant != nullptr ||
+                         budget.bloom_max_bytes > 0 ||
+                         budget.max_tracked_bytes > 0) {}
+
+RuntimeFilterBuilder::RuntimeFilterBuilder(
+    RuntimeFilterBuilder&& other) noexcept
+    : charge_(std::move(other.charge_)),
+      max_tracked_keys_(std::exchange(other.max_tracked_keys_, 0)),
+      max_tracked_bytes_(std::exchange(other.max_tracked_bytes_, 0)),
+      bloom_max_bytes_(std::exchange(other.bloom_max_bytes_, 0)),
+      expected_keys_(std::exchange(other.expected_keys_, 0)),
+      compacted_floor_(std::exchange(other.compacted_floor_, 0)),
+      keys_(std::move(other.keys_)),
+      bloom_(std::move(other.bloom_)),
+      observations_(std::exchange(other.observations_, 0)),
+      saw_null_(std::exchange(other.saw_null_, false)),
+      overflowed_(std::exchange(other.overflowed_, false)),
+      has_key_(std::exchange(other.has_key_, false)),
+      budget_configured_(std::exchange(other.budget_configured_, false)),
+      consumed_(std::exchange(other.consumed_, false)),
+      lo_(std::exchange(other.lo_, 0)),
+      hi_(std::exchange(other.hi_, 0)) {}
+
+RuntimeFilterBuilder& RuntimeFilterBuilder::operator=(
+    RuntimeFilterBuilder&& other) noexcept {
+  if (this != &other) {
+    // Free owned buffers before releasing the previous charge.
+    bloom_.reset();
+    ReleaseKeys();
+    charge_ = std::move(other.charge_);
+    max_tracked_keys_ = std::exchange(other.max_tracked_keys_, 0);
+    max_tracked_bytes_ = std::exchange(other.max_tracked_bytes_, 0);
+    bloom_max_bytes_ = std::exchange(other.bloom_max_bytes_, 0);
+    expected_keys_ = std::exchange(other.expected_keys_, 0);
+    compacted_floor_ = std::exchange(other.compacted_floor_, 0);
+    keys_ = std::move(other.keys_);
+    bloom_ = std::move(other.bloom_);
+    observations_ = std::exchange(other.observations_, 0);
+    saw_null_ = std::exchange(other.saw_null_, false);
+    overflowed_ = std::exchange(other.overflowed_, false);
+    has_key_ = std::exchange(other.has_key_, false);
+    budget_configured_ = std::exchange(other.budget_configured_, false);
+    consumed_ = std::exchange(other.consumed_, false);
+    lo_ = std::exchange(other.lo_, 0);
+    hi_ = std::exchange(other.hi_, 0);
+  }
+  return *this;
+}
+
+RuntimeFilterBuilder::~RuntimeFilterBuilder() noexcept {
+  bloom_.reset();
+  ReleaseKeys();
+}
+
+size_t RuntimeFilterBuilder::KeyCapacityLimit() const noexcept {
+  size_t limit = std::min(max_tracked_keys_,
+                          std::numeric_limits<size_t>::max() / sizeof(int64_t));
+  if (max_tracked_bytes_ > 0) {
+    limit = std::min(limit, max_tracked_bytes_ / sizeof(int64_t));
+  }
+  return limit;
+}
+
+void RuntimeFilterBuilder::ReleaseKeys() noexcept {
+  std::vector<int64_t>().swap(keys_);
+  charge_.ReleaseAll();
+}
+
+bool RuntimeFilterBuilder::TryGrowKeys(size_t want, size_t cap_limit) noexcept {
+  const size_t old_cap = keys_.capacity();
+  if (old_cap >= cap_limit) {
+    return false;
+  }
+  const size_t clamped_want = std::min(want, cap_limit);
+  if (clamped_want <= old_cap) {
+    return true;
+  }
+  size_t target = clamped_want;
+  if (old_cap == 0) {
+    target = std::min(cap_limit, std::max<size_t>(target, 256));
+  } else {
+    const size_t doubled =
+        old_cap > cap_limit / 2U ? cap_limit : (old_cap * 2U);
+    target = std::max(target, doubled);
+  }
+  const size_t old_bytes = charge_.HeldBytes();
+  while (target > old_cap) {
+    const size_t new_bytes = MulSat(target, sizeof(int64_t));
+    const size_t add_bytes =
+        new_bytes > old_bytes ? (new_bytes - old_bytes) : 0;
+    if (new_bytes < std::numeric_limits<size_t>::max() &&
+        charge_.Reserve(add_bytes)) {
+      try {
+        keys_.reserve(target);
+      } catch (const std::bad_alloc&) {
+        charge_.Release(add_bytes);
+        if (!budget_configured_) {
+          return false;
+        }
+        const size_t step = target - old_cap;
+        if (step <= 1) {
+          return false;
+        }
+        target = old_cap + (step / 2U);
+        continue;
+      } catch (const std::length_error&) {
+        charge_.Release(add_bytes);
+        return false;
+      }
+      const size_t actual_bytes = MulSat(keys_.capacity(), sizeof(int64_t));
+      if (actual_bytes > charge_.HeldBytes()) {
+        if (!charge_.Reserve(actual_bytes - charge_.HeldBytes())) {
+          // Force immediate demotion so uncharged rounding capacity is not
+          // retained across further Observe() calls.
+          compacted_floor_ = keys_.size();
+          return false;
+        }
+      }
+      return true;
+    }
+    if (!budget_configured_) {
+      return false;
+    }
+    const size_t step = target - old_cap;
+    if (step <= 1) {
+      return false;
+    }
+    target = old_cap + (step / 2U);
+  }
+  return false;
+}
+
+void RuntimeFilterBuilder::DemoteToBloomOrMinMax(
+    std::span<const int64_t> pending) noexcept {
+  overflowed_ = true;
+  compacted_floor_ = 0;
+  std::vector<int64_t> drained;
+  drained.swap(keys_);
+  if (bloom_max_bytes_ == 0 || bloom_ != nullptr) {
+    std::vector<int64_t>().swap(drained);
+    charge_.ReleaseAll();
+    if (bloom_ != nullptr) {
+      for (const int64_t k : pending) {
+        bloom_->Insert(k);
+      }
+    }
+    return;
+  }
+  const size_t bloom_expected = expected_keys_ > 0
+                                    ? std::max(expected_keys_, observations_)
+                                    : std::numeric_limits<size_t>::max();
+  // Allocate the Bloom while `drained` remains charged so `drained` is never
+  // resident without a reservation (free-before-release). If insufficient
+  // budget remains, free `drained` before releasing and fall back to MinMax.
+  // `split_block=false` enables RuntimeFilterGroup's inline branchless fast
+  // path for INT64/DATE keys.
+  auto bb = TryCreateBudgetedBloom(bloom_expected, bloom_max_bytes_, charge_,
+                                   charge_.AllowAutoGrow(),
+                                   /*split_block=*/false);
+  if (bb != nullptr) {
+    InsertKeysIntoBlockedBloom(drained, *bb, charge_, drained.size());
+    for (const int64_t k : pending) {
+      bb->Insert(k);
+    }
+    bloom_ = std::move(bb);
+  }
+  std::vector<int64_t>().swap(drained);
+  charge_.ReleaseAll();
+}
+
+std::shared_ptr<const RuntimeFilterGroup>
+RuntimeFilterBuilder::MakeFallbackMinMax() const noexcept {
+  if (!has_key_) {
+    return nullptr;
+  }
+  try {
+    std::vector<std::unique_ptr<RuntimeFilter>> parts;
+    parts.push_back(std::make_unique<MinMaxRuntimeFilter>(lo_, hi_, 0));
+    return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
+void RuntimeFilterBuilder::Reserve(size_t count) noexcept {
+  if (overflowed_ || consumed_ || count == 0) {
+    return;
+  }
+  if (budget_configured_ && expected_keys_ == 0) {
+    expected_keys_ = count;
+  }
+  const size_t cap_limit = KeyCapacityLimit();
+  const size_t want = std::min(count, cap_limit);
+  if (want > keys_.capacity()) {
+    (void)TryGrowKeys(want, cap_limit);
+  }
+}
+
+void RuntimeFilterBuilder::Observe(int64_t key) noexcept {
   Observe(std::span<const int64_t>(&key, 1));
 }
 
-void RuntimeFilterBuilder::Observe(std::span<const int64_t> keys) {
-  if (keys.empty()) {
+void RuntimeFilterBuilder::Observe(std::span<const int64_t> keys) noexcept {
+  if (keys.empty() || consumed_) {
     return;
   }
   IncSat(observations_, keys.size());
@@ -816,80 +1560,254 @@ void RuntimeFilterBuilder::Observe(std::span<const int64_t> keys) {
   lo_ = has_key_ ? std::min(lo_, *low_it) : *low_it;
   hi_ = has_key_ ? std::max(hi_, *high_it) : *high_it;
   has_key_ = true;
-  if (overflowed_ || keys.size() > max_tracked_keys_ - keys_.size()) {
-    overflowed_ = true;
-    std::vector<int64_t>().swap(keys_);
+  if (overflowed_) {
+    if (bloom_ != nullptr) {
+      if (keys.size() >= 65536) {
+        InsertKeysIntoBlockedBloom(keys, *bloom_, charge_, keys.size());
+      } else {
+        for (const int64_t k : keys) {
+          bloom_->Insert(k);
+        }
+      }
+    }
     return;
   }
-  keys_.insert(keys_.end(), keys.begin(), keys.end());
+  const size_t cap_limit = KeyCapacityLimit();
+  if (cap_limit == 0) {
+    DemoteToBloomOrMinMax(keys);
+    return;
+  }
+  while (!keys.empty()) {
+    if (keys_.size() < keys_.capacity() && keys_.size() < cap_limit) {
+      const size_t room =
+          std::min(keys_.capacity() - keys_.size(), cap_limit - keys_.size());
+      const size_t take = std::min(keys.size(), room);
+      keys_.insert(keys_.end(), keys.data(), keys.data() + take);
+      keys = keys.subspan(take);
+      continue;
+    }
+    const size_t room_to_limit =
+        cap_limit > keys_.size() ? (cap_limit - keys_.size()) : 0;
+    const size_t want = keys_.size() + std::min(keys.size(), room_to_limit);
+    if (keys_.capacity() < cap_limit && TryGrowKeys(want, cap_limit)) {
+      continue;
+    }
+    // Under budgeted mode, compact duplicates before demoting so skewed
+    // streams stay exact/dense without inflating staging memory.
+    if (budget_configured_ && keys_.size() > compacted_floor_) {
+      const size_t before = keys_.size();
+      SortUniqueKeysParallel(keys_, charge_);
+      if (keys_.size() <= before - std::max<size_t>(1, before / 4U) &&
+          keys_.size() < keys_.capacity() && keys_.size() < cap_limit) {
+        compacted_floor_ = keys_.size();
+        continue;
+      }
+    }
+    DemoteToBloomOrMinMax(keys);
+    return;
+  }
 }
 
-void RuntimeFilterBuilder::ObserveNull() {
+void RuntimeFilterBuilder::ObserveNull() noexcept {
   IncSat(observations_, 1);
   saw_null_ = true;
 }
 
 std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
-    bool allow_reject_all, size_t max_exact_keys) const {
-  if (observations_ == 0 || !has_key_) {
-    return allow_reject_all ? MakeRejectAllGroup() : nullptr;
-  }
-  std::vector<std::unique_ptr<RuntimeFilter>> parts;
-  if (overflowed_) {
-    parts.push_back(std::make_unique<MinMaxRuntimeFilter>(lo_, hi_, 0));
-    return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
-  }
-  if (size_t words = 0;
-      keys_.size() > 64 && CanUseDenseBitmap(lo_, hi_, keys_.size(), &words)) {
-    std::vector<uint64_t> dense_bits(words, 0);
-    size_t distinct_count = 0;
-    for (const int64_t key : keys_) {
-      if (key >= lo_ && key <= hi_ && SetDenseBit(dense_bits, lo_, key)) {
-        ++distinct_count;
-      }
+    bool allow_reject_all, size_t max_exact_keys) {
+  try {
+    if (observations_ == 0 || !has_key_) {
+      return allow_reject_all ? MakeRejectAllGroup() : nullptr;
     }
-    if (distinct_count <= max_exact_keys) {
-      std::vector<int64_t> distinct;
-      distinct.reserve(distinct_count);
-      const auto base_u = static_cast<uint64_t>(lo_);
-      for (size_t w = 0; w < words; ++w) {
-        const uint64_t word_base = base_u + (static_cast<uint64_t>(w) << 6);
-        for (uint64_t bits = dense_bits[w]; bits != 0; bits &= bits - 1) {
-          distinct.push_back(
-              static_cast<int64_t>(word_base + std::countr_zero(bits)));
+    if (consumed_) {
+      return MakeFallbackMinMax();
+    }
+    const bool keep_keys = !budget_configured_ && bloom_ == nullptr;
+    if (!keep_keys) {
+      consumed_ = true;
+    }
+    std::vector<std::unique_ptr<RuntimeFilter>> parts;
+    if (overflowed_) {
+      if (bloom_ != nullptr) {
+        const size_t set_bits = CountSetBitsParallel(bloom_->Blocks());
+        if (bloom_->FinalizeWithSetBitsOrDisable(
+                set_bits, BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+          const size_t est = bloom_->DistinctKeys();
+          parts.push_back(std::make_unique<MinMaxRuntimeFilter>(lo_, hi_, est));
+          parts.push_back(std::move(bloom_));
+          return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
+        }
+        bloom_.reset();
+      }
+      return MakeFallbackMinMax();
+    }
+    if (size_t words = 0; keys_.size() > 64 &&
+                          CanUseDenseBitmap(lo_, hi_, keys_.size(), &words)) {
+      const size_t dense_bytes = MulSat(words, sizeof(uint64_t));
+      if (dense_bytes < std::numeric_limits<size_t>::max()) {
+        // Declared before `dense_bits` so unwinding frees memory before
+        // releasing the reservation.
+        runtime_filter_detail::FilterMemoryCharge dense_charge =
+            charge_.SpawnChild(charge_.AllowAutoGrow());
+        std::vector<uint64_t> dense_bits;
+        auto make_dense_group = [&](size_t distinct_count) {
+          if (distinct_count <= max_exact_keys) {
+            std::vector<int64_t> distinct;
+            distinct.reserve(distinct_count);
+            const auto base_u = static_cast<uint64_t>(lo_);
+            for (size_t w = 0; w < words; ++w) {
+              const uint64_t word_base =
+                  base_u + (static_cast<uint64_t>(w) << 6);
+              for (uint64_t bits = dense_bits[w]; bits != 0; bits &= bits - 1) {
+                distinct.push_back(
+                    static_cast<int64_t>(word_base + std::countr_zero(bits)));
+              }
+            }
+            parts.push_back(std::make_unique<ExactSetRuntimeFilter>(
+                std::move(distinct), true, true));
+          } else {
+            parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
+                lo_, hi_, distinct_count));
+            parts.push_back(std::make_unique<BloomRuntimeFilter>(
+                std::vector<uint64_t>(8, ~uint64_t{0}), 512, distinct_count));
+          }
+          return std::make_shared<const RuntimeFilterGroup>(
+              std::move(parts), std::move(dense_bits), lo_, hi_,
+              std::move(dense_charge));
+        };
+        if (dense_charge.Reserve(dense_bytes)) {
+          bool dense_ok = false;
+          try {
+            dense_bits.assign(words, 0);
+            dense_ok = true;
+          } catch (const std::bad_alloc&) {
+            std::vector<uint64_t>().swap(dense_bits);
+            dense_charge.ReleaseAll();
+          }
+          if (dense_ok) {
+            size_t distinct_count = 0;
+            for (const int64_t key : keys_) {
+              if (key >= lo_ && key <= hi_ &&
+                  SetDenseBit(dense_bits, lo_, key)) {
+                ++distinct_count;
+              }
+            }
+            if (!keep_keys) {
+              ReleaseKeys();
+            }
+            return make_dense_group(distinct_count);
+          }
+        } else if (!keep_keys && words <= 64U) {
+          // Stage tiny bitmaps (<= 512 B) on the stack so `keys_` is freed and
+          // released before reserving/allocating `dense_bits` under tight
+          // grants, with zero uncharged heap overlap.
+          std::array<uint64_t, 64> staged{};
+          size_t distinct_count = 0;
+          for (const int64_t key : keys_) {
+            if (key >= lo_ && key <= hi_) {
+              const uint64_t off =
+                  static_cast<uint64_t>(key) - static_cast<uint64_t>(lo_);
+              const size_t wi = static_cast<size_t>(off >> 6U);
+              const uint64_t bit = uint64_t{1} << (off & 63U);
+              if ((staged[wi] & bit) == 0U) {
+                staged[wi] |= bit;
+                ++distinct_count;
+              }
+            }
+          }
+          ReleaseKeys();
+          if (!dense_charge.Reserve(dense_bytes)) {
+            return MakeFallbackMinMax();
+          }
+          try {
+            dense_bits.assign(
+                staged.begin(),
+                staged.begin() + static_cast<std::ptrdiff_t>(words));
+          } catch (const std::bad_alloc&) {
+            std::vector<uint64_t>().swap(dense_bits);
+            dense_charge.ReleaseAll();
+            return MakeFallbackMinMax();
+          }
+          return make_dense_group(distinct_count);
         }
       }
-      parts.push_back(std::make_unique<ExactSetRuntimeFilter>(
-          std::move(distinct), true, true));
-    } else {
+    }
+    auto build_bloom_group = [&](size_t distinct_count,
+                                 size_t min_distinct_for_fpr,
+                                 bool pass_small_cands)
+        -> std::shared_ptr<const RuntimeFilterGroup> {
+      const size_t max_bytes =
+          bloom_max_bytes_ > 0
+              ? bloom_max_bytes_
+              : BlockedBloomRuntimeFilter::WordsForKeys(distinct_count) *
+                    sizeof(uint64_t);
+      std::vector<int64_t> drained;
+      if (!keep_keys) {
+        drained.swap(keys_);
+      }
+      const std::vector<int64_t>& src = keep_keys ? keys_ : drained;
+      auto release_drained = [&]() noexcept {
+        if (!keep_keys) {
+          std::vector<int64_t>().swap(drained);
+          charge_.ReleaseAll();
+        }
+      };
+      auto bb = TryCreateBudgetedBloom(
+          distinct_count, max_bytes, charge_, charge_.AllowAutoGrow(),
+          /*split_block=*/false, min_distinct_for_fpr);
+      if (bb == nullptr) {
+        release_drained();
+        return MakeFallbackMinMax();
+      }
+      InsertKeysIntoBlockedBloom(src, *bb, charge_, distinct_count);
+      const size_t set_bits = CountSetBitsParallel(bb->Blocks());
+      if (!bb->FinalizeWithSetBitsOrDisable(
+              set_bits, BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+        release_drained();
+        return MakeFallbackMinMax();
+      }
       parts.push_back(
           std::make_unique<MinMaxRuntimeFilter>(lo_, hi_, distinct_count));
-      parts.push_back(std::make_unique<BloomRuntimeFilter>(
-          std::vector<uint64_t>(8, ~uint64_t{0}), 512, distinct_count));
+      parts.push_back(std::move(bb));
+      auto grp = std::make_shared<const RuntimeFilterGroup>(
+          std::move(parts),
+          (pass_small_cands && src.size() <= 64) ? &src : nullptr);
+      release_drained();
+      return grp;
+    };
+    if (keys_.size() > 1000000 && keys_.size() > max_exact_keys) {
+      return build_bloom_group(keys_.size(), /*min_distinct_for_fpr=*/0,
+                               /*pass_small_cands=*/false);
     }
-    return std::make_shared<const RuntimeFilterGroup>(
-        std::move(parts), std::move(dense_bits), lo_, hi_);
+    SortUniqueKeysParallel(keys_, charge_);
+    const size_t distinct_count = keys_.size();
+    if (distinct_count <= max_exact_keys) {
+      std::vector<int64_t> distinct =
+          (!keep_keys && keys_.capacity() <= MulSat(distinct_count, size_t{2}))
+              ? std::move(keys_)
+              : std::vector<int64_t>(keys_.begin(), keys_.end());
+      if (!keep_keys) {
+        ReleaseKeys();
+      }
+      parts.push_back(
+          std::make_unique<ExactSetRuntimeFilter>(std::move(distinct), true));
+      return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
+    }
+    return build_bloom_group(distinct_count, distinct_count,
+                             /*pass_small_cands=*/true);
+  } catch (const std::bad_alloc&) {
+    if (consumed_) {
+      bloom_.reset();
+      ReleaseKeys();
+    }
+    return MakeFallbackMinMax();
+  } catch (const std::length_error&) {
+    if (consumed_) {
+      bloom_.reset();
+      ReleaseKeys();
+    }
+    return MakeFallbackMinMax();
   }
-  if (keys_.size() > 1000000 && keys_.size() > max_exact_keys) {
-    parts.push_back(
-        std::make_unique<MinMaxRuntimeFilter>(lo_, hi_, keys_.size()));
-    parts.push_back(
-        BlockedBloomRuntimeFilter::BuildFromKeys(keys_, keys_.size()));
-    return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
-  }
-  std::vector<int64_t> distinct = keys_;
-  SortUniqueKeys(distinct);
-  if (distinct.size() <= max_exact_keys) {
-    parts.push_back(
-        std::make_unique<ExactSetRuntimeFilter>(std::move(distinct), true));
-    return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
-  }
-  parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
-      distinct.front(), distinct.back(), distinct.size()));
-  parts.push_back(
-      BlockedBloomRuntimeFilter::BuildFromKeys(distinct, distinct.size()));
-  return std::make_shared<const RuntimeFilterGroup>(std::move(parts),
-                                                    &distinct);
 }
 
 bool RuntimeFilterBuilder::CanUseDenseBitmap(int64_t lo, int64_t hi,
@@ -946,57 +1864,259 @@ bool RuntimeFilterGroup::RejectString(std::string_view key) const noexcept {
   }
 }
 
-void StringRuntimeFilterBuilder::Observe(std::string_view key) {
-  IncSat(observations_, 1);
-  if (overflowed_) {
-    return;
+StringRuntimeFilterBuilder::StringRuntimeFilterBuilder(
+    bool case_insensitive, RuntimeFilterBudgetConfig budget) noexcept
+    : charge_(budget.grant, budget.allow_auto_grow),
+      bloom_max_bytes_(budget.bloom_max_bytes),
+      expected_keys_(budget.expected_keys),
+      max_tracked_bytes_(budget.max_tracked_bytes),
+      case_insensitive_(case_insensitive),
+      budget_configured_(budget.grant != nullptr ||
+                         budget.bloom_max_bytes > 0 ||
+                         budget.max_tracked_bytes > 0) {}
+
+StringRuntimeFilterBuilder::StringRuntimeFilterBuilder(
+    StringRuntimeFilterBuilder&& other) noexcept
+    : charge_(std::move(other.charge_)),
+      bloom_max_bytes_(std::exchange(other.bloom_max_bytes_, 0)),
+      expected_keys_(std::exchange(other.expected_keys_, 0)),
+      max_tracked_bytes_(std::exchange(other.max_tracked_bytes_, 0)),
+      case_insensitive_(std::exchange(other.case_insensitive_, false)),
+      saw_null_(std::exchange(other.saw_null_, false)),
+      overflowed_(std::exchange(other.overflowed_, false)),
+      budget_configured_(std::exchange(other.budget_configured_, false)),
+      consumed_(std::exchange(other.consumed_, false)),
+      observations_(std::exchange(other.observations_, 0)),
+      keys_(std::move(other.keys_)),
+      bloom_(std::move(other.bloom_)) {}
+
+StringRuntimeFilterBuilder& StringRuntimeFilterBuilder::operator=(
+    StringRuntimeFilterBuilder&& other) noexcept {
+  if (this != &other) {
+    bloom_.reset();
+    ReleaseExactKeys();
+    charge_ = std::move(other.charge_);
+    bloom_max_bytes_ = std::exchange(other.bloom_max_bytes_, 0);
+    expected_keys_ = std::exchange(other.expected_keys_, 0);
+    max_tracked_bytes_ = std::exchange(other.max_tracked_bytes_, 0);
+    case_insensitive_ = std::exchange(other.case_insensitive_, false);
+    saw_null_ = std::exchange(other.saw_null_, false);
+    overflowed_ = std::exchange(other.overflowed_, false);
+    budget_configured_ = std::exchange(other.budget_configured_, false);
+    consumed_ = std::exchange(other.consumed_, false);
+    observations_ = std::exchange(other.observations_, 0);
+    keys_ = std::move(other.keys_);
+    bloom_ = std::move(other.bloom_);
   }
-  if (keys_.size() >= kMaxTrackedStringKeys) {
-    overflowed_ = true;
-    keys_.clear();
-    return;
-  }
-  keys_.insert(FoldStringKey(key, case_insensitive_));
+  return *this;
 }
 
-void StringRuntimeFilterBuilder::ObserveNull() {
+StringRuntimeFilterBuilder::~StringRuntimeFilterBuilder() noexcept {
+  bloom_.reset();
+  ReleaseExactKeys();
+}
+
+void StringRuntimeFilterBuilder::ReleaseExactKeys() noexcept {
+  std::unordered_set<std::string>().swap(keys_);
+  charge_.ReleaseAll();
+}
+
+void StringRuntimeFilterBuilder::DemoteToBloomOrDrop(
+    std::string_view pending) noexcept {
+  overflowed_ = true;
+  std::unordered_set<std::string> drained;
+  drained.swap(keys_);
+  if (bloom_max_bytes_ == 0 || bloom_ != nullptr) {
+    std::unordered_set<std::string>().swap(drained);
+    charge_.ReleaseAll();
+    if (bloom_ != nullptr) {
+      bloom_->InsertHash(
+          BlockedBloomRuntimeFilter::HashBytesKey(pending, case_insensitive_));
+    }
+    return;
+  }
+  const size_t min_distinct = drained.size() + 1U;
+  const size_t expected = expected_keys_ > 0
+                              ? std::max(expected_keys_, observations_)
+                              : std::numeric_limits<size_t>::max();
+  auto bb = TryCreateBudgetedBloom(expected, bloom_max_bytes_, charge_,
+                                   charge_.AllowAutoGrow(),
+                                   /*split_block=*/true, min_distinct);
+  if (bb != nullptr) {
+    for (const std::string& k : drained) {
+      // `drained` already stores ASCII-folded strings when `case_insensitive_`.
+      bb->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+          k, /*case_insensitive=*/false));
+    }
+    bb->InsertHash(
+        BlockedBloomRuntimeFilter::HashBytesKey(pending, case_insensitive_));
+    bloom_ = std::move(bb);
+  }
+  std::unordered_set<std::string>().swap(drained);
+  charge_.ReleaseAll();
+}
+
+void StringRuntimeFilterBuilder::Observe(std::string_view key) noexcept {
+  if (consumed_) {
+    return;
+  }
+  IncSat(observations_, 1);
+  if (overflowed_) {
+    if (bloom_ != nullptr) {
+      bloom_->InsertHash(
+          BlockedBloomRuntimeFilter::HashBytesKey(key, case_insensitive_));
+    }
+    return;
+  }
+  try {
+    std::string folded = FoldStringKey(key, case_insensitive_);
+    if (keys_.contains(folded)) {
+      return;
+    }
+    // When a Bloom budget is configured, demote right past kMaxExactStringKeys
+    // instead of buffering 65K strings only to discard the set in Build().
+    const size_t exact_cap = (budget_configured_ && bloom_max_bytes_ > 0)
+                                 ? kMaxExactStringKeys
+                                 : kMaxTrackedStringKeys;
+    constexpr size_t kNodeOverhead = 48;
+    const size_t cap = folded.capacity();
+    const size_t entry_bytes =
+        cap > std::numeric_limits<size_t>::max() - kNodeOverhead
+            ? std::numeric_limits<size_t>::max()
+            : kNodeOverhead + cap;
+    if (keys_.size() >= exact_cap ||
+        entry_bytes == std::numeric_limits<size_t>::max() ||
+        (max_tracked_bytes_ > 0 &&
+         (entry_bytes > max_tracked_bytes_ ||
+          charge_.HeldBytes() > max_tracked_bytes_ - entry_bytes)) ||
+        !charge_.Reserve(entry_bytes)) {
+      DemoteToBloomOrDrop(key);
+      return;
+    }
+    const auto [it, inserted] = keys_.insert(std::move(folded));
+    (void)it;
+    if (!inserted) {
+      charge_.Release(entry_bytes);
+    }
+  } catch (const std::bad_alloc&) {
+    DemoteToBloomOrDrop(key);
+  } catch (const std::length_error&) {
+    DemoteToBloomOrDrop(key);
+  }
+}
+
+void StringRuntimeFilterBuilder::ObserveNull() noexcept {
   IncSat(observations_, 1);
   saw_null_ = true;
 }
 
 std::shared_ptr<const RuntimeFilterGroup> StringRuntimeFilterBuilder::Build(
-    bool allow_reject_all) const {
-  if (overflowed_) {
-    return nullptr;
-  }
-  if (keys_.empty()) {
-    return allow_reject_all ? MakeRejectAllGroup() : nullptr;
-  }
-  if (keys_.size() <= kMaxExactStringKeys) {
+    bool allow_reject_all) {
+  try {
+    if (consumed_) {
+      return nullptr;
+    }
+    if (bloom_ != nullptr) {
+      consumed_ = true;
+      const size_t set_bits = CountSetBitsParallel(bloom_->Blocks());
+      if (!bloom_->FinalizeWithSetBitsOrDisable(
+              set_bits, BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+        bloom_.reset();
+        return nullptr;
+      }
+      const size_t distinct_est = bloom_->DistinctKeys();
+      return RuntimeFilterGroup::FromBlockedBloomString(
+          std::move(bloom_), case_insensitive_, distinct_est);
+    }
+    const bool keep_keys = !budget_configured_ && bloom_ == nullptr;
+    if (overflowed_) {
+      if (!keep_keys) {
+        consumed_ = true;
+      }
+      return nullptr;
+    }
+    if (keys_.empty()) {
+      return allow_reject_all ? MakeRejectAllGroup() : nullptr;
+    }
+    if (!keep_keys) {
+      consumed_ = true;
+    }
+    if (keys_.size() <= kMaxExactStringKeys) {
+      if (!keep_keys) {
+        auto grp = std::make_shared<RuntimeFilterGroup>();
+        grp->has_string_filter_ = true;
+        grp->string_case_insensitive_ = case_insensitive_;
+        grp->string_distinct_keys_ = keys_.size();
+        grp->string_charge_ = charge_.SpawnChild(charge_.AllowAutoGrow());
+        grp->string_exact_ = std::move(keys_);
+        (void)charge_.TransferTo(grp->string_charge_, charge_.HeldBytes());
+        ReleaseExactKeys();
+        return grp;
+      }
+      // Declared before `copy` so unwinding frees memory before release.
+      auto copy_charge = charge_.SpawnChild(charge_.AllowAutoGrow());
+      if (!copy_charge.Reserve(charge_.HeldBytes())) {
+        return nullptr;
+      }
+      std::unordered_set<std::string> copy(keys_);
+      auto grp = std::make_shared<RuntimeFilterGroup>();
+      grp->has_string_filter_ = true;
+      grp->string_case_insensitive_ = case_insensitive_;
+      grp->string_distinct_keys_ = copy.size();
+      grp->string_charge_ = std::move(copy_charge);
+      grp->string_exact_ = std::move(copy);
+      return grp;
+    }
+    const size_t bits = BloomRuntimeFilter::BitsForKeys(keys_.size());
+    const size_t word_count = bits / 64U;
+    const size_t word_bytes = MulSat(word_count, sizeof(uint64_t));
+    if (word_count == 0 || word_bytes == std::numeric_limits<size_t>::max()) {
+      if (!keep_keys) {
+        ReleaseExactKeys();
+      }
+      return nullptr;
+    }
+    // Declared before `words` so unwinding frees memory before release.
+    auto bloom_charge = charge_.SpawnChild(charge_.AllowAutoGrow());
+    if (!bloom_charge.Reserve(word_bytes)) {
+      if (!keep_keys) {
+        ReleaseExactKeys();
+      }
+      return nullptr;
+    }
+    std::vector<uint64_t> words(word_count, 0);
+    for (const std::string& k : keys_) {
+      VisitStringBloomBits(HashStringBase(k, false), bits - 1,
+                           [&](size_t w, uint64_t bit) {
+                             words[w] |= bit;
+                             return true;
+                           });
+    }
     auto grp = std::make_shared<RuntimeFilterGroup>();
     grp->has_string_filter_ = true;
+    grp->string_use_bloom_ = true;
     grp->string_case_insensitive_ = case_insensitive_;
     grp->string_distinct_keys_ = keys_.size();
-    grp->string_exact_ = keys_;
+    grp->string_charge_ = std::move(bloom_charge);
+    grp->string_bloom_bits_ = std::move(words);
+    grp->string_bloom_mask_ = bits - 1;
+    if (!keep_keys) {
+      ReleaseExactKeys();
+    }
     return grp;
+  } catch (const std::bad_alloc&) {
+    if (consumed_) {
+      bloom_.reset();
+      ReleaseExactKeys();
+    }
+    return nullptr;
+  } catch (const std::length_error&) {
+    if (consumed_) {
+      bloom_.reset();
+      ReleaseExactKeys();
+    }
+    return nullptr;
   }
-  const size_t bits = BloomRuntimeFilter::BitsForKeys(keys_.size());
-  std::vector<uint64_t> words(bits / 64, 0);
-  for (const std::string& k : keys_) {
-    VisitStringBloomBits(HashStringBase(k, false), bits - 1,
-                         [&](size_t w, uint64_t bit) {
-                           words[w] |= bit;
-                           return true;
-                         });
-  }
-  auto grp = std::make_shared<RuntimeFilterGroup>();
-  grp->has_string_filter_ = true;
-  grp->string_use_bloom_ = true;
-  grp->string_case_insensitive_ = case_insensitive_;
-  grp->string_distinct_keys_ = keys_.size();
-  grp->string_bloom_bits_ = std::move(words);
-  grp->string_bloom_mask_ = bits - 1;
-  return grp;
 }
 
 void RecordRuntimeFilterPushdown(

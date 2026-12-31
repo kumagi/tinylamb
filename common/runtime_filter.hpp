@@ -20,10 +20,50 @@
 
 #include "common/constants.hpp"
 #include "common/hash.hpp"
+#include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "common/value_type.hpp"
 
 namespace tinylamb {
+
+namespace runtime_filter_detail {
+
+// Tracks runtime-filter memory against a QueryMemoryGrant (guarded by its
+// LifetimeAnchor, with optional auto-grow suppression) when non-null, or
+// ProcessMemoryBudget::Global() (kQuery) when null. Always declare BEFORE
+// owned heap buffers so destruction frees memory before releasing the charge.
+class FilterMemoryCharge {
+ public:
+  explicit FilterMemoryCharge(QueryMemoryGrant* grant = nullptr,
+                              bool allow_auto_grow = true) noexcept;
+  FilterMemoryCharge(const FilterMemoryCharge&) = delete;
+  FilterMemoryCharge& operator=(const FilterMemoryCharge&) = delete;
+  FilterMemoryCharge(FilterMemoryCharge&& other) noexcept;
+  FilterMemoryCharge& operator=(FilterMemoryCharge&& other) noexcept;
+  ~FilterMemoryCharge() { ReleaseAll(); }
+
+  [[nodiscard]] bool Reserve(size_t bytes) noexcept;
+  void Release(size_t bytes) noexcept;
+  void ReleaseAll() noexcept;
+  [[nodiscard]] size_t TransferTo(FilterMemoryCharge& dst,
+                                  size_t bytes) noexcept;
+  // Creates a zero-held sibling bound to the same `grant_` and `alive_` anchor
+  // without dereferencing `grant_`.
+  [[nodiscard]] FilterMemoryCharge SpawnChild(
+      bool allow_auto_grow) const noexcept;
+  [[nodiscard]] size_t HeldBytes() const noexcept { return held_bytes_; }
+  [[nodiscard]] QueryMemoryGrant* Grant() const noexcept { return grant_; }
+  [[nodiscard]] bool AllowAutoGrow() const noexcept { return allow_auto_grow_; }
+
+ private:
+  QueryMemoryGrant* grant_{nullptr};
+  std::weak_ptr<const QueryMemoryGrant::LifetimeAnchor> alive_;
+  ProcessMemoryCharge global_{MemoryPoolKind::kQuery};
+  size_t held_bytes_{0};
+  bool allow_auto_grow_{true};
+};
+
+}  // namespace runtime_filter_detail
 
 enum class RuntimeFilterKind : uint8_t {
   kExactSet,
@@ -158,7 +198,7 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
   [[nodiscard]] size_t DistinctKeys() const override { return distinct_keys_; }
   [[nodiscard]] size_t MemoryBytes() const override;
   [[nodiscard]] size_t ChargedBytes() const noexcept {
-    return grant_cache_.HeldBytes();
+    return charge_.HeldBytes();
   }
   [[nodiscard]] std::span<const uint64_t> Blocks() const noexcept {
     return blocks_;
@@ -225,22 +265,31 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
       size_t expected_keys, size_t max_bytes, bool split_block = true) noexcept;
   [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter> BuildFromKeys(
       std::span<const int64_t> keys, size_t distinct_keys);
-  // Allocates a power-of-two-block filter bounded by `max_bytes` and, when
-  // `grant != nullptr`, charged against `grant`. Returns nullptr if `max_bytes`
-  // cannot hold a single block or if the grant/allocation fails.
+  // Allocates a power-of-two-block filter bounded by `max_bytes` and charged
+  // against `grant` (or `ProcessMemoryBudget::Global()` kQuery when `grant` is
+  // null). Returns nullptr if `max_bytes` cannot hold a single block or if the
+  // reservation/allocation fails.
   [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter>
   CreateBudgeted(size_t expected_keys, size_t max_bytes,
-                 QueryMemoryGrant* grant = nullptr, bool split_block = true);
+                 QueryMemoryGrant* grant = nullptr, bool split_block = true,
+                 bool allow_auto_grow = true);
+  // Same as `CreateBudgeted`, charging against a pre-bound `FilterMemoryCharge`
+  // (e.g. from `SpawnChild`) without dereferencing `QueryMemoryGrant*` outside
+  // its lifetime anchor.
+  [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter>
+  CreateBudgetedWithCharge(size_t expected_keys, size_t max_bytes,
+                           runtime_filter_detail::FilterMemoryCharge charge,
+                           bool split_block = true);
 
  private:
   BlockedBloomRuntimeFilter(std::vector<uint64_t> blocks, size_t distinct_keys,
                             bool split_block,
-                            QueryMemoryGrant::LocalBatchCache grant_cache);
+                            runtime_filter_detail::FilterMemoryCharge charge);
   void DisableAndRelease() noexcept;
 
   // Declared before `blocks_` so destruction frees heap memory before releasing
-  // the grant reservation.
-  QueryMemoryGrant::LocalBatchCache grant_cache_;
+  // the memory reservation.
+  runtime_filter_detail::FilterMemoryCharge charge_;
   std::vector<uint64_t> blocks_;
   uint64_t block_mask_{0};
   size_t distinct_keys_{0};
@@ -279,7 +328,9 @@ class
       const std::vector<int64_t>* sorted_distinct_keys = nullptr);
   RuntimeFilterGroup(std::vector<std::unique_ptr<RuntimeFilter>> parts,
                      std::vector<uint64_t> prebuilt_dense_bits, int64_t lo,
-                     int64_t hi);
+                     int64_t hi,
+                     runtime_filter_detail::FilterMemoryCharge dense_charge =
+                         runtime_filter_detail::FilterMemoryCharge{});
   ~RuntimeFilterGroup();
   RuntimeFilterGroup(const RuntimeFilterGroup&) = delete;
   RuntimeFilterGroup& operator=(const RuntimeFilterGroup&) = delete;
@@ -703,6 +754,8 @@ class
   }
 
   std::vector<std::unique_ptr<RuntimeFilter>> parts_;
+  // Declared before `dense_bits_` so destruction frees memory before release.
+  runtime_filter_detail::FilterMemoryCharge dense_charge_;
   std::vector<uint64_t> dense_bits_;
   const std::vector<int64_t>* exact_keys_{nullptr};
   const ExactSetRuntimeFilter* exact_set_only_{nullptr};
@@ -717,6 +770,9 @@ class
   bool has_string_filter_{false};
   bool string_case_insensitive_{false};
   bool string_use_bloom_{false};
+  // Declared before `string_exact_` and `string_bloom_bits_` so destruction
+  // frees heap memory before releasing the reservation.
+  runtime_filter_detail::FilterMemoryCharge string_charge_;
   std::unordered_set<std::string> string_exact_;
   std::vector<uint64_t> string_bloom_bits_;
   size_t string_bloom_mask_{0};
@@ -734,6 +790,16 @@ class
   alignas(64) mutable std::atomic<uint64_t> adaptive_bypass_saved_{0};
 };
 
+// Budget and Bloom-demotion settings shared by INT64 and string/composite
+// runtime-filter builders.
+struct RuntimeFilterBudgetConfig {
+  QueryMemoryGrant* grant{nullptr};
+  size_t bloom_max_bytes{0};
+  size_t expected_keys{0};
+  size_t max_tracked_bytes{0};
+  bool allow_auto_grow{true};
+};
+
 class StringRuntimeFilterBuilder {
  public:
   static constexpr size_t kMaxExactStringKeys = 4096;
@@ -741,20 +807,49 @@ class StringRuntimeFilterBuilder {
 
   explicit StringRuntimeFilterBuilder(bool case_insensitive = false)
       : case_insensitive_(case_insensitive) {}
+  StringRuntimeFilterBuilder(bool case_insensitive,
+                             RuntimeFilterBudgetConfig budget) noexcept;
+  StringRuntimeFilterBuilder(const StringRuntimeFilterBuilder&) = delete;
+  StringRuntimeFilterBuilder& operator=(const StringRuntimeFilterBuilder&) =
+      delete;
+  StringRuntimeFilterBuilder(StringRuntimeFilterBuilder&& other) noexcept;
+  StringRuntimeFilterBuilder& operator=(
+      StringRuntimeFilterBuilder&& other) noexcept;
+  ~StringRuntimeFilterBuilder() noexcept;
 
-  void Observe(std::string_view key);
-  void ObserveNull();
+  void Observe(std::string_view key) noexcept;
+  void ObserveNull() noexcept;
   [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
+  [[nodiscard]] bool HasBloom() const noexcept { return bloom_ != nullptr; }
   [[nodiscard]] size_t DistinctKeys() const noexcept { return keys_.size(); }
+  [[nodiscard]] size_t ChargedBytes() const noexcept {
+    return charge_.HeldBytes() +
+           (bloom_ != nullptr ? bloom_->ChargedBytes() : 0);
+  }
+  // For budgeted or Bloom-backed builders, consumes internal buffered
+  // keys/Bloom (subsequent calls on a non-empty builder return nullptr).
+  // Unbudgeted builders without a Bloom filter remain reusable across calls.
   [[nodiscard]] std::shared_ptr<const RuntimeFilterGroup> Build(
-      bool allow_reject_all = false) const;
+      bool allow_reject_all = false);
 
  private:
+  void DemoteToBloomOrDrop(std::string_view pending) noexcept;
+  void ReleaseExactKeys() noexcept;
+
+  // Declared before `keys_` and `bloom_` so destruction frees heap memory
+  // before releasing the reservation.
+  runtime_filter_detail::FilterMemoryCharge charge_{};
+  size_t bloom_max_bytes_{0};
+  size_t expected_keys_{0};
+  size_t max_tracked_bytes_{0};
   bool case_insensitive_{false};
   bool saw_null_{false};
   bool overflowed_{false};
+  bool budget_configured_{false};
+  bool consumed_{false};
   size_t observations_{0};
   std::unordered_set<std::string> keys_;
+  std::unique_ptr<BlockedBloomRuntimeFilter> bloom_;
 };
 
 struct RuntimeFilterPushdownRecord {
@@ -802,32 +897,51 @@ inline void AppendTupleKeyString(std::string* buf, std::string_view s,
   }
 }
 
-// Ingests build-side INT64 keys: ExactSet for small domains, MinMax + Bloom
-// for medium/large, MinMax on overflow, RejectAll if empty.
+// Ingests build-side INT64 keys under a QueryMemoryGrant (or
+// ProcessMemoryBudget when grant is null): ExactSet for small domains, MinMax +
+// BlockedBloom for medium/large, budgeted BlockedBloom demotion (or MinMax if
+// bloom_max_bytes == 0 / budget exhausted / allocation failure) on overflow,
+// RejectAll if empty.
 class RuntimeFilterBuilder {
  public:
   static constexpr size_t kMaxExactKeys = 4096;
+  static constexpr size_t kDefaultJoinTrackedKeys = 1'048'576;
   static constexpr size_t kMaxTrackedKeys = 2000000;
   static constexpr size_t kMaxJoinTrackedKeys = 16000000;
+  static constexpr size_t kMinJoinBloomBytes = size_t{256} << 10;
+  static constexpr size_t kMaxJoinBloomBytes = size_t{16} << 20;
 
   explicit RuntimeFilterBuilder(size_t max_tracked_keys = kMaxTrackedKeys)
       : max_tracked_keys_(max_tracked_keys) {}
+  RuntimeFilterBuilder(size_t max_tracked_keys,
+                       RuntimeFilterBudgetConfig budget) noexcept;
+  RuntimeFilterBuilder(const RuntimeFilterBuilder&) = delete;
+  RuntimeFilterBuilder& operator=(const RuntimeFilterBuilder&) = delete;
+  RuntimeFilterBuilder(RuntimeFilterBuilder&& other) noexcept;
+  RuntimeFilterBuilder& operator=(RuntimeFilterBuilder&& other) noexcept;
+  ~RuntimeFilterBuilder() noexcept;
 
-  void Observe(int64_t key);
-  void Observe(std::span<const int64_t> keys);
-  void Reserve(size_t count) {
-    keys_.reserve(std::min(count, max_tracked_keys_));
+  void Observe(int64_t key) noexcept;
+  void Observe(std::span<const int64_t> keys) noexcept;
+  void Reserve(size_t count) noexcept;
+  void ObserveNull() noexcept;
+  [[nodiscard]] size_t DistinctKeys() const noexcept { return keys_.size(); }
+  [[nodiscard]] size_t Observations() const noexcept { return observations_; }
+  [[nodiscard]] size_t ChargedBytes() const noexcept {
+    return charge_.HeldBytes() +
+           (bloom_ != nullptr ? bloom_->ChargedBytes() : 0);
   }
-  void ObserveNull();
-  [[nodiscard]] size_t DistinctKeys() const { return keys_.size(); }
-  [[nodiscard]] size_t Observations() const { return observations_; }
-  [[nodiscard]] bool saw_null() const { return saw_null_; }
-  [[nodiscard]] bool empty() const { return observations_ == 0; }
-  [[nodiscard]] bool overflowed() const { return overflowed_; }
+  [[nodiscard]] bool saw_null() const noexcept { return saw_null_; }
+  [[nodiscard]] bool empty() const noexcept { return observations_ == 0; }
+  [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
+  [[nodiscard]] bool HasBloom() const noexcept { return bloom_ != nullptr; }
 
+  // For budgeted or Bloom-backed builders, consumes internal buffered
+  // keys/Bloom (subsequent calls on a non-empty builder return a sound MinMax
+  // fallback, or nullptr on allocation failure). Unbudgeted builders without a
+  // Bloom filter remain reusable across repeated calls.
   [[nodiscard]] std::shared_ptr<const RuntimeFilterGroup> Build(
-      bool allow_reject_all = false,
-      size_t max_exact_keys = kMaxExactKeys) const;
+      bool allow_reject_all = false, size_t max_exact_keys = kMaxExactKeys);
   [[nodiscard]] static bool CanUseDenseBitmap(int64_t lo, int64_t hi,
                                               size_t key_count,
                                               size_t* words_out) noexcept;
@@ -835,12 +949,29 @@ class RuntimeFilterBuilder {
       const std::vector<int64_t>& keys, size_t max_exact_keys = kMaxExactKeys);
 
  private:
+  [[nodiscard]] size_t KeyCapacityLimit() const noexcept;
+  [[nodiscard]] bool TryGrowKeys(size_t want, size_t cap_limit) noexcept;
+  void ReleaseKeys() noexcept;
+  void DemoteToBloomOrMinMax(std::span<const int64_t> pending) noexcept;
+  [[nodiscard]] std::shared_ptr<const RuntimeFilterGroup> MakeFallbackMinMax()
+      const noexcept;
+
+  // Declared before `keys_` and `bloom_` so destruction frees heap memory
+  // before releasing the reservation.
+  runtime_filter_detail::FilterMemoryCharge charge_{};
   size_t max_tracked_keys_{kMaxTrackedKeys};
+  size_t max_tracked_bytes_{0};
+  size_t bloom_max_bytes_{0};
+  size_t expected_keys_{0};
+  size_t compacted_floor_{0};
   std::vector<int64_t> keys_;
+  std::unique_ptr<BlockedBloomRuntimeFilter> bloom_;
   size_t observations_{0};
   bool saw_null_{false};
   bool overflowed_{false};
   bool has_key_{false};
+  bool budget_configured_{false};
+  bool consumed_{false};
   int64_t lo_{0};
   int64_t hi_{0};
 };
