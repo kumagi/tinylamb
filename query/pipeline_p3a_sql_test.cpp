@@ -799,7 +799,7 @@ TEST_F(PipelineP3aSqlTest, DerivedWindowTopKExecutesWithoutLegacySource) {
 TEST_F(PipelineP3aSqlTest, PipelineLoweringScalesDopAndClampsUnderAlwaysSpill) {
   OocKnobsResetGuard reset_knobs;
   EnvVarGuard no_analyze_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
-  PopulateJoinAggDataset(this, /*fact_rows=*/9000, /*dim_rows=*/200);
+  PopulateJoinAggDataset(this, /*fact_rows=*/34000, /*dim_rows=*/200);
   ASSERT_TRUE(Run("ANALYZE TABLE fact;").HasValue());
   ASSERT_TRUE(Run("ANALYZE TABLE dim;").HasValue());
   EnvVarGuard mode_guard("TINYLAMB_EXEC_ENGINE", "pipeline");

@@ -7186,22 +7186,43 @@ void HighLowering::FinalizeGraphPasses(const HighMemory& memory,
   size_t raw_est = std::max(memory.working_set, memory.stream);
   if (!raw_est && !memory.input.KnownEmpty())
     raw_est = kUnknownCardinalityGrantFloor;
+  auto stage_grant_dop = [&](const PipelineStage& stage) -> size_t {
+    if (stage.sink == nullptr || !stage.sink->SupportsParallelConsume()) {
+      return 1;
+    }
+    size_t dop = std::max<size_t>(1, graph->requested_dop);
+    if (dop <= 1 || !graph->auto_dop_minimum.has_value() ||
+        stage.source == nullptr) {
+      return dop;
+    }
+    const auto rows = stage.source->EstimatedRowCount();
+    if (!rows || *rows == 0) {
+      return dop;
+    }
+    const size_t rpw = AutoStageRowsPerWorker(
+        stage.source.get(), stage.operators, stage.sink.get());
+    if (*rows / rpw < dop) {
+      dop = std::max<size_t>(
+          1, static_cast<size_t>(*rows / rpw + (*rows % rpw != 0)));
+    }
+    return dop;
+  };
   if (graph->requested_dop > 1 && !memory.input.KnownEmpty()) {
     for (const PipelineStage& stage : graph->stages) {
       if (stage.sink != nullptr && stage.sink->SupportsParallelConsume()) {
         const size_t wmin = std::max<size_t>(
             size_t{64} << 10, stage.sink->MinWorkerBudgetBytes());
+        const size_t stage_dop = stage_grant_dop(stage);
         // 4x headroom keeps active-consumer splits from dropping DOP.
-        raw_est = std::max(
-            raw_est,
-            SaturatingMul(SaturatingMul(wmin, graph->requested_dop), 4));
+        raw_est =
+            std::max(raw_est, SaturatingMul(SaturatingMul(wmin, stage_dop), 4));
       }
     }
   }
   for (const PipelineStage& stage : graph->stages) {
     if (stage.sink)
-      raw_est = std::max(raw_est,
-                         stage.sink->PreferredGrantBytes(graph->requested_dop));
+      raw_est = std::max(
+          raw_est, stage.sink->PreferredGrantBytes(stage_grant_dop(stage)));
   }
   graph->estimated_grant_bytes = PipelineGrantRequestBytes(raw_est);
   graph->min_grant_bytes = std::max<size_t>(size_t{64} << 10, memory.minimum);

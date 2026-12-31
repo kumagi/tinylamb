@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <bitset>
 #include <cassert>
 #include <cerrno>
@@ -93,10 +94,14 @@ namespace {
 inline constexpr auto kAcq = std::memory_order_acquire;
 inline constexpr auto kRel = std::memory_order_release;
 inline constexpr auto kAcqRel = std::memory_order_acq_rel;
+inline constexpr auto kSeqCst = std::memory_order_seq_cst;
 inline constexpr auto kRlx = std::memory_order_relaxed;
 
 constexpr size_t kDefaultMaxPoolWorkers = 256;
 constexpr size_t kHardMaxPoolWorkers = 1024;
+constexpr size_t kWorkersPerParkGroup = 8;
+constexpr size_t kMaxParkGroups =
+    (kHardMaxPoolWorkers + kWorkersPerParkGroup - 1) / kWorkersPerParkGroup;
 constexpr size_t kAdaptiveSpinIters = 512;
 
 inline void CpuRelax() noexcept {
@@ -334,11 +339,13 @@ class TaskScheduler {
       stopping_.store(true, kRel);
       count = worker_count_.load(kAcq);
     }
-    for (size_t i = 0; i < count; ++i) {
+    const size_t groups =
+        (count + kWorkersPerParkGroup - 1) / kWorkersPerParkGroup;
+    for (size_t g = 0; g < groups; ++g) {
       {
-        std::scoped_lock lk(workers_[i]->mu);
+        std::scoped_lock lk(park_groups_[g].mu);
       }
-      workers_[i]->cv.notify_one();
+      park_groups_[g].cv.notify_all();
     }
     for (size_t i = 0; i < count; ++i) {
       if (workers_[i]->thread.joinable()) {
@@ -383,6 +390,7 @@ class TaskScheduler {
           const size_t idx = (start + i) % total;
           if (!chosen.test(idx) &&
               (pass == 1 || (!workers_[idx]->busy.load(kRlx) &&
+                             workers_[idx]->inbox.load(kRlx) == nullptr &&
                              workers_[idx]->queued_hint.load(kRlx) == 0))) {
             chosen.set(idx);
             targets[selected++] = static_cast<uint16_t>(idx);
@@ -392,73 +400,129 @@ class TaskScheduler {
     }
 
     batch->pending_helpers.store(helpers, kRlx);
+    global_queued_tokens_.fetch_add(helpers, kRlx);
+    std::array<uint64_t, (kMaxParkGroups + 63) / 64> wake_groups{};
+    bool any_wake = false;
+    auto mark_wake = [&](uint16_t worker_idx) noexcept {
+      const size_t group = worker_idx / kWorkersPerParkGroup;
+      wake_groups[group / 64] |= uint64_t{1} << (group % 64);
+      any_wake = true;
+    };
     size_t pushed = 0;
     try {
       for (size_t i = 0; i < helpers; ++i) {
         const uint16_t worker_idx = targets[i];
         Worker& w = *workers_[worker_idx];
-        bool should_notify = false;
-        {
+        TaskBatch* expected = nullptr;
+        if (!w.inbox.compare_exchange_strong(expected, batch, kSeqCst, kRlx)) {
           std::scoped_lock lk(w.mu);
           w.deque.PushBack(batch);
-          w.queued_hint.store(w.deque.size, kRlx);
-          global_queued_tokens_.fetch_add(1, kRlx);
-          should_notify = w.sleeping;
+          w.queued_hint.store(w.deque.size, kSeqCst);
+        }
+        // Dekker pair with Work(): inbox CAS / queued_hint store (seq_cst)
+        // happens before reading sleeping (seq_cst); Work() stores sleeping
+        // (seq_cst) before checking inbox and queued_hint (seq_cst) under
+        // ParkGroup::mu, so a sleeping helper cannot miss a wakeup.
+        if (w.sleeping.load(kSeqCst)) {
+          mark_wake(worker_idx);
         }
         batch->RecordPushedWorker(worker_idx);
         ++pushed;
-        if (should_notify) {
-          w.cv.notify_one();
-        }
       }
     } catch (...) {
+      global_queued_tokens_.fetch_sub(helpers - pushed, kRlx);
       if (pushed == 0) {
         FinishBatch();
         return false;
       }
       batch->unpushed_tokens = helpers - pushed;
     }
+    if (any_wake) {
+      for (size_t wi = 0; wi < wake_groups.size(); ++wi) {
+        uint64_t bits = wake_groups[wi];
+        while (bits != 0) {
+          const size_t bit = static_cast<size_t>(std::countr_zero(bits));
+          bits &= bits - 1;
+          ParkGroup& pg = park_groups_[wi * 64 + bit];
+          {
+            std::scoped_lock lk(pg.mu);
+          }
+          pg.cv.notify_all();
+        }
+      }
+    }
     return true;
   }
 
   void FinishBatch() noexcept { in_flight_batches_.fetch_sub(1, kAcqRel); }
 
-  size_t ReclaimUnclaimed(const TaskBatch* batch) noexcept {
+  size_t ReclaimUnclaimed(TaskBatch* batch) noexcept {
     size_t reclaimed = 0;
     for (size_t i = 0; i < batch->pushed_worker_count; ++i) {
       Worker& w = *workers_[batch->PushedWorkerAt(i)];
+      TaskBatch* expected = batch;
+      if (w.inbox.load(kRlx) == expected &&
+          w.inbox.compare_exchange_strong(expected, nullptr, kAcqRel, kRlx)) {
+        ++reclaimed;
+        continue;
+      }
       if (w.queued_hint.load(kRlx) == 0) {
         continue;
       }
       std::scoped_lock lk(w.mu);
       if (w.deque.EraseOne(batch)) {
-        w.queued_hint.store(w.deque.size, kRlx);
-        global_queued_tokens_.fetch_sub(1, kRlx);
+        w.queued_hint.store(w.deque.size, kSeqCst);
         ++reclaimed;
       }
+    }
+    if (reclaimed > 0) {
+      global_queued_tokens_.fetch_sub(reclaimed, kRlx);
     }
     return reclaimed;
   }
 
  private:
+  // Batches sleeping-worker notifications across kWorkersPerParkGroup helpers.
+  // Acquired strictly in disjoint scopes from pool_mu_, Worker::mu, and
+  // TaskBatch::mutex.
+  struct alignas(64)
+      ParkGroup {  // NOLINT(clang-analyzer-optin.performance.Padding)
+    std::mutex mu;
+    std::condition_variable cv;
+  };
+
   struct alignas(64)
       Worker {  // NOLINT(clang-analyzer-optin.performance.Padding)
-    alignas(64) std::mutex mu;
-    std::condition_variable cv;
-    WorkerDeque deque;
-    bool sleeping{false};
+    alignas(64) std::atomic<TaskBatch*> inbox{nullptr};
+    std::atomic<bool> sleeping{false};
     alignas(64) std::atomic<bool> busy{false};
     alignas(64) std::atomic<size_t> queued_hint{0};
+    alignas(64) std::mutex mu;
+    WorkerDeque deque;
     std::jthread thread;
   };
 
   TaskBatch* PopWorkerLocked(Worker& w, bool from_front) noexcept {
     TaskBatch* batch = w.deque.Pop(from_front);
     if (batch != nullptr) {
-      w.queued_hint.store(w.deque.size, kRlx);
+      w.queued_hint.store(w.deque.size, kSeqCst);
       global_queued_tokens_.fetch_sub(1, kRlx);
     }
     return batch;
+  }
+
+  TaskBatch* TryPopSelf(Worker& w) noexcept {
+    if (w.inbox.load(kRlx) != nullptr) {
+      if (TaskBatch* b = w.inbox.exchange(nullptr, kAcqRel)) {
+        global_queued_tokens_.fetch_sub(1, kRlx);
+        return b;
+      }
+    }
+    if (w.queued_hint.load(kRlx) != 0) {
+      std::scoped_lock lk(w.mu);
+      return PopWorkerLocked(w, false);
+    }
+    return nullptr;
   }
 
   bool EnsureWorkers(size_t target) noexcept {
@@ -497,11 +561,19 @@ class TaskScheduler {
     const size_t offset = (++steal_cursor) % total;
     for (size_t step = 0; step < total; ++step) {
       const size_t victim_idx = (offset + step) % total;
-      if (victim_idx == self_idx ||
-          workers_[victim_idx]->queued_hint.load(kRlx) == 0) {
+      if (victim_idx == self_idx) {
         continue;
       }
       Worker& victim = *workers_[victim_idx];
+      if (victim.inbox.load(kRlx) != nullptr) {
+        if (TaskBatch* b = victim.inbox.exchange(nullptr, kAcqRel)) {
+          global_queued_tokens_.fetch_sub(1, kRlx);
+          return b;
+        }
+      }
+      if (victim.queued_hint.load(kRlx) == 0) {
+        continue;
+      }
       std::unique_lock lk(victim.mu, std::try_to_lock);
       if (lk.owns_lock()) {
         if (TaskBatch* b = PopWorkerLocked(victim, true)) {
@@ -551,12 +623,10 @@ class TaskScheduler {
     Worker& self = *workers_[self_idx];
     std::optional<platform::CpuSet> current_affinity;
     size_t steal_cursor = self_idx;
+    ParkGroup& park_group = park_groups_[self_idx / kWorkersPerParkGroup];
     auto poll_work = [&]() -> TaskBatch* {
-      if (self.queued_hint.load(kRlx) != 0) {
-        std::scoped_lock lk(self.mu);
-        if (TaskBatch* b = PopWorkerLocked(self, false)) {
-          return b;
-        }
+      if (TaskBatch* b = TryPopSelf(self)) {
+        return b;
       }
       return TrySteal(self_idx, worker_count_.load(kAcq), steal_cursor);
     };
@@ -570,17 +640,15 @@ class TaskScheduler {
         batch = poll_work();
       }
       if (batch == nullptr) {
-        std::unique_lock lk(self.mu);
-        if (self.deque.size == 0) {
-          if (stopping_.load(kAcq)) {
-            return;
-          }
-          self.sleeping = true;
-          self.cv.wait(
-              lk, [&] { return self.deque.size != 0 || stopping_.load(kAcq); });
-          self.sleeping = false;
-        }
-        batch = PopWorkerLocked(self, false);
+        std::unique_lock lk(park_group.mu);
+        self.sleeping.store(true, kSeqCst);
+        park_group.cv.wait(lk, [&] {
+          return self.inbox.load(kSeqCst) != nullptr ||
+                 self.queued_hint.load(kSeqCst) != 0 || stopping_.load(kAcq);
+        });
+        self.sleeping.store(false, kRlx);
+        lk.unlock();
+        batch = TryPopSelf(self);
         if (batch == nullptr) {
           if (stopping_.load(kAcq)) {
             return;
@@ -595,6 +663,7 @@ class TaskScheduler {
   }
 
   alignas(64) std::mutex pool_mu_;
+  std::array<ParkGroup, kMaxParkGroups> park_groups_{};
   std::array<std::unique_ptr<Worker>, kHardMaxPoolWorkers> workers_{};
   alignas(64) std::atomic<size_t> worker_count_{0};
   alignas(64) std::atomic<size_t> dispatch_cursor_{0};

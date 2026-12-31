@@ -635,4 +635,60 @@ TEST(ParallelWorkTest, ScopedRejectBackgroundTasksRejectsOnlyWithinScope) {
   EXPECT_EQ(executed.load(std::memory_order_acquire), 1U);
 }
 
+TEST(ParallelWorkTest, LockFreeSubmitAndBatchedParkGroupsStressNoLostWakeups) {
+  const std::array<size_t, 5> sizes{2, 8, 10, 17, 32};
+  std::atomic<size_t> total_cold{0};
+  for (int round = 0; round < 4; ++round) {
+    for (const size_t n : sizes) {
+      std::vector<std::atomic<int>> seen(n);
+      for (auto& c : seen) c.store(0, std::memory_order_relaxed);
+
+      const Status st = RunParallelTasks(n, [&](size_t idx) {
+        seen[idx].fetch_add(1, std::memory_order_relaxed);
+      });
+
+      ASSERT_TRUE(st.ok()) << st;
+      for (const auto& c : seen) {
+        EXPECT_EQ(c.load(std::memory_order_relaxed), 1);
+      }
+      total_cold.fetch_add(n, std::memory_order_relaxed);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  constexpr size_t kCoordinators = 6;
+  constexpr size_t kIters = 32;
+  constexpr size_t kTasks = 24;
+  std::atomic<size_t> total_concurrent{0};
+  std::atomic<size_t> failures{0};
+  std::vector<std::jthread> threads;
+  threads.reserve(kCoordinators);
+  for (size_t t = 0; t < kCoordinators; ++t) {
+    threads.emplace_back([&] {
+      for (size_t iter = 0; iter < kIters; ++iter) {
+        std::array<std::atomic<int>, kTasks> seen{};
+        const Status st = RunParallelTasks(kTasks, [&](size_t idx) {
+          seen[idx].fetch_add(1, std::memory_order_relaxed);
+        });
+        if (!st.ok()) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        for (const auto& c : seen) {
+          if (c.load(std::memory_order_relaxed) != 1) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        total_concurrent.fetch_add(kTasks, std::memory_order_relaxed);
+      }
+    });
+  }
+  threads.clear();
+
+  EXPECT_EQ(total_cold.load(std::memory_order_relaxed), 4U * 69U);
+  EXPECT_EQ(failures.load(std::memory_order_relaxed), 0U);
+  EXPECT_EQ(total_concurrent.load(std::memory_order_relaxed),
+            kCoordinators * kIters * kTasks);
+}
+
 }  // namespace tinylamb

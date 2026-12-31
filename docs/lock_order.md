@@ -239,12 +239,15 @@ waiting on an outer one.
 10. Executor, pipeline, and shared work-stealing pool (`common/parallel_work.cpp`,
     `executor/detail/pipeline/`, `executor/detail/relation.*`):
     - `TaskScheduler::pool_mu_` (worker creation / `stopping_` flag),
-      per-worker `Worker::mu` (its `WorkerDeque` and `sleeping` flag;
-      `TrySteal` uses `std::try_to_lock`), and per-batch `TaskBatch::mutex`
-      (`error`, completion publication, and waiter signaling) are acquired in
-      disjoint scopes without nesting; task bodies execute strictly **outside**
-      all three mutexes so nested dispatch and caller work-helping cannot
-      deadlock.
+      per-worker `Worker::mu` (overflow `WorkerDeque` when the lock-free
+      `Worker::inbox` atomic slot is occupied; `TrySteal` uses
+      `std::try_to_lock`), per-group `TaskScheduler::ParkGroup::mu` (batched
+      parking/wakeup condition variable across 8 workers, paired with
+      `seq_cst` Dekker ordering on `Worker::inbox` / `Worker::queued_hint` and
+      `Worker::sleeping`), and per-batch `TaskBatch::mutex` (`error`,
+      completion publication, and waiter signaling) are acquired in disjoint
+      scopes without nesting; task bodies execute strictly **outside** all
+      four mutexes so nested dispatch and caller work-helping cannot deadlock.
     - `PipelineExecutor` stage-local `source_mu` (used only when
       `!source->SupportsParallelPull()`; bypassed on lock-free parallel-pull
       sources) sits outside per-worker sink state and is never held across

@@ -3038,8 +3038,9 @@ size_t LambCardinality::RequestedDop(size_t minimum) const {
   const auto& budget = ProcessMemoryBudget::Global();
   if (budget.AlwaysSpillEnabled() || KnownEmpty()) return 1;
   const auto work = WorkRows();
-  const auto tasks =
-      work ? std::max<size_t>(1, work / 4096) : high_detail::kMaxSizeT;
+  constexpr size_t kMinRowsPerWorker = 16384;
+  const auto tasks = work ? std::max<size_t>(1, work / kMinRowsPerWorker)
+                          : high_detail::kMaxSizeT;
   size_t requested = ParallelWorkerCount(tasks);
   if (const auto bytes = budget.OpMemoryOverrideBytes(); bytes > 0)
     requested =

@@ -504,6 +504,9 @@ class PipelineContext {
  public:
   SharedCteStates shared_cte_states;
   std::optional<size_t> auto_dop_minimum{};
+  // True when the enclosing graph was sized via PipelineGraph::SetAutoDop
+  // (kAutoDop), even if permitted_dop was clamped or activated with a frame.
+  bool auto_dop_sizing{false};
   std::shared_ptr<const ExecutionPlanVersion> plan_version;
   [[nodiscard]] size_t StageDopLimit(const PipelineStageState& stage) const;
 };
@@ -1154,6 +1157,14 @@ class LegacySource final : public PipelineSource {
     TileView* tile, TileView* scratch, bool* exhausted,
     bool materialize_selection = true,
     std::optional<JitBatchKernel>* cached_kernel = nullptr);
+
+// Cost-weighted minimum rows per worker for automatic DOP sizing (16K for heavy
+// blocking/probe/multi-op stages, 32K for lighter stages and streaming
+// outputs).
+[[nodiscard]] size_t AutoStageRowsPerWorker(
+    const PipelineSource* source,
+    std::span<const std::shared_ptr<PipelineOperator>> operators,
+    const PipelineSink* sink) noexcept;
 
 // Borrowed state operands. Weights are relative to this window, whereas
 // the selection and group map are indexed by absolute logical row. Windows

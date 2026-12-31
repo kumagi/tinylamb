@@ -7825,7 +7825,7 @@ TEST(HighProgramTest, PublishedCteRechecksOnlyAutomaticDop) {
   auto tx = db->BeginReadOnlyContext();
   auto state = std::make_shared<OocSharedCteState>(
       Schema("t", {Column("k", ValueType::kInt64)}));
-  constexpr size_t rows = 8192;
+  constexpr size_t rows = 65536;
   for (size_t base = 0; base < rows; base += kDefaultVectorSize) {
     DataChunk batch;
     const size_t end = std::min(rows, base + kDefaultVectorSize);
@@ -7871,8 +7871,10 @@ TEST(HighProgramTest, PublishedCteRechecksOnlyAutomaticDop) {
 
     ASSERT_SUCCESS(exec.GetStatus());
     EXPECT_EQ(count, mode == Mode::kLimit ? 1U : rows);
+    const size_t expected_auto_dop = std::min(
+        actual.RequestedDop(), std::max<size_t>(1, rows / size_t{32768}));
     EXPECT_EQ(exec.Metrics().effective_dop,
-              mode == Mode::kAuto ? actual.RequestedDop() : 1U);
+              mode == Mode::kAuto ? expected_auto_dop : 1U);
     EXPECT_LE(exec.Metrics().effective_dop, exec.Metrics().permitted_dop);
   }
   ASSERT_SUCCESS(tx.PreCommit());
@@ -24810,6 +24812,259 @@ TEST(HighProgramTest,
               spill_exp.find("skipped=build_spilled") != std::string::npos)
       << spill_exp;
   ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest,
+     AutoDopUsesCostWeightedFloorCapsMorselsAndAvoidsGrantInflation) {
+  struct SizedParallelSource final : PipelineSource {
+    SizedParallelSource(uint64_t est_rows,
+                        std::optional<size_t> max_workers = std::nullopt)
+        : rows(est_rows), max_w(max_workers) {}
+    bool SupportsParallelPull() const noexcept override { return true; }
+    bool SupportsParallelRoot() const noexcept override { return true; }
+    std::optional<uint64_t> EstimatedRowCount() const noexcept override {
+      return rows;
+    }
+    std::optional<size_t> MaxParallelWorkers(PipelineContext*) override {
+      return max_w;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
+      return false;
+    }
+    StatusOr<bool> NextTileParallel(PipelineContext*, size_t, TileArena&,
+                                    TileView*, size_t) override {
+      return false;
+    }
+    std::string Describe() const override { return "SizedParallelSource"; }
+    uint64_t rows;
+    std::optional<size_t> max_w;
+  };
+  struct DummyParallelOp final : PipelineOperator {
+    bool IsParallelSafe() const noexcept override { return true; }
+    bool IsPassThrough() const noexcept override { return false; }
+    Status ProcessTile(PipelineContext*, const TileView& in, TileArena&,
+                       TileView* out, bool* exhausted) override {
+      *out = in;
+      *exhausted = false;
+      return Status::kSuccess;
+    }
+    std::unique_ptr<PipelineOperator> CloneForWorker() const override {
+      return std::make_unique<DummyParallelOp>();
+    }
+    std::string Describe() const override { return "DummyParallelOp"; }
+  };
+  struct RecordingSink final : PipelineSink {
+    explicit RecordingSink(size_t min_worker, size_t pref_per_worker = 0,
+                           size_t release_on_finalize = 0)
+        : min_worker_bytes(min_worker),
+          pref_bytes(pref_per_worker),
+          release_bytes(release_on_finalize) {}
+    bool SupportsParallelConsume() const noexcept override { return true; }
+    size_t MinWorkerBudgetBytes() const noexcept override {
+      return min_worker_bytes;
+    }
+    size_t PreferredGrantBytes(size_t workers) const override {
+      return pref_bytes * workers;
+    }
+    Status Init(PipelineContext* ctx, size_t workers) override {
+      observed_dop = workers;
+      observed_granted = ctx->grant.GrantedBytes();
+      return Status::kSuccess;
+    }
+    Status ConsumeTile(PipelineContext*, size_t, const TileView&) override {
+      return Status::kSuccess;
+    }
+    Status Combine(PipelineContext*) override { return Status::kSuccess; }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext* ctx) override {
+      if (release_bytes > 0) {
+        ctx->grant.ReleaseConsumed(std::exchange(release_bytes, 0));
+      }
+      return std::shared_ptr<PipelineSource>(
+          std::make_shared<RowVectorSource>(std::vector<Row>{}));
+    }
+    std::string Describe() const override { return "RecordingSink"; }
+    size_t min_worker_bytes;
+    size_t pref_bytes;
+    size_t release_bytes;
+    size_t observed_dop{0};
+    size_t observed_granted{0};
+  };
+
+  auto req_for = [](size_t rows) {
+    LambCardinality c;
+    c.rows = rows;
+    return c.RequestedDop();
+  };
+  EXPECT_EQ(req_for(8192), 1U);
+  EXPECT_EQ(req_for(16383), 1U);
+  EXPECT_EQ(req_for(32768), ParallelWorkerCount(2));
+  EXPECT_EQ(req_for(131072), ParallelWorkerCount(8));
+
+  const Schema sc("t", {Column("k", ValueType::kInt64)});
+  auto light_src = std::make_shared<SizedParallelSource>(100000);
+  auto light_sink = std::make_shared<RecordingSink>(size_t{64} << 10);
+  auto sort_sink = std::make_shared<OocSortSink>(
+      std::vector<OocSortSink::KeySpec>{{.expression = ColumnValueExp("k"),
+                                         .ascending = true,
+                                         .column_slot = slot_t{0}}},
+      sc);
+  auto op1 = std::make_shared<DummyParallelOp>();
+  auto op2 = std::make_shared<DummyParallelOp>();
+  const std::vector<std::shared_ptr<PipelineOperator>> one_op{op1};
+  const std::vector<std::shared_ptr<PipelineOperator>> two_ops{op1, op2};
+  EXPECT_EQ(AutoStageRowsPerWorker(light_src.get(), {}, light_sink.get()),
+            32768U);
+  EXPECT_EQ(AutoStageRowsPerWorker(light_src.get(), one_op, light_sink.get()),
+            32768U);
+  EXPECT_EQ(AutoStageRowsPerWorker(light_src.get(), two_ops, light_sink.get()),
+            16384U);
+  EXPECT_EQ(AutoStageRowsPerWorker(light_src.get(), {}, sort_sink.get()),
+            16384U);
+  EXPECT_EQ(AutoStageRowsPerWorker(light_src.get(), {}, nullptr), 32768U);
+
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(size_t{256} << 20, 0, 0, /*check_rss_pressure=*/false);
+  const pipeline_p3b_test::TestKnobsGuard no_override(0, false);
+  const auto saved_qmem = platform::GetEnvString("TINYLAMB_QUERY_MEMORY_BYTES");
+  (void)platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
+  const ScopeExit restore_qmem([&] {
+    if (saved_qmem.has_value()) {
+      (void)platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES", saved_qmem->c_str(),
+                             1);
+    }
+  });
+
+  auto run_stage = [&](uint64_t rows, std::optional<size_t> max_w,
+                       size_t req_dop, bool auto_dop, bool heavy_ops) {
+    auto sink = std::make_shared<RecordingSink>(size_t{64} << 10);
+    PipelineGraph g;
+    g.output_schema = sc;
+    g.requested_dop = req_dop;
+    if (auto_dop) {
+      g.auto_dop_minimum = size_t{64} << 10;
+    }
+    g.estimated_grant_bytes = size_t{32} << 20;
+    g.min_grant_bytes = size_t{256} << 10;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Stage",
+        .source = std::make_shared<SizedParallelSource>(rows, max_w),
+        .operators = heavy_ops
+                         ? two_ops
+                         : std::vector<std::shared_ptr<PipelineOperator>>{},
+        .sink = sink,
+        .output_binding = nullptr,
+    });
+    PipelineExecutor exec(nullptr, std::move(g));
+    DataChunk ch;
+    while (exec.NextBatch(&ch) > 0) {
+    }
+    EXPECT_TRUE(exec.GetStatus().ok()) << exec.GetStatus();
+    return sink->observed_dop;
+  };
+  const size_t auto_32k_light =
+      run_stage(32768, std::nullopt, 32, /*auto_dop=*/true, false);
+  const size_t auto_64k_light =
+      run_stage(65536, std::nullopt, 32, /*auto_dop=*/true, false);
+  const size_t auto_64k_heavy =
+      run_stage(65536, std::nullopt, 32, /*auto_dop=*/true, true);
+  const size_t auto_morsel_capped =
+      run_stage(1048576, size_t{2}, 32, /*auto_dop=*/true, false);
+  const size_t explicit_4k =
+      run_stage(4096, std::nullopt, 4, /*auto_dop=*/false, false);
+
+  EXPECT_EQ(auto_32k_light, 1U);
+  EXPECT_EQ(auto_64k_light, 2U);
+  EXPECT_EQ(auto_64k_heavy, 4U);
+  EXPECT_EQ(auto_morsel_capped, 2U);
+  EXPECT_EQ(explicit_4k, 4U);
+
+  constexpr size_t kInitGrant = size_t{2} << 20;
+  constexpr size_t kMinWorker = size_t{256} << 10;
+  constexpr size_t kSlack = size_t{64} << 10;
+  QueryMemoryCoordinator coord(&mb);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(kInitGrant, kInitGrant, 50));
+  grant.EnableAutoGrow(true);
+  ASSERT_TRUE(grant.TryConsume(kInitGrant - kSlack));
+  auto grow_sink =
+      std::make_shared<RecordingSink>(kMinWorker, 0, kInitGrant - kSlack);
+  PipelineGraph grow_g;
+  grow_g.output_schema = sc;
+  grow_g.requested_dop = 16;
+  grow_g.auto_dop_minimum = size_t{64} << 10;
+  grow_g.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "GrowCapped",
+      .source = std::make_shared<SizedParallelSource>(65536),
+      .operators = {},
+      .sink = grow_sink,
+      .output_binding = nullptr,
+  });
+  PipelineExecutor grow_exec(nullptr, std::move(grow_g), std::move(grant));
+  DataChunk ch;
+  while (grow_exec.NextBatch(&ch) > 0) {
+  }
+  ASSERT_SUCCESS(grow_exec.GetStatus());
+  EXPECT_EQ(grow_sink->observed_dop, 2U);
+  EXPECT_EQ(grow_sink->observed_granted,
+            kInitGrant + (2U * kMinWorker) - kSlack);
+
+  HighMemory mem;
+  mem.working_set = size_t{64} << 10;
+  mem.input.rows = 1048576;
+  PipelineGraph small_stage_g;
+  small_stage_g.output_schema = sc;
+  small_stage_g.requested_dop = 16;
+  small_stage_g.auto_dop_minimum = size_t{64} << 10;
+  small_stage_g.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "SmallDim",
+      .source = std::make_shared<SizedParallelSource>(16384),
+      .operators = {},
+      .sink =
+          std::make_shared<RecordingSink>(size_t{256} << 10, size_t{1} << 20),
+      .output_binding = nullptr,
+  });
+  small_stage_g.stages.push_back(PipelineStage{
+      .id = 1,
+      .name = "Root",
+      .source = std::make_shared<SizedParallelSource>(16384),
+      .operators = {},
+      .sink = nullptr,
+      .output_binding = nullptr,
+  });
+  PipelineGraph large_stage_g;
+  large_stage_g.output_schema = sc;
+  large_stage_g.requested_dop = 16;
+  large_stage_g.auto_dop_minimum = size_t{64} << 10;
+  large_stage_g.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "LargeFact",
+      .source = std::make_shared<SizedParallelSource>(524288),
+      .operators = {},
+      .sink =
+          std::make_shared<RecordingSink>(size_t{256} << 10, size_t{1} << 20),
+      .output_binding = nullptr,
+  });
+  large_stage_g.stages.push_back(PipelineStage{
+      .id = 1,
+      .name = "Root",
+      .source = std::make_shared<SizedParallelSource>(524288),
+      .operators = {},
+      .sink = nullptr,
+      .output_binding = nullptr,
+  });
+  HighLowering::FinalizeGraphPasses(mem, &small_stage_g);
+  HighLowering::FinalizeGraphPasses(mem, &large_stage_g);
+
+  EXPECT_EQ(small_stage_g.estimated_grant_bytes,
+            PipelineGrantRequestBytes(size_t{1} << 20));
+  EXPECT_EQ(large_stage_g.estimated_grant_bytes,
+            PipelineGrantRequestBytes(size_t{16} << 20));
 }
 
 }  // namespace
