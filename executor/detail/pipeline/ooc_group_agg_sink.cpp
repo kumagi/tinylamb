@@ -12018,18 +12018,24 @@ struct OocGroupAggSink::CompactState {
     *all_exact = !out->empty() && out->size() == list->size();
   }
 
-  Status FinishTopKToChunks(PipelineContext* ctx,
-                            const std::vector<const AggregateExpression*>& aggs,
-                            const Schema& output_schema, const TopKHint& topk,
-                            std::vector<TileView>* out_chunks,
-                            size_t* out_group_count, bool sort_all = false,
-                            size_t offset = 0,
-                            SharedLeadFence* shared_fence = nullptr,
-                            uint64_t* pruned_out = nullptr,
-                            std::span<const uint32_t> gids = {}) const {
+  Status FinishTopKToChunks(
+      PipelineContext* ctx, const std::vector<const AggregateExpression*>& aggs,
+      const Schema& output_schema, const TopKHint& topk,
+      std::vector<TileView>* out_chunks, size_t* out_group_count,
+      bool sort_all = false, size_t offset = 0,
+      SharedLeadFence* shared_fence = nullptr, uint64_t* pruned_out = nullptr,
+      std::span<const uint32_t> gids = {},
+      const std::atomic<uint64_t>* skip_hash_bits = nullptr,
+      size_t skip_hash_mask = 0) const {
     const size_t n_in = gids.empty() ? num_groups : gids.size();
     auto gid_at = [&](size_t idx) noexcept -> uint32_t {
       return gids.empty() ? static_cast<uint32_t>(idx) : gids[idx];
+    };
+    auto is_skipped = [&](uint32_t g) noexcept -> bool {
+      if (skip_hash_bits == nullptr) return false;
+      const size_t b = key_hashes[g] & skip_hash_mask;
+      return (skip_hash_bits[b >> 6].load(std::memory_order_relaxed) &
+              (uint64_t{1} << (b & 63U))) != 0ULL;
     };
     if (topk.keys.empty()) {
       return gids.empty()
@@ -12118,7 +12124,8 @@ struct OocGroupAggSink::CompactState {
                                  output_schema, &gb) &&
              CompareLeadKeyBound(gb, snap, shared_fence->KeySpec()) > 0;
     };
-    if (n_in <= k && !sort_all && offset == 0 && !snap.valid) {
+    if (n_in <= k && !sort_all && offset == 0 && !snap.valid &&
+        skip_hash_bits == nullptr) {
       if (use_fence && n_in == k && n_in > 0) {
         auto heap_cmp = [this, &topk, &aggs](uint32_t lhs, uint32_t rhs) {
           const int c = CompareGroupSlots(lhs, rhs, topk, aggs);
@@ -12168,13 +12175,16 @@ struct OocGroupAggSink::CompactState {
     };
     std::vector<uint32_t> heap;
     uint64_t pruned = 0;
-    if (snap.valid) {
+    if (snap.valid || skip_hash_bits != nullptr) {
       heap.reserve(std::min(n_in, k));
       int64_t worst_cnt = 0;
       for (size_t idx = 0; idx < n_in; ++idx) {
         if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
         const uint32_t g = gid_at(idx);
         if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
+          if (is_skipped(g)) {
+            continue;
+          }
           RETURN_IF_FAIL(verify_group_overflow(g));
         }
         if (single_count_lead && heap.size() == k) {
@@ -12183,8 +12193,11 @@ struct OocGroupAggSink::CompactState {
             ++pruned;
             continue;
           }
-        } else if (strictly_worse_than_fence(g)) {
+        } else if (snap.valid && strictly_worse_than_fence(g)) {
           ++pruned;
+          continue;
+        }
+        if (is_skipped(g)) {
           continue;
         }
         if (heap.size() < k) {
@@ -12202,10 +12215,12 @@ struct OocGroupAggSink::CompactState {
       }
       if (pruned_out != nullptr) *pruned_out += pruned;
       if (heap.size() == k) {
-        LeadKeyBound wb;
-        if (ExtractLeadKeyBound(heap.front(), shared_fence->KeySpec(), aggs,
-                                output_schema, &wb)) {
-          shared_fence->Tighten(wb);
+        if (use_fence) {
+          LeadKeyBound wb;
+          if (ExtractLeadKeyBound(heap.front(), shared_fence->KeySpec(), aggs,
+                                  output_schema, &wb)) {
+            shared_fence->Tighten(wb);
+          }
         }
         std::sort_heap(heap.begin(), heap.end(), heap_cmp);
       } else if (sort_all || offset > 0) {
@@ -26110,6 +26125,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
 
         std::vector<RadixGroups> buckets;
         bool used_disjoint = false;
+        std::unique_ptr<std::atomic<uint64_t>[]> disjoint_repeated;
+        size_t disjoint_repeated_mask = 0;
+        size_t disjoint_repeated_bytes = 0;
+        const ScopeExit release_disjoint_repeated([&]() noexcept {
+          if (disjoint_repeated_bytes > 0) {
+            disjoint_repeated.reset();
+            scratch.Release(disjoint_repeated_bytes);
+            disjoint_repeated_bytes = 0;
+          }
+        });
         const bool can_stream_compact =
             emit_compact_chunks && !having_predicate_ && !use_topk_hint &&
             direct_topn_consumer_ == nullptr && !output_limit_.has_value();
@@ -26223,7 +26248,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             return swc_jit.has_value() ? &*swc_jit : nullptr;
           };
           auto scatter = [&](size_t ai, const CompactState& src, auto is_unique,
-                             bool all_non_unique = false) -> Status {
+                             bool all_non_unique = false,
+                             bool skip_unique_scatter = false) -> Status {
             auto& dst = buckets[ai];
             const auto n = src.Size();
             const auto part_bits = swc_part_bits;
@@ -26358,11 +26384,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             }
             for (size_t p = 0; p <= num_parts; ++p)
               dst.offsets[p + 1] += dst.offsets[p];
+            const size_t scatter_n =
+                skip_unique_scatter ? dst.offsets[num_parts] : n;
+            if (scatter_n == 0) {
+              return Status::kSuccess;
+            }
             if (!dst.gids) {
-              dst.gids = std::make_unique_for_overwrite<uint32_t[]>(n);
+              dst.gids = std::make_unique_for_overwrite<uint32_t[]>(scatter_n);
             }
             bool scattered_with_swc = false;
-            if (swc_jit_enabled && swc_fanout_ok &&
+            if (!skip_unique_scatter && swc_jit_enabled && swc_fanout_ok &&
                 n >= ooc::kSwcRadixMinRows) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
               scattered_with_swc = try_jit_scatter(/*compute_offsets=*/false);
@@ -26371,20 +26402,26 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
             }
             auto cursor = dst.offsets;
-            if (!scattered_with_swc && n >= 4096) {
+            if (!scattered_with_swc && scatter_n >= 4096) {
               std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
               if (ooc::SwcPolicy::TryReserve(1, kMaxRadixParts + 1, &ctx->grant,
                                              &swc_cache)) {
-                const bool use_nt = n * sizeof(uint32_t) >= (size_t{4} << 20);
+                const bool use_nt =
+                    scatter_n * sizeof(uint32_t) >= (size_t{4} << 20);
                 ooc::SwcPartitionScatter<uint32_t, kMaxRadixParts + 1> swc(
                     dst.gids.get(), cursor.data(), use_nt);
                 if (swc.Init()) {
                   for (size_t g = 0; g < n; ++g) {
                     if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-                    swc.Push(part(g), static_cast<uint32_t>(g));
+                    const auto p = part(g);
+                    if (skip_unique_scatter && p == num_parts) continue;
+                    swc.Push(p, static_cast<uint32_t>(g));
                   }
-                  swc.FlushRange(num_parts + 1);
-                  for (size_t p = 0; p <= num_parts; ++p) {
+                  swc.FlushRange(skip_unique_scatter ? num_parts
+                                                     : num_parts + 1);
+                  const size_t check_end =
+                      skip_unique_scatter ? num_parts : num_parts + 1;
+                  for (size_t p = 0; p < check_end; ++p) {
                     assert(cursor[p] == dst.offsets[p + 1]);
                   }
                   scattered_with_swc = true;
@@ -26395,6 +26432,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               for (size_t g = 0; g < n; ++g) {
                 if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
                 const auto p = part(g);
+                if (skip_unique_scatter && p == num_parts) continue;
                 assert(cursor[p] < dst.offsets[p + 1]);
                 dst.gids[cursor[p]++] = static_cast<uint32_t>(g);
               }
@@ -26554,10 +26592,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               words = floor_groups / 8;
             }
             const size_t mask = words * 64 - 1;
-            const size_t bytes = words * 2 * sizeof(uint64_t);
+            const size_t half_bytes = words * sizeof(uint64_t);
+            const size_t bytes = half_bytes * 2;
             if (words > 0 && reserve(bytes)) {
-              const ScopeExit release_masks(
-                  [&]() noexcept { scratch.Release(bytes); });
+              size_t held_bytes = bytes;
+              const ScopeExit release_masks([&]() noexcept {
+                if (held_bytes > 0) scratch.Release(held_bytes);
+              });
               auto seen = std::make_unique<std::atomic<uint64_t>[]>(words);
               auto repeated = std::make_unique<std::atomic<uint64_t>[]>(words);
               for (size_t w = 0; w < words; ++w) {
@@ -26588,19 +26629,32 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 const uint64_t r = repeated[w].load(std::memory_order_relaxed);
                 singles += static_cast<size_t>(std::popcount(s & ~r));
               }
+              seen.reset();
+              scratch.Release(half_bytes);
+              held_bytes -= half_bytes;
               // Avoid fragmenting output for mostly shared keys.
               if (singles >= total_partial_groups / 4) {
                 used_disjoint = true;
+                const bool skip_unique = use_topk_hint && !having_predicate_;
                 RETURN_IF_FAIL(RunParallelScoped(
                     ctx, num_active, [&](size_t ai) -> Status {
                       const auto& wc = *workers_[active_indices[ai]]->compact_;
-                      return scatter(ai, wc, [&](size_t g) {
-                        const size_t b = wc.key_hashes[g] & mask;
-                        return (repeated[b >> 6].load(
-                                    std::memory_order_relaxed) &
-                                (uint64_t{1} << (b & 63U))) == 0;
-                      });
+                      return scatter(
+                          ai, wc,
+                          [&](size_t g) {
+                            const size_t b = wc.key_hashes[g] & mask;
+                            return (repeated[b >> 6].load(
+                                        std::memory_order_relaxed) &
+                                    (uint64_t{1} << (b & 63U))) == 0;
+                          },
+                          /*all_non_unique=*/false, skip_unique);
                     }));
+                if (skip_unique) {
+                  disjoint_repeated = std::move(repeated);
+                  disjoint_repeated_mask = mask;
+                  disjoint_repeated_bytes = held_bytes;
+                  held_bytes = 0;
+                }
               }
             }
           }
@@ -27395,10 +27449,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               RETURN_IF_FAIL(
                   RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
                     const auto& wc = *workers_[active_indices[ai]]->compact_;
+                    const bool use_skip_bits = disjoint_repeated != nullptr;
                     const std::span<const uint32_t> unique_gids =
-                        buckets[ai].gids ? buckets[ai].Slice(num_parts)
-                                         : std::span<const uint32_t>{};
-                    if (buckets[ai].gids && unique_gids.empty()) {
+                        (!use_skip_bits && buckets[ai].gids)
+                            ? buckets[ai].Slice(num_parts)
+                            : std::span<const uint32_t>{};
+                    if (!use_skip_bits && buckets[ai].gids &&
+                        unique_gids.empty()) {
                       return Status::kSuccess;
                     }
                     if (!having_bounds.empty()) {
@@ -27413,7 +27470,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                           &disjoint_out_chunks[ai], &disjoint_group_counts[ai],
                           /*sort_all=*/false, /*offset=*/0,
                           lead_fence ? &*lead_fence : nullptr, &local_pruned,
-                          unique_gids));
+                          unique_gids,
+                          use_skip_bits ? disjoint_repeated.get() : nullptr,
+                          use_skip_bits ? disjoint_repeated_mask : 0));
                       if (local_pruned > 0) {
                         r16_pruned.fetch_add(local_pruned,
                                              std::memory_order_relaxed);
