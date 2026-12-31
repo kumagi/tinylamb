@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -854,6 +855,8 @@ struct LSTableStore {
     Transaction& txn, const Table& table, bool allow_lazy_build,
     const std::vector<slot_t>* projection = nullptr,
     bool allow_block_lazy = false);
+
+void SetBeforeFullBuildHookForTest(std::function<void(uint64_t)> hook);
 
 [[nodiscard]] std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
     uint64_t generation, size_t col_count,

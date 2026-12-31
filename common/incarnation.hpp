@@ -203,6 +203,7 @@ class TableIncarnation {
     const uint64_t next = clock.fetch_add(1, std::memory_order_relaxed) + 1;
     slot.store(next, std::memory_order_relaxed);
   }
+  [[nodiscard]] uint64_t Id() const noexcept { return id_; }
   [[nodiscard]] uint64_t LayoutGeneration() const noexcept {
     return layout_gen_.load(std::memory_order_acquire);
   }
@@ -953,6 +954,12 @@ class TableIncarnation {
     return Budget::ThreadColumnarReleasedBytes() - before;
   }
 
+  [[nodiscard]] static uint64_t NextIncarnationId() noexcept {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  const uint64_t id_{NextIncarnationId()};
   mutable std::mutex mu_;
   std::condition_variable quiescent_;
   State state_{State::kLive};

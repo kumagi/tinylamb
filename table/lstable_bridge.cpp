@@ -2,12 +2,14 @@
 #include "table/lstable_bridge.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -26,6 +28,7 @@
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "common/serdes.hpp"
 #include "common/value_type.hpp"
 #include "page/page.hpp"
@@ -46,6 +49,19 @@
 
 namespace tinylamb {
 namespace {
+
+struct FullBuildHookState {
+  std::mutex mu;
+  std::function<void(uint64_t)> hook;
+};
+
+FullBuildHookState& BeforeFullBuildHookState() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): immortal singleton.
+  static auto* state = new FullBuildHookState();
+  return *state;
+}
+
+std::atomic<bool> g_has_before_full_build_hook{false};
 
 using StorePtr = std::shared_ptr<const LSTableStore>;
 using ColEntryPtr = std::shared_ptr<const LSTableColumnCacheEntry>;
@@ -2704,6 +2720,18 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
   return &transient_out->back()->block;
 }
 
+void SetBeforeFullBuildHookForTest(std::function<void(uint64_t)> hook) {
+  std::function<void(uint64_t)> old;
+  {
+    auto& state = BeforeFullBuildHookState();
+    std::scoped_lock lk(state.mu);
+    old = std::move(state.hook);
+    state.hook = std::move(hook);
+    g_has_before_full_build_hook.store(static_cast<bool>(state.hook),
+                                       std::memory_order_release);
+  }
+}
+
 std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
     uint64_t generation, size_t col_count,
     const std::shared_ptr<const LSTableBlockLayout>& layout,
@@ -3009,14 +3037,14 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
 
   if (!table.LSTableCapacityRejected(generation)) {
     struct FullBuildKey {
-      const void* incarnation;
+      uint64_t incarnation_id;
       uint64_t generation;
       bool operator==(const FullBuildKey&) const = default;
     };
     struct FullBuildKeyHash {
       size_t operator()(const FullBuildKey& k) const noexcept {
-        return std::hash<const void*>{}(k.incarnation) ^
-               (std::hash<uint64_t>{}(k.generation) * 0x9e3779b97f4a7c15ULL);
+        return static_cast<size_t>(HashCombine64(HashUint64(k.incarnation_id),
+                                                 HashUint64(k.generation)));
       }
     };
     struct InflightFullBuild {
@@ -3034,20 +3062,22 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): immortal singleton.
     static auto* sf = new FullBuildSingleflight();
 
-    const void* inc_key = table.IncarnationState().get();
-    const bool use_sf = inc_key != nullptr && txn.IsReadOnly();
+    const auto& inc = table.IncarnationState();
+    const uint64_t inc_id = inc != nullptr ? inc->Id() : 0U;
+    const bool use_sf = inc_id != 0U && txn.IsReadOnly();
+    const FullBuildKey key{.incarnation_id = inc_id, .generation = generation};
     std::shared_ptr<InflightFullBuild> flight;
     bool is_leader = true;
     if (use_sf) {
       std::unique_lock lk(sf->mu);
-      auto& slot = sf->inflight[FullBuildKey{.incarnation = inc_key,
-                                             .generation = generation}];
-      if (slot == nullptr) {
-        slot = std::make_shared<InflightFullBuild>();
-      } else {
+      if (auto it = sf->inflight.find(key); it != sf->inflight.end()) {
         is_leader = false;
+        flight = it->second;
+      } else {
+        auto created = std::make_shared<InflightFullBuild>();
+        sf->inflight.emplace(key, created);
+        flight = std::move(created);
       }
-      flight = slot;
     }
     if (!is_leader) {
       std::unique_lock flk(flight->mu);
@@ -3059,24 +3089,43 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
       }
     } else {
       std::shared_ptr<const LSTableStore> built;
-      if (auto full = BuildLSTableStore(txn, table, nullptr,
-                                        LSTableStore::kBuildByteLimit);
-          full != nullptr &&
-          full->layout_generation == table.LayoutGeneration()) {
-        built = std::move(full);
-      }
-      if (use_sf) {
-        {
-          std::scoped_lock slk(sf->mu);
-          sf->inflight.erase(
-              FullBuildKey{.incarnation = inc_key, .generation = generation});
+      {
+        const ScopeExit finish_flight([&] {
+          if (!use_sf) {
+            return;
+          }
+          {
+            std::scoped_lock slk(sf->mu);
+            if (auto it = sf->inflight.find(key);
+                it != sf->inflight.end() && it->second == flight) {
+              sf->inflight.erase(it);
+            }
+          }
+          {
+            std::scoped_lock flk(flight->mu);
+            flight->store = built;
+            flight->done = true;
+          }
+          flight->cv.notify_all();
+        });
+        if (use_sf &&
+            g_has_before_full_build_hook.load(std::memory_order_acquire)) {
+          std::function<void(uint64_t)> hook;
+          {
+            auto& state = BeforeFullBuildHookState();
+            std::scoped_lock hlk(state.mu);
+            hook = state.hook;
+          }
+          if (hook) {
+            hook(inc_id);
+          }
         }
-        {
-          std::scoped_lock flk(flight->mu);
-          flight->store = built;
-          flight->done = true;
+        if (auto full = BuildLSTableStore(txn, table, nullptr,
+                                          LSTableStore::kBuildByteLimit);
+            full != nullptr &&
+            full->layout_generation == table.LayoutGeneration()) {
+          built = std::move(full);
         }
-        flight->cv.notify_all();
       }
       if (built != nullptr) {
         return built;

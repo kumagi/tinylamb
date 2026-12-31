@@ -17,6 +17,7 @@
 #include "table/table.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -24,10 +25,12 @@
 #include <future>
 #include <iomanip>
 #include <memory>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -35,8 +38,10 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/incarnation.hpp"
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "common/value_type.hpp"
@@ -3440,6 +3445,86 @@ TEST_F(TableTest, CollectSearchCandidatesRespectsTightStorageMemoryBudget) {
   EXPECT_FALSE(full_cands.over_budget);
   EXPECT_EQ(full_cands.positions.size(), 128U);
   ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST_F(
+    TableTest,
+    GetOrBuildLSTableStoreSingleflightRecoversFromExceptionAndUsesUniqueIds) {
+  auto inc_a = std::make_shared<TableIncarnation>();
+  const uint64_t id_a = inc_a->Id();
+  inc_a.reset();
+  auto inc_b = std::make_shared<TableIncarnation>();
+  const uint64_t id_b = inc_b->Id();
+  EXPECT_GT(id_a, 0U);
+  EXPECT_GT(id_b, id_a);
+
+  const std::string tname = "sf_lstable_" + RandomString();
+  const Schema sc(tname, {Column("k", ValueType::kInt64),
+                          Column("v", ValueType::kVarChar)});
+  {
+    TransactionContext w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(w, sc));
+    for (int64_t i = 0; i < 8; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i), Value("val")})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  TransactionContext r_leader = rs_->BeginReadOnlyContext();
+  TransactionContext r_follower = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_leader, rs_->GetTable(r_leader, tname));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_follower, rs_->GetTable(r_follower, tname));
+  ASSERT_NE(tbl_leader.IncarnationState(), nullptr);
+  const uint64_t target_id = tbl_leader.IncarnationState()->Id();
+  std::atomic<bool> leader_entered{false};
+  std::atomic<bool> follower_started{false};
+  std::atomic<bool> injected{false};
+  SetBeforeFullBuildHookForTest([&](uint64_t inc_id) {
+    if (inc_id != target_id || injected.exchange(true)) {
+      return;
+    }
+    leader_entered.store(true, std::memory_order_release);
+    while (!follower_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    throw std::bad_alloc();
+  });
+  const ScopeExit clear_hook([] { SetBeforeFullBuildHookForTest({}); });
+  bool leader_threw = false;
+  std::shared_ptr<const LSTableStore> follower_store;
+
+  std::thread leader([&] {
+    try {
+      (void)GetOrBuildLSTableStore(r_leader.txn_, tbl_leader, true, nullptr,
+                                   false);
+    } catch (const std::bad_alloc&) {
+      leader_threw = true;
+    }
+  });
+  std::thread follower([&] {
+    while (!leader_entered.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    follower_started.store(true, std::memory_order_release);
+    follower_store = GetOrBuildLSTableStore(r_follower.txn_, tbl_follower, true,
+                                            nullptr, false);
+  });
+  leader.join();
+  follower.join();
+  SetBeforeFullBuildHookForTest({});
+  TransactionContext r_retry = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_retry, rs_->GetTable(r_retry, tname));
+  const auto retry_store =
+      GetOrBuildLSTableStore(r_retry.txn_, tbl_retry, true, nullptr, false);
+
+  EXPECT_TRUE(leader_threw);
+  EXPECT_EQ(follower_store, nullptr);
+  ASSERT_NE(retry_store, nullptr);
+  EXPECT_EQ(retry_store->total_rows, 8U);
+  ASSERT_SUCCESS(r_leader.Abort());
+  ASSERT_SUCCESS(r_follower.Abort());
+  ASSERT_SUCCESS(r_retry.Abort());
 }
 
 }  // namespace tinylamb
