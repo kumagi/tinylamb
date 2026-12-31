@@ -1634,6 +1634,32 @@ std::optional<LambProjectionStage::Item> MatchAggregateChild(
     return {};
   return LambProjectionStage::Match(ordinal, agg.Child(), input);
 }
+
+// COUNT/MIN/MAX(DISTINCT col) over one fixed-width scalar column only compare
+// values of a single type, so dropping a whole group can hide nothing but a
+// count overflow, which the caller bounds exactly as it does for COUNT.
+bool DistinctGroupElision(const AggregateExpression& agg, const Schema& input) {
+  using A = AggregationType;
+  const auto kind = agg.GetType();
+  if (!agg.Distinct() || agg.HasWhereFilter() || agg.NeedsGroupContext() ||
+      agg.HasInnerGroupBy() || agg.GetPartialMode() != PartialAggMode::kNone ||
+      (kind != A::kCount && kind != A::kMin && kind != A::kMax))
+    return false;
+  const auto col = high_detail::ResolveColumnExprOffset(input, agg.Child());
+  if (!col || *col >= input.ColumnCount()) return false;
+  switch (input.GetColumn(*col).Type()) {
+    case ValueType::kInt64:
+    case ValueType::kDouble:
+    case ValueType::kDate:
+    case ValueType::kTime:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kNumeric:
+      return true;
+    default:
+      return false;
+  }
+}
 }  // namespace
 
 bool LambAggregateTraits::CountStar(const AggregateExpression& agg) {
@@ -1771,7 +1797,7 @@ LambEvaluation LambOp::Evaluation(const Schema& input) const {
         const auto traits = LambAggregateTraits::Analyze(
             agg, input,
             high_detail::ResolveColumnExprOffset(input, agg.Child()));
-        if (!traits.group_elision) {
+        if (!traits.group_elision && !DistinctGroupElision(agg, input)) {
           result.unknown = true;
           result.may_raise = true;
         }

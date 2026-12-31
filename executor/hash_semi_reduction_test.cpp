@@ -834,6 +834,129 @@ TEST_F(HashSemiReductionSqlTest,
 }
 
 TEST_F(HashSemiReductionSqlTest,
+       DistinctCountAndExtremeLetTheDynamicFilterReachTheGroupedScan) {
+  struct Case {
+    AggregationType type;
+    bool reaches_scan;
+    int64_t per_group;
+  };
+  // COUNT/MAX(DISTINCT tag) cannot fail for a discarded group (COUNT is
+  // bounded by the scan's row count); SUM(DISTINCT tag) can overflow, so the
+  // filter must stop at the aggregate.
+  const std::vector<Case> cases = {{AggregationType::kCount, true, 3},
+                                   {AggregationType::kMax, true, 2},
+                                   {AggregationType::kSum, false, 3}};
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dup, ro.GetTable("build_dup"));
+  const Schema ls("p", {Column("k", ValueType::kInt64)});
+  const std::vector<Row> probe_keys = {
+      Row({Value(int64_t{0})}), Row({Value(int64_t{1})}),
+      Row({Value(int64_t{2})}), Row({Value(int64_t{500})})};
+
+  for (const Case& c : cases) {
+    SCOPED_TRACE(static_cast<int>(c.type));
+    Plan scan =
+        std::make_shared<FullScanPlan>(*dup, TableStatistics(dup->GetSchema()));
+    AggregatePayload payload{
+        .group_keys = {{"k", ColumnValueExp(ColumnName("build_dup", "k"))}},
+        .aggregates = {
+            {"agg", AggregateExpressionExp(
+                        c.type, ColumnValueExp(ColumnName("build_dup", "tag")),
+                        /*distinct=*/true)}},
+    };
+    Plan right = std::make_shared<HashAggregatePlan>(scan, std::move(payload));
+    auto join = std::make_shared<ProductPlan>(
+        std::make_shared<ValuesPlan>(ls, probe_keys),
+        std::vector<ColumnName>{ColumnName("p", "k")}, right,
+        std::vector<ColumnName>{right->GetSchema().GetColumn(0).Name()},
+        JoinKind::kLeftOuter);
+    join->PreferDynamicFilter(/*build_left=*/true);
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(join, ro, opts));
+    std::vector<Row> rows = Drain(exec.get());
+    ASSERT_SUCCESS(exec->GetStatus());
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    std::ostringstream explain;
+    exec->Dump(explain, 0);
+    const std::string plan = explain.str();
+
+    EXPECT_EQ(plan.find("runtime filter:") != std::string::npos, c.reaches_scan)
+        << plan;
+    EXPECT_EQ(plan.find("no_probe_target") == std::string::npos, c.reaches_scan)
+        << plan;
+    ASSERT_EQ(rows.size(), 4U);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(rows[i][0], Value(static_cast<int64_t>(i)));
+      EXPECT_EQ(rows[i][2], Value(c.per_group));
+    }
+    EXPECT_EQ(rows[3][0], Value(int64_t{500}));
+    EXPECT_TRUE(rows[3][2].IsNull());
+  }
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST_F(HashSemiReductionSqlTest, DistinctCountGroupsJoinedByKeyKeepExactRows) {
+  // The TPC-H Q21 `only_late` shape: a COUNT(DISTINCT) group filtered by
+  // HAVING and joined on its key, plus the shapes where pruning groups
+  // before the join would change the answer.
+  const auto run = [&](std::string_view sql) {
+    std::vector<Row> rows;
+    EXPECT_SUCCESS(Run(sql, &rows));
+    return Text(rows);
+  };
+  const std::string grouped =
+      "(SELECT k, COUNT(DISTINCT tag) AS c FROM build_dup GROUP BY k)";
+
+  const auto having = run(
+      "SELECT p.v, d.c FROM probe p JOIN (SELECT k, COUNT(DISTINCT tag) AS c "
+      "FROM build_dup GROUP BY k HAVING COUNT(DISTINCT tag) = 3) d "
+      "ON p.k = d.k ORDER BY p.v");
+  const auto multi_key = run(
+      "SELECT p.v, d.c FROM probe p JOIN (SELECT k, pad, COUNT(DISTINCT pad) "
+      "AS c FROM build GROUP BY k, pad) d ON p.k = d.k AND p.k = d.pad "
+      "ORDER BY p.v");
+  const auto limited = run(
+      "SELECT p.v, d.c FROM probe p JOIN (SELECT k, COUNT(DISTINCT tag) AS c "
+      "FROM build_dup GROUP BY k ORDER BY k LIMIT 2) d ON p.k = d.k "
+      "ORDER BY p.v");
+  const auto preserved = run("SELECT COUNT(*), SUM(d.c) FROM " + grouped +
+                             " d LEFT JOIN probe p ON p.k = d.k");
+  const auto scalar =
+      run("SELECT p.v FROM probe p JOIN (SELECT COUNT(DISTINCT tag) AS c FROM "
+          "build_dup) d ON p.k = d.c - 2 ORDER BY p.v");
+  const auto rollup = run(
+      "SELECT p.v, d.c FROM probe p JOIN (SELECT k, COUNT(DISTINCT tag) AS c "
+      "FROM build_dup GROUP BY ROLLUP(k)) d ON p.k = d.k ORDER BY p.v");
+  const auto null_safe =
+      run("SELECT s.v, d.c FROM small s JOIN (SELECT k, COUNT(DISTINCT v) AS c "
+          "FROM probe GROUP BY k) d ON s.k IS NOT DISTINCT FROM d.k "
+          "ORDER BY s.v");
+  const auto shared = run("WITH g AS " + grouped +
+                          " SELECT (SELECT COUNT(*) FROM g), p.v FROM probe p "
+                          "JOIN g ON p.k = g.k ORDER BY p.v");
+
+  EXPECT_EQ(having, (std::vector<std::string>{"10|3", "11|3", "20|3"}));
+  EXPECT_EQ(multi_key, (std::vector<std::string>{"10|1", "11|1", "20|1"}));
+  // LIMIT 2 keeps groups 0 and 1 only; filtering first would also keep 2.
+  EXPECT_EQ(limited, (std::vector<std::string>{"10|3", "11|3"}));
+  // The preserved side keeps all 200 groups (key 1 twice).
+  EXPECT_EQ(preserved, (std::vector<std::string>{"201|603"}));
+  EXPECT_EQ(scalar, (std::vector<std::string>{"10", "11"}));
+  // ROLLUP's grand total has a NULL key and joins nothing.
+  EXPECT_EQ(rollup, (std::vector<std::string>{"10|3", "11|3", "20|3"}));
+  // The NULL group joins the NULL key under IS NOT DISTINCT FROM.
+  EXPECT_EQ(null_safe,
+            (std::vector<std::string>{"10|2", "11|2", "20|1", "90|1", "99|1"}));
+  // The other reader of the shared CTE still sees every group.
+  EXPECT_EQ(shared, (std::vector<std::string>{"200|10", "200|11", "200|20"}));
+}
+
+TEST_F(HashSemiReductionSqlTest,
        CompositeKeyDynamicFilterKeepsLSTableScanAndExactParity) {
   TransactionContext setup = database_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(
