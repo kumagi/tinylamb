@@ -1412,7 +1412,11 @@ TEST_F(OptimizerTest, SnapshotProofMarksPlanUncacheableWhileSchemaFkDoesNot) {
       ASSERT_SUCCESS(mm.Insert(writer.txn_, Row({Value(i)})).GetStatus());
     }
     ASSERT_SUCCESS(writer.PreCommit());
-    ASSERT_SUCCESS(rs_->RunAutoAnalyzeTable("MmPrune"));
+    {
+      TransactionContext stats_ctx = rs_->BeginContext();
+      ASSERT_SUCCESS(rs_->RefreshStatistics(stats_ctx, "MmPrune"));
+      ASSERT_SUCCESS(stats_ctx.PreCommit());
+    }
 
     QueryData q;
     q.from_ = {"MmPrune"};
@@ -1424,7 +1428,10 @@ TEST_F(OptimizerTest, SnapshotProofMarksPlanUncacheableWhileSchemaFkDoesNot) {
     TransactionContext ctx = rs_->BeginContext();
     ASSERT_SUCCESS(q.Rewrite(ctx));
     ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
-    EXPECT_TRUE(plan->DependsOnSnapshotProof()) << *plan;
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_NE(dump.str().find("EmptyResult"), std::string::npos) << dump.str();
+    EXPECT_TRUE(plan->DependsOnSnapshotProof()) << dump.str();
   }
 }
 
