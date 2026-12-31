@@ -783,6 +783,8 @@ void QueryMemoryGrant::ReleaseGrant() noexcept {
   }
   if (budget_ != nullptr && granted > 0) {
     budget_->Release(MemoryPoolKind::kQuery, granted);
+    // No lock is held here; the gate skips small grants without sampling.
+    (void)budget_->MaybeTrimHeapAfterQuery(granted);
   }
   budget_ = nullptr;
 }

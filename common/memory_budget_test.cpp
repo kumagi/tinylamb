@@ -20,6 +20,7 @@
 #include "common/incarnation.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "common/spill/spill_store.hpp"
 #include "gtest/gtest.h"
 
@@ -207,6 +208,108 @@ TEST(MemoryBudgetTest, ProcessRssReportingReturnsPositiveOnLinux) {
   }
   EXPECT_GT(rss, 0U);
   EXPECT_GT(platform::PeakProcessRssBytes(), 0U);
+}
+
+TEST(MemoryBudgetTest, QueryEndHeapTrimGateSkipsSmallQueriesAndLowExcess) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  constexpr size_t kGiB = size_t{1} << 30;
+  constexpr size_t kLimit = 4 * kGiB;
+  constexpr size_t kWarn = kLimit - (kLimit >> 3);
+  constexpr uint64_t kNearWarn = kWarn - (64 * kMiB);
+  const size_t slack = ProcessMemoryBudget::HeapTrimSlackBytes(kLimit);
+  const auto gate = [&](size_t query, uint64_t rss, uint64_t anon,
+                        size_t tracked) {
+    return ProcessMemoryBudget::ShouldTrimHeapAfterQuery(
+        query, rss, anon, tracked, kLimit, kWarn);
+  };
+
+  const bool tiny = gate(ProcessMemoryBudget::kHeapTrimMinQueryBytes - 1,
+                         kNearWarn, kNearWarn, 0);
+  const bool low_excess = gate(64 * kMiB, kNearWarn, kGiB + slack, kGiB);
+  const bool under_tracked = gate(64 * kMiB, kNearWarn, 100 * kMiB, kGiB);
+  const bool far_from_rss_line =
+      gate(64 * kMiB, (kWarn / 4 * 3) - 1, kGiB + slack + 1, kGiB);
+  const bool trims = gate(ProcessMemoryBudget::kHeapTrimMinQueryBytes,
+                          kWarn / 4 * 3, kGiB + slack + 1, kGiB);
+
+  EXPECT_EQ(slack, 256 * kMiB);
+  EXPECT_EQ(ProcessMemoryBudget::HeapTrimSlackBytes(16 * kGiB), kGiB);
+  EXPECT_EQ(ProcessMemoryBudget::HeapTrimSlackBytes(kGiB), 256 * kMiB);
+  EXPECT_EQ(ProcessMemoryBudget::HeapTrimSlackBytes(0), kGiB);
+  EXPECT_FALSE(tiny);
+  EXPECT_FALSE(low_excess);
+  EXPECT_FALSE(under_tracked);
+  EXPECT_FALSE(far_from_rss_line);
+  EXPECT_TRUE(trims);
+  EXPECT_FALSE(ProcessMemoryBudget::Global().MaybeTrimHeapAfterQuery(
+      ProcessMemoryBudget::kHeapTrimMinQueryBytes - 1));
+}
+
+TEST(MemoryBudgetTest, QueryEndHeapTrimReturnsRetainedHeapAfterLargeQuery) {
+#ifndef TINYLAMB_MEMORY_TEST_CAN_MALLOPT
+  GTEST_SKIP() << "malloc_trim is glibc-only";
+#else
+  if (platform::CurrentProcessAnonRssBytes() == 0 ||
+      platform::CurrentProcessRssBytes() == 0) {
+    GTEST_SKIP() << "no RSS sampling on this platform";
+  }
+  // Keep freed chunks in the heap (no mmap, no automatic top trim) so only
+  // an explicit trim can return them. mallopt() reports success, not the old
+  // value, so the guard restores the process tuning of database/database.cpp.
+  struct MalloptGuard {
+    MalloptGuard() {
+      (void)mallopt(M_MMAP_THRESHOLD,
+                    1 << 30);  // NOLINT(concurrency-mt-unsafe)
+      (void)mallopt(M_TRIM_THRESHOLD,
+                    1 << 30);  // NOLINT(concurrency-mt-unsafe)
+    }
+    MalloptGuard(const MalloptGuard&) = delete;
+    MalloptGuard& operator=(const MalloptGuard&) = delete;
+    MalloptGuard(MalloptGuard&&) = delete;
+    MalloptGuard& operator=(MalloptGuard&&) = delete;
+    ~MalloptGuard() {
+      (void)mallopt(M_MMAP_THRESHOLD,
+                    512 << 20);  // NOLINT(concurrency-mt-unsafe)
+      (void)mallopt(M_TRIM_THRESHOLD,
+                    512 << 20);  // NOLINT(concurrency-mt-unsafe)
+    }
+  } guard;
+  constexpr size_t kChunk = size_t{512} << 20;
+  std::vector<char> retained(kChunk);
+  for (size_t i = 0; i < kChunk; i += 4096) {
+    retained[i] = 3;
+  }
+  retained.clear();
+  retained.shrink_to_fit();
+  const uint64_t anon_retained = platform::CurrentProcessAnonRssBytes();
+  // limit = 4/3 RSS puts RSS between 3/4 of the RSS warning line (7/8 of the
+  // limit) and the line itself: trim-eligible, yet grants are still admitted.
+  ProcessMemoryBudget& b = ProcessMemoryBudget::Global();
+  const uint64_t rss = platform::CurrentProcessRssBytes();
+  b.ResetForTest(static_cast<size_t>(rss / 3 * 4), 0, 0,
+                 /*check_rss_pressure=*/true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  if (!ProcessMemoryBudget::ShouldTrimHeapAfterQuery(
+          size_t{64} << 20, b.SampledRssBytes(/*force_refresh=*/true),
+          anon_retained, b.TotalUsed(), b.Limit(), b.RssWarnLimit())) {
+    b.ResetForTest(0);
+    GTEST_SKIP() << "allocator returned the pages on free; nothing to trim";
+  }
+  QueryMemoryCoordinator coordinator(&b);
+  auto small_grant = coordinator.AcquireGrant(size_t{1} << 20);
+  auto large_grant = coordinator.AcquireGrant(size_t{32} << 20);
+  ASSERT_TRUE(small_grant.HasValue());
+  ASSERT_TRUE(large_grant.HasValue());
+
+  small_grant.Value().ReleaseGrant();
+  const uint64_t anon_after_small = platform::CurrentProcessAnonRssBytes();
+  large_grant.Value().ReleaseGrant();
+  const uint64_t anon_after_large = platform::CurrentProcessAnonRssBytes();
+
+  b.ResetForTest(0);
+  EXPECT_GT(anon_after_small + (size_t{256} << 20), anon_retained);
+  EXPECT_LT(anon_after_large + (size_t{256} << 20), anon_retained);
+#endif
 }
 
 TEST(MemoryBudgetTest, TempDirectoryRespectsRegisteredDefaultWhenEnvUnset) {

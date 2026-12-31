@@ -20,7 +20,9 @@ layer (`check_layering.py` enforces with zero allowlisted edges).
   safety threshold with overshoot target and post-stage re-sampling, 5-stage
   `ReclaimStage` callbacks `kColumnar` -> `kQueryMetadataCache` ->
   `kCleanStorage` -> `kCodegen` -> `kSpillableQuery`, and
-  `ColumnarReleaseEpoch`). See ADR 0003.
+  `ColumnarReleaseEpoch`, and the query-end heap trim gate
+  `MaybeTrimHeapAfterQuery` called from `QueryMemoryGrant::ReleaseGrant`).
+  See ADR 0003.
 - `query_grant.{hpp,cpp}` — `QueryMemoryCoordinator`, `QueryMemoryGrant`,
   `ActiveConsumerGuard`, `LocalBatchCache`, and `ComputeEffectiveDop`
   (query admission control and operator budget division). See ADR 0004.
@@ -67,7 +69,9 @@ rely on libstdc++-only library features (`std::chrono::locate_zone`,
 - `file_io.hpp` — `DataSync` (fdatasync / `F_FULLFSYNC`), `AdviseDontNeed`
   (plus `MemoryMap::AdviseDontNeed`), `Preallocate`, `OpenUnlinkedTempFile`
   (`O_TMPFILE` / unlinked `mkstemp`).
-- `process.{hpp,cpp}` — `CurrentProcessRssBytes` and process memory probes.
+- `process.{hpp,cpp}` — `CurrentProcessRssBytes`,
+  `CurrentProcessAnonRssBytes` (statm resident − shared), and process memory
+  probes.
 - `socket.hpp` — `OpenSocket`/`AcceptSocket`/`OpenPipe` with atomic or
   fcntl-applied `FdFlags`, `SendNoSignal`, `InitSpawnAttributes`
   (`POSIX_SPAWN_CLOEXEC_DEFAULT` on macOS).

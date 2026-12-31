@@ -464,6 +464,22 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   [[nodiscard]] bool UnderMemoryPressure() const noexcept;
   [[nodiscard]] uint64_t SampledRssBytes(
       bool force_refresh = false) const noexcept;
+  // Query-end heap trim gate. A query whose grant reached
+  // kHeapTrimMinQueryBytes can leave freed buffers the allocator keeps
+  // resident. They are returned only when process RSS has used 3/4 of the
+  // RSS warning line (`rss_warn_limit`, 0 = no limit) and anonymous RSS
+  // exceeds tracked bytes by HeapTrimSlackBytes(limit): small queries and
+  // processes far from RSS pressure never pay for a trim and the re-faults
+  // after it.
+  static constexpr size_t kHeapTrimMinQueryBytes = size_t{16} << 20;
+  [[nodiscard]] static size_t HeapTrimSlackBytes(size_t limit) noexcept;
+  [[nodiscard]] static bool ShouldTrimHeapAfterQuery(
+      size_t query_bytes, uint64_t rss, uint64_t anon_rss, size_t tracked,
+      size_t limit, size_t rss_warn_limit) noexcept;
+  // Applies ShouldTrimHeapAfterQuery to the current anonymous RSS and, when
+  // it holds, calls the rate-limited platform::ReleaseFreeHeapToOs(). Call
+  // with no budget, grant, or TLCS lock held. Returns true when it trimmed.
+  bool MaybeTrimHeapAfterQuery(size_t query_bytes) noexcept;
   [[nodiscard]] uint64_t CachedRssBytes() const noexcept {
     return check_rss_pressure_.load(std::memory_order_acquire)
                ? last_rss_bytes_.load(std::memory_order_acquire)

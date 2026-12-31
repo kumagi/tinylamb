@@ -167,6 +167,21 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
   - `SoftLimit` / プール上限超過の不可能要求は `share_claims_` 登録前に弾き、
     登録値は `min(bytes, share)` でクランプしてオーバーフローや偽拒否を防ぐ。
 
+### クエリ終了時のヒープ返却
+
+- `QueryMemoryGrant::ReleaseGrant` は予約を返した後（ロック非保持）に
+  `ProcessMemoryBudget::MaybeTrimHeapAfterQuery(granted)` を呼ぶ。
+  `granted < kHeapTrimMinQueryBytes`（16 MiB）の小さなクエリは RSS を読まずに即座に戻る。
+- 返却（レート制限付き `platform::ReleaseFreeHeapToOs()`）は次をすべて満たすときに限る:
+  `/proc/self/statm` の総 RSS が RSS 警戒線の 3/4 以上、かつ匿名 RSS
+  （statm の resident − shared）が追跡量を `HeapTrimSlackBytes(M) = max(256 MiB, M/16)`
+  （`M = 0` なら 1 GiB）より多く上回る。RSS 警戒線から遠いプロセスは返却とその後の
+  再フォールトを払わない。
+- glibc の `mallopt(M_MMAP_THRESHOLD / M_TRIM_THRESHOLD, 512 MiB)`（`database/database.cpp`）は維持する。
+  TPC-H SF=10（16 GiB）で 8/16/32 MiB を測ったが Peak RSS は 7.75 GiB から 0.2〜0.3 GiB しか
+  下がらず（大半は追跡済みの列キャッシュとマップ済みファイル）、上の条件付き返却の方が
+  4 GiB 制約下の RSS 超過（TPC-DS q67）を抑えた。
+
 ### 予約のしかた
 
 - メモリを確保する前に予約する。ベクタやハッシュ表を伸ばすときは、新しい領域の分を先に予約する。

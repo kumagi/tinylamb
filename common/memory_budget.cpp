@@ -613,6 +613,38 @@ size_t ProcessMemoryBudget::GrantPoolMaxBytes() const noexcept {
                                                 /*lend_oltp=*/true));
 }
 
+size_t ProcessMemoryBudget::HeapTrimSlackBytes(size_t limit) noexcept {
+  constexpr size_t kMinSlack = size_t{256} << 20;
+  constexpr size_t kUnlimitedSlack = size_t{1} << 30;
+  return limit == 0 ? kUnlimitedSlack : std::max(kMinSlack, limit / 16);
+}
+
+bool ProcessMemoryBudget::ShouldTrimHeapAfterQuery(
+    size_t query_bytes, uint64_t rss, uint64_t anon_rss, size_t tracked,
+    size_t limit, size_t rss_warn_limit) noexcept {
+  if (query_bytes < kHeapTrimMinQueryBytes || anon_rss <= tracked ||
+      (rss_warn_limit > 0 && rss < (rss_warn_limit / 4) * 3)) {
+    return false;
+  }
+  return anon_rss - tracked > HeapTrimSlackBytes(limit);
+}
+
+bool ProcessMemoryBudget::MaybeTrimHeapAfterQuery(size_t query_bytes) noexcept {
+  if (query_bytes < kHeapTrimMinQueryBytes || Limit() == 0) {
+    return false;
+  }
+  const uint64_t rss = SampledRssBytes(/*force_refresh=*/true);
+  if (rss == 0 ||
+      !ShouldTrimHeapAfterQuery(query_bytes, rss,
+                                platform::CurrentProcessAnonRssBytes(),
+                                TotalUsed(), Limit(), RssWarnLimit()) ||
+      !platform::ReleaseFreeHeapToOs()) {
+    return false;
+  }
+  (void)SampledRssBytes(/*force_refresh=*/true);
+  return true;
+}
+
 size_t ProcessMemoryBudget::RssHeadroom(bool respect_soft) const noexcept {
   const uint64_t rss = CachedRssBytes();
   const size_t cap = respect_soft ? RssWarnLimit() : RssHardLimit();

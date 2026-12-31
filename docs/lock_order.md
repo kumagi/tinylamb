@@ -450,6 +450,11 @@ and `lock-order` jobs.
     locks.
   - `TryReserve` and `TryReserveNoFault` remain strictly non-reclaiming: they
     never run reclaim hooks or `RevokeLentFloor`.
+  - `ProcessMemoryBudget::MaybeTrimHeapAfterQuery` (query-end
+    `platform::ReleaseFreeHeapToOs()` / `malloc_trim(0)`) is called only from
+    `QueryMemoryGrant::ReleaseGrant` after `ReclaimState::mu` is released and
+    the grant's bytes are returned; it takes no budget, grant, or `TlcsFile`
+    lock and must never be called while holding one.
   - `RevokeLentFloor` runs strictly inside `ReserveReclaiming` when
     `!columnar_only`, before any reclaim stage, and invokes only
     `ReclaimStage::kSpillableQuery` Phase 0 (`kTrimUnused`) with

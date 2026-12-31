@@ -100,6 +100,9 @@ inline constexpr int kWriteFailingErrno = EBADF;
 #endif
 
 uint64_t CurrentProcessRssBytes() noexcept;
+// Anonymous resident bytes (heap, stacks, anonymous maps): statm resident
+// minus shared (file-backed) pages on Linux, total RSS elsewhere.
+uint64_t CurrentProcessAnonRssBytes() noexcept;
 uint64_t PeakProcessRssBytes() noexcept;
 bool ReleaseFreeHeapToOs() noexcept;
 // min(host RAM, cgroup limit) on Linux; host RAM on macOS/Windows.

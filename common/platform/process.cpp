@@ -653,6 +653,38 @@ uint64_t CurrentProcessRssBytes() noexcept {
 #endif
 }
 
+uint64_t CurrentProcessAnonRssBytes() noexcept {
+#ifdef __linux__
+  std::array<char, 512> buf{};
+  const ssize_t n =
+      ReadSmallProcFile("/proc/self/statm", buf.data(), buf.size() - 1);
+  if (n <= 0) {
+    return 0;
+  }
+  const char* p = buf.data();
+  const char* const buf_end = buf.data() + static_cast<size_t>(n);
+  const auto next_field = [&](uint64_t& out) noexcept {
+    return p < buf_end && (*p == ' ' || *p == '\t') &&
+           ParseNextU64(p, buf_end, out);
+  };
+  uint64_t size_pages = 0;
+  uint64_t resident_pages = 0;
+  uint64_t shared_pages = 0;
+  if (!ParseNextU64(p, buf_end, size_pages) || !next_field(resident_pages) ||
+      !next_field(shared_pages)) {
+    return 0;
+  }
+  static const long page_size = ::sysconf(_SC_PAGESIZE);
+  const uint64_t anon_pages =
+      resident_pages > shared_pages ? resident_pages - shared_pages : 0;
+  return page_size > 0
+             ? SaturatingMulU64(anon_pages, static_cast<uint64_t>(page_size))
+             : 0;
+#else
+  return CurrentProcessRssBytes();
+#endif
+}
+
 uint64_t PeakProcessRssBytes() noexcept {
 #ifdef TINYLAMB_OS_WINDOWS
   PROCESS_MEMORY_COUNTERS pmc{};
