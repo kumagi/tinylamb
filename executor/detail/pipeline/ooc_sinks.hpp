@@ -2561,6 +2561,15 @@ class OocWindowSink final : public PipelineSink {
   [[nodiscard]] size_t PeakResidentRows() const noexcept {
     return runtime_peak_resident_rows_->load(std::memory_order_relaxed);
   }
+  // Spilled hash partitions finished on the tuple path by partition child
+  // sinks, and sinks (this one or its partition children) that converted
+  // buffered tuples to keyed rows.
+  [[nodiscard]] uint64_t TuplePartitionCount() const noexcept {
+    return runtime_tuple_partitions_->load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t RowFallbackCount() const noexcept {
+    return runtime_row_fallbacks_->load(std::memory_order_relaxed);
+  }
   struct CallSpec {
     size_t output_idx{0};
     // A spilled window source can outlive both the sink and the optimizer.
@@ -2593,8 +2602,20 @@ class OocWindowSink final : public PipelineSink {
   Status ConsumeParallelWindowTile(PipelineContext* ctx, size_t worker_id,
                                    const TileView& input, bool always_spill);
   Status TransitionWindowWorkerToOoc(PipelineContext* ctx,
-                                     WindowConsumeWorker* w);
+                                     WindowConsumeWorker* w,
+                                     bool allow_partitions);
   Status CombineWindowWorkers(PipelineContext* ctx);
+  [[nodiscard]] std::unique_ptr<RecursivePartitioner> MakeTuplePartitioner(
+      PipelineContext* ctx, size_t budget_bytes) const;
+  Status StartPartitionSpill(PipelineContext* ctx);
+  // Splits all buffered tuples into hash partitions with parallel tasks.
+  Status PartitionBufferedTuples(PipelineContext* ctx,
+                                 PartitionLeafSet* leaves);
+  Status SpillBufferedTuples(PipelineContext* ctx);
+  Status AbandonPartitionSpill(PipelineContext* ctx);
+  Status WorkerPartitionsToSorter(PipelineContext* ctx, WindowConsumeWorker* w);
+  StatusOr<std::shared_ptr<PipelineSource>> MakePartitionSource(
+      PartitionLeafSet leaves);
   Status AppendKeyedRow(PipelineContext* ctx, Row&& base_row, uint64_t seq,
                         const SpecGroup& group, ExternalSorter* sorter) const;
   Status StartSorterFromBufferedRows(
@@ -2665,6 +2686,20 @@ class OocWindowSink final : public PipelineSink {
   std::vector<std::unique_ptr<WindowConsumeWorker>> window_workers_;
   bool parallel_window_mode_{false};
   std::atomic<size_t> parallel_buffered_bytes_{0};
+  // Hash partition spill of buffered tuples on the shared PARTITION BY
+  // columns. Partition child sinks use the next `partition_fanout_bits_` hash
+  // bits; `partition_spill_depth_` bounds re-partitioning.
+  std::vector<size_t> partition_key_cols_;
+  uint32_t partition_fanout_bits_{0};
+  uint32_t partition_bit_offset_{0};
+  uint32_t partition_spill_depth_{0};
+  bool partition_spill_ok_{false};
+  bool tuple_finalize_needs_memory_{false};
+  // The plan budget is the planner's estimate; it stops capping the sink once
+  // the grant grows past it.
+  mutable std::atomic<bool> plan_cap_lifted_{false};
+  std::unique_ptr<RecursivePartitioner> tuple_partitioner_;
+  std::optional<PartitionLeafSet> partition_leaves_;
   bool combined_{false};
   size_t worker_count_{1};
   std::shared_ptr<std::atomic<bool>> runtime_spilled_{
@@ -2674,6 +2709,10 @@ class OocWindowSink final : public PipelineSink {
   std::shared_ptr<std::atomic<size_t>> runtime_peak_resident_rows_{
       std::make_shared<std::atomic<size_t>>(0)};
   std::shared_ptr<std::atomic<uint64_t>> runtime_streamed_partitions_{
+      std::make_shared<std::atomic<uint64_t>>(0)};
+  std::shared_ptr<std::atomic<uint64_t>> runtime_tuple_partitions_{
+      std::make_shared<std::atomic<uint64_t>>(0)};
+  std::shared_ptr<std::atomic<uint64_t>> runtime_row_fallbacks_{
       std::make_shared<std::atomic<uint64_t>>(0)};
   R4bSlot<JitInt64Kernels> sort_jit_slot_;
 };

@@ -2563,6 +2563,9 @@ struct WindowWorkersRun {
   bool spilled{false};
   size_t used_after{0};
   size_t consumers_after{0};
+  uint64_t tuple_partitions{0};
+  uint64_t row_fallbacks{0};
+  bool parallel_pull{false};
 };
 
 // Feeds 256-row chunks round-robin to `workers` concurrent consume workers
@@ -2571,7 +2574,8 @@ StatusOr<WindowWorkersRun> RunWindowSinkWorkers(
     TransactionContext& txn, const Schema& input_schema,
     const Schema& output_schema, const std::vector<NamedExpression>& outputs,
     const std::vector<Row>& rows, size_t workers, size_t plan_budget_bytes,
-    bool spill_worker0 = false) {
+    bool spill_worker0 = false, bool auto_grow = false,
+    bool parallel_pull = false) {
   QueryMemoryCoordinator coord(nullptr);
   ASSIGN_OR_RETURN(QueryMemoryGrant, grant,
                    coord.AcquireGrant(size_t{64} << 20));
@@ -2579,6 +2583,7 @@ StatusOr<WindowWorkersRun> RunWindowSinkWorkers(
   OocQueryScope scope(&metrics, &grant);
   PipelineContext ctx(&txn, std::move(grant), workers);
   ctx.permitted_dop = workers;
+  ctx.grant.EnableAutoGrow(auto_grow);
   WindowWorkersRun run;
   {
     OocWindowSink sink(input_schema, output_schema, outputs,
@@ -2613,18 +2618,49 @@ StatusOr<WindowWorkersRun> RunWindowSinkWorkers(
     RETURN_IF_FAIL(sink.Combine(&ctx));
     ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
     run.spilled = sink.Spilled();
-    RETURN_IF_FAIL(src->Open(&ctx));
-    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
-    TileView batch;
-    while (true) {
-      batch.Reset();
-      arena.Reset();
-      ASSIGN_OR_RETURN(bool, got, src->NextTile(&ctx, arena, &batch, 512));
-      if (!got) break;
-      for (uint32_t r = 0; r < batch.Size(); ++r) {
-        run.rows.push_back(batch.RowAt(r));
+    if (parallel_pull && workers > 1 && src->SupportsParallelPull()) {
+      run.parallel_pull = true;
+      RETURN_IF_FAIL(src->OpenParallel(&ctx, workers));
+      std::vector<std::vector<Row>> lanes(workers);
+      std::vector<Status> pull_statuses(workers, Status::kSuccess);
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+        TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+        TileView batch;
+        while (true) {
+          batch.Reset();
+          arena.Reset();
+          StatusOr<bool> got =
+              src->NextTileParallel(&ctx, w, arena, &batch, 512);
+          if (!got.HasValue()) {
+            pull_statuses[w] = got.GetStatus();
+            return;
+          }
+          if (!got.Value()) return;
+          for (uint32_t r = 0; r < batch.Size(); ++r) {
+            lanes[w].push_back(batch.RowAt(r));
+          }
+        }
+      }));
+      for (const Status& st : pull_statuses) RETURN_IF_FAIL(st);
+      for (auto& lane : lanes) {
+        run.rows.insert(run.rows.end(), lane.begin(), lane.end());
+      }
+    } else {
+      RETURN_IF_FAIL(src->Open(&ctx));
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView batch;
+      while (true) {
+        batch.Reset();
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got, src->NextTile(&ctx, arena, &batch, 512));
+        if (!got) break;
+        for (uint32_t r = 0; r < batch.Size(); ++r) {
+          run.rows.push_back(batch.RowAt(r));
+        }
       }
     }
+    run.tuple_partitions = sink.TuplePartitionCount();
+    run.row_fallbacks = sink.RowFallbackCount();
   }
   run.used_after = ctx.grant.UsedBytes();
   run.consumers_after = ctx.grant.ActiveConsumerCount();
@@ -2811,6 +2847,168 @@ TEST_F(ParallelPartitionWindowTest, OrderDependentOrImpureWindowsStaySerial) {
       make_sink(volatile_key, false, false)->SupportsParallelConsume());
   EXPECT_FALSE(
       make_sink(subquery_key, false, false)->SupportsParallelConsume());
+}
+
+// Every output shares PARTITION BY s (text longer than 12 bytes, one NULL
+// partition), so a tight budget spills tuples into hash partitions of s.
+class WindowPartitionSpillTest : public WindowCoEvalTest {
+ protected:
+  void SetUp() override {
+    WindowCoEvalTest::SetUp();
+    input_schema_ = Schema(
+        "ps",
+        {Column("id", ValueType::kInt64), Column("s", ValueType::kVarChar),
+         Column("ts", ValueType::kInt64), Column("v", ValueType::kInt64),
+         Column("d", ValueType::kDouble)});
+    partitioned_ = {
+        {"sum_v",
+         MakePartitionWindow("SUM", "v", "s", true, WindowFrameUnit::kRows)},
+        {"max_d", MakePartitionWindow("MAX", "d", "s", true, std::nullopt)},
+        {"avg_d", MakePartitionWindow("AVG", "d", "s", false, std::nullopt)},
+        {"cnt",
+         MakePartitionWindow("COUNT", "", "s", true, WindowFrameUnit::kRange)},
+        {"rn", MakePartitionWindow("ROW_NUMBER", "", "s", true, std::nullopt)},
+        {"cnt_v", MakePartitionWindow("COUNT", "v", "s", false, std::nullopt)},
+    };
+  }
+
+  Schema OutputSchema(const std::vector<NamedExpression>& outputs) const {
+    Schema out = input_schema_;
+    for (const NamedExpression& o : outputs) {
+      const bool dbl = o.name == "max_d" || o.name == "avg_d";
+      out = out + Schema("", {Column(o.name, dbl ? ValueType::kDouble
+                                                 : ValueType::kInt64)});
+    }
+    return out;
+  }
+
+  // `keys` partitions (the last one NULL); `ts` is unique except one NULL per
+  // partition.
+  static std::vector<Row> MakeRows(size_t n, size_t keys) {
+    std::vector<Row> rows;
+    rows.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      const auto id = static_cast<int64_t>(i);
+      const size_t key = i % keys;
+      const Value s =
+          key == keys - 1
+              ? Value()
+              : Value("partition-key-longer-than-12-" + std::to_string(key));
+      const Value ts = i / keys == 5 ? Value() : Value(id);
+      const Value v = i % 13 == 0 ? Value() : Value((id * 7) % 101 - 50);
+      const Value d =
+          i % 17 == 0 ? Value() : Value(static_cast<double>(i % 29) * 0.25);
+      rows.emplace_back(Row({Value(id), s, ts, v, d}));
+    }
+    return rows;
+  }
+
+  StatusOr<WindowWorkersRun> Run(const std::vector<NamedExpression>& outputs,
+                                 const std::vector<Row>& rows, size_t workers,
+                                 size_t plan_budget, bool auto_grow = false,
+                                 bool parallel_pull = false) {
+    return RunWindowSinkWorkers(*context_, input_schema_, OutputSchema(outputs),
+                                outputs, rows, workers, plan_budget,
+                                /*spill_worker0=*/false, auto_grow,
+                                parallel_pull);
+  }
+
+  Schema input_schema_;
+  std::vector<NamedExpression> partitioned_;
+};
+
+TEST_F(WindowPartitionSpillTest, TightBudgetSpillsTupleHashPartitions) {
+  const std::vector<Row> rows = MakeRows(30000, 200);
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, reference,
+                        Run(partitioned_, rows, 1, size_t{64} << 20));
+
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, serial,
+                        Run(partitioned_, rows, 1, size_t{512} << 10));
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, parallel,
+                        Run(partitioned_, rows, 4, size_t{512} << 10));
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, finalize_tight,
+                        Run(partitioned_, rows, 1, size_t{4} << 20));
+  ASSIGN_OR_ASSERT_FAIL(
+      WindowWorkersRun, parallel_pull,
+      Run(partitioned_, rows, 4, size_t{512} << 10, /*auto_grow=*/false,
+          /*parallel_pull=*/true));
+
+  EXPECT_FALSE(reference.spilled);
+  EXPECT_EQ(reference.tuple_partitions, 0U);
+  EXPECT_TRUE(parallel_pull.parallel_pull);
+  for (const WindowWorkersRun* run :
+       {&serial, &parallel, &finalize_tight, &parallel_pull}) {
+    EXPECT_TRUE(run->spilled);
+    EXPECT_GT(run->tuple_partitions, 0U);
+    EXPECT_EQ(run->row_fallbacks, 0U);
+    EXPECT_EQ(run->rows, reference.rows);
+    EXPECT_EQ(run->used_after, 0U);
+    EXPECT_EQ(run->consumers_after, 0U);
+  }
+}
+
+TEST_F(WindowPartitionSpillTest, HotKeyPartitionFallsBackToRows) {
+  const std::vector<Row> rows = MakeRows(20000, 1);
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, reference,
+                        Run(partitioned_, rows, 1, size_t{64} << 20));
+
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, serial,
+                        Run(partitioned_, rows, 1, size_t{512} << 10));
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, parallel,
+                        Run(partitioned_, rows, 4, size_t{512} << 10));
+
+  for (const WindowWorkersRun* run : {&serial, &parallel}) {
+    EXPECT_TRUE(run->spilled);
+    EXPECT_GE(run->row_fallbacks, 1U);
+    EXPECT_EQ(run->rows, reference.rows);
+    EXPECT_EQ(run->used_after, 0U);
+    EXPECT_EQ(run->consumers_after, 0U);
+  }
+}
+
+TEST_F(WindowPartitionSpillTest, UnpartitionedWindowKeepsRowSpill) {
+  auto sum = MakePartitionWindow("SUM", "v", "s", true, WindowFrameUnit::kRows);
+  auto cnt = MakePartitionWindow("COUNT", "", "s", true, std::nullopt);
+  sum->partition_by.clear();
+  cnt->partition_by.clear();
+  const std::vector<NamedExpression> outputs{{"sum_v", sum}, {"cnt", cnt}};
+  const std::vector<Row> rows = MakeRows(20000, 20000);
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, reference,
+                        Run(outputs, rows, 1, size_t{64} << 20));
+
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, tight,
+                        Run(outputs, rows, 1, size_t{512} << 10));
+
+  EXPECT_TRUE(tight.spilled);
+  EXPECT_EQ(tight.tuple_partitions, 0U);
+  EXPECT_GE(tight.row_fallbacks, 1U);
+  EXPECT_EQ(tight.rows, reference.rows);
+  EXPECT_EQ(tight.used_after, 0U);
+}
+
+TEST_F(WindowPartitionSpillTest, GrowableGrantLiftsPlanBudgetCap) {
+  const std::vector<Row> rows = MakeRows(30000, 200);
+  ASSIGN_OR_ASSERT_FAIL(WindowWorkersRun, reference,
+                        Run(partitioned_, rows, 1, size_t{64} << 20));
+
+  ASSIGN_OR_ASSERT_FAIL(
+      WindowWorkersRun, serial,
+      Run(partitioned_, rows, 1, size_t{64} << 10, /*auto_grow=*/true));
+  ASSIGN_OR_ASSERT_FAIL(
+      WindowWorkersRun, parallel,
+      Run(partitioned_, rows, 4, size_t{64} << 10, /*auto_grow=*/true));
+  ASSIGN_OR_ASSERT_FAIL(
+      WindowWorkersRun, fixed,
+      Run(partitioned_, rows, 1, size_t{64} << 10, /*auto_grow=*/false));
+
+  for (const WindowWorkersRun* run : {&serial, &parallel}) {
+    EXPECT_FALSE(run->spilled);
+    EXPECT_EQ(run->tuple_partitions, 0U);
+    EXPECT_EQ(run->row_fallbacks, 0U);
+    EXPECT_EQ(run->rows, reference.rows);
+  }
+  EXPECT_TRUE(fixed.spilled);
+  EXPECT_EQ(fixed.rows, reference.rows);
 }
 
 }  // namespace

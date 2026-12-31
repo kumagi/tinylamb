@@ -63,7 +63,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1/P3 実装済み: `common/qu
      `PipelineContext::TryGrowOperatorBudget` を共通ヘルパとして `FixedResidentBytes()` と `GrowingConsumerCount()`（および `wave_stage_count_`）で必要付与量を算出し、
      `chunk`（倍増／上限 64 MiB）失敗時は `exact_delta` にフォールバックする。
      `ExternalSorter`（`follow_grant_budget`）、`OocSortSink`（`op_budget_` atomic 化）、`OocDistinctSink`（`budget_bytes_` atomic 化）、
-     `OocWindowSink`（`plan_memory_budget_bytes_` 上限と `SkewCallStream` 内の `deque_tracker_`/`slice_tracker_`/`minmax_` の `budget / 2` 分割は維持しつつ `in_mem_budget_` の `/2` を撤去）、
+     `OocWindowSink`（`plan_memory_budget_bytes_` はプランナの見積もりとして初期の上限に使い、`TryGrowOperatorBudget` が成功した時点で以後の上限から外す。`SkewCallStream` 内の `deque_tracker_`/`slice_tracker_`/`minmax_` の `budget / 2` 分割は維持しつつ `in_mem_budget_` の `/2` を撤去）、
      `OocSetOpCoordinator`、`IncrementalSortSource` がスピル前に `TryGrow` を試みる。
    - **L12 パーティションチェーンの事前判定（`ShouldRunPartitionChain` / `AutoWirePartitionChains`）**:
      `AllowAutoGrow() && !AlwaysSpillEnabled() && !SpillRequested() && !HasWaveMemoryOverride()` かつ

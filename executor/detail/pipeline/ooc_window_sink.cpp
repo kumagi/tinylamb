@@ -83,6 +83,8 @@ using ExtF = platform::ExtendedFloat;
 
 constexpr size_t kWindowBlockTargetBytes = 32768;
 constexpr size_t kMinWindowMemBudget = 16384;
+// Planned sinks are depth 0; a partition child is one deeper.
+constexpr uint32_t kMaxWindowPartitionDepth = 3;
 
 void RecordPeakRows(std::atomic<size_t>& peak, size_t rows) {
   size_t previous = peak.load(std::memory_order_relaxed);
@@ -5227,6 +5229,223 @@ Status AppendTuplesToSorter(
   return Status::kSuccess;
 }
 
+Status AddTuplesToPartitioner(PipelineContext* ctx,
+                              const ooc::TupleDataCollection& tuples,
+                              RecursivePartitioner* partitioner) {
+  TileArena block_arena = MakePipelineWireArena();
+  TileView tile;
+  for (size_t b = 0; b < tuples.BlockCount(); ++b) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    tile.Reset();
+    block_arena.Reset();
+    RETURN_IF_FAIL(tuples.ScatterBlockToTile(b, block_arena, &tile));
+    RETURN_IF_FAIL(partitioner->AddTile(tile));
+  }
+  tile.Reset();
+  block_arena.ReleaseAll();
+  return Status::kSuccess;
+}
+
+// Reads every partition back as keyed rows (the row fallback of a partition
+// spill), dropping each spill segment once it is in `sorter`.
+Status DrainLeavesToSorter(PipelineContext* ctx, const Schema& input_schema,
+                           size_t base_cols,
+                           const OocWindowSink::SpecGroup& grp,
+                           PartitionLeafSet* leaves, uint64_t* next_seq,
+                           uint64_t seq_step, ExternalSorter* sorter,
+                           std::atomic<bool>& runtime_spilled) {
+  for (size_t i = 0; i < leaves->leaves.size(); ++i) {
+    RETURN_IF_FAIL(RecursivePartitioner::ReadLeafTiles(
+        &ctx->spill_store, leaves->leaves[i],
+        [&](TileView&& tile) {
+          return AppendTileRangeToSorter(ctx, input_schema, base_cols, grp,
+                                         tile, 0, next_seq, seq_step, sorter,
+                                         runtime_spilled);
+        },
+        SpillStore::kBlockSize, &ctx->grant));
+    leaves->DropLeaf(i);
+  }
+  return Status::kSuccess;
+}
+
+// Leaves of one partitioner never share a key, and every partitioner of a
+// sink uses the same root hash bits, so the leaves of one root bucket hold
+// whole partitions. A leaf without a root bucket keeps everything together.
+std::vector<std::vector<size_t>> GroupLeavesByRootBucket(
+    const PartitionLeafSet& leaves) {
+  std::vector<std::vector<size_t>> groups;
+  const auto& all = leaves.leaves;
+  if (all.empty()) {
+    return groups;
+  }
+  if (!std::ranges::all_of(all, &PartitionLeaf::has_root_bucket)) {
+    groups.emplace_back(all.size());
+    std::iota(groups.back().begin(), groups.back().end(), size_t{0});
+    return groups;
+  }
+  std::vector<size_t> order(all.size());
+  std::iota(order.begin(), order.end(), size_t{0});
+  std::ranges::stable_sort(
+      order, {}, [&](size_t i) noexcept { return all[i].root_bucket; });
+  for (const size_t i : order) {
+    if (groups.empty() ||
+        all[groups.back().front()].root_bucket != all[i].root_bucket) {
+      groups.emplace_back();
+    }
+    groups.back().push_back(i);
+  }
+  return groups;
+}
+
+// Streams a window whose tuples spilled into hash partitions of the shared
+// PARTITION BY columns. Each group of leaves feeds a fresh tuple-path child
+// sink whose output drains before that lane loads another group; parallel
+// pull gives each worker its own lane. A child may partition again on the
+// next hash bits unless every row landed in one bucket (a hot key), where it
+// falls back to keyed rows instead.
+class WindowTuplePartitionSource final : public PipelineSource {
+ public:
+  using ChildFactory =
+      std::function<std::shared_ptr<OocWindowSink>(bool allow_repartition)>;
+
+  WindowTuplePartitionSource(
+      PartitionLeafSet leaves, std::vector<std::vector<size_t>> groups,
+      ChildFactory make_child, size_t num_outputs, bool parallel_safe,
+      std::shared_ptr<std::atomic<uint64_t>> tuple_partitions)
+      : leaves_(std::move(leaves)),
+        groups_(std::move(groups)),
+        make_child_(std::move(make_child)),
+        num_outputs_(num_outputs),
+        parallel_safe_(parallel_safe),
+        tuple_partitions_(std::move(tuple_partitions)) {}
+
+  Status Open(PipelineContext* /*ctx*/) override {
+    return RunAllocSafe(
+        [&]() { lanes_.resize(std::max<size_t>(1, lanes_.size())); },
+        "window partition lane allocation failed", SC::kMemoryLimitExceeded);
+  }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    if (lanes_.empty()) {
+      RETURN_IF_FAIL(Open(ctx));
+    }
+    return NextLaneTile(ctx, 0, arena, out, max_rows);
+  }
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return parallel_safe_;
+  }
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* /*ctx*/) override {
+    return std::max<size_t>(1, groups_.size());
+  }
+  Status OpenParallel(PipelineContext* /*ctx*/, size_t worker_count) override {
+    return RunAllocSafe(
+        [&]() { lanes_.resize(std::max<size_t>(1, worker_count)); },
+        "window partition lane allocation failed", SC::kMemoryLimitExceeded);
+  }
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override {
+    if (worker_id >= lanes_.size()) {
+      return StatusError(SC::kInvalidArgument,
+                         "window partition worker_id out of range");
+    }
+    return NextLaneTile(ctx, worker_id, arena, out, max_rows);
+  }
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    if (worker_id < lanes_.size()) {
+      lanes_[worker_id].src.reset();
+      lanes_[worker_id].sink.reset();
+    }
+  }
+
+  [[nodiscard]] std::string Describe() const override { return "Window"; }
+  void DumpExplain(std::ostream& out, int indent) const override {
+    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << "WindowExecutor(outputs=" << num_outputs_
+        << ", spill=tuple-partitions, partitions=" << groups_.size() << ")\n";
+  }
+
+ private:
+  struct Lane {
+    std::shared_ptr<OocWindowSink> sink;
+    std::shared_ptr<PipelineSource> src;
+    std::optional<size_t> claimed;
+  };
+
+  // A lane releases its child as soon as the child is drained, including at
+  // its own end of input.
+  StatusOr<bool> NextLaneTile(PipelineContext* ctx, size_t lane_id,
+                              TileArena& arena, TileView* out,
+                              size_t max_rows) {
+    out->Reset();
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    if (max_rows == 0) {
+      return false;
+    }
+    Lane& lane = lanes_[lane_id];
+    while (true) {
+      if (lane.src != nullptr) {
+        ASSIGN_OR_RETURN(bool, got,
+                         lane.src->NextTile(ctx, arena, out, max_rows));
+        if (got) {
+          return true;
+        }
+        lane.src.reset();
+        lane.sink.reset();
+      }
+      if (!lane.claimed.has_value()) {
+        const size_t g = next_group_.fetch_add(1, std::memory_order_relaxed);
+        if (g >= groups_.size()) {
+          return false;
+        }
+        lane.claimed = g;
+      }
+      RETURN_IF_FAIL(LoadGroup(ctx, *lane.claimed, &lane));
+      lane.claimed.reset();
+    }
+  }
+
+  // A failed load keeps the group's leaves and claim, so a retry rebuilds
+  // the child.
+  Status LoadGroup(PipelineContext* ctx, size_t g, Lane* lane) {
+    const std::vector<size_t>& group = groups_[g];
+    // Splitting again cannot help a hot key, nor when every buffer must spill
+    // anyway.
+    std::shared_ptr<OocWindowSink> child =
+        make_child_(groups_.size() > 1 &&
+                    !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+                    !ctx->grant.SpillRequested());
+    RETURN_IF_FAIL(child->Init(ctx, 1));
+    for (const size_t li : group) {
+      RETURN_IF_FAIL(RecursivePartitioner::ReadLeafTiles(
+          &ctx->spill_store, leaves_.leaves[li],
+          [&](TileView&& tile) { return child->ConsumeTile(ctx, 0, tile); },
+          SpillStore::kBlockSize, &ctx->grant));
+    }
+    RETURN_IF_FAIL(child->Combine(ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                     child->Finalize(ctx));
+    RETURN_IF_FAIL(src->Open(ctx));
+    for (const size_t li : group) {
+      leaves_.DropLeaf(li);
+    }
+    tuple_partitions_->fetch_add(1, std::memory_order_relaxed);
+    lane->sink = std::move(child);
+    lane->src = std::move(src);
+    return Status::kSuccess;
+  }
+
+  PartitionLeafSet leaves_;
+  std::vector<std::vector<size_t>> groups_;
+  ChildFactory make_child_;
+  size_t num_outputs_{0};
+  bool parallel_safe_{false};
+  std::shared_ptr<std::atomic<uint64_t>> tuple_partitions_;
+  std::atomic<size_t> next_group_{0};
+  std::vector<Lane> lanes_;
+};
+
 // PARTITION BY only brings peers together, so unlike ORDER BY it accepts mixed
 // collations and folds each value by its own tag. Computed keys are stored in
 // canonical form and compare by bytes; a plain column is compared in place,
@@ -8240,6 +8459,7 @@ struct OocWindowSink::WindowConsumeWorker {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
   std::optional<ooc::TupleDataCollection> tuples;
   std::unique_ptr<ExternalSorter> sorter;
+  std::unique_ptr<RecursivePartitioner> partitioner;
   size_t buffered_bytes{0};
   uint64_t input_rows{0};
   uint64_t next_seq{0};
@@ -8718,7 +8938,8 @@ bool OocWindowSink::SupportsParallelPartitionConsume() const noexcept {
 size_t OocWindowSink::LiveBudgetBytes(
     const PipelineContext& ctx) const noexcept {
   size_t b = ctx.OperatorBudgetBytes();
-  if (plan_memory_budget_bytes_ > 0) {
+  if (plan_memory_budget_bytes_ > 0 &&
+      !plan_cap_lifted_.load(std::memory_order_relaxed)) {
     b = b > 0 ? std::min(b, plan_memory_budget_bytes_)
               : plan_memory_budget_bytes_;
   }
@@ -8732,16 +8953,15 @@ bool OocWindowSink::TryReserveWindowBytes(
     const size_t b = LiveBudgetBytes(*ctx);
     return b > 0 ? std::max<size_t>(b, kMinWindowMemBudget) : 0;
   };
-  if (WillAddExceed(current, add, in_mem_budget()) &&
-      (plan_memory_budget_bytes_ == 0 ||
-       ctx->OperatorBudgetBytes() < plan_memory_budget_bytes_)) {
+  if (WillAddExceed(current, add, in_mem_budget())) {
+    // A grant that can grow past the planner's estimate lifts the plan cap.
     const size_t sat_need = current > std::numeric_limits<size_t>::max() - add
                                 ? std::numeric_limits<size_t>::max()
                                 : current + add;
-    const size_t target_op = plan_memory_budget_bytes_ > 0
-                                 ? std::min(sat_need, plan_memory_budget_bytes_)
-                                 : sat_need;
-    (void)ctx->TryGrowOperatorBudget(target_op, 0);
+    if (ctx->TryGrowOperatorBudget(sat_need, 0) &&
+        plan_memory_budget_bytes_ > 0) {
+      plan_cap_lifted_.store(true, std::memory_order_relaxed);
+    }
   }
   if (WillAddExceed(current, add, in_mem_budget())) {
     return false;
@@ -8776,8 +8996,10 @@ Status OocWindowSink::ConsumeParallelWindowTile(PipelineContext* ctx,
     parallel_buffered_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
     return false;
   };
-  if (w->sorter == nullptr && w->tuples.has_value()) {
+  if (w->sorter == nullptr && w->partitioner == nullptr &&
+      w->tuples.has_value()) {
     const size_t est = input.Size() * w->tuples->Layout().RowWidth();
+    bool representable = true;
     if (!always_spill && reserve(est)) {
       const size_t before_bytes = w->tuples->MemoryBytes();
       if (w->tuples->AppendTile(input)) {
@@ -8786,7 +9008,7 @@ Status OocWindowSink::ConsumeParallelWindowTile(PipelineContext* ctx,
             after_bytes >= before_bytes ? after_bytes - before_bytes : 0;
         if (actual > est && !reserve(actual - est)) {
           w->buffered_bytes += est;
-          return TransitionWindowWorkerToOoc(ctx, w);
+          return TransitionWindowWorkerToOoc(ctx, w, /*allow_partitions=*/true);
         }
         if (est > actual) {
           w->grant_cache->Release(est - actual);
@@ -8798,8 +9020,15 @@ Status OocWindowSink::ConsumeParallelWindowTile(PipelineContext* ctx,
       }
       w->grant_cache->Release(est);
       parallel_buffered_bytes_.fetch_sub(est, std::memory_order_relaxed);
+      representable = false;
     }
-    RETURN_IF_FAIL(TransitionWindowWorkerToOoc(ctx, w));
+    RETURN_IF_FAIL(TransitionWindowWorkerToOoc(ctx, w, representable));
+  }
+  if (w->partitioner != nullptr) {
+    if (ooc::TupleRowLayout::CanRepresent(input)) {
+      return w->partitioner->AddTile(input);
+    }
+    RETURN_IF_FAIL(WorkerPartitionsToSorter(ctx, w));
   }
   return AppendTileRangeToSorter(
       ctx, input_schema_, input_schema_.ColumnCount() + outputs_.size(),
@@ -8808,19 +9037,40 @@ Status OocWindowSink::ConsumeParallelWindowTile(PipelineContext* ctx,
 }
 
 Status OocWindowSink::TransitionWindowWorkerToOoc(PipelineContext* ctx,
-                                                  WindowConsumeWorker* w) {
-  if (w->sorter != nullptr) {
+                                                  WindowConsumeWorker* w,
+                                                  bool allow_partitions) {
+  if (w->sorter != nullptr || w->partitioner != nullptr) {
     return Status::kSuccess;
   }
   const size_t live = LiveBudgetBytes(*ctx);
   const size_t worker_budget =
       std::max<size_t>(kMinWindowMemBudget, live / worker_count_);
+  if (allow_partitions && partition_spill_ok_) {
+    std::unique_ptr<RecursivePartitioner> partitioner =
+        MakeTuplePartitioner(ctx, worker_budget);
+    if (w->tuples.has_value()) {
+      RETURN_IF_FAIL(
+          AddTuplesToPartitioner(ctx, *w->tuples, partitioner.get()));
+      w->tuples.reset();
+    }
+    parallel_buffered_bytes_.fetch_sub(w->buffered_bytes,
+                                       std::memory_order_relaxed);
+    w->buffered_bytes = 0;
+    w->grant_cache->ReleaseAll();
+    w->spilled = true;
+    runtime_spilled_->store(true, std::memory_order_relaxed);
+    w->partitioner = std::move(partitioner);
+    return Status::kSuccess;
+  }
   const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
   ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sorter,
                    MakeWindowGroupSorter(
                        ctx, input_schema_, base_cols, groups_[0], worker_budget,
                        ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
   if (w->tuples.has_value()) {
+    if (!w->tuples->Empty()) {
+      runtime_row_fallbacks_->fetch_add(1, std::memory_order_relaxed);
+    }
     RETURN_IF_FAIL(AppendTuplesToSorter(
         ctx, input_schema_, base_cols, groups_[0], *w->tuples, &w->next_seq,
         worker_count_, sorter.get(), *runtime_spilled_, &w->spilled));
@@ -8834,6 +9084,198 @@ Status OocWindowSink::TransitionWindowWorkerToOoc(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
+Status OocWindowSink::WorkerPartitionsToSorter(PipelineContext* ctx,
+                                               WindowConsumeWorker* w) {
+  PartitionLeafSet leaves(&ctx->spill_store);
+  RETURN_IF_FAIL(w->partitioner->Finalize(&leaves));
+  w->partitioner.reset();
+  const size_t worker_budget = std::max<size_t>(
+      kMinWindowMemBudget, LiveBudgetBytes(*ctx) / worker_count_);
+  const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
+  ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sorter,
+                   MakeWindowGroupSorter(
+                       ctx, input_schema_, base_cols, groups_[0], worker_budget,
+                       ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
+  RETURN_IF_FAIL(DrainLeavesToSorter(ctx, input_schema_, base_cols, groups_[0],
+                                     &leaves, &w->next_seq, worker_count_,
+                                     sorter.get(), *runtime_spilled_));
+  runtime_row_fallbacks_->fetch_add(1, std::memory_order_relaxed);
+  w->sorter = std::move(sorter);
+  return Status::kSuccess;
+}
+
+std::unique_ptr<RecursivePartitioner> OocWindowSink::MakeTuplePartitioner(
+    PipelineContext* ctx, size_t budget_bytes) const {
+  // Every partitioner of this sink writes straight to the same root hash
+  // bits, so the leaves of one root bucket from any worker form whole
+  // partitions; oversized buckets stay leaves for a child to split.
+  RecursivePartitioner::Options opts;
+  opts.spill_store = &ctx->spill_store;
+  opts.memory_budget_bytes = std::max(budget_bytes, kMinWindowMemBudget);
+  opts.grant = &ctx->grant;
+  opts.max_depth = 0;
+  opts.force_spill = true;
+  opts.fixed_root_fanout_bits = partition_fanout_bits_;
+  opts.initial_bit_offset = partition_bit_offset_;
+  return std::make_unique<RecursivePartitioner>(
+      opts,
+      RecursivePartitioner::TileHashFn(
+          [cols = partition_key_cols_](const TileView& tile, uint64_t* hashes) {
+            ooc::HashTupleKeys(tile, cols, hashes);
+          }));
+}
+
+Status OocWindowSink::StartPartitionSpill(PipelineContext* ctx) {
+  std::unique_ptr<RecursivePartitioner> partitioner =
+      MakeTuplePartitioner(ctx, budget_bytes_);
+  if (in_mem_tuples_.has_value()) {
+    RETURN_IF_FAIL(
+        AddTuplesToPartitioner(ctx, *in_mem_tuples_, partitioner.get()));
+    in_mem_tuples_.reset();
+  }
+  buffered_bytes_ = 0;
+  if (grant_cache_.has_value()) {
+    grant_cache_->ReleaseAll();
+  }
+  runtime_spilled_->store(true, std::memory_order_relaxed);
+  tuple_partitioner_ = std::move(partitioner);
+  return Status::kSuccess;
+}
+
+Status OocWindowSink::PartitionBufferedTuples(PipelineContext* ctx,
+                                              PartitionLeafSet* leaves) {
+  // Tasks scatter disjoint blocks into their own partitioners; all of them
+  // use the same root bits, so their leaves group by root bucket.
+  const ooc::TupleDataCollection& tuples = *in_mem_tuples_;
+  const size_t blocks = tuples.BlockCount();
+  const size_t tasks = std::max<size_t>(
+      1, ParallelWorkerCount(std::min(std::max<size_t>(1, ctx->permitted_dop),
+                                      std::max<size_t>(1, blocks / 4))));
+  std::vector<std::unique_ptr<RecursivePartitioner>> partitioners;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() {
+        partitioners.resize(tasks);
+        for (auto& partitioner : partitioners) {
+          partitioner = MakeTuplePartitioner(ctx, budget_bytes_ / tasks);
+        }
+      },
+      "window partition allocation failed", SC::kMemoryLimitExceeded));
+  std::vector<Status> statuses(tasks, Status::kSuccess);
+  RETURN_IF_FAIL(RunParallelTasks(tasks, [&](size_t t) {
+    TileArena block_arena = MakePipelineWireArena();
+    TileView tile;
+    for (size_t b = t; b < blocks; b += tasks) {
+      tile.Reset();
+      block_arena.Reset();
+      Status st = tuples.ScatterBlockToTile(b, block_arena, &tile);
+      if (st.ok()) {
+        st = partitioners[t]->AddTile(tile);
+      }
+      if (!st.ok()) {
+        statuses[t] = st;
+        return;
+      }
+    }
+  }));
+  for (const Status& st : statuses) {
+    RETURN_IF_FAIL(st);
+  }
+  for (auto& partitioner : partitioners) {
+    PartitionLeafSet part_leaves(&ctx->spill_store);
+    RETURN_IF_FAIL(partitioner->Finalize(&part_leaves));
+    partitioner.reset();
+    RETURN_IF_FAIL(leaves->AdoptFrom(std::move(part_leaves)));
+  }
+  in_mem_tuples_.reset();
+  buffered_bytes_ = 0;
+  if (grant_cache_.has_value()) {
+    grant_cache_->ReleaseAll();
+  }
+  runtime_spilled_->store(true, std::memory_order_relaxed);
+  return Status::kSuccess;
+}
+
+Status OocWindowSink::SpillBufferedTuples(PipelineContext* ctx) {
+  if (partition_spill_ok_ && in_mem_tuples_.has_value()) {
+    return StartPartitionSpill(ctx);
+  }
+  return TransitionToOoc(ctx);
+}
+
+Status OocWindowSink::AbandonPartitionSpill(PipelineContext* ctx) {
+  PartitionLeafSet leaves(&ctx->spill_store);
+  RETURN_IF_FAIL(tuple_partitioner_->Finalize(&leaves));
+  tuple_partitioner_.reset();
+  const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
+  ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sorter,
+                   MakeWindowGroupSorter(
+                       ctx, input_schema_, base_cols, groups_[0], budget_bytes_,
+                       ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
+  RETURN_IF_FAIL(DrainLeavesToSorter(ctx, input_schema_, base_cols, groups_[0],
+                                     &leaves, &next_seq_, 1, sorter.get(),
+                                     *runtime_spilled_));
+  runtime_row_fallbacks_->fetch_add(1, std::memory_order_relaxed);
+  stage0_sorter_ = std::move(sorter);
+  ooc_mode_ = true;
+  return Status::kSuccess;
+}
+
+StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::MakePartitionSource(
+    PartitionLeafSet leaves) {
+  grant_cache_.reset();
+  runtime_spilled_->store(true, std::memory_order_relaxed);
+  std::vector<std::vector<size_t>> groups;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() { groups = GroupLeavesByRootBucket(leaves); },
+      "window partition grouping allocation failed", SC::kMemoryLimitExceeded));
+  runtime_partitions_->store(groups.size(), std::memory_order_relaxed);
+  auto make_child =
+      [in_schema = input_schema_, out_schema = output_schema_,
+       outputs = outputs_, spill_capable = spill_capable_plan_,
+       plan_budget = plan_memory_budget_bytes_, depth = partition_spill_depth_,
+       offset = partition_bit_offset_ + partition_fanout_bits_,
+       tuple_partitions = runtime_tuple_partitions_,
+       row_fallbacks = runtime_row_fallbacks_](bool allow_repartition) {
+        auto child = std::make_shared<OocWindowSink>(
+            in_schema, out_schema, outputs, /*preserve_input_order=*/false,
+            spill_capable, plan_budget, /*input_partition_ordered=*/false);
+        child->partition_spill_depth_ =
+            allow_repartition ? depth + 1 : kMaxWindowPartitionDepth;
+        child->partition_bit_offset_ = offset;
+        child->runtime_tuple_partitions_ = tuple_partitions;
+        child->runtime_row_fallbacks_ = row_fallbacks;
+        return child;
+      };
+  // Children evaluate on pull workers when no expression needs the caller's
+  // evaluation context.
+  bool parallel_safe = true;
+  try {
+    const auto pure = [](const Expression& expr) {
+      return expr == nullptr || SummarizeEffects(expr).IsPure();
+    };
+    for (const NamedExpression& item : outputs_) {
+      const auto& call = item.expression->AsWindowFunctionCallExpression();
+      parallel_safe =
+          parallel_safe && !relational_detail::ContainsQuery(item.expression) &&
+          std::ranges::all_of(call.args, pure) &&
+          std::ranges::all_of(call.partition_by, pure) &&
+          std::ranges::all_of(
+              call.order_by,
+              [&](const WindowOrderTerm& t) { return pure(t.expression); }) &&
+          pure(call.where_filter);
+    }
+  } catch (...) {
+    parallel_safe = false;
+  }
+  // The partitions sit in the spill store; each child registers its own
+  // consumer while it holds a partition.
+  consumer_guard_.reset();
+  return std::shared_ptr<PipelineSource>(
+      std::make_shared<WindowTuplePartitionSource>(
+          std::move(leaves), std::move(groups), std::move(make_child),
+          outputs_.size(), parallel_safe, runtime_tuple_partitions_));
+}
+
 Status OocWindowSink::CombineWindowWorkers(PipelineContext* ctx) {
   std::vector<std::unique_ptr<WindowConsumeWorker>> workers =
       std::move(window_workers_);
@@ -8841,15 +9283,17 @@ Status OocWindowSink::CombineWindowWorkers(PipelineContext* ctx) {
   parallel_window_mode_ = false;
   parallel_buffered_bytes_.store(0, std::memory_order_relaxed);
   bool any_ooc = false;
+  bool any_partitions = false;
   for (const auto& w : workers) {
     input_rows_ += w->input_rows;
     any_ooc = any_ooc || w->sorter != nullptr;
+    any_partitions = any_partitions || w->partitioner != nullptr;
   }
   budget_bytes_ = LiveBudgetBytes(*ctx);
   in_mem_budget_ = budget_bytes_ > 0
                        ? std::max<size_t>(budget_bytes_, kMinWindowMemBudget)
                        : 0;
-  if (!any_ooc) {
+  if (!any_ooc && !any_partitions) {
     // Zero-copy: the worker blocks and their grant charges move over.
     for (auto& w : workers) {
       RETURN_IF_FAIL(RunAllocSafe(
@@ -8860,6 +9304,34 @@ Status OocWindowSink::CombineWindowWorkers(PipelineContext* ctx) {
       grant_cache_->Absorb(std::move(*w->grant_cache));
       w.reset();
     }
+    return Status::kSuccess;
+  }
+  if (!any_ooc) {
+    // Some worker spilled partitions: the rest join them on the same root
+    // bits, and Finalize streams the partitions through tuple child sinks.
+    PartitionLeafSet all(&ctx->spill_store);
+    std::unique_ptr<RecursivePartitioner> rest;
+    for (auto& w : workers) {
+      if (w->partitioner != nullptr) {
+        PartitionLeafSet leaves(&ctx->spill_store);
+        RETURN_IF_FAIL(w->partitioner->Finalize(&leaves));
+        RETURN_IF_FAIL(all.AdoptFrom(std::move(leaves)));
+      } else if (w->tuples.has_value() && !w->tuples->Empty()) {
+        if (rest == nullptr) {
+          rest = MakeTuplePartitioner(ctx, budget_bytes_);
+        }
+        RETURN_IF_FAIL(AddTuplesToPartitioner(ctx, *w->tuples, rest.get()));
+      }
+      w.reset();
+    }
+    if (rest != nullptr) {
+      PartitionLeafSet leaves(&ctx->spill_store);
+      RETURN_IF_FAIL(rest->Finalize(&leaves));
+      RETURN_IF_FAIL(all.AdoptFrom(std::move(leaves)));
+    }
+    in_mem_tuples_.reset();
+    buffered_bytes_ = 0;
+    partition_leaves_.emplace(std::move(all));
     return Status::kSuccess;
   }
 
@@ -8896,6 +9368,15 @@ Status OocWindowSink::CombineWindowWorkers(PipelineContext* ctx) {
                                          budget_bytes_, always_spill));
   RETURN_IF_FAIL(merged->MergeKeyOrders(merged_order_specs, p_count));
   for (auto& w : workers) {
+    if (w->partitioner != nullptr) {
+      PartitionLeafSet leaves(&ctx->spill_store);
+      RETURN_IF_FAIL(w->partitioner->Finalize(&leaves));
+      w->partitioner.reset();
+      RETURN_IF_FAIL(DrainLeavesToSorter(ctx, input_schema_, base_cols, grp,
+                                         &leaves, &w->next_seq, worker_count_,
+                                         merged.get(), *runtime_spilled_));
+      runtime_row_fallbacks_->fetch_add(1, std::memory_order_relaxed);
+    }
     if (w->sorter != nullptr) {
       RETURN_IF_FAIL(w->sorter->Finish());
       if (w->sorter->Spilled()) {
@@ -8916,6 +9397,9 @@ Status OocWindowSink::CombineWindowWorkers(PipelineContext* ctx) {
       w->sorter.reset();
     }
     if (w->tuples.has_value()) {
+      if (!w->tuples->Empty()) {
+        runtime_row_fallbacks_->fetch_add(1, std::memory_order_relaxed);
+      }
       RETURN_IF_FAIL(AppendTuplesToSorter(
           ctx, input_schema_, base_cols, grp, *w->tuples, &w->next_seq,
           worker_count_, merged.get(), *runtime_spilled_));
@@ -8939,6 +9423,10 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
   window_workers_.clear();
   parallel_window_mode_ = false;
   parallel_buffered_bytes_.store(0, std::memory_order_relaxed);
+  plan_cap_lifted_.store(false, std::memory_order_relaxed);
+  tuple_partitioner_.reset();
+  partition_leaves_.reset();
+  tuple_finalize_needs_memory_ = false;
   combined_ = false;
   consumer_guard_.emplace(&ctx->grant);
   budget_bytes_ = LiveBudgetBytes(*ctx);
@@ -9061,6 +9549,67 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
       w->next_seq = wi;
       window_workers_[wi] = std::move(w);
     }
+  }
+  partition_spill_ok_ = false;
+  partition_key_cols_.clear();
+  if (in_mem_tuples_.has_value() && spill_capable_plan_ &&
+      !preserve_input_order_ &&
+      partition_spill_depth_ < kMaxWindowPartitionDepth) {
+    // Hash partitions must keep equal keys together: plain columns whose
+    // tuple bytes decide equality (binary text, no interval normalization).
+    std::vector<const WindowFunctionCallExpression*> calls;
+    calls.reserve(outputs_.size());
+    for (const NamedExpression& item : outputs_) {
+      if (item.expression == nullptr ||
+          item.expression->Type() != TypeTag::kWindowFunctionExp) {
+        calls.clear();
+        break;
+      }
+      calls.push_back(&item.expression->AsWindowFunctionCallExpression());
+    }
+    const std::vector<Expression>* parts =
+        calls.empty() ? nullptr
+                      : relational_detail::FindSharedPartitionKey(calls);
+    bool ok = parts != nullptr && !parts->empty();
+    for (size_t i = 0; ok && i < parts->size(); ++i) {
+      const Expression& expr = (*parts)[i];
+      ok = expr != nullptr && expr->Type() == TypeTag::kColumnValue &&
+           !ContainsParameterSlot(expr) &&
+           CollationOfExpression(expr) != Collation::kCaseInsensitive;
+      const int off =
+          ok ? input_schema_.Offset(expr->AsColumnValue().GetColumnName()) : -1;
+      ok = ok && off >= 0 && std::cmp_less(off, input_schema_.ColumnCount());
+      if (!ok) {
+        break;
+      }
+      const Column& col = input_schema_.GetColumn(static_cast<size_t>(off));
+      switch (col.Type()) {
+        case VT::kInt64:
+        case VT::kDate:
+        case VT::kTime:
+        case VT::kTimestamp:
+        case VT::kDatetime:
+        case VT::kDouble:
+        case VT::kVarChar:
+        case VT::kBytes:
+        case VT::kNumeric:
+          ok = !col.IsVector() && col.GetCollation() == 0;
+          break;
+        default:
+          ok = false;
+          break;
+      }
+      if (ok) {
+        partition_key_cols_.push_back(static_cast<size_t>(off));
+      }
+    }
+    partition_spill_ok_ = ok;
+    if (!ok) {
+      partition_key_cols_.clear();
+    }
+    size_t writer_buf = 0;
+    partition_fanout_bits_ = RecursivePartitioner::ComputeFanoutBits(
+        std::max<size_t>(1, budget_bytes_ / worker_count_), &writer_buf);
   }
   stage0_sorter_.reset();
   passthrough_store_.reset();
@@ -10008,6 +10557,9 @@ Status OocWindowSink::MaterializeTuplesToRows() {
     return Status::kSuccess;
   }
   const size_t total = in_mem_tuples_->RowCount();
+  if (total > 0) {
+    runtime_row_fallbacks_->fetch_add(1, std::memory_order_relaxed);
+  }
   const size_t prev_size = in_mem_rows_.size();
   RETURN_IF_FAIL(RunAllocSafe([&]() { ReserveGeometric(in_mem_rows_, total); },
                               "window tuple materialization allocation failed",
@@ -10044,6 +10596,7 @@ Status OocWindowSink::MaterializeTuplesToRows() {
 StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     PipelineContext* ctx, bool* handled) {
   *handled = false;
+  tuple_finalize_needs_memory_ = false;
   if (!in_mem_tuples_.has_value()) {
     return std::shared_ptr<PipelineSource>{};
   }
@@ -10074,6 +10627,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   }
   if (ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
       (ctx != nullptr && ctx->grant.SpillRequested())) {
+    tuple_finalize_needs_memory_ = true;
     return std::shared_ptr<PipelineSource>{};
   }
   if (ctx != nullptr) {
@@ -10767,10 +11321,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   QueryMemoryGrant::LocalBatchCache scratch(&ctx->grant, 0);
   WindowColumns window{QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0), {}};
   if (grant_cache_) grant_cache_->FlushUnusedCache();
-  if (WillAddExceed(buffered_bytes_, scratch_bytes + result_bytes,
-                    budget_bytes_) ||
-      !scratch.Reserve(scratch_bytes) || !window.charge.Reserve(result_bytes))
+  const size_t finalize_bytes = scratch_bytes + result_bytes;
+  if (WillAddExceed(buffered_bytes_, finalize_bytes, budget_bytes_) &&
+      TryReserveWindowBytes(ctx, buffered_bytes_, finalize_bytes, nullptr)) {
+    budget_bytes_ = LiveBudgetBytes(*ctx);
+  }
+  const auto reserve = [&](QueryMemoryGrant::LocalBatchCache& cache,
+                           size_t bytes) {
+    return cache.Reserve(bytes) ||
+           (ctx->TryGrowOperatorBudget(0, bytes) && cache.Reserve(bytes));
+  };
+  if (WillAddExceed(buffered_bytes_, finalize_bytes, budget_bytes_) ||
+      !reserve(scratch, scratch_bytes) ||
+      !reserve(window.charge, result_bytes)) {
+    tuple_finalize_needs_memory_ = true;
     return std::shared_ptr<PipelineSource>{};
+  }
 
   std::vector<const uint8_t*> row_ptrs;
   RETURN_IF_FAIL(RunAllocSafe(
@@ -13681,7 +14247,7 @@ Status OocWindowSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
     if (w != nullptr) {
       if (w->sorter == nullptr && w->tuples.has_value() &&
           !w->tuples->Empty()) {
-        RETURN_IF_FAIL(TransitionWindowWorkerToOoc(ctx, w));
+        RETURN_IF_FAIL(TransitionWindowWorkerToOoc(ctx, w, true));
       }
       if (w->sorter != nullptr) {
         RETURN_IF_FAIL(w->sorter->ForceSpillCurrentRun());
@@ -13735,9 +14301,14 @@ Status OocWindowSink::OnSpillRequested(PipelineContext* ctx) {
     }
     return Status::kSuccess;
   }
-  if (!ooc_mode_ && (!in_mem_rows_.empty() ||
-                     (in_mem_tuples_.has_value() && !in_mem_tuples_->Empty()) ||
-                     topk_state_ != nullptr)) {
+  if (tuple_partitioner_ == nullptr && !ooc_mode_ && partition_spill_ok_ &&
+      in_mem_tuples_.has_value() && !in_mem_tuples_->Empty()) {
+    RETURN_IF_FAIL(StartPartitionSpill(ctx));
+  }
+  if (!ooc_mode_ && tuple_partitioner_ == nullptr &&
+      (!in_mem_rows_.empty() ||
+       (in_mem_tuples_.has_value() && !in_mem_tuples_->Empty()) ||
+       topk_state_ != nullptr)) {
     RETURN_IF_FAIL(TransitionToOoc(ctx));
   }
   if (stage0_sorter_ != nullptr) {
@@ -14181,10 +14752,12 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     return Status::kSuccess;
   }
 
-  if (!ooc_mode_ && in_mem_tuples_.has_value()) {
+  if (!ooc_mode_ && tuple_partitioner_ == nullptr &&
+      in_mem_tuples_.has_value()) {
     const size_t est_bytes = input.Size() * in_mem_tuples_->Layout().RowWidth();
     if (always_spill || !try_grow_for(buffered_bytes_, est_bytes, true)) {
-      RETURN_IF_FAIL(TransitionToOoc(ctx));
+      // The partition or row path below takes this tile.
+      RETURN_IF_FAIL(SpillBufferedTuples(ctx));
     } else {
       const size_t before_bytes = in_mem_tuples_->MemoryBytes();
       if (in_mem_tuples_->AppendTile(input)) {
@@ -14199,7 +14772,7 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                 !(ctx->TryGrowOperatorBudget(0, extra) &&
                   (refresh_budget(), grant_cache_->Reserve(extra)))) {
               buffered_bytes_ += est_bytes;
-              RETURN_IF_FAIL(TransitionToOoc(ctx));
+              RETURN_IF_FAIL(SpillBufferedTuples(ctx));
               return Status::kSuccess;
             }
           } else if (est_bytes > actual_delta) {
@@ -14210,7 +14783,7 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         refresh_budget();
         if (buffered_bytes_ > in_mem_budget_ &&
             !try_grow_for(buffered_bytes_, 0, false)) {
-          RETURN_IF_FAIL(TransitionToOoc(ctx));
+          RETURN_IF_FAIL(SpillBufferedTuples(ctx));
         }
         return Status::kSuccess;
       }
@@ -14219,6 +14792,12 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       }
       RETURN_IF_FAIL(MaterializeTuplesToRows());
     }
+  }
+  if (tuple_partitioner_ != nullptr) {
+    if (ooc::TupleRowLayout::CanRepresent(input)) {
+      return tuple_partitioner_->AddTile(input);
+    }
+    RETURN_IF_FAIL(AbandonPartitionSpill(ctx));
   }
 
   // OocWindowSink buffers materialized `Row` objects in `in_mem_rows_`, which
@@ -14329,6 +14908,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
         outputs_.size(), runtime_spilled_, runtime_partitions_,
         runtime_peak_resident_rows_);
   }
+  if (partition_leaves_.has_value()) {
+    PartitionLeafSet leaves = std::move(*partition_leaves_);
+    partition_leaves_.reset();
+    return MakePartitionSource(std::move(leaves));
+  }
+  if (tuple_partitioner_ != nullptr) {
+    PartitionLeafSet leaves(&ctx->spill_store);
+    RETURN_IF_FAIL(tuple_partitioner_->Finalize(&leaves));
+    tuple_partitioner_.reset();
+    return MakePartitionSource(std::move(leaves));
+  }
 
   // Fast in-memory path when all input stayed well within B_op / 2.
   if (!ooc_mode_) {
@@ -14341,6 +14931,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
                        TryFinalizeTupleWindow(ctx, &handled));
       if (handled) {
         return tuple_src;
+      }
+      // Too large to finalize in memory: finish each hash partition on the
+      // tuple path instead of sorting every row.
+      if (partition_spill_ok_ && tuple_finalize_needs_memory_ &&
+          !in_mem_tuples_->Empty()) {
+        PartitionLeafSet leaves(&ctx->spill_store);
+        RETURN_IF_FAIL(PartitionBufferedTuples(ctx, &leaves));
+        return MakePartitionSource(std::move(leaves));
       }
       RETURN_IF_FAIL(MaterializeTuplesToRows());
     }
@@ -14622,6 +15220,14 @@ void OocWindowSink::Explain(std::ostream& out, int indent) const {
 void OocWindowSink::DumpExplain(std::ostream& out, int indent) const {
   DumpWindowExplainStats(out, indent, outputs_.size(), Spilled(),
                          runtime_partitions_, runtime_peak_resident_rows_);
+  const uint64_t tuple_partitions =
+      runtime_tuple_partitions_->load(std::memory_order_relaxed);
+  if (tuple_partitions > 0) {
+    out << std::string(static_cast<size_t>(std::max(0, indent)) + 2, ' ')
+        << "TuplePartitionSpill(partitions=" << tuple_partitions
+        << ", row_fallbacks="
+        << runtime_row_fallbacks_->load(std::memory_order_relaxed) << ")\n";
+  }
 }
 
 }  // namespace tinylamb
