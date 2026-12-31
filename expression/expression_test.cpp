@@ -4442,4 +4442,74 @@ TEST(ExpressionTest,
   EXPECT_TRUE(resized.HasNamedLayout(single));
 }
 
+namespace {
+
+std::string KllTestSketchHex(uint8_t type_code,
+                             const std::vector<int64_t>& raw_values) {
+  std::string raw("TLHX1");
+  raw.push_back(static_cast<char>(type_code));
+  const auto append_le = [&raw](uint64_t v, int bytes) {
+    for (int i = 0; i < bytes; ++i) {
+      raw.push_back(static_cast<char>((v >> (i * 8)) & 0xFFU));
+    }
+  };
+  append_le(100, 8);
+  append_le(raw_values.size(), 8);
+  for (const int64_t v : raw_values) {
+    append_le(sizeof(v), 4);
+    append_le(static_cast<uint64_t>(v), 8);
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  for (const unsigned char c : raw) {
+    hex.push_back(kHex[c >> 4]);
+    hex.push_back(kHex[c & 0x0F]);
+  }
+  return hex;
+}
+
+}  // namespace
+
+TEST(KllQuantilesExtractTest, Uint64SketchOrdersAboveInt64Max) {
+  constexpr uint64_t kTop = std::numeric_limits<uint64_t>::max();
+  constexpr uint64_t kHigh = uint64_t{1} << 63;
+  const Value sketch(KllTestSketchHex(
+      2,
+      {static_cast<int64_t>(kTop), int64_t{1}, static_cast<int64_t>(kHigh)}));
+
+  const auto got = ExecuteFunction("kll_quantiles.extract_uint64",
+                                   {sketch, Value(int64_t{2})});
+
+  ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+  ASSERT_TRUE(got.Value().IsArray());
+  const std::vector<Value>& elems = got.Value().ArrayElements();
+  ASSERT_EQ(elems.size(), 3U);
+  for (const Value& e : elems) {
+    EXPECT_TRUE(e.IsUnsigned());
+  }
+  EXPECT_EQ(elems[0], Value(int64_t{1}).WithUnsigned());
+  EXPECT_EQ(elems[1], Value(static_cast<int64_t>(kHigh)).WithUnsigned());
+  EXPECT_EQ(elems[2], Value(static_cast<int64_t>(kTop)).WithUnsigned());
+}
+
+TEST(KllQuantilesExtractTest, RejectsUnsupportedExtractVariants) {
+  const Value sketch(KllTestSketchHex(1, {int64_t{30}, int64_t{10}}));
+  const Value number(int64_t{2});
+
+  const auto plain =
+      ExecuteFunction("kll_quantiles.extract_int64", {sketch, number});
+  const auto point =
+      ExecuteFunction("kll_quantiles.extract_point_int64", {sketch, number});
+  const auto rank = ExecuteFunction("kll_quantiles.extract_relative_rank_int64",
+                                    {sketch, number});
+  const auto bogus =
+      ExecuteFunction("kll_quantiles.extract_whatever", {sketch, number});
+
+  ASSERT_TRUE(plain.HasValue()) << plain.GetStatus();
+  EXPECT_TRUE(plain.Value().IsArray());
+  EXPECT_FALSE(point.HasValue());
+  EXPECT_FALSE(rank.HasValue());
+  EXPECT_FALSE(bogus.HasValue());
+}
+
 }  // namespace tinylamb

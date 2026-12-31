@@ -4959,7 +4959,11 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
     }
     return Value(static_cast<int64_t>(cnt));
   }
-  if (name.starts_with("kll_quantiles.extract_")) {
+  // Only the plain EXTRACT_{INT64,UINT64,DOUBLE} forms are implemented;
+  // EXTRACT_POINT_* / EXTRACT_RELATIVE_RANK_* must not silently alias them.
+  if (name == "kll_quantiles.extract_int64" ||
+      name == "kll_quantiles.extract_uint64" ||
+      name == "kll_quantiles.extract_double") {
     if (av.size() != 2) {
       return ErrArg("KLL_QUANTILES.EXTRACT requires 2 arguments");
     }
@@ -6549,7 +6553,9 @@ StatusOr<Value> TryExtractSketchQuantiles(const Value& sketch, int64_t number) {
       }
       int64_t iv = 0;
       std::memcpy(&iv, e.data(), sizeof(iv));
-      values.emplace_back(iv);
+      // UINT64 sketches store the bit pattern; tag it so values above
+      // INT64_MAX sort (and surface) as unsigned.
+      values.push_back(tc == 2 ? Value(iv).WithUnsigned() : Value(iv));
     } else if (tc == 3) {
       if (e.size() != sizeof(double)) {
         return ErrArg("Invalid or incompatible sketch");
