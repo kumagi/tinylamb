@@ -19910,6 +19910,139 @@ void CollectDomainConstraints(const TableStatistics& table,
 }
 }  // namespace
 
+namespace {
+
+int64_t SaturateToInt64(long double v) noexcept {
+  constexpr long double kMin = -9223372036854775808.0L;
+  constexpr long double kMax = 9223372036854775807.0L;
+  if (!(v > kMin)) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  if (!(v < kMax)) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return static_cast<int64_t>(v);
+}
+
+}  // namespace
+
+// A filter on one column also moves the columns correlated with it: on a
+// calendar table `d_year = 2002` keeps one year of `d_date_sk` and of
+// `d_week_seq`. Scaling those columns uniformly keeps their whole domain (and
+// e.g. a heavy MCV that the surviving rows never take), which skews every join
+// on them by the ratio of the domains. The surviving sample rows say where the
+// column's values went. Under independence they are a uniform random subset of
+// the sample, so all k of them fall in a window holding a fraction w of the
+// sample with probability about k * w^(k-1); the column is clipped only when
+// that is below 1%. The window [min, max] of the k values is widened by one
+// expected gap (max - min) / (k - 1) on each side, the classic unbiased
+// estimate of a range from its sample extremes.
+void TableStatistics::NarrowCorrelatedRanges(
+    const RowSampleData& sample, std::span<const size_t> kept,
+    std::span<const uint8_t> candidates, std::vector<ColumnStats>* cols) {
+  constexpr size_t kMinKept = 5;
+  constexpr size_t kMinSample = 32;
+  constexpr double kMaxWindowShare = 0.5;
+  constexpr double kFalseNarrowing = 0.01;
+  if (kept.size() < kMinKept || sample.rows.size() < kMinSample) {
+    return;
+  }
+  const size_t ncols = cols->size();
+  const auto cell = [&](size_t row, size_t col,
+                        ValueType type) -> std::optional<int64_t> {
+    const Row& r = sample.rows[row];
+    if (col >= r.Count() || sample.IsCellTruncated(row, col, ncols)) {
+      return std::nullopt;
+    }
+    const Value& v = r[col];
+    if (v.IsNull() || v.type != type || v.IsUnsigned()) {
+      return std::nullopt;
+    }
+    return v.value.int_value;
+  };
+  for (size_t col = 0; col < ncols && col < candidates.size(); ++col) {
+    ColumnStats& s = (*cols)[col];
+    const ValueType type = s.Type();
+    if (candidates[col] == 0 || !s.IsMeasured() || s.Unmeasured() ||
+        s.NonNullCount() == 0 || s.dist_ == nullptr ||
+        (type != ValueType::kInt64 && type != ValueType::kDate) ||
+        s.IsUnsigned() || s.IsBool() || sample.IsColumnElided(col)) {
+      continue;
+    }
+    size_t k = 0;
+    int64_t lo = 0;
+    int64_t hi = 0;
+    std::optional<Value> proto;
+    for (const size_t row : kept) {
+      if (row >= sample.rows.size()) {
+        continue;
+      }
+      const auto v = cell(row, col, type);
+      if (!v) {
+        continue;
+      }
+      if (!proto) {
+        proto = sample.rows[row][col];
+        lo = hi = *v;
+      }
+      lo = std::min(lo, *v);
+      hi = std::max(hi, *v);
+      ++k;
+    }
+    // A single surviving value may be one of several; leave it to the scale.
+    if (k < kMinKept || lo == hi) {
+      continue;
+    }
+    const long double gap =
+        (static_cast<long double>(hi) - static_cast<long double>(lo)) /
+        static_cast<long double>(k - 1);
+    const int64_t wlo =
+        SaturateToInt64(std::floor(static_cast<long double>(lo) - gap));
+    const int64_t whi =
+        SaturateToInt64(std::ceil(static_cast<long double>(hi) + gap));
+    size_t total = 0;
+    size_t inside = 0;
+    for (size_t row = 0; row < sample.rows.size(); ++row) {
+      const auto v = cell(row, col, type);
+      if (!v) {
+        continue;
+      }
+      ++total;
+      inside += (*v >= wlo && *v <= whi) ? 1 : 0;
+    }
+    if (total < kMinSample) {
+      continue;
+    }
+    const double share = Dbl(inside) / Dbl(total);
+    if (share > kMaxWindowShare ||
+        Dbl(k) * std::pow(share, Dbl(k - 1)) > kFalseNarrowing) {
+      continue;
+    }
+    Value lo_v = *proto;
+    Value hi_v = *proto;
+    lo_v.value.int_value = wlo;
+    hi_v.value.int_value = whi;
+    ColumnStats narrowed = s;
+    narrowed.ClipToRange(lo_v, true, hi_v, true);
+    if (narrowed.dist_ == nullptr || narrowed.dist_->Empty()) {
+      continue;
+    }
+    size_t ndv = 0;
+    for (const ValueFrequency& f : narrowed.dist_->most_common) {
+      ndv = SatAddSize(ndv, f.count > 0 ? 1 : 0);
+    }
+    for (const HistogramBucket& b : narrowed.dist_->histogram) {
+      ndv = SatAddSize(ndv, b.distinct);
+    }
+    if (ndv > 0) {
+      narrowed.distinct_count_ =
+          std::clamp<size_t>(std::min(ndv, s.distinct_count_), 1,
+                             std::max<size_t>(1, narrowed.non_null_count_));
+    }
+    s = std::move(narrowed);
+  }
+}
+
 TableStatistics TableStatistics::Filter(const Schema& schema,
                                         const Expression& predicate) const {
   TableStatistics result(*this);
@@ -20187,10 +20320,16 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       if (!v.IsNull() && v.type == ValueType::kInt64 &&
           v.value.int_value != 0) {
         kept.push_back(r);
-        if (any_cell_trunc) {
-          kept_idx.push_back(ri);
-        }
+        kept_idx.push_back(ri);
       }
+    }
+    if (eval_ok && !kept_idx.empty()) {
+      std::vector<uint8_t> candidates(mutable_cols.size(), 0);
+      for (size_t i = 0; i < candidates.size(); ++i) {
+        candidates[i] = ncs[i] == NullConstraint::kNone &&
+                        !dcs[i].has_constraint && !dcs[i].eq.has_value();
+      }
+      NarrowCorrelatedRanges(*row_sample_, kept_idx, candidates, &mutable_cols);
     }
     if (eval_ok && kept.size() >= 32) {
       auto filtered_sample = std::make_shared<RowSampleData>();

@@ -43,6 +43,17 @@ Range-index I/O uses direction-independent `ClusteringStrength`; ascending
 order certification still uses `Correlation` and its layout-generation gate.
 The persisted statistics format is unchanged.
 
+Filters move correlated columns. `TableStatistics::Filter` evaluates the
+predicate on the row sample; an unconstrained INT64/DATE column whose
+surviving sample rows sit in a window too narrow to be a random subset
+(`k * w^(k-1) <= 1%` for `k >= 5` survivors in a window holding a share `w`
+of the sample) is clipped to that window widened by one expected gap per side
+(a `d_year` filter keeps one year of `d_date_sk` and drops a `d_week_seq` MCV
+the year never takes). The PK-FK join rule then counts the FK rows inside the
+PK side's surviving key range: its effective domain becomes
+`D * frac_pk / frac_fk` (pre-filter PK share and FK share of that range, with a
+half-row floor for disjoint ranges) instead of the whole PK domain `D`.
+
 ## TLCS statistics publication
 
 Compaction stages inline statistics in the caller's writable transaction.

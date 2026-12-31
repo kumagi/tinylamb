@@ -6007,6 +6007,91 @@ TEST(CascadesTest, JoinCePkFkUsesBaseDomainNdvAndCompositeDropsFakeFloor) {
   EXPECT_LT(comp->estimated_rows, 50.0);
 }
 
+namespace {
+
+// A 73000-day calendar (`yr = sk / 365`, `dom = sk % 30`) referenced by a fact
+// table whose keys cover only the 1825 days [4000, 5825), 10 rows per day and
+// every fifth row NULL. Returns the PK-FK join estimate under `dim_filter`.
+double CalendarFactJoinRows(const Expression& dim_filter) {
+  const Schema dim_sc(
+      "cal",
+      {Column("sk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("yr", ValueType::kInt64), Column("dom", ValueType::kInt64)});
+  const Schema fact_sc("sales", {Column("day", ValueType::kInt64)});
+  auto dim_tbl = std::make_shared<Table>(dim_sc, 1);
+  auto fact_tbl = std::make_shared<Table>(fact_sc, 2);
+  fact_tbl->SetForeignKeys({TableForeignKey{.name = {},
+                                            .child_columns = {"day"},
+                                            .parent_table = "cal",
+                                            .parent_columns = {"sk"},
+                                            .enforced = false}});
+  StreamingStatsCollector dim_rows(dim_sc);
+  auto dim_sample = std::make_shared<RowSampleData>();
+  for (int64_t sk = 0; sk < 73000; ++sk) {
+    const Row row({Value(sk), Value(sk / 365), Value(sk % 30)});
+    dim_rows.AddRow(row);
+    if (sk % 18 == 0) {
+      dim_sample->rows.push_back(row);
+    }
+  }
+  auto dim_st = std::make_shared<TableStatistics>(dim_sc);
+  dim_st->Assign(73000, dim_rows.FinishStats(), 0, true, std::move(dim_sample));
+  StreamingStatsCollector fact_rows(fact_sc);
+  for (int64_t i = 0; i < 22810; ++i) {
+    fact_rows.AddRow(
+        Row({i % 5 == 4 ? Value() : Value(int64_t{4000} + (i % 1825))}));
+  }
+  auto fact_st = std::make_shared<TableStatistics>(fact_sc);
+  fact_st->Assign(22810, fact_rows.FinishStats(), 0, true);
+  Memo memo;
+  (void)memo.Build({"sales", "cal"});
+  memo.SetTableSchemas({{"sales", fact_sc}, {"cal", dim_sc}});
+  const GroupId gf = memo.EnsureGroup({"sales"});
+  const GroupId gd = memo.EnsureGroup({"cal"});
+  memo.Get(gd).filter = dim_filter;
+  const GroupId jg = memo.EnsureDerivedGroup({"sales", "cal"}, "cal_overlap");
+  memo.AddExpression(
+      jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gf, gd},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("sales", "day")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("cal", "sk")))});
+  RuleContext ctx;
+  ctx.tables = {{"sales", fact_tbl}, {"cal", dim_tbl}};
+  ctx.statistics = {{"sales", fact_st}, {"cal", dim_st}};
+  const RuleSet empty_rules;
+  SearchEngine search(std::move(memo), empty_rules);
+  const auto best = search.Optimize(jg, PhysicalProperties{},
+                                    DefaultImplementationRules(), ctx);
+  return best.has_value() ? best->estimated_rows
+                          : std::numeric_limits<double>::quiet_NaN();
+}
+
+}  // namespace
+
+TEST(CascadesTest, PkFkJoinCountsFactRowsInsideTheFilteredKeyRange) {
+  // 1999 non-NULL rows per 365 days of the fact domain [4000, 5825).
+  const double per_year = 18248.0 * 365.0 / 1825.0;
+
+  const double year = CalendarFactJoinRows(EqExp("cal.yr", Value(int64_t{13})));
+  const double residue =
+      CalendarFactJoinRows(EqExp("cal.dom", Value(int64_t{7})));
+  const double disjoint =
+      CalendarFactJoinRows(EqExp("cal.yr", Value(int64_t{150})));
+
+  // Year 13 is sk [4745, 5110), inside the fact domain: ~1/5 of the fact
+  // table, not the 365/73000 share the whole calendar would give it.
+  EXPECT_GT(year, 0.75 * per_year);
+  EXPECT_LT(year, 1.3 * per_year);
+  // An independent filter keeps the uniform 1/D estimate (~608 rows).
+  EXPECT_GT(residue, 0.75 * 18248.0 / 30.0);
+  EXPECT_LT(residue, 1.3 * 18248.0 / 30.0);
+  // Year 150 never meets a fact row; the estimate stays finite and tiny.
+  EXPECT_TRUE(std::isfinite(disjoint));
+  EXPECT_LE(disjoint, 5.0);
+}
+
 TEST(CascadesTest, JoinCeCompositeUniqueUsesUnfilteredBaseStatsAndCapsRows) {
   const std::string prefix = "cascades_comp_base_" + RandomString();
   auto db = Database::Create(prefix).MoveValue();

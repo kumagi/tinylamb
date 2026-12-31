@@ -6067,6 +6067,46 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
             };
             const KeyFilterSummary pk_s = summarize_key(pk_plan, pk_col);
             const KeyFilterSummary fk_s = summarize_key(fk_plan, fk_col);
+            // The 1/D rule assumes the surviving PK keys spread over the whole
+            // PK domain like the FK values do. When the PK side's key range
+            // narrowed (a key range, or a filter on a correlated column such
+            // as `d_year`), the matches are the FK rows inside that range:
+            // |FK| * frac_fk, i.e. an effective domain D * frac_pk / frac_fk.
+            // A fact table spanning 5 of a dimension's 200 years then keeps
+            // 1/5 of its rows for one year, not 1/200.
+            const auto overlap_dom = [&]() -> std::optional<double> {
+              const ColumnStats* pre = pk_s.pre_cs;
+              const auto& mm = pk_cs->MinMax();
+              if (pre == nullptr || pre->NonNullCount() == 0 ||
+                  pre->Histogram().empty() || !mm.has_value() ||
+                  mm->min_truncated || mm->max_truncated ||
+                  !usable_val(mm->min_value) || !usable_val(mm->max_value) ||
+                  fk_cs->NonNullCount() == 0 || fk_cs->Histogram().empty() ||
+                  CompareUnderCollation(mm->min_value, mm->max_value, coll) >
+                      0) {
+                return std::nullopt;
+              }
+              const std::optional<Value> lo = mm->min_value;
+              const std::optional<Value> hi = mm->max_value;
+              const double frac_pk =
+                  std::clamp(pre->EstimateRange(lo, true, hi, true) /
+                                 ToD(pre->NonNullCount()),
+                             0.0, 1.0);
+              constexpr double kNarrowedDomain = 0.999;
+              if (!(frac_pk > 0.0) || frac_pk >= kNarrowedDomain) {
+                return std::nullopt;
+              }
+              const double fk_nn = ToD(fk_cs->NonNullCount());
+              // Disjoint ranges keep a half-row floor rather than 0 / 0.
+              const double frac_fk =
+                  std::clamp(fk_cs->EstimateRange(lo, true, hi, true) / fk_nn,
+                             0.5 / fk_nn, 1.0);
+              return std::max(1.0, base_dom * frac_pk / frac_fk);
+            }();
+            if (overlap_dom.has_value() &&
+                !(pk_s.has_key_filter && fk_s.has_key_filter)) {
+              eff_dom = *overlap_dom;
+            }
             // When both FK and PK carry a shared IN or range/BETWEEN filter
             // (e.g. propagated by infer_join_predicates), shrink the effective
             // PK domain from base_domain_ndv_ to the shared restricted domain

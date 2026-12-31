@@ -8489,4 +8489,91 @@ TEST(StatsV9CollectionTest,
   EXPECT_NEAR(tiny_population, 2100.0, 1e-6);
 }
 
+namespace {
+
+// A calendar-like dimension: `sk` spans 73000 days, `yr = sk / 365` is
+// correlated with it, `dom = sk % 30` is not, and `wk` keeps half of its rows
+// on one heavy value (0) outside the years the other half covers.
+TableStatistics CalendarStats(const Schema& schema) {
+  constexpr int64_t kDays = 73000;
+  StreamingStatsCollector collector(schema);
+  std::vector<Row> sample;
+  for (int64_t sk = 0; sk < kDays; ++sk) {
+    const Row row({Value(sk), Value(sk / 365), Value(sk % 30),
+                   sk < kDays / 2 ? Value(int64_t{0}) : Value(sk / 7)});
+    collector.AddRow(row);
+    if (sk % 18 == 0) {
+      sample.push_back(row);
+    }
+  }
+  TableStatistics stats(schema);
+  auto rsd = std::make_shared<RowSampleData>();
+  rsd->rows = std::move(sample);
+  stats.Assign(kDays, collector.FinishStats(), 0, true, std::move(rsd));
+  return stats;
+}
+
+Expression ColumnEquals(std::string_view column, int64_t v) {
+  return BinaryExpressionExp(ColumnValueExp(std::string(column)),
+                             BinaryOperation::kEquals,
+                             ConstantValueExp(Value(v)));
+}
+
+}  // namespace
+
+TEST(TableStatisticsFilterTest, NarrowsColumnsCorrelatedWithThePredicate) {
+  const Schema schema(
+      "cal",
+      {Column("sk", ValueType::kInt64), Column("yr", ValueType::kInt64),
+       Column("dom", ValueType::kInt64), Column("wk", ValueType::kInt64)});
+  const TableStatistics stats = CalendarStats(schema);
+
+  const TableStatistics year =
+      stats.Filter(schema, ColumnEquals("cal.yr", 150));
+
+  // Year 150 is sk [54750, 55114]; the widened sample window stays near it.
+  ASSERT_TRUE(year.Column(0).MinMax().has_value());
+  const int64_t lo = year.Column(0).MinMax()->min_value.value.int_value;
+  const int64_t hi = year.Column(0).MinMax()->max_value.value.int_value;
+  EXPECT_LE(lo, 54750 + 40);
+  EXPECT_GE(lo, 54750 - 120);
+  EXPECT_GE(hi, 55114 - 40);
+  EXPECT_LE(hi, 55114 + 120);
+  EXPECT_NEAR(year.Column(0).EstimateRange(Value(int64_t{54750}), true,
+                                           Value(int64_t{55114}), true),
+              static_cast<double>(year.Rows()),
+              0.2 * static_cast<double>(year.Rows()));
+  // The heavy `wk = 0` value lives in the other half of the calendar.
+  EXPECT_LT(year.Column(3).EstimateEqual(Value(int64_t{0})), 1.0);
+  EXPECT_LE(year.Column(3).Distinct(), 80U);
+  // `dom` is independent of the year: every residue survives.
+  ASSERT_TRUE(year.Column(2).MinMax().has_value());
+  EXPECT_EQ(year.Column(2).MinMax()->min_value, Value(int64_t{0}));
+  EXPECT_EQ(year.Column(2).MinMax()->max_value, Value(int64_t{29}));
+}
+
+TEST(TableStatisticsFilterTest, KeepsColumnsIndependentOfThePredicate) {
+  const Schema schema(
+      "cal",
+      {Column("sk", ValueType::kInt64), Column("yr", ValueType::kInt64),
+       Column("dom", ValueType::kInt64), Column("wk", ValueType::kInt64)});
+  const TableStatistics stats = CalendarStats(schema);
+
+  const TableStatistics residue =
+      stats.Filter(schema, ColumnEquals("cal.dom", 7));
+  const TableStatistics one_day =
+      stats.Filter(schema, ColumnEquals("cal.sk", 54800));
+
+  ASSERT_TRUE(residue.Column(0).MinMax().has_value());
+  EXPECT_LE(residue.Column(0).MinMax()->min_value.value.int_value, 100);
+  EXPECT_GE(residue.Column(0).MinMax()->max_value.value.int_value, 72900);
+  EXPECT_NEAR(residue.Column(3).EstimateEqual(Value(int64_t{0})),
+              static_cast<double>(residue.Rows()) / 2.0,
+              0.1 * static_cast<double>(residue.Rows()));
+  // Too few surviving sample rows to prove anything: `yr` keeps its domain.
+  ASSERT_TRUE(one_day.Column(1).MinMax().has_value());
+  EXPECT_EQ(one_day.Column(1).MinMax()->min_value, Value(int64_t{0}));
+  EXPECT_EQ(one_day.Column(1).MinMax()->max_value, Value(int64_t{199}));
+}
+
 }  // namespace tinylamb

@@ -1144,6 +1144,12 @@ class TableStatistics {
                                   const TableStatistics& stats);
 
  private:
+  // Clips each `candidates` column whose `kept` sample rows sit in a window
+  // too narrow to be a random subset of `sample` (see the .cpp).
+  static void NarrowCorrelatedRanges(const RowSampleData& sample,
+                                     std::span<const size_t> kept,
+                                     std::span<const uint8_t> candidates,
+                                     std::vector<ColumnStats>* cols);
   size_t row_count_{0};
   std::vector<ColumnStats>& MutableColumns() {
     if (stats_.use_count() != 1) {
