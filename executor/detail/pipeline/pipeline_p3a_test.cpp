@@ -16038,5 +16038,109 @@ TEST(PipelineP3aTest, DirectSpanCapScalesWithBudgetAndRejectsSparse) {
   }
 }
 
+TEST(PipelineP3aTest, DirectSpanCapRespectsUsedBytesAndBitsetHtBound) {
+  using Index = PipelineJoinHashIndex;
+
+  EXPECT_EQ(Index::DirectArraySpanCap(0, size_t{8} << 20),
+            Index::kMaxDirectArraySpan);
+  EXPECT_EQ(Index::DirectBitsetSpanCap(0, size_t{8} << 20),
+            Index::kMaxDirectBitsetSpan);
+  EXPECT_EQ(Index::DirectArraySpanCap(size_t{64} << 20, size_t{64} << 20), 0U);
+  EXPECT_EQ(Index::DirectArraySpanCap(size_t{64} << 20, SIZE_MAX), 0U);
+  EXPECT_EQ(Index::DirectBitsetSpanCap(size_t{64} << 20, size_t{64} << 20), 0U);
+  EXPECT_EQ(Index::DirectBitsetSpanCap(size_t{64} << 20, SIZE_MAX), 0U);
+  EXPECT_EQ(Index::DirectArraySpanCap(size_t{64} << 20, size_t{60} << 20),
+            Index::DirectArraySpanCap(size_t{4} << 20));
+  EXPECT_EQ(Index::DirectBitsetSpanCap(size_t{64} << 20, size_t{60} << 20),
+            Index::DirectBitsetSpanCap(size_t{4} << 20));
+
+  constexpr uint32_t kDenseRows = 1'100'000U;
+  std::vector<int64_t> dense_keys(kDenseRows);
+  for (uint32_t i = 0; i < kDenseRows; ++i) {
+    dense_keys[i] = static_cast<int64_t>(i) + 1;
+  }
+  TileColumnView col;
+  col.logical_type = ValueType::kInt64;
+  col.phys_type = {.kind = PhysTypeKind::kI64};
+  col.encoding = TileEncoding::kFlat;
+  col.phys_rows = kDenseRows;
+  col.data = dense_keys.data();
+  TileView tile;
+  tile.SetColumns(kDenseRows, {col});
+
+  QueryMemoryCoordinator coord;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 20));
+    ASSERT_TRUE(grant.TryConsume(size_t{60} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    Index idx;
+
+    ASSERT_SUCCESS(idx.BuildInt64Parallel(tile, 0, 1, nullptr, &ctx));
+
+    EXPECT_EQ(idx.ViewDirectInt64().mode, Index::DirectMode::kNone);
+    ctx.grant.ReleaseConsumed(size_t{60} << 20);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 20));
+    ASSERT_TRUE(grant.TryConsume(size_t{60} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    Index idx;
+
+    ASSERT_SUCCESS(idx.BuildInt64Parallel(
+        tile, 0, 1, nullptr, &ctx, /*existence_only=*/false, nullptr, nullptr,
+        /*reverse_insert=*/false, /*already_used_bytes=*/size_t{4} << 20,
+        /*prepaid_index_bytes=*/size_t{56} << 20));
+
+    EXPECT_EQ(idx.ViewDirectInt64().mode, Index::DirectMode::kArray);
+    ctx.grant.ReleaseConsumed(size_t{60} << 20);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{4} << 20));
+    ASSERT_TRUE(grant.TryConsume((size_t{4} << 20) - (size_t{256} << 10)));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    Index idx;
+
+    ASSERT_SUCCESS(idx.BuildInt64Parallel(tile, 0, 1, nullptr, &ctx,
+                                          /*existence_only=*/true));
+
+    EXPECT_EQ(idx.ViewDirectInt64().mode, Index::DirectMode::kNone);
+    ctx.grant.ReleaseConsumed((size_t{4} << 20) - (size_t{256} << 10));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  {
+    constexpr uint32_t kSparseRows = 4096U;
+    std::vector<int64_t> sparse_keys(kSparseRows);
+    for (uint32_t i = 0; i < kSparseRows; ++i) {
+      sparse_keys[i] = static_cast<int64_t>(i) * 15;
+    }
+    TileColumnView scol = col;
+    scol.phys_rows = kSparseRows;
+    scol.data = sparse_keys.data();
+    TileView stile;
+    stile.SetColumns(kSparseRows, {scol});
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    Index idx;
+
+    ASSERT_SUCCESS(idx.BuildInt64Parallel(stile, 0, 1, nullptr, &ctx,
+                                          /*existence_only=*/true));
+
+    EXPECT_EQ(idx.ViewDirectInt64().mode, Index::DirectMode::kBitset);
+    EXPECT_LE(idx.AllocatedBytes(),
+              Index::EstimateFixedBytes(kSparseRows, Index::KeyMode::kInt64));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

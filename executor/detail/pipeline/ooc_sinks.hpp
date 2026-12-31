@@ -1090,17 +1090,19 @@ class PipelineJoinHashIndex {
   // Shared (single-copy) direct-index span caps derived from operator budget.
   // Returns the legacy default when budget_bytes == 0 (unbounded/test callers).
   [[nodiscard]] static constexpr uint64_t DirectArraySpanCap(
-      size_t budget_bytes) noexcept {
+      size_t budget_bytes, size_t used_bytes = 0) noexcept {
     if (budget_bytes == 0) return kMaxDirectArraySpan;
-    const uint64_t slots =
-        static_cast<uint64_t>(budget_bytes / 4U) / sizeof(uint32_t);
+    if (used_bytes >= budget_bytes) return 0;
+    const size_t avail = budget_bytes - used_bytes;
+    const uint64_t slots = static_cast<uint64_t>(avail / 4U) / sizeof(uint32_t);
     return std::min<uint64_t>(kHardMaxDirectArraySpan, slots);
   }
   [[nodiscard]] static constexpr uint64_t DirectBitsetSpanCap(
-      size_t budget_bytes) noexcept {
+      size_t budget_bytes, size_t used_bytes = 0) noexcept {
     if (budget_bytes == 0) return kMaxDirectBitsetSpan;
-    const uint64_t words =
-        static_cast<uint64_t>(budget_bytes / 4U) / sizeof(uint64_t);
+    if (used_bytes >= budget_bytes) return 0;
+    const size_t avail = budget_bytes - used_bytes;
+    const uint64_t words = static_cast<uint64_t>(avail / 4U) / sizeof(uint64_t);
     constexpr uint64_t kMaxWords = kHardMaxDirectBitsetSpan / 64U;
     return std::min<uint64_t>(words, kMaxWords) * 64U;
   }
@@ -1137,20 +1139,18 @@ class PipelineJoinHashIndex {
   void Init(KeyMode mode, size_t expected_entries);
   void Insert(uint64_t hash, int64_t int_key, std::string_view byte_key,
               size_t row_index);
-  Status BuildInt64Parallel(const std::vector<Row>& rows, slot_t key_col,
-                            size_t dop, RuntimeFilterBuilder* rf_builder,
-                            PipelineContext* ctx = nullptr,
-                            bool existence_only = false,
-                            bool* has_null_out = nullptr,
-                            size_t* distinct_out = nullptr,
-                            bool reverse_insert = false);
-  Status BuildInt64Parallel(const TileView& tile, slot_t key_col, size_t dop,
-                            RuntimeFilterBuilder* rf_builder,
-                            PipelineContext* ctx = nullptr,
-                            bool existence_only = false,
-                            bool* has_null_out = nullptr,
-                            size_t* distinct_out = nullptr,
-                            bool reverse_insert = false);
+  Status BuildInt64Parallel(
+      const std::vector<Row>& rows, slot_t key_col, size_t dop,
+      RuntimeFilterBuilder* rf_builder, PipelineContext* ctx = nullptr,
+      bool existence_only = false, bool* has_null_out = nullptr,
+      size_t* distinct_out = nullptr, bool reverse_insert = false,
+      size_t already_used_bytes = 0, size_t prepaid_index_bytes = 0);
+  Status BuildInt64Parallel(
+      const TileView& tile, slot_t key_col, size_t dop,
+      RuntimeFilterBuilder* rf_builder, PipelineContext* ctx = nullptr,
+      bool existence_only = false, bool* has_null_out = nullptr,
+      size_t* distinct_out = nullptr, bool reverse_insert = false,
+      size_t already_used_bytes = 0, size_t prepaid_index_bytes = 0);
   [[nodiscard]] size_t Find(uint64_t hash, int64_t int_key,
                             std::string_view byte_key) const;
   [[nodiscard]] size_t ChainNext(size_t entry) const;
@@ -1292,7 +1292,9 @@ class PipelineJoinHashIndex {
   Status BuildIntegers(size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
                        PipelineContext* ctx, KeyAt key_at, bool existence_only,
                        bool* has_null_out, size_t* distinct_out,
-                       bool reverse_insert, const int64_t* flat_keys = nullptr);
+                       bool reverse_insert, const int64_t* flat_keys = nullptr,
+                       size_t already_used_bytes = 0,
+                       size_t prepaid_index_bytes = 0);
   [[nodiscard]] bool SlotKeyEquals(size_t slot,
                                    std::string_view byte_key) const;
   void Grow();

@@ -9690,7 +9690,8 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
 Status PipelineJoinHashIndex::BuildInt64Parallel(
     const std::vector<Row>& rows, slot_t key_col, size_t dop,
     RuntimeFilterBuilder* rf_builder, PipelineContext* ctx, bool existence_only,
-    bool* has_null_out, size_t* distinct_out, bool reverse_insert) {
+    bool* has_null_out, size_t* distinct_out, bool reverse_insert,
+    size_t already_used_bytes, size_t prepaid_index_bytes) {
   return BuildIntegers(
       rows.size(), dop, rf_builder, ctx,
       [&](size_t r) -> std::optional<int64_t> {
@@ -9699,12 +9700,14 @@ Status PipelineJoinHashIndex::BuildInt64Parallel(
           return std::nullopt;
         return row[key_col].value.int_value;
       },
-      existence_only, has_null_out, distinct_out, reverse_insert);
+      existence_only, has_null_out, distinct_out, reverse_insert, nullptr,
+      already_used_bytes, prepaid_index_bytes);
 }
 Status PipelineJoinHashIndex::BuildInt64Parallel(
     const TileView& tile, slot_t key_col, size_t dop,
     RuntimeFilterBuilder* rf_builder, PipelineContext* ctx, bool existence_only,
-    bool* has_null_out, size_t* distinct_out, bool reverse_insert) {
+    bool* has_null_out, size_t* distinct_out, bool reverse_insert,
+    size_t already_used_bytes, size_t prepaid_index_bytes) {
   if (tile.Empty()) {
     Init(KeyMode::kInt64, 0);
     if (distinct_out != nullptr) *distinct_out = 0;
@@ -9732,14 +9735,16 @@ Status PipelineJoinHashIndex::BuildInt64Parallel(
       existence_only, has_null_out, distinct_out, reverse_insert,
       (flat_ints != nullptr && sel == nullptr && !has_nulls && !all_null)
           ? flat_ints
-          : nullptr);
+          : nullptr,
+      already_used_bytes, prepaid_index_bytes);
 }
 
 template <class KeyAt>
 Status PipelineJoinHashIndex::BuildIntegers(
     size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
     PipelineContext* ctx, KeyAt key_at, bool existence_only, bool* has_null_out,
-    size_t* distinct_out, bool reverse_insert, const int64_t* flat_keys) {
+    size_t* distinct_out, bool reverse_insert, const int64_t* flat_keys,
+    size_t already_used_bytes, size_t prepaid_index_bytes) {
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (distinct_out != nullptr) *distinct_out = 0;
   if (n == 0) {
@@ -9861,22 +9866,41 @@ Status PipelineJoinHashIndex::BuildIntegers(
     const uint64_t span_minus_1 =
         static_cast<uint64_t>(max_k) - static_cast<uint64_t>(min_k);
     const size_t op_budget = ctx != nullptr ? ctx->OperatorBudgetBytes() : 0;
-    const uint64_t bitset_cap = DirectBitsetSpanCap(op_budget);
-    const uint64_t array_cap = DirectArraySpanCap(op_budget);
+    size_t eff_used = already_used_bytes;
+    if (ctx != nullptr && op_budget > 0 && !ctx->grant.Unlimited()) {
+      const size_t granted = ctx->grant.GrantedBytes();
+      const size_t gused = ctx->grant.UsedBytes();
+      const size_t gused_other =
+          gused > prepaid_index_bytes ? (gused - prepaid_index_bytes) : 0;
+      const size_t grant_avail =
+          granted > gused_other ? (granted - gused_other) : 0;
+      if (grant_avail < op_budget && op_budget - grant_avail > eff_used) {
+        eff_used = op_budget - grant_avail;
+      }
+    }
+    const uint64_t bitset_cap = DirectBitsetSpanCap(op_budget, eff_used);
+    const uint64_t array_cap = DirectArraySpanCap(op_budget, eff_used);
+    const size_t ht_slots = JoinSlotCount(n);
+    const size_t ht_slot_bytes =
+        (ht_slots == SIZE_MAX || ht_slots > SIZE_MAX / sizeof(FlatAoS16Slot))
+            ? SIZE_MAX
+            : (ht_slots * sizeof(FlatAoS16Slot));
+    const uint64_t max_bitset_words_from_ht = ht_slot_bytes / sizeof(uint64_t);
+    const size_t max_array_slots_from_ht = ht_slot_bytes / sizeof(uint32_t);
+    const uint64_t span_u64 =
+        span_minus_1 == UINT64_MAX ? UINT64_MAX : (span_minus_1 + 1);
+    const uint64_t bitset_words =
+        span_minus_1 < UINT64_MAX - 64U ? (span_u64 + 63U) / 64U : UINT64_MAX;
     const bool can_bitset =
         existence_only && span_minus_1 < bitset_cap &&
         non_null_count <= UINT64_MAX / 16 &&
-        (span_minus_1 + 1) <= std::max<uint64_t>(non_null_count * 16, 1024);
-    const size_t ht_slots = JoinSlotCount(n);
-    const size_t max_array_slots_from_ht =
-        (ht_slots == SIZE_MAX || ht_slots > SIZE_MAX / sizeof(FlatAoS16Slot))
-            ? (SIZE_MAX / sizeof(uint32_t))
-            : ((ht_slots * sizeof(FlatAoS16Slot)) / sizeof(uint32_t));
+        span_u64 <= std::max<uint64_t>(non_null_count * 16, 1024) &&
+        bitset_words <= max_bitset_words_from_ht;
     const bool can_array =
         !can_bitset && span_minus_1 < array_cap &&
         non_null_count <= UINT64_MAX / 4 &&
-        (span_minus_1 + 1) <= std::max<uint64_t>(non_null_count * 4, 256) &&
-        (span_minus_1 + 1) <= max_array_slots_from_ht;
+        span_u64 <= std::max<uint64_t>(non_null_count * 4, 256) &&
+        span_u64 <= max_array_slots_from_ht;
     if (can_bitset || can_array) {
       mode_ = KeyMode::kInt64;
       mask_ = 0;
@@ -13445,6 +13469,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     semi_seen_keys_.reset();
     jc.semi_reduction_active = true;
   }
+  size_t reserved_idx_bytes = 0;
   if (!partition_.Partitioned() && jc.resident_grant_cache != nullptr) {
     const size_t idx_bytes = BuildIndexBytes(
         spec, jc.BuildRowCount(),
@@ -13458,6 +13483,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     TryGrowBudget(ctx, needed_total, alloc_bytes);
     if (!jc.resident_grant_cache->Reserve(idx_bytes)) {
       RETURN_IF_FAIL(TransitionToSpill(ctx));
+    } else {
+      reserved_idx_bytes = idx_bytes;
     }
   }
   if (partition_.Partitioned()) {
@@ -13601,7 +13628,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         btile, bcols[0], parallel_build ? parallel_dop : 1,
         collect_rf ? &rf_builder : nullptr, ctx, existence_only,
         &jc.build_has_null_key, small_rf ? &small_distinct : nullptr,
-        /*reverse_insert=*/!parallel_build));
+        /*reverse_insert=*/!parallel_build, mem_bytes_, reserved_idx_bytes));
     jc.finalized = true;
     jc.small_build_runtime_filter = small_rf;
     jc.small_build_distinct_keys = small_distinct;
@@ -13639,7 +13666,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
         jc.build_rows, bcols[0], parallel_dop,
         collect_rf ? &rf_builder : nullptr, ctx, existence_only,
-        &jc.build_has_null_key));
+        &jc.build_has_null_key, /*distinct_out=*/nullptr,
+        /*reverse_insert=*/false, mem_bytes_, reserved_idx_bytes));
   } else {
     if (collect_rf) {
       rf_builder.Reserve(jc.build_rows.size());
