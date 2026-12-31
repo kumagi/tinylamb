@@ -8749,6 +8749,198 @@ struct OocGroupAggSink::CompactState {
     return inserted;
   }
 
+  size_t ResolveIntPairNoRehash(const int64_t* kp0, const int64_t* kp1,
+                                const uint32_t* row_indices,
+                                const uint64_t* null_bm0, bool hn0,
+                                const uint64_t* null_bm1, bool hn1,
+                                size_t start_idx, size_t end_idx,
+                                uint32_t* out_gids) noexcept {
+    assert(ng == 2 && num_str_keys == 0);
+    const size_t count = end_idx - start_idx;
+    std::array<int64_t, kDefaultVectorSize> v0;
+    std::array<int64_t, kDefaultVectorSize> v1;
+    std::array<uint8_t, kDefaultVectorSize> nms;
+    std::array<uint64_t, kDefaultVectorSize> hashes;
+    for (size_t r = 0; r < count; ++r) {
+      const size_t pr =
+          row_indices != nullptr ? row_indices[start_idx + r] : (start_idx + r);
+      const bool n0 =
+          hn0 && ((null_bm0[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL;
+      const bool n1 =
+          hn1 && ((null_bm1[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL;
+      const uint8_t nm = static_cast<uint8_t>((n0 ? 1U : 0U) | (n1 ? 2U : 0U));
+      const int64_t a = n0 ? 0 : kp0[pr];
+      const int64_t b = n1 ? 0 : kp1[pr];
+      v0[r] = a;
+      v1[r] = b;
+      nms[r] = nm;
+      uint64_t h = 0x9e3779b97f4a7c15ULL ^ nm;
+      h = HashCombine64(h, HashInt64(a));
+      h = HashCombine64(h, HashInt64(b));
+      hashes[r] = HashUint64(h);
+    }
+    BucketEntry* const bdata = buckets.data();
+    const size_t bmask = buckets.size() - 1;
+    const bool do_prefetch = buckets.size() >= 16384;
+    int64_t* const kdata = keys.data();
+    uint16_t* const ndata = key_nulls.data();
+    size_t inserted = 0;
+    for (size_t r = 0; r < count; ++r) {
+      if (do_prefetch && r + 16 < count) {
+        __builtin_prefetch(&bdata[HashSpec::Bucket(hashes[r + 16], bmask)], 0,
+                           1);
+      }
+      const int64_t a = v0[r];
+      const int64_t b = v1[r];
+      const uint16_t nm = nms[r];
+      const uint64_t h = hashes[r];
+      const uint16_t salt = HashSalt(h);
+      size_t idx = HashSpec::Bucket(h, bmask);
+      uint32_t gid = kEmptyBucket;
+      for (;;) {
+        const BucketEntry& e = bdata[idx];
+        if (e.gid == kEmptyBucket) break;
+        if (e.salt == salt && ndata[e.gid] == nm &&
+            kdata[static_cast<size_t>(e.gid) * 2] == a &&
+            kdata[static_cast<size_t>(e.gid) * 2 + 1] == b) {
+          gid = e.gid;
+          break;
+        }
+        idx = (idx + 1) & bmask;
+      }
+      if (gid == kEmptyBucket) {
+        gid = static_cast<uint32_t>(num_groups++);
+        keys.push_back(a);
+        keys.push_back(b);
+        key_nulls.push_back(nm);
+        key_hashes.push_back(h);
+        bdata[idx] = BucketEntry{gid, salt, 0};
+        ++inserted;
+      }
+      out_gids[start_idx + r] = gid;
+    }
+    const size_t rec_words = state_layout.record_bytes / sizeof(uint64_t);
+    if (inserted > 0 && rec_words > 0) {
+      state_words.resize(num_groups * rec_words, 0);
+    }
+    return inserted;
+  }
+
+  Status ResolveSingleVarcharNoRehash(const StringSlice* sp,
+                                      const uint32_t* row_indices,
+                                      const uint64_t* null_bm, bool hn,
+                                      size_t start_idx, size_t end_idx,
+                                      uint32_t* out_gids, size_t* inserted_out,
+                                      size_t* arena_delta_out) {
+    assert(ng == 1 && num_str_keys == 1 && str_key_ord[0] == 0);
+    const size_t count = end_idx - start_idx;
+    std::array<int64_t, kDefaultVectorSize> kvs;
+    std::array<std::string_view, kDefaultVectorSize> svs;
+    std::array<uint8_t, kDefaultVectorSize> nms;
+    std::array<uint64_t, kDefaultVectorSize> hashes;
+    for (size_t r = 0; r < count; ++r) {
+      const size_t pr =
+          row_indices != nullptr ? row_indices[start_idx + r] : (start_idx + r);
+      const bool is_null =
+          hn && ((null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL;
+      if (is_null) {
+        nms[r] = 1U;
+        kvs[r] = 0;
+        svs[r] = {};
+        hashes[r] = MixSingleKey(0, 1U);
+      } else {
+        const std::string_view sv = sp[pr].View();
+        const int64_t kv = StrKeyWord(sv);
+        nms[r] = 0U;
+        kvs[r] = kv;
+        svs[r] = sv;
+        hashes[r] = sv.size() <= kMaxInlineAggStrLen
+                        ? MixSingleKey(kv, 0U)
+                        : HashUint64(HashCombine64(0x9e3779b97f4a7c15ULL,
+                                                   HashBytes64(sv)));
+      }
+    }
+    BucketEntry* const bdata = buckets.data();
+    const size_t bmask = buckets.size() - 1;
+    const bool do_prefetch = buckets.size() >= 16384;
+    int64_t* const kdata = keys.data();
+    uint16_t* const ndata = key_nulls.data();
+    CompactStringKey* const skdata = str_keys.data();
+    const size_t arena_before = str_arena.size();
+    size_t inserted = 0;
+    try {
+      for (size_t r = 0; r < count; ++r) {
+        if (do_prefetch) {
+          if (r + 16 < count) {
+            __builtin_prefetch(&bdata[HashSpec::Bucket(hashes[r + 16], bmask)],
+                               0, 1);
+          }
+          if (r + 4 < count) {
+            const uint32_t pgid =
+                bdata[HashSpec::Bucket(hashes[r + 4], bmask)].gid;
+            if (pgid < num_groups) {
+              __builtin_prefetch(&ndata[pgid], 0, 1);
+              __builtin_prefetch(&kdata[pgid], 0, 1);
+              __builtin_prefetch(&skdata[pgid], 0, 1);
+            }
+          }
+        }
+        const int64_t kv = kvs[r];
+        const uint16_t nm = nms[r];
+        const std::string_view sv = svs[r];
+        const uint64_t h = hashes[r];
+        const uint16_t salt = HashSalt(h);
+        const bool is_inline = (nm != 0U) || IsInlineString(kv);
+        size_t idx = HashSpec::Bucket(h, bmask);
+        uint32_t gid = kEmptyBucket;
+        for (;;) {
+          const BucketEntry& e = bdata[idx];
+          if (e.gid == kEmptyBucket) break;
+          if (e.salt == salt && ndata[e.gid] == nm && kdata[e.gid] == kv &&
+              (is_inline || StrKeyEquals(skdata[e.gid], sv))) {
+            gid = e.gid;
+            break;
+          }
+          idx = (idx + 1) & bmask;
+        }
+        if (gid == kEmptyBucket) {
+          CompactStringKey sk{};
+          if (nm == 0U) {
+            if (is_inline) {
+              sk = CompactStringKey::MakeInline(sv);
+            } else {
+              has_long_str_key = true;
+              sk = InternKeyString(sv);
+            }
+          }
+          gid = static_cast<uint32_t>(num_groups++);
+          keys.push_back(kv);
+          str_keys.push_back(sk);
+          key_nulls.push_back(nm);
+          key_hashes.push_back(h);
+          bdata[idx] = BucketEntry{gid, salt, 0};
+          ++inserted;
+        }
+        out_gids[start_idx + r] = gid;
+      }
+    } catch (const std::bad_alloc&) {
+      const size_t rec_words = state_layout.record_bytes / sizeof(uint64_t);
+      if (inserted > 0 && rec_words > 0) {
+        state_words.resize(num_groups * rec_words, 0);
+      }
+      *inserted_out = inserted;
+      *arena_delta_out = str_arena.size() - arena_before;
+      return Status(StatusCode::kMemoryLimitExceeded);
+    }
+    const size_t rec_words = state_layout.record_bytes / sizeof(uint64_t);
+    if (inserted > 0 && rec_words > 0) {
+      state_words.resize(num_groups * rec_words, 0);
+    }
+    *inserted_out = inserted;
+    *arena_delta_out = str_arena.size() - arena_before;
+    return Status::kSuccess;
+  }
+
   [[nodiscard]] size_t ProbeBucketIndex(
       const int64_t* kvals, uint16_t null_mask, uint64_t hash,
       const std::string_view* strs = nullptr) const noexcept {
@@ -23288,6 +23480,21 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       key_ptrs[0] != nullptr && key_dbl_ptrs[0] == nullptr &&
       !group_limit_stop && !always_spill && !partition_.Partitioned() &&
       active_rows <= kDefaultVectorSize;
+  const bool defer_int_pair_prefetch =
+      use_prefetch && !use_varchar_keys && ng == 2 && !key_all_null[0] &&
+      !key_all_null[1] && key_ptrs[0] != nullptr && key_ptrs[1] != nullptr &&
+      key_dbl_ptrs[0] == nullptr && key_dbl_ptrs[1] == nullptr &&
+      !group_limit_stop && !always_spill && !partition_.Partitioned() &&
+      active_rows <= kDefaultVectorSize;
+  const bool defer_single_varchar_prefetch =
+      use_prefetch && use_varchar_keys && ng == 1 && !key_all_null[0] &&
+      key_str_ptrs[0] != nullptr && key_dict_codes[0] == nullptr &&
+      key_dict_codes16[0] == nullptr && compact_->num_str_keys == 1 &&
+      compact_->str_key_ord[0] == 0 && !group_limit_stop && !always_spill &&
+      !partition_.Partitioned() && active_rows <= kDefaultVectorSize;
+  const bool defer_any_prefetch = defer_single_int_prefetch ||
+                                  defer_int_pair_prefetch ||
+                                  defer_single_varchar_prefetch;
   // Worker-owned decoded-key cache: the pre-hash pass, the L11 probe, the miss
   // insert, and the single-pass probe would otherwise decode a row's keys up
   // to three times. Entries depend only on the tile: string views point into
@@ -23492,25 +23699,29 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     compact_hashes_ready = true;
   };
   size_t tile_max_str_bytes = 0;
-  if (use_prefetch && !defer_single_int_prefetch) {
+  auto ensure_general_prefetch_hashes = [&]() {
+    if (!use_prefetch || compact_hashes_ready) return;
+    compact_hashes_.resize(active_rows);
+    for (size_t i = 0; i < active_rows; ++i) {
+      uint16_t nm = 0;
+      size_t es = 0;
+      load_key(rows[i], &nm, &es);
+      tile_max_str_bytes = SaturatingAddBytes(tile_max_str_bytes, es);
+      key_cache_store(i, nm, es);
+      compact_hashes_[i] =
+          key_has_long_str
+              ? CompactState::MixKeyWithStrings(kvals.data(), kstrs.data(), nm,
+                                                ng, compact_->key_types.data())
+              : CompactState::MixKey(kvals.data(), nm, ng);
+    }
+    compact_hashes_ready = true;
+  };
+  if (use_prefetch && !defer_any_prefetch) {
     if (!use_varchar_keys && ng == 1 && !key_all_null[0] &&
         key_ptrs[0] != nullptr) {
       ensure_single_int_prefetch_hashes();
     } else {
-      compact_hashes_.resize(active_rows);
-      for (size_t i = 0; i < active_rows; ++i) {
-        uint16_t nm = 0;
-        size_t es = 0;
-        load_key(rows[i], &nm, &es);
-        tile_max_str_bytes = SaturatingAddBytes(tile_max_str_bytes, es);
-        key_cache_store(i, nm, es);
-        compact_hashes_[i] = key_has_long_str
-                                 ? CompactState::MixKeyWithStrings(
-                                       kvals.data(), kstrs.data(), nm, ng,
-                                       compact_->key_types.data())
-                                 : CompactState::MixKey(kvals.data(), nm, ng);
-      }
-      compact_hashes_ready = true;
+      ensure_general_prefetch_hashes();
     }
   }
   // Amortize grant reservation, budget checks, and vector/bucket growth across
@@ -23540,6 +23751,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   };
   const ScopeExit release_tile_credit([&]() noexcept { settle_tile_credit(); });
   if (!always_spill && !compact_->dense_active && sum_slots_per_group == 0 &&
+      !defer_int_pair_prefetch && !defer_single_varchar_prefetch &&
       active_rows > 0 && (compact_hashes_ready || !use_varchar_keys) &&
       PipelineGroupTable::FitsGroupIds(compact_->Size(), active_rows)) {
     const size_t target_groups = compact_->num_groups + active_rows;
@@ -24621,8 +24833,193 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
       }
     }
+    if (!use_varchar_keys && ng == 2 && !compact_->dense_active &&
+        !key_all_null[0] && !key_all_null[1] && key_ptrs[0] != nullptr &&
+        key_ptrs[1] != nullptr && key_dbl_ptrs[0] == nullptr &&
+        key_dbl_ptrs[1] == nullptr && !group_limit_stop &&
+        !large_any_str_tile && !always_spill && !partition_.Partitioned() &&
+        agg_batch_start == tile_start && active_rows <= kDefaultVectorSize) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      const size_t count = active_rows - tile_start;
+      const size_t cur_ng = compact_->num_groups;
+      size_t next_bcap = compact_->buckets.size();
+      if ((cur_ng + count) * 10 >= next_bcap * 7) {
+        if (next_bcap == 0) next_bcap = 16;
+        while ((cur_ng + count) * 10 >= next_bcap * 7) {
+          if (next_bcap > SIZE_MAX / 2) {
+            next_bcap = 0;
+            break;
+          }
+          next_bcap *= 2;
+        }
+      }
+      const size_t rehash_bytes = next_bcap > compact_->buckets.size()
+                                      ? (next_bcap - compact_->buckets.size()) *
+                                            CompactState::kBucketEntryBytes
+                                      : 0;
+      const size_t rec_words =
+          compact_->state_layout.record_bytes / sizeof(uint64_t);
+      const bool fits_table =
+          next_bcap > 0 && PipelineGroupTable::FitsGroupIds(cur_ng, count) &&
+          (group_cost == 0 || count <= SIZE_MAX / group_cost) &&
+          (rec_words == 0 || count <= SIZE_MAX / rec_words);
+      if (fits_table) {
+        const size_t max_bytes =
+            SaturatingAddBytes(count * group_cost, rehash_bytes);
+        const bool within_budget =
+            !would_exceed_with_delta(max_bytes) &&
+            (sum_slots_per_group == 0 || compact_->Empty() ||
+             SaturatingAddBytes(mem_bytes_, max_bytes) < shared_trim_threshold);
+        if (within_budget && (!grant_cache_.has_value() || max_bytes == 0 ||
+                              grant_cache_->Reserve(max_bytes))) {
+          settle_tile_credit();
+          RETURN_IF_FAIL(RunAllocSafeWithRollback(
+              [&]() -> Status {
+                if (rehash_bytes > 0) {
+                  compact_->Rehash(next_bcap);
+                }
+                ReserveGeometric(compact_->keys, (cur_ng + count) * 2);
+                ReserveGeometric(compact_->key_nulls, cur_ng + count);
+                ReserveGeometric(compact_->key_hashes, cur_ng + count);
+                if (rec_words > 0) {
+                  ReserveGeometric(compact_->state_words,
+                                   (cur_ng + count) * rec_words);
+                }
+                return Status::kSuccess;
+              },
+              [&]() {
+                if (grant_cache_.has_value() && max_bytes > 0) {
+                  grant_cache_->Release(max_bytes);
+                }
+              }));
+          const size_t inserted = compact_->ResolveIntPairNoRehash(
+              key_ptrs[0], key_ptrs[1], rows.indices,
+              key_has_nulls[0] ? key_null_bms[0].data() : nullptr,
+              key_has_nulls[0],
+              key_has_nulls[1] ? key_null_bms[1].data() : nullptr,
+              key_has_nulls[1], tile_start, active_rows, compact_gids_.data());
+          const size_t used_bytes =
+              SaturatingAddBytes(inserted * group_cost, rehash_bytes);
+          if (grant_cache_.has_value() && max_bytes > used_bytes) {
+            grant_cache_->Release(max_bytes - used_bytes);
+          }
+          if (used_bytes > 0) {
+            ChargeMemBytes(used_bytes);
+          }
+          charged_sum_slots_ += inserted * sum_slots_per_group;
+          if (used_bytes > 0) {
+            ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+          }
+          tile_misses = inserted;
+          break;
+        }
+      }
+    }
+    if (use_varchar_keys && ng == 1 && !compact_->dense_active &&
+        !key_all_null[0] && key_str_ptrs[0] != nullptr &&
+        key_dict_codes[0] == nullptr && key_dict_codes16[0] == nullptr &&
+        compact_->num_str_keys == 1 && compact_->str_key_ord[0] == 0 &&
+        !group_limit_stop && !large_any_str_tile && !always_spill &&
+        !partition_.Partitioned() && agg_batch_start == tile_start &&
+        active_rows <= kDefaultVectorSize) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      const size_t count = active_rows - tile_start;
+      const size_t cur_ng = compact_->num_groups;
+      size_t next_bcap = compact_->buckets.size();
+      if ((cur_ng + count) * 10 >= next_bcap * 7) {
+        if (next_bcap == 0) next_bcap = 16;
+        while ((cur_ng + count) * 10 >= next_bcap * 7) {
+          if (next_bcap > SIZE_MAX / 2) {
+            next_bcap = 0;
+            break;
+          }
+          next_bcap *= 2;
+        }
+      }
+      const size_t rehash_bytes = next_bcap > compact_->buckets.size()
+                                      ? (next_bcap - compact_->buckets.size()) *
+                                            CompactState::kBucketEntryBytes
+                                      : 0;
+      const size_t rec_words =
+          compact_->state_layout.record_bytes / sizeof(uint64_t);
+      const bool fits_table =
+          next_bcap > 0 && PipelineGroupTable::FitsGroupIds(cur_ng, count) &&
+          (group_cost == 0 || count <= SIZE_MAX / group_cost) &&
+          (rec_words == 0 || count <= SIZE_MAX / rec_words);
+      if (fits_table) {
+        size_t max_str_bytes = 0;
+        const StringSlice* sp0 = key_str_ptrs[0];
+        const bool hn0 = key_has_nulls[0];
+        const uint64_t* nbm0 = hn0 ? key_null_bms[0].data() : nullptr;
+        for (size_t i = tile_start; i < active_rows; ++i) {
+          const size_t pr = rows[i];
+          if (hn0 && ((nbm0[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL) {
+            continue;
+          }
+          const size_t len = sp0[pr].View().size();
+          if (len > CompactState::kMaxInlineKeyStrLen) {
+            max_str_bytes = SaturatingAddBytes(
+                max_str_bytes, CompactState::KeyArenaBytes(len));
+          }
+        }
+        const size_t max_bytes = SaturatingAddBytes(
+            SaturatingAddBytes(count * group_cost, rehash_bytes),
+            max_str_bytes);
+        const bool within_budget =
+            !would_exceed_with_delta(max_bytes) &&
+            (sum_slots_per_group == 0 || compact_->Empty() ||
+             SaturatingAddBytes(mem_bytes_, max_bytes) < shared_trim_threshold);
+        if (within_budget && (!grant_cache_.has_value() || max_bytes == 0 ||
+                              grant_cache_->Reserve(max_bytes))) {
+          settle_tile_credit();
+          RETURN_IF_FAIL(RunAllocSafeWithRollback(
+              [&]() -> Status {
+                if (rehash_bytes > 0) {
+                  compact_->Rehash(next_bcap);
+                }
+                ReserveGeometric(compact_->keys, cur_ng + count);
+                ReserveGeometric(compact_->str_keys, cur_ng + count);
+                ReserveGeometric(compact_->key_nulls, cur_ng + count);
+                ReserveGeometric(compact_->key_hashes, cur_ng + count);
+                if (rec_words > 0) {
+                  ReserveGeometric(compact_->state_words,
+                                   (cur_ng + count) * rec_words);
+                }
+                return Status::kSuccess;
+              },
+              [&]() {
+                if (grant_cache_.has_value() && max_bytes > 0) {
+                  grant_cache_->Release(max_bytes);
+                }
+              }));
+          size_t inserted = 0;
+          size_t arena_delta = 0;
+          const Status rst = compact_->ResolveSingleVarcharNoRehash(
+              sp0, rows.indices, nbm0, hn0, tile_start, active_rows,
+              compact_gids_.data(), &inserted, &arena_delta);
+          const size_t used_bytes = SaturatingAddBytes(
+              SaturatingAddBytes(inserted * group_cost, rehash_bytes),
+              arena_delta);
+          if (grant_cache_.has_value() && max_bytes > used_bytes) {
+            grant_cache_->Release(max_bytes - used_bytes);
+          }
+          if (used_bytes > 0) {
+            ChargeMemBytes(used_bytes);
+          }
+          charged_sum_slots_ += inserted * sum_slots_per_group;
+          if (used_bytes > 0) {
+            ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+          }
+          RETURN_IF_FAIL(rst);
+          tile_misses = inserted;
+          break;
+        }
+      }
+    }
     if (defer_single_int_prefetch) {
       ensure_single_int_prefetch_hashes();
+    } else if (defer_int_pair_prefetch || defer_single_varchar_prefetch) {
+      ensure_general_prefetch_hashes();
     }
     bool use_two_phase = false;
     if (group_limit_stop || large_any_str_tile) {
