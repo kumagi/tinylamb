@@ -3603,6 +3603,197 @@ TEST(PipelineP3bTest, L24PartitionOwnedParallelBuildUsesFourXPartitions) {
   EXPECT_EQ(seen_groups, oracle.size());
 }
 
+TEST(PipelineP3bTest, RadixMergeFanoutScalesWithPartialGroups) {
+  const size_t l24_4t = OocGroupAggSink::RadixPartCountForTest(4, 6000);
+  const size_t small_8t = OocGroupAggSink::RadixPartCountForTest(8, 128000);
+  const size_t medium_8t = OocGroupAggSink::RadixPartCountForTest(8, 524288);
+  const size_t large_8t = OocGroupAggSink::RadixPartCountForTest(8, 2000000);
+  const size_t large_2t = OocGroupAggSink::RadixPartCountForTest(2, 2000000);
+  const size_t huge_8t = OocGroupAggSink::RadixPartCountForTest(8, 60000000);
+  const size_t topk_8t =
+      OocGroupAggSink::RadixPartCountForTest(8, 2000000, 16384);
+  const size_t max_8t = OocGroupAggSink::RadixPartCountForTest(8, SIZE_MAX);
+
+  EXPECT_EQ(l24_4t, 16U);
+  EXPECT_EQ(small_8t, 32U);
+  EXPECT_EQ(medium_8t, 32U);
+  EXPECT_EQ(large_8t, 128U);
+  EXPECT_EQ(large_2t, 128U);
+  EXPECT_EQ(huge_8t, 1024U);
+  EXPECT_EQ(topk_8t, 32U);
+  EXPECT_EQ(max_8t, 1024U);
+  for (size_t groups = 1; groups < (size_t{1} << 40); groups = groups * 3 + 1) {
+    const size_t parts = OocGroupAggSink::RadixPartCountForTest(8, groups);
+    EXPECT_TRUE(std::has_single_bit(parts)) << groups;
+    EXPECT_GE(parts, 4U) << groups;
+    EXPECT_LE(parts, 1024U) << groups;
+    EXPECT_TRUE(parts == 1024U || groups / parts <= 16384U) << groups;
+  }
+}
+
+// Each key lands in two of four workers, so the merge sees ~1.2M partial
+// groups and fans out to P = 128 (past the 4 * DOP cap). Results must match
+// an oracle for long (retained-arena) and short VARCHAR keys, NULL keys and
+// wide exact sums, and every grant byte must come back once the output and
+// the sink are gone.
+enum class WideRadixMode : uint8_t {
+  kAdmit,   // ample grant: one merge wave
+  kNarrow,  // no spare grant: the plan narrows to several waves
+  kRefuse,  // fixed operator budget: the serial merge spills instead
+};
+
+struct WideRadixRun {
+  std::string explain;
+  uint64_t retained_arenas{0};
+  size_t used_after_release{0};
+  size_t oracle_groups{0};
+  size_t mismatches{0};
+};
+
+void RunWideRadixMerge(WideRadixMode mode, WideRadixRun* run) {
+  const Schema schema(
+      "in", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar),
+             Column("v", ValueType::kDouble)});
+  const Schema out_schema(
+      "out",
+      {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar),
+       Column("cnt", ValueType::kInt64), Column("sum", ValueType::kDouble)});
+  constexpr size_t kWorkers = 4;
+  constexpr int64_t kKeys = 600000;
+  auto key_value = [](int64_t k) { return k % 997 == 0 ? Value() : Value(k); };
+  auto str_value = [](int64_t k) {
+    if (k % 3 == 2) return Value();
+    return Value(k % 3 == 0 ? "retained-long-key-" + std::to_string(k)
+                            : std::to_string(k));
+  };
+  auto oracle_key = [](const Value& k, const Value& s) {
+    return (k.IsNull() ? std::string("N") : std::to_string(k.AsInt64())) + "|" +
+           (s.IsNull() ? std::string("N") : "s" + s.AsString());
+  };
+  std::optional<TestKnobsGuard> knobs;
+  if (mode == WideRadixMode::kRefuse) knobs.emplace(size_t{64} << 20);
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{1} << 30));
+  PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+  auto cnt = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  auto sum = AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
+  auto sink = std::make_unique<OocGroupAggSink>(
+      schema, std::vector<Expression>{ColumnValueExp("k"), ColumnValueExp("s")},
+      std::vector<Expression>{cnt, sum}, out_schema);
+  ASSERT_SUCCESS(sink->Init(&ctx, kWorkers));
+  std::unordered_map<std::string, std::pair<int64_t, int64_t>> oracle;
+  for (size_t w = 0; w < kWorkers; ++w) {
+    DataChunk chunk(schema, kDefaultVectorSize);
+    auto append = [&](int64_t k, double v, int64_t exact) {
+      chunk.Append(Row({key_value(k), str_value(k), Value(v)}));
+      auto& e = oracle[oracle_key(key_value(k), str_value(k))];
+      e.first += 1;
+      e.second += exact;
+    };
+    for (int64_t k = 0; k < kKeys; ++k) {
+      const auto home = static_cast<size_t>(k) % kWorkers;
+      if (home != w && (home + 1) % kWorkers != w) continue;
+      const int64_t v = (k % 7) - 3;
+      append(k, static_cast<double>(v), v);
+      if (k % 64 == 0 && home == w) {
+        append(k, 1e300, 0);
+        append(k, -1e300, 0);
+      }
+      if (chunk.Size() + 3 > kDefaultVectorSize) {
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, w, chunk));
+        chunk.Reset(schema, kDefaultVectorSize);
+      }
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, w, chunk));
+  }
+  ASSERT_SUCCESS(sink->Combine(&ctx));
+  const size_t held = mode == WideRadixMode::kNarrow
+                          ? ctx.grant.GrantedBytes() - ctx.grant.UsedBytes()
+                          : 0;
+  ASSERT_TRUE(ctx.grant.TryConsume(held));
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ctx.grant.ReleaseConsumed(held);
+  std::ostringstream dumped;
+  sink->DumpExplain(dumped, 0);
+  run->explain = dumped.str();
+  run->retained_arenas = sink->RetainedKeyArenas();
+  ASSERT_SUCCESS(src->Open(&ctx));
+  std::unordered_map<std::string, std::pair<int64_t, double>> seen;
+  DataChunk out;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out));
+    if (!got) break;
+    for (size_t r = 0; r < out.Size(); ++r) {
+      const Row row = out.RowAt(r);
+      ASSERT_TRUE(seen.emplace(oracle_key(row[0], row[1]),
+                               std::pair{row[2].AsInt64(), row[3].AsDouble()})
+                      .second);
+    }
+  }
+  src.reset();
+  sink.reset();
+
+  run->used_after_release = ctx.grant.UsedBytes();
+  run->oracle_groups = oracle.size();
+  run->mismatches = oracle.size() > seen.size() ? oracle.size() - seen.size()
+                                                : seen.size() - oracle.size();
+  for (const auto& [key, expected] : oracle) {
+    const auto it = seen.find(key);
+    if (it == seen.end() || it->second.first != expected.first ||
+        it->second.second != static_cast<double>(expected.second)) {
+      ++run->mismatches;
+    }
+  }
+}
+
+size_t ExplainMergeWidth(const std::string& explain) {
+  const std::string tag = "compact_merge_width=";
+  const size_t at = explain.find(tag);
+  return at == std::string::npos
+             ? 0
+             : static_cast<size_t>(std::stoul(explain.substr(at + tag.size())));
+}
+
+TEST(PipelineP3bTest, RadixMergeFansOutPastDopCapWithExactResults) {
+  WideRadixRun admit;
+  WideRadixRun narrow;
+
+  ASSERT_NO_FATAL_FAILURE(RunWideRadixMerge(WideRadixMode::kAdmit, &admit));
+  ASSERT_NO_FATAL_FAILURE(RunWideRadixMerge(WideRadixMode::kNarrow, &narrow));
+
+  for (const WideRadixRun* run : {&admit, &narrow}) {
+    EXPECT_NE(run->explain.find("write_plan=partition_owned(P=128)"),
+              std::string::npos)
+        << run->explain;
+    EXPECT_EQ(run->retained_arenas, 4U);
+    EXPECT_GT(run->oracle_groups, size_t{500000});
+    EXPECT_EQ(run->mismatches, 0U);
+    EXPECT_EQ(run->used_after_release, 0U);
+  }
+  EXPECT_EQ(ExplainMergeWidth(admit.explain), 128U) << admit.explain;
+  EXPECT_GT(ExplainMergeWidth(narrow.explain), 0U) << narrow.explain;
+  EXPECT_LT(ExplainMergeWidth(narrow.explain), 128U) << narrow.explain;
+}
+
+TEST(PipelineP3bTest, RadixMergeRefusedPastDopCapFallsBackExactly) {
+  WideRadixRun refuse;
+
+  ASSERT_NO_FATAL_FAILURE(RunWideRadixMerge(WideRadixMode::kRefuse, &refuse));
+
+  EXPECT_EQ(refuse.explain.find("compact_merge_width="), std::string::npos)
+      << refuse.explain;
+  EXPECT_EQ(refuse.explain.find("write_plan=partition_owned"),
+            std::string::npos)
+      << refuse.explain;
+  EXPECT_EQ(refuse.retained_arenas, 0U);
+  EXPECT_GT(refuse.oracle_groups, size_t{500000});
+  EXPECT_EQ(refuse.mismatches, 0U);
+  EXPECT_EQ(refuse.used_after_release, 0U);
+}
+
 TEST(PipelineP3bTest, R18SkewHotKeySplitAbsorbsHotKeysUnderSpill) {
   TestKnobsGuard knobs(16ULL << 20);
   QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());

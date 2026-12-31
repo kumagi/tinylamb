@@ -606,6 +606,10 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] SumTrimStats SumTrimStatsForTest() const noexcept;
   [[nodiscard]] bool CompactDenseActiveForTest(
       size_t worker_id = 0) const noexcept;
+  // Parallel radix merge fan-out for `workers` partial tables holding
+  // `partial_groups` groups in total; `topk_keep` > 0 models a TopK hint.
+  [[nodiscard]] static size_t RadixPartCountForTest(
+      size_t workers, size_t partial_groups, size_t topk_keep = 0) noexcept;
   [[nodiscard]] uint64_t SurrogateFastRows() const noexcept {
     return surrogate_fast_rows_;
   }
@@ -927,14 +931,14 @@ class OocGroupAggSink final : public PipelineSink {
   bool all_combinable_{false};
   bool compact_capable_{false};
   bool compact_active_{false};
-  uint8_t compact_merge_width_{};
+  uint16_t compact_merge_width_{};
   enum class CompactWritePlan : uint8_t {
     kThreadLocal = 0,
     kPartitionOwned = 1,
     kReservedRange = 2,
   };
   CompactWritePlan compact_write_plan_{CompactWritePlan::kThreadLocal};
-  uint8_t compact_partition_count_{0};
+  uint16_t compact_partition_count_{0};
   uint64_t skew_hot_key_rows_absorbed_{0};
   bool has_collection_agg_{false};
   std::optional<slot_t> single_distinct_child_slot_;

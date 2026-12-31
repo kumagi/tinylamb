@@ -15335,22 +15335,129 @@ bool OocGroupAggSink::CompactDenseActiveForTest(
 
 namespace {
 
-constexpr size_t kMaxRadixParts = 64;
+// Fan-out of the parallel radix merge. `kRadixDopParts` bounds the
+// DOP-driven split; `kMaxRadixParts` bounds the cache-residency split.
+constexpr size_t kRadixDopParts = 64;
+constexpr size_t kMaxRadixParts = 1024;
+// Partial groups per partition the residency split aims for: a merge table
+// of this many groups (keys, hash, states and buckets) stays L2-resident.
+constexpr size_t kRadixPartGroups = 16384;
 constexpr size_t kRadixMergeMinGroups = 4096;
 constexpr size_t kParallelRadixRangeWords = 16;
+static_assert(std::has_single_bit(kRadixDopParts) &&
+              std::has_single_bit(kMaxRadixParts) &&
+              kRadixDopParts <= kMaxRadixParts);
+// Wave plans store partition ids as uint16_t; radix bits come from the
+// 16-bit slice of the group hash.
+static_assert(kMaxRadixParts <= std::numeric_limits<uint16_t>::max() &&
+              kMaxRadixParts <= (size_t{1} << HashSpec::kRadixBits));
+// DOP-sized fan-outs keep the JIT SWC scatter kernel.
+static_assert(kRadixDopParts <= SwcScatterDesc::kMaxFanout);
 
 // L24 (PartitionOwnedParallelBuild): choose P >= 4 * DOP (power of two,
-// capped at kMaxRadixParts) when each partition retains >= 256 partial groups.
+// capped at kRadixDopParts) when each partition retains >= 256 partial
+// groups. A larger merge keeps doubling P (up to kMaxRadixParts) while a
+// partition would hold more than `part_groups` partial groups, so each
+// partition's merge table stays cache-resident however many groups exist.
 [[nodiscard]] size_t ComputeRadixPartCount(
-    size_t num_active, size_t total_partial_groups) noexcept {
+    size_t num_active, size_t total_partial_groups,
+    size_t part_groups = kRadixPartGroups) noexcept {
   const size_t target_parts =
-      num_active > (kMaxRadixParts / 4) ? kMaxRadixParts : (num_active * 4);
+      num_active > (kRadixDopParts / 4) ? kRadixDopParts : (num_active * 4);
   size_t num_parts = 4;
   while (num_parts * 2 <= target_parts &&
          total_partial_groups / (num_parts * 2) >= 256) {
     num_parts *= 2;
   }
+  part_groups = std::max<size_t>(part_groups, 1);
+  while (num_parts < kMaxRadixParts &&
+         total_partial_groups / num_parts > part_groups) {
+    num_parts *= 2;
+  }
   return num_parts;
+}
+
+// A TopK-hinted merge keeps up to `keep_count` groups per partition, so a
+// partition must hold several times that many for its pruning to pay.
+[[nodiscard]] size_t RadixPartGroups(bool use_topk_hint,
+                                     size_t keep_count) noexcept {
+  if (!use_topk_hint) return kRadixPartGroups;
+  if (keep_count > std::numeric_limits<size_t>::max() / 4) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return std::max(kRadixPartGroups, 4 * keep_count);
+}
+
+// Fan-out-sized bookkeeping of the compact radix merge. Each worker keeps
+// slice offsets and a scatter cursor (P + 2 words each: P partitions, the
+// disjoint slice and the end) plus per-partition long-key arena bytes and
+// wide-sum counts.
+[[nodiscard]] constexpr size_t RadixWorkerCounterWords(size_t parts) noexcept {
+  return 2 * (parts + 2) + 2 * parts;
+}
+
+// prepare_merge()'s per-partition costs and the merge wave plan it admits.
+struct RadixPartScratch {
+  using Wide = platform::UInt128;
+  std::vector<Wide> costs, hash_costs, wide_costs, wave_load, wave_wide;
+  std::vector<size_t> groups;
+  std::vector<uint32_t> contrib_workers, str_mask, wave_of, wave_size;
+  std::vector<uint16_t> active_parts;
+  // Admitted plan: partition ids grouped by wave, plus NumWaves() + 1 offsets.
+  std::vector<uint16_t> wave_parts;
+  std::vector<uint32_t> wave_begin;
+
+  static constexpr size_t kBytesPerPart = 5 * sizeof(Wide) + sizeof(size_t) +
+                                          5 * sizeof(uint32_t) +
+                                          2 * sizeof(uint16_t);
+
+  // Throws std::bad_alloc; call under RunAllocSafe.
+  void Allocate(size_t parts) {
+    for (auto* v : {&costs, &hash_costs, &wide_costs, &wave_load, &wave_wide})
+      v->assign(parts, 0);
+    groups.assign(parts, 0);
+    for (auto* v : {&contrib_workers, &str_mask, &wave_of, &wave_size})
+      v->assign(parts, 0);
+    active_parts.assign(parts, 0);
+    wave_parts.reserve(parts);
+    wave_begin.reserve(parts + 1);
+  }
+  [[nodiscard]] size_t NumWaves() const noexcept {
+    return wave_begin.empty() ? 0 : wave_begin.size() - 1;
+  }
+  [[nodiscard]] std::span<const uint16_t> Wave(size_t w) const noexcept {
+    return {wave_parts.data() + wave_begin[w],
+            wave_begin[w + 1] - wave_begin[w]};
+  }
+  void ClearWaves() noexcept {
+    wave_parts.clear();
+    wave_begin.clear();
+  }
+  // Commits `wave_of[i]`, the wave of `active_parts[i]` for i < `n`, as the
+  // plan (stays within the capacity Allocate() reserved) and returns the
+  // widest wave. Partitions keep their `active_parts` order inside a wave.
+  size_t CommitWaves(size_t n, size_t num_waves) {
+    wave_begin.assign(num_waves + 1, 0);
+    for (size_t i = 0; i < n; ++i) ++wave_begin[wave_of[i] + 1];
+    size_t widest = 0;
+    for (size_t w = 0; w < num_waves; ++w) {
+      widest = std::max<size_t>(widest, wave_begin[w + 1]);
+      wave_begin[w + 1] += wave_begin[w];
+      wave_size[w] = wave_begin[w];
+    }
+    wave_parts.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      wave_parts[wave_size[wave_of[i]]++] = active_parts[i];
+    }
+    return widest;
+  }
+};
+
+// Grant bytes of the fan-out-sized merge bookkeeping above.
+[[nodiscard]] constexpr size_t RadixFanoutBytes(size_t workers,
+                                                size_t parts) noexcept {
+  return workers * RadixWorkerCounterWords(parts) * sizeof(size_t) +
+         parts * RadixPartScratch::kBytesPerPart;
 }
 
 struct RadixMergeChunkPolicy {
@@ -15375,6 +15482,13 @@ struct RadixMergeChunkPolicy {
 }
 
 }  // namespace
+
+size_t OocGroupAggSink::RadixPartCountForTest(size_t workers,
+                                              size_t partial_groups,
+                                              size_t topk_keep) noexcept {
+  return ComputeRadixPartCount(workers, partial_groups,
+                               RadixPartGroups(topk_keep > 0, topk_keep));
+}
 
 size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
   if (!group_domain_ || !workers || !compact_layout_) return 0;
@@ -15425,13 +15539,15 @@ size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
     const size_t total_partial_groups = workers * local;
     if (total_partial_groups > kRadixMergeMinGroups) {
       using Wide = platform::UInt128;
-      const size_t num_parts =
-          ComputeRadixPartCount(workers, total_partial_groups);
       const auto [emit_compact_chunks, use_topk_hint] =
           ComputeRadixMergeChunkPolicy(static_cast<bool>(having_predicate_),
                                        output_limit_.has_value(),
                                        group_keys_.size(), aggregates_.size(),
                                        output_schema_, topk_hint_);
+      const size_t num_parts = ComputeRadixPartCount(
+          workers, total_partial_groups,
+          RadixPartGroups(use_topk_hint,
+                          use_topk_hint ? topk_hint_->keep_count : 0));
       Wide output = 0;
       if (emit_compact_chunks) {
         const size_t out_groups =
@@ -15448,9 +15564,9 @@ size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
       }
       constexpr size_t kWorkerMetaBytes =
           2 * kParallelRadixRangeWords * sizeof(uint64_t) +
-          2 * sizeof(int64_t) + 2 * sizeof(uint8_t) +
-          (kMaxRadixParts * 2 + 4) * sizeof(size_t);
+          2 * sizeof(int64_t) + 2 * sizeof(uint8_t);
       const Wide perm_and_meta = Wide{workers} * kWorkerMetaBytes +
+                                 Wide{RadixFanoutBytes(workers, num_parts)} +
                                  Wide{total_partial_groups} * sizeof(uint32_t);
       const Wide wave_parts = std::min(workers, num_parts);
       const Wide one_wave =
@@ -25559,31 +25675,42 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         // groups proven disjoint, which never enter a merge partition.
         struct RadixGroups {
           std::unique_ptr<uint32_t[]> gids;
-          std::array<size_t, kMaxRadixParts + 2> offsets{};
-          std::array<size_t, kMaxRadixParts> arena_bytes{};
-          std::array<size_t, kMaxRadixParts> wide_sums{};
+          // RadixWorkerCounterWords(num_parts) words carved into the views
+          // below by Allocate().
+          std::unique_ptr<size_t[]> counters;
+          size_t* offsets{nullptr};      // num_parts + 2
+          size_t* cursor{nullptr};       // num_parts + 2
+          size_t* arena_bytes{nullptr};  // num_parts
+          size_t* wide_sums{nullptr};    // num_parts
+          // Throws std::bad_alloc; call under RunAllocSafe.
+          void Allocate(size_t parts) {
+            counters = std::make_unique<size_t[]>(
+                RadixWorkerCounterWords(parts));  // zero-initialized
+            offsets = counters.get();
+            cursor = offsets + parts + 2;
+            arena_bytes = cursor + parts + 2;
+            wide_sums = arena_bytes + parts;
+          }
           std::span<const uint32_t> Slice(size_t part) const {
             const auto n = offsets[part + 1] - offsets[part];
             if (!n) return {};
             return {gids.get() + offsets[part], n};
           }
         };
-        const size_t num_parts = compute_radix_parts();
-        size_t merge_width = num_parts;
-        struct MergeWave {
-          std::array<uint8_t, kMaxRadixParts> parts{};
-          uint8_t size{0};
-        };
-        std::array<MergeWave, kMaxRadixParts> merge_waves{};
-        size_t num_merge_waves = 0;
-        const size_t num_active = active_indices.size();
-        constexpr size_t kRangeWords = kParallelRadixRangeWords;
-        QueryMemoryGrant::LocalBatchCache scratch;
         const auto [emit_compact_chunks, use_topk_hint] =
             ComputeRadixMergeChunkPolicy(static_cast<bool>(having_predicate_),
                                          output_limit_.has_value(),
                                          group_keys_.size(), aggregates_.size(),
                                          output_schema_, topk_hint_);
+        const size_t num_parts = ComputeRadixPartCount(
+            active_indices.size(), total_partial_groups,
+            RadixPartGroups(use_topk_hint,
+                            use_topk_hint ? topk_hint_->keep_count : 0));
+        size_t merge_width = num_parts;
+        RadixPartScratch part_scratch;
+        const size_t num_active = active_indices.size();
+        constexpr size_t kRangeWords = kParallelRadixRangeWords;
+        QueryMemoryGrant::LocalBatchCache scratch;
 
         size_t output_reservation = 0;
         bool stream_compact_output = false;
@@ -25663,7 +25790,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           scratch = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
           const Wide perm_bytes = Wide{total_partial_groups} * sizeof(uint32_t);
           const Wide meta_and_perm =
-              Wide{num_active} * kWorkerBytes + perm_bytes;
+              Wide{num_active} * kWorkerBytes +
+              Wide{RadixFanoutBytes(num_active, num_parts)} + perm_bytes;
           if (!reserve(output + meta_and_perm)) {
             if (!can_stream_compact || !reserve(meta_and_perm)) {
               return false;
@@ -25673,8 +25801,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           } else {
             output_reservation = static_cast<size_t>(output);
           }
-          buckets.resize(num_active);
-          static_assert(kMaxRadixParts == SwcScatterDesc::kMaxFanout);
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                buckets.resize(num_active);
+                for (RadixGroups& b : buckets) b.Allocate(num_parts);
+                part_scratch.Allocate(num_parts);
+                return Status::kSuccess;
+              },
+              "compact radix merge bookkeeping out of memory",
+              SC::kMemoryLimitExceeded));
           // L8b/L23: Acquire the LambSSA-compiled 64B SWC identity scatter
           // kernel lazily only after a worker passes every scatter precondition
           // (including SwcPolicy::TryReserve and alignment) so we never compile
@@ -25851,26 +25986,38 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 RETURN_IF_FAIL(CheckOocCancel(ctx));
               }
             }
-            auto cursor = dst.offsets;
-            if (!scattered_with_swc && n >= 4096) {
+            size_t* const cursor = dst.cursor;
+            std::copy_n(dst.offsets, num_parts + 2, cursor);
+            // Size the SWC line buffer to the fan-out: DOP-sized fan-outs
+            // keep an L1-resident 4 KiB buffer.
+            auto swc_scatter = [&](auto fanout) -> Status {
+              constexpr size_t kFanout = decltype(fanout)::value;
               std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
-              if (ooc::SwcPolicy::TryReserve(1, kMaxRadixParts + 1, &ctx->grant,
-                                             &swc_cache)) {
-                const bool use_nt = n * sizeof(uint32_t) >= (size_t{4} << 20);
-                ooc::SwcPartitionScatter<uint32_t, kMaxRadixParts + 1> swc(
-                    dst.gids.get(), cursor.data(), use_nt);
-                if (swc.Init()) {
-                  for (size_t g = 0; g < n; ++g) {
-                    if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-                    swc.Push(part(g), static_cast<uint32_t>(g));
-                  }
-                  swc.FlushRange(num_parts + 1);
-                  for (size_t p = 0; p <= num_parts; ++p) {
-                    assert(cursor[p] == dst.offsets[p + 1]);
-                  }
-                  scattered_with_swc = true;
-                }
+              if (!ooc::SwcPolicy::TryReserve(1, kFanout, &ctx->grant,
+                                              &swc_cache)) {
+                return Status::kSuccess;
               }
+              const bool use_nt = n * sizeof(uint32_t) >= (size_t{4} << 20);
+              ooc::SwcPartitionScatter<uint32_t, kFanout> swc(dst.gids.get(),
+                                                              cursor, use_nt);
+              if (!swc.Init()) return Status::kSuccess;
+              for (size_t g = 0; g < n; ++g) {
+                if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                swc.Push(part(g), static_cast<uint32_t>(g));
+              }
+              swc.FlushRange(num_parts + 1);
+              for (size_t p = 0; p <= num_parts; ++p) {
+                assert(cursor[p] == dst.offsets[p + 1]);
+              }
+              scattered_with_swc = true;
+              return Status::kSuccess;
+            };
+            if (!scattered_with_swc && n >= 4096) {
+              RETURN_IF_FAIL(num_parts <= kRadixDopParts
+                                 ? swc_scatter(std::integral_constant<
+                                               size_t, kRadixDopParts + 1>{})
+                                 : swc_scatter(std::integral_constant<
+                                               size_t, kMaxRadixParts + 1>{}));
             }
             if (!scattered_with_swc) {
               for (size_t g = 0; g < n; ++g) {
@@ -26079,16 +26226,21 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           // The permutation and every output live across waves. Only
           // destination tables (including long keys) and TopK heaps die
           // at the barrier. Admit the widest wave whose peak fits.
-          std::array<Wide, kMaxRadixParts> costs{};
-          std::array<Wide, kMaxRadixParts> hash_costs{};
-          std::array<Wide, kMaxRadixParts> wide_costs{};
-          std::array<size_t, kMaxRadixParts> groups{};
-          std::array<uint32_t, kMaxRadixParts> contrib_workers{};
+          auto& costs = part_scratch.costs;
+          auto& hash_costs = part_scratch.hash_costs;
+          auto& wide_costs = part_scratch.wide_costs;
+          auto& groups = part_scratch.groups;
+          auto& contrib_workers = part_scratch.contrib_workers;
+          auto& active_parts = part_scratch.active_parts;
+          auto& wave_of = part_scratch.wave_of;
+          auto& wave_size = part_scratch.wave_size;
+          auto& wave_load = part_scratch.wave_load;
+          auto& wave_wide = part_scratch.wave_wide;
           const size_t wide_sum_bytes = ExactF64Sum::WideBufferBytes();
           // A destination group carries a CompactStringKey for every slot
           // any contributor latched VARCHAR (a worker that only saw NULLs
           // keeps the slot untyped and charges none).
-          std::array<uint32_t, kMaxRadixParts> part_str_mask{};
+          auto& part_str_mask = part_scratch.str_mask;
           for (size_t ai = 0; ai < num_active; ++ai) {
             const uint32_t mask =
                 workers_[active_indices[ai]]->compact_->VarCharKeyMask();
@@ -26141,16 +26293,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             // partition finishes merging while its body stays resident.
             Wide total_body = 0;
             Wide total_wide = 0;
-            std::array<size_t, kMaxRadixParts> active_parts{};
             size_t num_active_parts = 0;
             for (size_t p = 0; p < num_parts; ++p) {
               if (contrib_workers[p] < 2) continue;
               total_body += (costs[p] - hash_costs[p]);
               total_wide += wide_costs[p];
-              active_parts[num_active_parts++] = p;
+              active_parts[num_active_parts++] = static_cast<uint16_t>(p);
             }
             if (num_active_parts == 0) {
-              num_merge_waves = 0;
+              part_scratch.ClearWaves();
               merge_width = 0;
               retained_merge_reservation =
                   static_cast<size_t>(std::min<Wide>(perm_bytes, SIZE_MAX));
@@ -26167,35 +26318,29 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             for (; merge_width; merge_width /= 2) {
               const size_t max_w = std::min(merge_width, num_active_parts);
               const size_t num_waves = (num_active_parts + max_w - 1) / max_w;
-              std::array<MergeWave, kMaxRadixParts> candidate{};
-              std::array<Wide, kMaxRadixParts> wave_hash{};
+              std::fill_n(wave_size.begin(), num_waves, 0U);
+              std::fill_n(wave_load.begin(), num_waves, Wide{0});
               for (size_t ai = 0; ai < num_active_parts; ++ai) {
                 const size_t p = active_parts[ai];
                 size_t best_w = 0;
                 for (size_t w = 1; w < num_waves; ++w) {
-                  if (candidate[w].size >= max_w) continue;
-                  if (candidate[best_w].size >= max_w ||
-                      wave_hash[w] < wave_hash[best_w]) {
+                  if (wave_size[w] >= max_w) continue;
+                  if (wave_size[best_w] >= max_w ||
+                      wave_load[w] < wave_load[best_w]) {
                     best_w = w;
                   }
                 }
-                candidate[best_w].parts[candidate[best_w].size++] =
-                    static_cast<uint8_t>(p);
-                wave_hash[best_w] += hash_costs[p];
+                wave_of[ai] = static_cast<uint32_t>(best_w);
+                ++wave_size[best_w];
+                wave_load[best_w] += hash_costs[p];
               }
               Wide peak_hash = 0;
               for (size_t w = 0; w < num_waves; ++w) {
-                peak_hash = std::max(peak_hash, wave_hash[w]);
+                peak_hash = std::max(peak_hash, wave_load[w]);
               }
               if (reserve_with_wide(total_body + peak_hash, total_wide)) {
-                merge_waves = candidate;
-                num_merge_waves = num_waves;
-                size_t actual_max_w = 0;
-                for (size_t w = 0; w < num_merge_waves; ++w) {
-                  actual_max_w =
-                      std::max<size_t>(actual_max_w, merge_waves[w].size);
-                }
-                merge_width = actual_max_w;
+                merge_width =
+                    part_scratch.CommitWaves(num_active_parts, num_waves);
                 retained_merge_reservation = static_cast<size_t>(
                     std::min<Wide>(perm_bytes + total_body, SIZE_MAX));
                 return true;
@@ -26207,10 +26352,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           // using longest-processing-time-first so skewed partitions are
           // isolated instead of pinned inside an arbitrary power-of-two slice
           // (MA-9, XC-09i).
-          std::array<size_t, kMaxRadixParts> active_parts{};
           size_t num_active_parts = 0;
           for (size_t p = 0; p < num_parts; ++p) {
-            if (groups[p] > 0) active_parts[num_active_parts++] = p;
+            if (groups[p] > 0) {
+              active_parts[num_active_parts++] = static_cast<uint16_t>(p);
+            }
           }
           std::sort(active_parts.begin(),
                     active_parts.begin() + num_active_parts,
@@ -26223,47 +26369,41 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           for (; merge_width; merge_width /= 2) {
             const size_t max_w = std::min(merge_width, num_active_parts);
             if (max_w == 0) {
-              num_merge_waves = 0;
+              part_scratch.ClearWaves();
               merge_width = 0;
               return true;
             }
             const size_t num_waves = (num_active_parts + max_w - 1) / max_w;
-            std::array<MergeWave, kMaxRadixParts> candidate{};
-            std::array<Wide, kMaxRadixParts> wave_costs{};
-            std::array<Wide, kMaxRadixParts> wave_wide{};
+            std::fill_n(wave_size.begin(), num_waves, 0U);
+            std::fill_n(wave_load.begin(), num_waves, Wide{0});
+            std::fill_n(wave_wide.begin(), num_waves, Wide{0});
             for (size_t ai = 0; ai < num_active_parts; ++ai) {
               const size_t p = active_parts[ai];
               size_t best_w = 0;
               bool found = false;
               for (size_t w = 0; w < num_waves; ++w) {
-                if (candidate[w].size >= max_w) continue;
-                const Wide cand_total = wave_costs[w] + wave_wide[w];
-                const Wide best_total = wave_costs[best_w] + wave_wide[best_w];
+                if (wave_size[w] >= max_w) continue;
+                const Wide cand_total = wave_load[w] + wave_wide[w];
+                const Wide best_total = wave_load[best_w] + wave_wide[best_w];
                 if (!found || cand_total < best_total) {
                   best_w = w;
                   found = true;
                 }
               }
-              candidate[best_w].parts[candidate[best_w].size++] =
-                  static_cast<uint8_t>(p);
-              wave_costs[best_w] += costs[p];
+              wave_of[ai] = static_cast<uint32_t>(best_w);
+              ++wave_size[best_w];
+              wave_load[best_w] += costs[p];
               wave_wide[best_w] += wide_costs[p];
             }
             Wide peak = 0;
             Wide peak_wide = 0;
             for (size_t w = 0; w < num_waves; ++w) {
-              peak = std::max(peak, wave_costs[w]);
+              peak = std::max(peak, wave_load[w]);
               peak_wide = std::max(peak_wide, wave_wide[w]);
             }
             if ((!peak && !peak_wide) || reserve_with_wide(peak, peak_wide)) {
-              merge_waves = candidate;
-              num_merge_waves = num_waves;
-              size_t actual_max_w = 0;
-              for (size_t w = 0; w < num_merge_waves; ++w) {
-                actual_max_w =
-                    std::max<size_t>(actual_max_w, merge_waves[w].size);
-              }
-              merge_width = actual_max_w;
+              merge_width =
+                  part_scratch.CommitWaves(num_active_parts, num_waves);
               return true;
             }
           }
@@ -26469,8 +26609,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         RETURN_IF_FAIL(retain_worker_key_arenas());
         ASSIGN_OR_RETURN(bool, admitted, prepare_merge());
         if (admitted) {
-          compact_merge_width_ = static_cast<uint8_t>(merge_width);
-          compact_partition_count_ = static_cast<uint8_t>(num_parts);
+          compact_merge_width_ = static_cast<uint16_t>(merge_width);
+          compact_partition_count_ = static_cast<uint16_t>(num_parts);
           compact_write_plan_ = used_disjoint
                                     ? CompactWritePlan::kReservedRange
                                     : CompactWritePlan::kPartitionOwned;
@@ -26492,13 +26632,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 single_part_worker[p] = owner;
               }
             }
-            for (size_t w = 0; w < num_merge_waves; ++w) {
+            for (size_t w = 0; w < part_scratch.NumWaves(); ++w) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
-              const MergeWave& wave = merge_waves[w];
-              if (wave.size == 0) continue;
+              const std::span<const uint16_t> wave = part_scratch.Wave(w);
+              if (wave.empty()) continue;
               RETURN_IF_FAIL(
-                  RunParallelScoped(ctx, wave.size, [&](size_t i) -> Status {
-                    const size_t p = wave.parts[i];
+                  RunParallelScoped(ctx, wave.size(), [&](size_t i) -> Status {
+                    const size_t p = wave[i];
                     size_t max_ai = 0;
                     size_t max_len = 0;
                     size_t sum_len = 0;
@@ -26706,6 +26846,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
             }
             decltype(buckets){}.swap(buckets);
+            part_scratch = RadixPartScratch{};
             const size_t perm_drop =
                 any_gid_buf ? 0 : total_partial_groups * sizeof(uint32_t);
             const size_t keep = retained_merge_reservation > perm_drop
@@ -26842,6 +26983,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           auto run_compact_merge = [&](auto&& finish_part) -> Status {
             const ScopeExit release([&]() noexcept {
               decltype(buckets){}.swap(buckets);
+              part_scratch = RadixPartScratch{};
               release_all_workers();
               scratch.Release(scratch.HeldBytes() - output_reservation);
             });
@@ -26914,12 +27056,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
               return finish_part(p, local_compact, {});
             };
-            for (size_t w = 0; w < num_merge_waves; ++w) {
+            for (size_t w = 0; w < part_scratch.NumWaves(); ++w) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
-              const MergeWave& wave = merge_waves[w];
-              if (wave.size == 0) continue;
-              RETURN_IF_FAIL(RunParallelScoped(ctx, wave.size, [&](size_t i) {
-                return merge_partition(wave.parts[i]);
+              const std::span<const uint16_t> wave = part_scratch.Wave(w);
+              if (wave.empty()) continue;
+              RETURN_IF_FAIL(RunParallelScoped(ctx, wave.size(), [&](size_t i) {
+                return merge_partition(wave[i]);
               }));
             }
             return Status::kSuccess;
@@ -27167,6 +27309,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         }
 
         decltype(buckets){}.swap(buckets);
+        part_scratch = RadixPartScratch{};
         scratch.ReleaseAll();
         // The tables own their frozen arenas: an arena now dies (and returns
         // its charge) with the last table referencing it, as each donor is
