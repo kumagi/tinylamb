@@ -68,6 +68,10 @@ waiting on an outer one.
     exclusively on `TlcsFile` close and by `HoldReclaimBridgeForTest`),
     `TlcsFile::stream_cache_shards_[i].mu`
     (64 cache-line-aligned shards, never nested across shards),
+    `LSTableLazyColumnState::lazy_stripes[i]` (64 stripes guarding cached
+    lazy blocks; a hit, a publication, and each CLOCK eviction step hold one
+    stripe at a time, eviction only via `std::try_to_lock`, and evicted
+    blocks are dropped after the stripe is released),
     `TlcsFile::varchar_bounds_mu_`, `TlcsFile::parachute_mu_` (with
     `parachute_cv_` for cold singleflight decode), and `g_tlcs_col_access_mu` (optional
     telemetry counters). All are leaf locks relative to catalog, incarnation,

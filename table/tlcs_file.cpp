@@ -6307,8 +6307,11 @@ TlcsFile::BuildLazyColumnCacheEntries(
   const bool um = (mp != nullptr && mp->IsValid());
   const size_t meta_bytes =
       sizeof(LSTableColumnCacheEntry) + sizeof(LSTableLazyColumnState) +
-      (block_count_ * (sizeof(LSTableColumnBlock) +
-                       sizeof(LSTableLazyBlockMeta) + (sizeof(void*) * 2)));
+      (block_count_ *
+       (sizeof(LSTableColumnBlock) + sizeof(LSTableLazyBlockMeta) +
+        sizeof(std::atomic<const LSTableColumnBlock*>) +
+        sizeof(std::shared_ptr<const LSTableLazyDecodedBlock>) +
+        sizeof(std::atomic<uint8_t>)));
   for (size_t i = 0; i < columns.size(); ++i) {
     const slot_t col = columns[i];
     if (col >= column_count_) {
@@ -6329,6 +6332,8 @@ TlcsFile::BuildLazyColumnCacheEntries(
         std::make_unique<std::atomic<const LSTableColumnBlock*>[]>(
             block_count_);
     ls->lazy_owners.resize(block_count_);
+    // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+    ls->lazy_ref = std::make_unique<std::atomic<uint8_t>[]>(block_count_);
     ls->block_meta.resize(block_count_);
     ls->lazy_bytes_used = std::make_shared<std::atomic<size_t>>(0);
     uint32_t bi = 0;

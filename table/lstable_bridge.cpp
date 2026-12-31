@@ -2504,12 +2504,77 @@ bool CollectMissingCachedColumns(const Table& table, uint64_t generation,
   return true;
 }
 
+std::mutex& LazyStripe(const LSTableLazyColumnState& lazy, size_t bi) noexcept {
+  return lazy.lazy_stripes[bi & (LSTableLazyColumnState::kLazyStripeCount - 1)];
+}
+
+// One CLOCK step budget per cache miss: visiting few slots keeps the hand
+// slower than a cyclic scan, so blocks re-read once per pass keep their place
+// instead of being flushed by each newly decoded block.
+constexpr size_t kLazyClockVisitSlots = 64;
+constexpr size_t kLazyClockInspectBlocks = 4;
+constexpr size_t kLazyClockMaxVictims = 4;
+
+// Evicts cold, unpinned cached blocks of `lazy` until `need` bytes are freed
+// or the step budget runs out. A block whose owner is shared with a reader
+// (use_count() > 1) is never evicted. Victims are dropped after every stripe
+// lock is released; each victim frees its buffers before its kColumnar charge.
+size_t EvictColdLazyBlocks(const LSTableLazyColumnState& lazy,
+                           size_t need) noexcept {
+  const size_t n = lazy.lazy_owners.size();
+  if (need == 0 || n == 0 || lazy.lazy_ref == nullptr) {
+    return 0;
+  }
+  std::array<std::shared_ptr<const LSTableLazyDecodedBlock>,
+             kLazyClockMaxVictims>
+      victims;
+  size_t victim_n = 0;
+  size_t freed = 0;
+  size_t inspected = 0;
+  const size_t visits = std::min(n, kLazyClockVisitSlots);
+  const size_t start = lazy.clock_hand.load(std::memory_order_relaxed) % n;
+  size_t step = 0;
+  for (; step < visits && freed < need && victim_n < kLazyClockMaxVictims &&
+         inspected < kLazyClockInspectBlocks;
+       ++step) {
+    const size_t i = (start + step) % n;
+    if (lazy.lazy_blocks[i].load(std::memory_order_relaxed) == nullptr) {
+      continue;
+    }
+    ++inspected;
+    if (lazy.lazy_ref[i].load(std::memory_order_relaxed) != 0U) {
+      lazy.lazy_ref[i].store(0U, std::memory_order_relaxed);
+      continue;
+    }
+    std::unique_lock lk(LazyStripe(lazy, i), std::try_to_lock);
+    std::shared_ptr<const LSTableLazyDecodedBlock>& owner = lazy.lazy_owners[i];
+    if (!lk.owns_lock() || owner == nullptr || owner.use_count() != 1) {
+      continue;
+    }
+    const size_t charged = owner->charged_bytes;
+    lazy.lazy_blocks[i].store(nullptr, std::memory_order_release);
+    if (lazy.lazy_bytes_used && charged > 0) {
+      lazy.lazy_bytes_used->fetch_sub(charged, std::memory_order_relaxed);
+    }
+    victims[victim_n++] = std::move(owner);
+    freed += charged;
+  }
+  // Advance by the slots actually visited, so a stop at pinned or hot blocks
+  // resumes after them on the next miss instead of rescanning the same ones.
+  lazy.clock_hand.store((start + step) % n, std::memory_order_relaxed);
+  return freed;
+}
+
 }  // namespace
 
 const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
     size_t bi, slot_t col,
     std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>* transient_out,
-    bool* memory_limited, QueryMemoryGrant* grant) const {
+    bool* memory_limited, QueryMemoryGrant* grant,
+    std::shared_ptr<const LSTableLazyDecodedBlock>* cached_pin) const {
+  if (cached_pin != nullptr) {
+    cached_pin->reset();
+  }
   if (memory_limited != nullptr) {
     *memory_limited = false;
   }
@@ -2526,10 +2591,24 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
     return nullptr;
   }
   const LSTableLazyColumnState& lazy = *entry->lazy_state;
-  if (const LSTableColumnBlock* cached =
-          lazy.lazy_blocks[bi].load(std::memory_order_acquire);
-      cached != nullptr) {
-    return cached;
+  // A hit sets its CLOCK bit (one relaxed store, only when clear) and hands
+  // the caller a shared owner so eviction cannot free a block in use.
+  const auto take_cached =
+      [&](const std::shared_ptr<const LSTableLazyDecodedBlock>& owner) {
+        if (lazy.lazy_ref != nullptr &&
+            lazy.lazy_ref[bi].load(std::memory_order_relaxed) == 0U) {
+          lazy.lazy_ref[bi].store(1U, std::memory_order_relaxed);
+        }
+        if (cached_pin != nullptr) {
+          *cached_pin = owner;
+        }
+        return &owner->block;
+      };
+  if (lazy.lazy_blocks[bi].load(std::memory_order_acquire) != nullptr) {
+    std::scoped_lock lk(LazyStripe(lazy, bi));
+    if (const auto& owner = lazy.lazy_owners[bi]; owner != nullptr) {
+      return take_cached(owner);
+    }
   }
   std::unique_ptr<LSTableLazyDecodedBlock> decoded;
   if (!lazy.backing_tlcs ||
@@ -2541,10 +2620,26 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
   const auto& gbudget = ProcessMemoryBudget::Global();
   const size_t lazy_cache_cap =
       gbudget.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar) / 2;
-  const bool allow_perm =
-      transient_out == nullptr || lazy_cache_cap == 0 ||
-      (decoded->charged_bytes <= lazy_cache_cap &&
-       gbudget.ColumnarUsed() <= lazy_cache_cap - decoded->charged_bytes);
+  const auto fits_cap = [&]() noexcept {
+    return decoded->charged_bytes <= lazy_cache_cap &&
+           gbudget.ColumnarUsed() <= lazy_cache_cap - decoded->charged_bytes;
+  };
+  bool allow_perm =
+      transient_out == nullptr || lazy_cache_cap == 0 || fits_cap();
+  if (!allow_perm && decoded->charged_bytes <= lazy_cache_cap) {
+    // At the cap, replace cold cached blocks of this column rather than
+    // leaving every later block transient (decoded again on every scan).
+    // Evict only when one CLOCK step can make room: if other kColumnar users
+    // hold the pool over the cap, dropping blocks here would not admit this
+    // one.
+    const size_t used = gbudget.ColumnarUsed();
+    const size_t want = used + decoded->charged_bytes;
+    const size_t over = want > lazy_cache_cap ? want - lazy_cache_cap : 0;
+    if (over <= decoded->charged_bytes * kLazyClockMaxVictims) {
+      allow_perm =
+          (over == 0 || EvictColdLazyBlocks(lazy, over) > 0) && fits_cap();
+    }
+  }
   auto charge =
       std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
   // Cache admission is optional when the caller can own the decoded
@@ -2560,22 +2655,26 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
   }
   if (budgeted) {
     decoded->memory_charge = std::move(charge);
-    std::scoped_lock lk(
-        lazy.lazy_stripes[bi & (LSTableLazyColumnState::kLazyStripeCount - 1)]);
-    if (const LSTableColumnBlock* winner =
-            lazy.lazy_blocks[bi].load(std::memory_order_relaxed);
-        winner != nullptr) {
-      return winner;
-    }
     std::shared_ptr<const LSTableLazyDecodedBlock> owned = std::move(decoded);
+    std::scoped_lock lk(LazyStripe(lazy, bi));
+    if (const auto& winner = lazy.lazy_owners[bi]; winner != nullptr) {
+      return take_cached(winner);
+    }
     const size_t charged = owned->charged_bytes;
-    const LSTableColumnBlock* ptr = &owned->block;
-    lazy.lazy_owners[bi] = std::move(owned);
     if (lazy.lazy_bytes_used && charged > 0) {
       lazy.lazy_bytes_used->fetch_add(charged, std::memory_order_relaxed);
     }
-    lazy.lazy_blocks[bi].store(ptr, std::memory_order_release);
-    return ptr;
+    // Admitted blocks start cold: only a later hit earns the reference bit,
+    // so a one-pass scan cannot displace blocks that are read repeatedly.
+    if (lazy.lazy_ref != nullptr) {
+      lazy.lazy_ref[bi].store(0U, std::memory_order_relaxed);
+    }
+    lazy.lazy_owners[bi] = owned;
+    lazy.lazy_blocks[bi].store(&owned->block, std::memory_order_release);
+    if (cached_pin != nullptr) {
+      *cached_pin = owned;
+    }
+    return &lazy.lazy_owners[bi]->block;
   }
   if (transient_out == nullptr) {
     return nullptr;

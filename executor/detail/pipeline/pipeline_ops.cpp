@@ -8557,13 +8557,14 @@ Status ParallelTableScanSource::ResolveWorkerLSTableColumn(
     return Status::kSuccess;
   }
   std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
+  std::shared_ptr<const LSTableLazyDecodedBlock> cached;
   bool mem_limited = false;
   const LSTableColumnBlock* resolved = nullptr;
   RETURN_IF_FAIL(RunAllocSafe(
       [&]() {
         resolved = lstable_store_->ResolveBlockColumn(
             bi, tc, &transient, &mem_limited,
-            ctx != nullptr ? &ctx->grant : nullptr);
+            ctx != nullptr ? &ctx->grant : nullptr, &cached);
       },
       "lazy columnar block decode alloc failed"));
   if (resolved == nullptr) {
@@ -8588,7 +8589,19 @@ Status ParallelTableScanSource::ResolveWorkerLSTableColumn(
     return StatusError(StatusCode::kCorrupt,
                        "lazy columnar block validation failed");
   }
-  if (!transient.empty()) {
+  if (cached != nullptr) {
+    // Hold the shared cached block while lazy_block borrows its buffers so
+    // CLOCK eviction cannot free it under this worker.
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() {
+          if (w->lazy_transient_pins.size() < ncols) {
+            w->lazy_transient_pins.resize(ncols);
+          }
+          w->lazy_transient_pins[tc] = BufferPin::Wrap(std::move(cached));
+          w->has_lazy_transient_pins = true;
+        },
+        "lazy columnar block pin alloc failed"));
+  } else if (!transient.empty()) {
     RETURN_IF_FAIL(RunAllocSafe(
         [&]() {
           if (w->lazy_transient_pins.size() < ncols) {

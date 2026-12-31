@@ -370,6 +370,9 @@ struct FullScanIterator::StubBlockCache {
 
 struct LSTableLazyTransient {
   std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
+  // Shared cached blocks of the current block index, held so CLOCK eviction
+  // cannot free them while `lstable_lazy_cols_` points into them.
+  std::vector<std::shared_ptr<const LSTableLazyDecodedBlock>> cached;
 };
 
 struct FullScanInternal {
@@ -2494,6 +2497,7 @@ void FullScanIterator::ClearLSTableMatchCache() const noexcept {
 void FullScanIterator::ResetLSTableLazyCache(size_t bi) const noexcept {
   if (lstable_lazy_transient_ != nullptr) {
     lstable_lazy_transient_->transient.clear();
+    lstable_lazy_transient_->cached.clear();
   }
   if (lstable_store_ != nullptr && lstable_lazy_cols_.empty()) {
     lstable_lazy_cols_.assign(table_->GetSchema().ColumnCount(), nullptr);
@@ -2530,9 +2534,13 @@ const LSTableColumnBlock* FullScanIterator::ResolveLSTableColumn(
       lstable_lazy_transient_ = std::make_unique<LSTableLazyTransient>();
     }
     bool mem_limited = false;
+    std::shared_ptr<const LSTableLazyDecodedBlock> cached;
     resolved = lstable_store_->ResolveBlockColumn(
-        bi, col, &lstable_lazy_transient_->transient, &mem_limited,
-        scan_grant_);
+        bi, col, &lstable_lazy_transient_->transient, &mem_limited, scan_grant_,
+        &cached);
+    if (cached != nullptr) {
+      lstable_lazy_transient_->cached.push_back(std::move(cached));
+    }
     if (resolved == nullptr) {
       status_ =
           mem_limited

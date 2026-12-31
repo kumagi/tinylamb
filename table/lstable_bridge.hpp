@@ -635,7 +635,10 @@ struct LSTableBlockLayout {
 };
 
 struct LSTableLazyDecodedBlock {
+  // Charges are declared first so they are released only after the buffers
+  // below have been freed.
   std::unique_ptr<QueryMemoryGrant::LocalBatchCache> grant_charge;
+  std::shared_ptr<ProcessMemoryCharge> memory_charge;
   LSTableColumnBlock block;
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized cache payload.
   std::unique_ptr<int64_t[]> owned_ints;
@@ -648,7 +651,6 @@ struct LSTableLazyDecodedBlock {
   std::vector<uint8_t> owned_varchar_bytes;
   std::vector<uint32_t> owned_varchar_ends;
   std::shared_ptr<const platform::MemoryMap> backing_mmap;
-  std::shared_ptr<ProcessMemoryCharge> memory_charge;
   size_t charged_bytes{0};
 };
 
@@ -676,6 +678,12 @@ struct LSTableLazyColumnState {
   mutable std::array<std::mutex, kLazyStripeCount> lazy_stripes;
   std::vector<LSTableLazyBlockMeta> block_meta;
   std::shared_ptr<std::atomic<size_t>> lazy_bytes_used;
+  // CLOCK state for evicting cold cached blocks once the lazy cache cap is
+  // reached: one reference bit per block (set on a hit, cleared by the hand)
+  // and the hand position. A null `lazy_ref` disables eviction.
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized atomic bits.
+  std::unique_ptr<std::atomic<uint8_t>[]> lazy_ref;
+  mutable std::atomic<size_t> clock_hand{0};
 };
 
 struct LSTableColumnCacheEntry {
@@ -801,10 +809,16 @@ struct LSTableStore {
            column_owners[col] != nullptr && column_owners[col]->is_block_lazy;
   }
 
+  // Returns block `bi` of column `col`. A lazily decoded block is either
+  // cached (shared, CLOCK-evictable) or owned by `transient_out`. A cached
+  // block stays valid only while `*cached_pin` holds it, so callers that keep
+  // the pointer past this call must pass `cached_pin`.
   [[nodiscard]] const LSTableColumnBlock* ResolveBlockColumn(
       size_t bi, slot_t col,
       std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>* transient_out,
-      bool* memory_limited = nullptr, QueryMemoryGrant* grant = nullptr) const;
+      bool* memory_limited = nullptr, QueryMemoryGrant* grant = nullptr,
+      std::shared_ptr<const LSTableLazyDecodedBlock>* cached_pin =
+          nullptr) const;
 
   [[nodiscard]] const LSTablePageBlock* FindBlock(
       page_id_t pid) const noexcept {

@@ -2912,6 +2912,170 @@ TEST(TlcsFileTest,
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, LazyBlockCacheEvictsColdUnpinnedBlocksAtCap) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{1} << 30);
+  const std::string prefix = "tlcs_lazy_clock_" + RandomString();
+  Schema schema("clock_tbl", {Column("id", ValueType::kInt64),
+                              Column("txt", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  constexpr int64_t kBlockRows = 32768;
+  constexpr int64_t kRows = kBlockRows * 6;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i * 7), Value("r" + std::to_string(i % 97))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "clock_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db.reset();
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  db = Database::Create(prefix).MoveValue();
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "clock_tbl"));
+    tbl.SetLSTableStore(nullptr);
+    (void)tbl.EvictIdleColumnarHeadroom(size_t{1} << 40);
+    const size_t baseline = budget.ColumnarUsed();
+    std::shared_ptr<const LSTableStore> store = GetOrBuildLSTableStore(
+        ctx.txn_, tbl, /*allow_lazy_build=*/true, /*projection=*/nullptr,
+        /*allow_block_lazy=*/true);
+    ASSERT_NE(store, nullptr);
+    ASSERT_TRUE(store->ColumnIsLazy(0));
+    ASSERT_EQ(store->blocks.size(), 6U);
+    const LSTableLazyColumnState& lazy = *store->column_owners[0]->lazy_state;
+    std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
+    std::shared_ptr<const LSTableLazyDecodedBlock> pin0;
+    std::shared_ptr<const LSTableLazyDecodedBlock> pin;
+    ASSERT_NE(
+        store->ResolveBlockColumn(0, 0, &transient, nullptr, nullptr, &pin0),
+        nullptr);
+    ASSERT_NE(
+        store->ResolveBlockColumn(1, 0, &transient, nullptr, nullptr, &pin),
+        nullptr);
+    ASSERT_NE(
+        store->ResolveBlockColumn(2, 0, &transient, nullptr, nullptr, &pin),
+        nullptr);
+    ASSERT_NE(
+        store->ResolveBlockColumn(1, 0, &transient, nullptr, nullptr, &pin),
+        nullptr);
+    pin.reset();
+    ASSERT_TRUE(transient.empty());
+    ASSERT_EQ(store->column_owners[0]->LazyDecodedBlockCount(), 3U);
+    const size_t cached_bytes = lazy.lazy_bytes_used->load();
+    ASSERT_GT(cached_bytes, 0U);
+    const size_t full = budget.ColumnarUsed();
+    budget.SetColumnarPoolLimitForTest(full * 2);
+    ASSERT_EQ(budget.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar) / 2,
+              full);
+
+    const LSTableColumnBlock* b3 =
+        store->ResolveBlockColumn(3, 0, &transient, nullptr, nullptr, &pin);
+
+    ASSERT_NE(b3, nullptr);
+    EXPECT_EQ(b3->IntAt(5), (3 * kBlockRows + 5) * 7);
+    EXPECT_TRUE(transient.empty());
+    EXPECT_NE(pin, nullptr);
+    EXPECT_NE(lazy.lazy_blocks[0].load(), nullptr);
+    EXPECT_NE(lazy.lazy_blocks[1].load(), nullptr);
+    EXPECT_EQ(lazy.lazy_blocks[2].load(), nullptr);
+    EXPECT_NE(lazy.lazy_blocks[3].load(), nullptr);
+    EXPECT_EQ(store->column_owners[0]->LazyDecodedBlockCount(), 3U);
+    EXPECT_EQ(lazy.lazy_bytes_used->load(), cached_bytes);
+    EXPECT_EQ(budget.ColumnarUsed(), full);
+
+    std::shared_ptr<const LSTableLazyDecodedBlock> pin1;
+    std::shared_ptr<const LSTableLazyDecodedBlock> pin4;
+    ASSERT_NE(
+        store->ResolveBlockColumn(1, 0, &transient, nullptr, nullptr, &pin1),
+        nullptr);
+
+    const LSTableColumnBlock* b4 =
+        store->ResolveBlockColumn(4, 0, &transient, nullptr, nullptr, &pin4);
+
+    ASSERT_NE(b4, nullptr);
+    EXPECT_EQ(b4->IntAt(7), (4 * kBlockRows + 7) * 7);
+    ASSERT_EQ(transient.size(), 1U);
+    EXPECT_EQ(pin4, nullptr);
+    EXPECT_EQ(lazy.lazy_blocks[4].load(), nullptr);
+    EXPECT_EQ(store->column_owners[0]->LazyDecodedBlockCount(), 3U);
+    EXPECT_EQ(lazy.lazy_bytes_used->load(), cached_bytes);
+
+    transient.clear();
+    pin1.reset();
+    std::shared_ptr<const LSTableLazyDecodedBlock> pin5;
+
+    const LSTableColumnBlock* b5 =
+        store->ResolveBlockColumn(5, 0, &transient, nullptr, nullptr, &pin5);
+
+    ASSERT_NE(b5, nullptr);
+    EXPECT_EQ(b5->IntAt(9), (5 * kBlockRows + 9) * 7);
+    EXPECT_TRUE(transient.empty());
+    EXPECT_NE(pin5, nullptr);
+    EXPECT_NE(lazy.lazy_blocks[0].load(), nullptr);
+    EXPECT_EQ(lazy.lazy_blocks[1].load(), nullptr);
+    EXPECT_NE(lazy.lazy_blocks[3].load(), nullptr);
+    EXPECT_NE(lazy.lazy_blocks[5].load(), nullptr);
+    EXPECT_EQ(lazy.lazy_bytes_used->load(), cached_bytes);
+    EXPECT_EQ(budget.ColumnarUsed(), full);
+
+    // Four pinned blocks ahead of a cold one must not wedge the hand: the
+    // next misses resume past them and evict the cold block.
+    const size_t block_bytes = cached_bytes / 3;
+    budget.SetColumnarPoolLimitForTest((full + (3 * block_bytes)) * 2);
+    std::shared_ptr<const LSTableLazyDecodedBlock> pin2;
+    ASSERT_NE(
+        store->ResolveBlockColumn(1, 0, &transient, nullptr, nullptr, &pin1),
+        nullptr);
+    ASSERT_NE(
+        store->ResolveBlockColumn(2, 0, &transient, nullptr, nullptr, &pin2),
+        nullptr);
+    ASSERT_TRUE(transient.empty());
+    ASSERT_EQ(store->column_owners[0]->LazyDecodedBlockCount(), 5U);
+    pin5.reset();
+    const size_t five_full = budget.ColumnarUsed();
+    budget.SetColumnarPoolLimitForTest(five_full * 2);
+    pin4.reset();
+
+    for (int attempt = 0; attempt < 2 && pin4 == nullptr; ++attempt) {
+      ASSERT_NE(
+          store->ResolveBlockColumn(4, 0, &transient, nullptr, nullptr, &pin4),
+          nullptr);
+      transient.clear();
+    }
+
+    EXPECT_NE(pin4, nullptr);
+    EXPECT_EQ(lazy.lazy_blocks[5].load(), nullptr);
+    EXPECT_NE(lazy.lazy_blocks[4].load(), nullptr);
+    for (const size_t pinned_bi : {0U, 1U, 2U, 3U}) {
+      EXPECT_NE(lazy.lazy_blocks[pinned_bi].load(), nullptr) << pinned_bi;
+    }
+    EXPECT_EQ(budget.ColumnarUsed(), five_full);
+
+    pin0.reset();
+    pin.reset();
+    pin1.reset();
+    pin2.reset();
+    pin4.reset();
+    store.reset();
+    tbl.SetLSTableStore(nullptr);
+    (void)tbl.EvictIdleColumnarHeadroom(size_t{1} << 40);
+    budget.SetColumnarPoolLimitForTest(0);
+    EXPECT_EQ(budget.ColumnarUsed(), baseline);
+  }
+  db->DeleteAll();
+}
+
 TEST(TlcsFileTest, PaxNativeSchemeRoundTripAndBenchmarkSchemas) {
   const std::string prefix = "tlcs_pax_native_" + RandomString();
   Schema schema("bench_shapes", {Column("mono_id", ValueType::kInt64),
