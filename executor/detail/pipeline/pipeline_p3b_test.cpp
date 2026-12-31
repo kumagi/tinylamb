@@ -11686,5 +11686,77 @@ TEST(PipelineP3bTest, WindowRankingTopKDensePartBudgetAndZeroLeak) {
   run_win(size_t{32} << 20, {0, 100000, -100000, 1}, 3, false);
 }
 
+TEST(PipelineP3bTest, GroupAggDenseBaseCoversFirstChunkRange) {
+  const Schema in1(
+      "t1", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out1(
+      "o1", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  const AggregateExpression sum_agg(AggregationType::kSum, ColumnValueExp("v"));
+
+  struct Case {
+    const char* name;
+    int64_t lo;
+    int64_t hi;
+    size_t chunk_rows;
+  };
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  const std::vector<Case> cases{
+      {"cross_16k_span", 1000, 16999, 1024},
+      {"cross_32k_span", 20000, 50000, 2048},
+      {"above_16k_high_occ", 100000, 114000, 1024},
+      {"above_32k_high_occ", 100000, 130000, 2048},
+      {"straddle_zero", -50, 100, 1024},
+      {"near_int64_min", kMin, kMin + 200, 1024},
+      {"near_int64_max", kMax - 200, kMax, 1024},
+  };
+
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    QueryMemoryCoordinator coord;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    auto sink = std::make_shared<OocGroupAggSink>(
+        in1, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<const AggregateExpression*>{&sum_agg}, out1);
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    DataChunk chunk(in1, c.chunk_rows);
+    const uint64_t range =
+        static_cast<uint64_t>(c.hi) - static_cast<uint64_t>(c.lo);
+    std::unordered_map<int64_t, int64_t> expected;
+    for (size_t i = 0; i < c.chunk_rows; ++i) {
+      const uint64_t off =
+          i == 0 ? 0 : (i == 1 ? range : (i * 17ULL) % (range + 1ULL));
+      const int64_t k = static_cast<int64_t>(static_cast<uint64_t>(c.lo) + off);
+      chunk.Append(Row({Value(k), Value(int64_t{5})}));
+      expected[k] += 5;
+    }
+
+    ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+    const bool dense_after_first = sink->CompactDenseActiveForTest(0);
+    ASSERT_SUCCESS(sink->Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::unordered_map<int64_t, int64_t> actual;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 1024));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        const Row row = out.RowAt(r);
+        actual[row[0].AsInt64()] = row[1].AsInt64();
+      }
+    }
+    src.reset();
+    sink.reset();
+
+    EXPECT_TRUE(dense_after_first);
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -8260,22 +8260,34 @@ struct OocGroupAggSink::CompactState {
                                  kHardMaxDenseSpan2);
   }
 
-  bool TryActivateDense(int64_t first_valid_key, size_t span = kMaxDenseSpan) {
+  bool TryActivateDense(int64_t lo, int64_t hi, size_t span = kMaxDenseSpan) {
     if (ng != 1 || num_groups != 0 || dense_active || !buckets.empty() ||
-        span < kMinDenseSpan || span > kHardMaxDenseSpan) {
+        span < kMinDenseSpan || span > kHardMaxDenseSpan || lo > hi) {
       return false;
     }
-    if (first_valid_key >= 0 && std::cmp_less(first_valid_key, span)) {
-      dense_base = 0;
+    const uint64_t diff = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+    if (diff >= span) {
+      return false;
+    }
+    const uint64_t obs = diff + 1ULL;
+    int64_t base = 0;
+    if (lo >= 0 && std::cmp_less(hi, span)) {
+      base = 0;
     } else {
-      const auto kQuarter = static_cast<int64_t>(span / 4);
-      if (first_valid_key >= std::numeric_limits<int64_t>::min() + kQuarter) {
-        dense_base = first_valid_key - kQuarter;
-      } else {
-        dense_base = first_valid_key;
+      const uint64_t pad_lo = (static_cast<uint64_t>(span) - obs) / 2ULL;
+      const uint64_t avail_below =
+          static_cast<uint64_t>(lo) -
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+      const uint64_t shift_lo = std::min(pad_lo, avail_below);
+      base = static_cast<int64_t>(static_cast<uint64_t>(lo) - shift_lo);
+      const int64_t max_base =
+          std::numeric_limits<int64_t>::max() - static_cast<int64_t>(span - 1);
+      if (base > max_base) {
+        base = max_base;
       }
     }
     dense_gids.assign(span, kEmptyBucket);
+    dense_base = base;
     dense_base1 = 0;
     dense_span = span;
     dense_span0 = span;
@@ -21083,6 +21095,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           (diff + 1ULL) <= max_sparse_span) {
         const uint64_t obs = diff + 1ULL;
         int64_t anchor = lo0;
+        int64_t anchor_hi = hi0;
         uint64_t want = obs;
         if (group_key_slots_[0].has_value() &&
             chunk_key_types[0] == VT::kInt64) {
@@ -21097,6 +21110,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                 static_cast<uint64_t>(zhi) - static_cast<uint64_t>(zlo);
             if (zdiff < cap && (zdiff + 1ULL) <= max_sparse_span) {
               anchor = zlo;
+              anchor_hi = zhi;
               want = zdiff + 1ULL;
             }
           }
@@ -21109,13 +21123,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               cap, std::bit_ceil(static_cast<size_t>(want))));
         }
         while (span >= CompactState::kMinDenseSpan && span >= obs) {
-          const int64_t use_anchor = span < want ? lo0 : anchor;
+          const int64_t use_lo = span < want ? lo0 : anchor;
+          const int64_t use_hi = span < want ? hi0 : anchor_hi;
           const size_t dense_bytes = span * CompactState::kDenseSlotBytes;
           if (!grant_cache_.has_value() || grant_cache_->Reserve(dense_bytes)) {
             bool activated = false;
             const Status alloc_st = RunAllocSafeWithRollback(
                 [&]() -> Status {
-                  activated = compact_->TryActivateDense(use_anchor, span);
+                  activated = compact_->TryActivateDense(use_lo, use_hi, span);
                   return Status::kSuccess;
                 },
                 [&]() noexcept {
