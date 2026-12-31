@@ -10585,5 +10585,96 @@ TEST(TlcsFileTest,
   EXPECT_NE(bundle.extended_stats, nullptr);
 }
 
+TEST(TlcsFileTest, ParallelImportProbesWaveZeroAndBoundsWideSkewStaging) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const Schema schema("par_imp_skew", {Column("id", ValueType::kInt64),
+                                       Column("payload", ValueType::kVarChar)});
+  constexpr size_t kSmallBlocks = 9;
+  constexpr size_t kBlocks = kSmallBlocks + 8;
+  constexpr uint32_t kRows = 80;
+  const auto payload_bytes = [](size_t b) -> size_t {
+    return b < kSmallBlocks ? 8 : size_t{32} << 10;
+  };
+  const auto fill = [&](size_t b, ImportBlock& block) {
+    block.rows = kRows;
+    block.columns.assign(2, ImportColumn{});
+    for (uint32_t r = 0; r < kRows; ++r) {
+      block.columns[0].words.push_back(static_cast<int64_t>((b * kRows) + r));
+      const std::string s(payload_bytes(b),
+                          static_cast<char>('a' + ((b + r) % 26)));
+      block.columns[1].bytes.insert(block.columns[1].bytes.end(), s.begin(),
+                                    s.end());
+      block.columns[1].ends.push_back(
+          static_cast<uint32_t>(block.columns[1].bytes.size()));
+    }
+  };
+  // Forward-only source: each prepare() must continue where the previous wave
+  // ended, and reads must stay inside the currently prepared wave.
+  std::vector<size_t> capacities;
+  size_t next_first = 0;
+  size_t wave_first = 0;
+  size_t wave_len = 0;
+  std::atomic<bool> contract_ok{true};
+  TlcsImportSource src{
+      .blocks = kBlocks,
+      .workers = 4,
+      .read = [&](size_t b, ImportBlock& block) -> Status {
+        if (b < wave_first || b >= wave_first + wave_len) {
+          contract_ok.store(false);
+          return Status::kInvalidArgument;
+        }
+        fill(b, block);
+        return Status::kSuccess;
+      },
+      .prepare = [&](size_t first, size_t capacity) -> StatusOr<size_t> {
+        if (first != next_first) {
+          contract_ok.store(false);
+        }
+        capacities.push_back(capacity);
+        wave_first = first;
+        wave_len = first >= kBlocks ? 0 : std::min(capacity, kBlocks - first);
+        next_first = first + wave_len;
+        return wave_len;
+      }};
+  const std::string prefix = "tlcs_imp_skew_" + RandomString();
+  std::string path;
+  bool balanced = false;
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{16} << 20,
+                      /*check_rss_pressure=*/false);
+
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(prefix, src, schema, &path, &balanced));
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, file,
+                        TlcsFile::Open(path, schema));
+
+  EXPECT_TRUE(contract_ok.load());
+  EXPECT_TRUE(balanced);
+  ASSERT_GE(capacities.size(), 3U);
+  EXPECT_EQ(capacities[0], 1U);
+  EXPECT_GT(capacities[1], 1U);
+  EXPECT_EQ(file->BlockCount(), kBlocks);
+  EXPECT_EQ(file->TotalRows(), kBlocks * kRows);
+  for (size_t b = 0; b < kBlocks; ++b) {
+    ASSIGN_OR_ASSERT_FAIL(
+        TlcsFile::BufferPin, ids,
+        file->PinBlockColumn(static_cast<uint32_t>(b), 0, schema));
+    ASSERT_EQ(ids.Chunk()->row_count, kRows);
+    EXPECT_EQ(ids.Chunk()->IntAt(0), static_cast<int64_t>(b * kRows));
+    EXPECT_EQ(ids.Chunk()->IntAt(kRows - 1),
+              static_cast<int64_t>((b * kRows) + kRows - 1));
+    ASSIGN_OR_ASSERT_FAIL(
+        TlcsFile::BufferPin, text,
+        file->PinBlockColumn(static_cast<uint32_t>(b), 1, schema));
+    ASSERT_EQ(text.Chunk()->row_count, kRows);
+    EXPECT_EQ(text.Chunk()->VarcharAt(kRows - 1),
+              std::string(payload_bytes(b),
+                          static_cast<char>('a' + ((b + kRows - 1) % 26))));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

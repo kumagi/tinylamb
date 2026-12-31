@@ -7878,7 +7878,10 @@ Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
     const size_t window_budget =
         workers > 1 ? ComputeImportParallelHeadroomBytes() : size_t{0};
     size_t wave_cap = 1;
-    if (workers > 1 && window_budget >= kMinImportParallelWindowBytes) {
+    // Wave 0 is probed serially: staging a whole parallel wave on the 8 MiB
+    // initial guess could overshoot untracked before any block size is known.
+    if (have_obs && workers > 1 &&
+        window_budget >= kMinImportParallelWindowBytes) {
       wave_cap =
           std::clamp(window_budget / obs_block_bytes, size_t{1}, max_wave);
     }
@@ -7927,18 +7930,32 @@ Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
     std::vector<StagedImportBlock> staged;
     std::vector<Status> read_err;
     std::vector<Status> val_err;
+    enum : uint8_t { kUnread = 0, kStagedUncharged = 1, kStagedCharged = 2 };
+    std::vector<uint8_t> stage_state;
     try {
       staged.resize(cnt);
       read_err.resize(cnt, Status::kSuccess);
       val_err.resize(cnt, Status::kSuccess);
+      stage_state.resize(cnt, kUnread);
     } catch (const std::bad_alloc&) {
       return Status::kMemoryLimitExceeded;
     }
+    // Each block is charged as soon as its real size is known. Once a charge
+    // fails, or the staged raw bytes outgrow the window the wave was sized
+    // for (blocks wider than any observed so far), workers stop staging
+    // ahead: at most one in-flight block per worker is then staged
+    // uncharged, and the rest of the prepared wave (forward-only sources
+    // cannot re-read it in a later wave) is read and flushed one block at a
+    // time below.
+    std::mutex charge_mu;
+    size_t staged_raw_bytes = 0;
+    std::atomic<bool> stop_staging{false};
     const size_t read_team = std::min(workers, cnt);
     std::atomic<size_t> next_j{0};
     std::atomic<bool> read_failed{false};
     const Status read_par_st = RunParallelTasks(read_team, [&](size_t) {
-      while (!read_failed.load(std::memory_order_relaxed)) {
+      while (!read_failed.load(std::memory_order_relaxed) &&
+             !stop_staging.load(std::memory_order_relaxed)) {
         const size_t j = next_j.fetch_add(1, std::memory_order_relaxed);
         if (j >= cnt) {
           break;
@@ -7961,6 +7978,14 @@ Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
             break;
           }
           StageImportBlock(ctx.pc.schema, std::move(ib), &staged[j]);
+          const size_t raw = staged[j].raw_bytes;
+          const std::scoped_lock lk(charge_mu);
+          staged_raw_bytes = SatAdd(staged_raw_bytes, raw);
+          const bool ok = raw_charge.TryAdd(raw);
+          stage_state[j] = ok ? kStagedCharged : kStagedUncharged;
+          if (!ok || staged_raw_bytes > window_budget) {
+            stop_staging.store(true, std::memory_order_relaxed);
+          }
         } catch (const std::bad_alloc&) {
           read_err[j] = Status::kMemoryLimitExceeded;
           read_failed.store(true, std::memory_order_relaxed);
@@ -7976,25 +8001,26 @@ Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
     }
     RETURN_IF_FAIL(read_par_st);
 
-    size_t total_raw = 0;
-    for (size_t j = 0; j < cnt; ++j) {
-      total_raw = SatAdd(total_raw, staged[j].raw_bytes);
+    // Blocks [0, charged_prefix) are staged and charged and may be encoded in
+    // parallel sub-waves; the remainder is handled serially afterwards.
+    size_t charged_prefix = 0;
+    while (charged_prefix < cnt &&
+           stage_state[charged_prefix] == kStagedCharged) {
+      ++charged_prefix;
     }
-    const bool raw_charged = raw_charge.TryAdd(total_raw);
     size_t wave_max_block_bytes = 0;
-    for (size_t sub = 0; sub < cnt;) {
+    for (size_t sub = 0; sub < charged_prefix;) {
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-      const size_t rem_window =
-          raw_charged ? ComputeImportParallelHeadroomBytes() : size_t{0};
+      const size_t rem_window = ComputeImportParallelHeadroomBytes();
       const size_t cap_rem =
           kMaxImportParallelWindowBytes > raw_charge.Bytes()
               ? kMaxImportParallelWindowBytes - raw_charge.Bytes()
               : size_t{0};
       const size_t enc_budget = std::min(rem_window, cap_rem);
       size_t sub_len = 0;
-      if (raw_charged && cnt - sub >= 2 && enc_budget > 0) {
+      if (charged_prefix - sub >= 2 && enc_budget > 0) {
         size_t sub_enc_bytes = 0;
-        while (sub + sub_len < cnt) {
+        while (sub + sub_len < charged_prefix) {
           const size_t ec_bytes = EstimateImportEncodedBytes(
               staged[sub + sub_len].raw_bytes, cc, ctx.wopt);
           const size_t next_bytes = SatAdd(sub_enc_bytes, ec_bytes);
@@ -8023,18 +8049,37 @@ Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
         const size_t block_bytes =
             SatAdd(sb_raw, EstimateImportEncodedBytes(sb_raw, cc, ctx.wopt));
         RETURN_IF_FAIL(FlushStagedBlockSerial(staged[sub], ctx));
-        if (raw_charged) {
-          raw_charge.Release(sb_raw);
-        }
+        raw_charge.Release(sb_raw);
         wave_max_block_bytes = std::max(wave_max_block_bytes, block_bytes);
         ++sub;
         continue;
       }
-      RETURN_IF_FAIL(EncodeAndWriteImportSubWave(
-          staged, sub, sub_len, workers, ctx,
-          raw_charged ? &raw_charge : nullptr, &wave_max_block_bytes));
+      RETURN_IF_FAIL(EncodeAndWriteImportSubWave(staged, sub, sub_len, workers,
+                                                 ctx, &raw_charge,
+                                                 &wave_max_block_bytes));
       enc_charge.ReleaseAll();
       sub += sub_len;
+    }
+    for (size_t j = charged_prefix; j < cnt; ++j) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      try {
+        if (stage_state[j] == kUnread) {
+          ImportBlock ib;
+          RETURN_IF_FAIL(chunks.read(base + j, ib));
+          RETURN_IF_FAIL(ValidateImportBlock(ctx.pc.schema, ib));
+          StageImportBlock(ctx.pc.schema, std::move(ib), &staged[j]);
+        }
+        const size_t sb_raw = staged[j].raw_bytes;
+        const size_t block_bytes =
+            SatAdd(sb_raw, EstimateImportEncodedBytes(sb_raw, cc, ctx.wopt));
+        RETURN_IF_FAIL(FlushStagedBlockSerial(staged[j], ctx));
+        if (stage_state[j] == kStagedCharged) {
+          raw_charge.Release(sb_raw);
+        }
+        wave_max_block_bytes = std::max(wave_max_block_bytes, block_bytes);
+      } catch (const std::bad_alloc&) {
+        return Status::kMemoryLimitExceeded;
+      }
     }
     raw_charge.ReleaseAll();
     obs_block_bytes = have_obs
