@@ -425,11 +425,10 @@ TEST_F(SqlExplainFormatCoverageTest, ExplainIrOptionAndDeduplication) {
       "EXPLAIN (IR) SELECT ch.child_id, ch.val "
       "FROM je_child ch JOIN je_parent op ON ch.parent_id = op.parent_id "
       "ORDER BY ch.child_id");
-  const std::string rule_ir = render(
-      "EXPLAIN (IR) SELECT id FROM (SELECT id FROM o ORDER BY id) LIMIT 1");
-  const std::string rule_analyze_ir = render(
-      "EXPLAIN (ANALYZE, IR) SELECT id FROM (SELECT id FROM o ORDER BY id) "
-      "LIMIT 1");
+  const std::string rule_ir =
+      render("EXPLAIN (IR) SELECT COUNT(*) FROM o WHERE FALSE");
+  const std::string rule_analyze_ir =
+      render("EXPLAIN (ANALYZE, IR) SELECT COUNT(*) FROM o WHERE FALSE");
   const std::string grouped_ir =
       render("EXPLAIN (IR) SELECT c, COUNT(DISTINCT id) FROM o GROUP BY c");
   const auto bad = engine_->Execute(*context_, "EXPLAIN (IR maybe) SELECT 1");
@@ -480,8 +479,8 @@ TEST_F(SqlExplainFormatCoverageTest, ExplainIrOptionAndDeduplication) {
   EXPECT_NE(je_ir.find("\nIR:\n"), std::string::npos) << je_ir;
 
   EXPECT_NE(rule_ir.find("\nIR:\n"), std::string::npos) << rule_ir;
-  EXPECT_EQ(count_substr(rule_ir, "Rules fired: lamb:R7b=1"), 1U) << rule_ir;
-  EXPECT_EQ(count_substr(rule_analyze_ir, "Rules fired: lamb:R7b=1"), 1U)
+  EXPECT_EQ(count_substr(rule_ir, "Rules fired: lamb:R4a=1"), 1U) << rule_ir;
+  EXPECT_EQ(count_substr(rule_analyze_ir, "Rules fired: lamb:R4a=1"), 1U)
       << rule_analyze_ir;
   EXPECT_NE(grouped_ir.find("\nIR:\n"), std::string::npos) << grouped_ir;
   EXPECT_EQ(count_substr(grouped_ir, "HighIR %0 "), 1U) << grouped_ir;
