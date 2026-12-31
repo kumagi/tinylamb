@@ -9207,10 +9207,11 @@ Status OocWindowSink::AbandonPartitionSpill(PipelineContext* ctx) {
   RETURN_IF_FAIL(tuple_partitioner_->Finalize(&leaves));
   tuple_partitioner_.reset();
   const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
-  ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sorter,
-                   MakeWindowGroupSorter(
-                       ctx, input_schema_, base_cols, groups_[0], budget_bytes_,
-                       ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
+  ASSIGN_OR_RETURN(
+      std::unique_ptr<ExternalSorter>, sorter,
+      MakeWindowGroupSorter(
+          ctx, input_schema_, base_cols, groups_[0], LiveBudgetBytes(*ctx),
+          ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
   RETURN_IF_FAIL(DrainLeavesToSorter(ctx, input_schema_, base_cols, groups_[0],
                                      &leaves, &next_seq_, 1, sorter.get(),
                                      *runtime_spilled_));
@@ -9221,7 +9222,7 @@ Status OocWindowSink::AbandonPartitionSpill(PipelineContext* ctx) {
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::MakePartitionSource(
-    PartitionLeafSet leaves) {
+    PipelineContext* ctx, PartitionLeafSet leaves) {
   grant_cache_.reset();
   runtime_spilled_->store(true, std::memory_order_relaxed);
   std::vector<std::vector<size_t>> groups;
@@ -9246,26 +9247,26 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::MakePartitionSource(
         child->runtime_row_fallbacks_ = row_fallbacks;
         return child;
       };
-  // Children evaluate on pull workers when no expression needs the caller's
-  // evaluation context.
-  bool parallel_safe = true;
-  try {
-    const auto pure = [](const Expression& expr) {
-      return expr == nullptr || SummarizeEffects(expr).IsPure();
-    };
-    for (const NamedExpression& item : outputs_) {
-      const auto& call = item.expression->AsWindowFunctionCallExpression();
-      parallel_safe =
-          parallel_safe && !relational_detail::ContainsQuery(item.expression) &&
-          std::ranges::all_of(call.args, pure) &&
-          std::ranges::all_of(call.partition_by, pure) &&
-          std::ranges::all_of(
-              call.order_by,
-              [&](const WindowOrderTerm& t) { return pure(t.expression); }) &&
-          pure(call.where_filter);
+  // Children evaluate on pull workers only when no execution runtime tracks
+  // non-atomic layout timers and no expression needs the caller's evaluation
+  // context.
+  bool parallel_safe = ctx == nullptr || ctx->txn == nullptr ||
+                       ctx->txn->execution_runtime() == nullptr;
+  if (parallel_safe) {
+    try {
+      const auto pure = [](const Expression& expr) {
+        return expr == nullptr || SummarizeEffects(expr).IsPure();
+      };
+      for (const NamedExpression& item : outputs_) {
+        parallel_safe =
+            parallel_safe && item.expression != nullptr &&
+            item.expression->Type() == TypeTag::kWindowFunctionExp &&
+            !ExpressionContainsQuery(item.expression) &&
+            std::ranges::all_of(ExpressionChildren(item.expression), pure);
+      }
+    } catch (...) {
+      parallel_safe = false;
     }
-  } catch (...) {
-    parallel_safe = false;
   }
   // The partitions sit in the spill store; each child registers its own
   // consumer while it holds a partition.
@@ -14911,13 +14912,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
   if (partition_leaves_.has_value()) {
     PartitionLeafSet leaves = std::move(*partition_leaves_);
     partition_leaves_.reset();
-    return MakePartitionSource(std::move(leaves));
+    return MakePartitionSource(ctx, std::move(leaves));
   }
   if (tuple_partitioner_ != nullptr) {
     PartitionLeafSet leaves(&ctx->spill_store);
     RETURN_IF_FAIL(tuple_partitioner_->Finalize(&leaves));
     tuple_partitioner_.reset();
-    return MakePartitionSource(std::move(leaves));
+    return MakePartitionSource(ctx, std::move(leaves));
   }
 
   // Fast in-memory path when all input stayed well within B_op / 2.
@@ -14938,7 +14939,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
           !in_mem_tuples_->Empty()) {
         PartitionLeafSet leaves(&ctx->spill_store);
         RETURN_IF_FAIL(PartitionBufferedTuples(ctx, &leaves));
-        return MakePartitionSource(std::move(leaves));
+        return MakePartitionSource(ctx, std::move(leaves));
       }
       RETURN_IF_FAIL(MaterializeTuplesToRows());
     }

@@ -2615,7 +2615,7 @@ class OocWindowSink final : public PipelineSink {
   Status AbandonPartitionSpill(PipelineContext* ctx);
   Status WorkerPartitionsToSorter(PipelineContext* ctx, WindowConsumeWorker* w);
   StatusOr<std::shared_ptr<PipelineSource>> MakePartitionSource(
-      PartitionLeafSet leaves);
+      PipelineContext* ctx, PartitionLeafSet leaves);
   Status AppendKeyedRow(PipelineContext* ctx, Row&& base_row, uint64_t seq,
                         const SpecGroup& group, ExternalSorter* sorter) const;
   Status StartSorterFromBufferedRows(

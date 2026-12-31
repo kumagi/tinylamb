@@ -43,6 +43,7 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/tile_view_adapter.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -893,8 +894,8 @@ StatusOr<std::vector<Row>> RunOocWindowSink(
       QueryMemoryGrant, grant,
       coord.AcquireGrant(budget_bytes > 0 ? budget_bytes : (size_t{64} << 20)));
   OocQueryMetrics metrics;
-  OocQueryScope scope(&metrics, &grant);
   PipelineContext ctx(&txn, std::move(grant), dop);
+  OocQueryScope scope(&metrics, &ctx.grant);
   ctx.permitted_dop = dop;
   OocWindowSink sink(input_schema, output_schema, outputs, preserve_input_order,
                      /*spill_capable_plan=*/true, budget_bytes);
@@ -2580,8 +2581,8 @@ StatusOr<WindowWorkersRun> RunWindowSinkWorkers(
   ASSIGN_OR_RETURN(QueryMemoryGrant, grant,
                    coord.AcquireGrant(size_t{64} << 20));
   OocQueryMetrics metrics;
-  OocQueryScope scope(&metrics, &grant);
   PipelineContext ctx(&txn, std::move(grant), workers);
+  OocQueryScope scope(&metrics, &ctx.grant);
   ctx.permitted_dop = workers;
   ctx.grant.EnableAutoGrow(auto_grow);
   WindowWorkersRun run;
@@ -3009,6 +3010,156 @@ TEST_F(WindowPartitionSpillTest, GrowableGrantLiftsPlanBudgetCap) {
   }
   EXPECT_TRUE(fixed.spilled);
   EXPECT_EQ(fixed.rows, reference.rows);
+}
+
+TEST_F(WindowPartitionSpillTest, NonPureOrRuntimePartitionPullStaysSerial) {
+  const std::vector<Row> rows = MakeRows(4000, 16);
+  auto finalize_source = [&](const std::vector<NamedExpression>& outputs,
+                             relational_detail::ExecutionRuntime* rt,
+                             bool* spilled, bool* parallel_pull,
+                             size_t* used_after,
+                             size_t* consumers_after) -> Status {
+    auto* prev_rt = context_->execution_runtime();
+    context_->set_execution_runtime(rt);
+    struct RuntimeGuard {
+      TransactionContext* txn;
+      relational_detail::ExecutionRuntime* prev;
+      ~RuntimeGuard() { txn->set_execution_runtime(prev); }
+    } rt_guard{context_.get(), prev_rt};
+
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_RETURN(QueryMemoryGrant, grant,
+                     coord.AcquireGrant(size_t{64} << 20));
+    OocQueryMetrics metrics;
+    PipelineContext ctx(context_.get(), std::move(grant), 1);
+    OocQueryScope scope(&metrics, &ctx.grant);
+    ctx.permitted_dop = 1;
+    {
+      OocWindowSink sink(input_schema_, OutputSchema(outputs), outputs,
+                         /*preserve_input_order=*/false,
+                         /*spill_capable_plan=*/true, size_t{64} << 10);
+      RETURN_IF_FAIL(sink.Init(&ctx, 1));
+      constexpr size_t kChunk = 256;
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      for (size_t off = 0; off < rows.size(); off += kChunk) {
+        const size_t cnt = std::min(kChunk, rows.size() - off);
+        DataChunk chunk(input_schema_, cnt);
+        for (size_t i = 0; i < cnt; ++i) chunk.Append(rows[off + i]);
+        arena.Reset();
+        TileView tile;
+        RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+        RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, tile));
+      }
+      RETURN_IF_FAIL(sink.Combine(&ctx));
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                       sink.Finalize(&ctx));
+      *spilled = sink.Spilled();
+      *parallel_pull = src->SupportsParallelPull();
+    }
+    *used_after = ctx.grant.UsedBytes();
+    *consumers_after = ctx.grant.ActiveConsumerCount();
+    return Status::kSuccess;
+  };
+  const auto plain = MakePartitionWindow("COUNT", "v", "s", true, std::nullopt);
+  auto impure_inner_order =
+      MakePartitionWindow("COUNT", "v", "s", true, std::nullopt);
+  impure_inner_order->inner_order_by = {
+      WindowOrderTerm{.expression = FunctionCallExp("RAND", {})}};
+  auto impure_frame_start =
+      MakePartitionWindow("SUM", "v", "s", true, WindowFrameUnit::kRows);
+  impure_frame_start->frame_start = {
+      .type = WindowFrameBoundType::kOffsetPreceding,
+      .offset = FunctionCallExp("RAND", {})};
+  impure_frame_start->frame_end = {.type = WindowFrameBoundType::kCurrentRow,
+                                   .offset = nullptr};
+  auto impure_frame_end =
+      MakePartitionWindow("SUM", "v", "s", true, WindowFrameUnit::kRows);
+  impure_frame_end->frame_start = {.type = WindowFrameBoundType::kCurrentRow,
+                                   .offset = nullptr};
+  impure_frame_end->frame_end = {.type = WindowFrameBoundType::kOffsetFollowing,
+                                 .offset = FunctionCallExp("RAND", {})};
+  relational_detail::ExecutionRuntime runtime;
+
+  const struct {
+    const char* name;
+    std::shared_ptr<WindowFunctionCallExpression> expr;
+    relational_detail::ExecutionRuntime* rt;
+    bool expect_parallel_pull;
+  } cases[] = {
+      {"plain_no_runtime", plain, nullptr, true},
+      {"plain_with_runtime", plain, &runtime, false},
+      {"impure_inner_order", impure_inner_order, nullptr, false},
+      {"impure_frame_start", impure_frame_start, nullptr, false},
+      {"impure_frame_end", impure_frame_end, nullptr, false},
+  };
+  for (const auto& tc : cases) {
+    bool spilled = false;
+    bool parallel_pull = false;
+    size_t used_after = 0;
+    size_t consumers_after = 0;
+    ASSERT_SUCCESS(finalize_source({{"o", tc.expr}}, tc.rt, &spilled,
+                                   &parallel_pull, &used_after,
+                                   &consumers_after))
+        << tc.name;
+    EXPECT_TRUE(spilled) << tc.name;
+    EXPECT_EQ(parallel_pull, tc.expect_parallel_pull) << tc.name;
+    EXPECT_EQ(used_after, 0U) << tc.name;
+    EXPECT_EQ(consumers_after, 0U) << tc.name;
+  }
+}
+
+TEST_F(WindowPartitionSpillTest,
+       NonRepresentableTileAfterPartitionSpillFallsBackToRows) {
+  const Schema tag_input =
+      input_schema_ + Schema("", {Column("tag", ValueType::kVarChar)});
+  Schema tag_output = tag_input;
+  for (const NamedExpression& o : partitioned_) {
+    const bool dbl = o.name == "max_d" || o.name == "avg_d";
+    tag_output =
+        tag_output + Schema("", {Column(o.name, dbl ? ValueType::kDouble
+                                                    : ValueType::kInt64)});
+  }
+  constexpr size_t kChunk = 256;
+  constexpr size_t kChunks = 32;
+  std::vector<Row> rows = MakeRows(kChunk * kChunks, 64);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    std::vector<Value> vals;
+    vals.reserve(tag_input.ColumnCount());
+    for (size_t c = 0; c < input_schema_.ColumnCount(); ++c) {
+      vals.push_back(rows[i][c]);
+    }
+    const size_t chunk = i / kChunk;
+    const bool mixed_row = chunk >= kChunks - 4 && (i % kChunk == 0);
+    vals.push_back(mixed_row
+                       ? Value("tag-ci").WithCollation(
+                             static_cast<uint8_t>(Collation::kCaseInsensitive))
+                       : Value("tag-plain"));
+    rows[i] = Row(std::move(vals));
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(
+      WindowWorkersRun, reference,
+      RunWindowSinkWorkers(*context_, tag_input, tag_output, partitioned_, rows,
+                           1, size_t{64} << 20));
+  ASSIGN_OR_ASSERT_FAIL(
+      WindowWorkersRun, serial,
+      RunWindowSinkWorkers(*context_, tag_input, tag_output, partitioned_, rows,
+                           1, size_t{128} << 10));
+  ASSIGN_OR_ASSERT_FAIL(
+      WindowWorkersRun, parallel,
+      RunWindowSinkWorkers(*context_, tag_input, tag_output, partitioned_, rows,
+                           4, size_t{128} << 10));
+
+  EXPECT_FALSE(reference.spilled);
+  EXPECT_EQ(reference.tuple_partitions, 0U);
+  for (const WindowWorkersRun* run : {&serial, &parallel}) {
+    EXPECT_TRUE(run->spilled);
+    EXPECT_EQ(run->tuple_partitions, 0U);
+    EXPECT_GE(run->row_fallbacks, 1U);
+    EXPECT_EQ(run->rows, reference.rows);
+    EXPECT_EQ(run->used_after, 0U);
+    EXPECT_EQ(run->consumers_after, 0U);
+  }
 }
 
 }  // namespace
