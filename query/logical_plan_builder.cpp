@@ -5911,40 +5911,57 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         agg.GetNullHandling() != NullHandling::kDefault) {
       return false;
     }
-    // Type of the unique schema column a bare-column aggregate argument names
-    // (kNull when the argument is not such a column).
-    auto plain_column_arg_type = [&]() -> ValueType {
+    // Unique schema column named by a bare-column aggregate argument (nullptr
+    // when the argument is not such a column).
+    auto plain_column_arg = [&]() -> const Column* {
       if (agg.GetPartialMode() != PartialAggMode::kNone ||
           !agg.ArrayElementSqlType().empty() || agg.Child() == nullptr ||
           agg.Child()->Type() != TypeTag::kColumnValue ||
           agg.SecondaryArg() != nullptr || !agg.TrailingArgs().empty() ||
           !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
           agg.Having() != AggregateHavingModifier::kNone) {
-        return ValueType::kNull;
+        return nullptr;
       }
       const ColumnName& cn = agg.Child()->AsColumnValue().GetColumnName();
       int matches = 0;
-      ValueType col_type = ValueType::kNull;
+      const Column* hit = nullptr;
       for (slot_t i = 0; i < sc.ColumnCount(); ++i) {
         if (sc.GetColumn(i).Name() == cn) {
-          col_type = sc.GetColumn(i).Type();
+          hit = &sc.GetColumn(i);
           ++matches;
         }
       }
-      return matches == 1 ? col_type : ValueType::kNull;
+      return matches == 1 ? hit : nullptr;
     };
+    const Column* arg_col = plain_column_arg();
+    const ValueType arg_type =
+        arg_col != nullptr ? arg_col->Type() : ValueType::kNull;
     if (agg.GetType() == AggregationType::kAvg) {
-      // Non-distinct AVG over a unique DOUBLE column accumulates in ExactF64Sum
-      // and divides in IEEE 754 double without an overflow/Inf throw (only the
-      // unreachable count == INT64_MAX guard matches kCount below).
-      return plain_column_arg_type() == ValueType::kDouble;
+      // Non-distinct AVG over a unique DOUBLE or unsigned INT64 column
+      // accumulates in ExactF64Sum and divides in IEEE 754 double without an
+      // overflow/Inf throw; signed INT64 accumulates in signed Int128 and
+      // finalizes via FinalizeInt128Avg (only the unreachable count ==
+      // INT64_MAX guard matches kCount below).
+      return arg_col != nullptr && !arg_col->IsBool() &&
+             (arg_type == ValueType::kDouble || arg_type == ValueType::kInt64);
+    }
+    if (agg.GetType() == AggregationType::kBitAnd ||
+        agg.GetType() == AggregationType::kBitOr ||
+        agg.GetType() == AggregationType::kBitXor) {
+      return arg_col != nullptr && !arg_col->IsBool() &&
+             arg_type == ValueType::kInt64;
+    }
+    if (agg.GetType() == AggregationType::kLogicalAnd ||
+        agg.GetType() == AggregationType::kLogicalOr ||
+        agg.GetType() == AggregationType::kCountIf) {
+      return arg_col != nullptr && arg_col->IsBool();
     }
     if (agg.GetType() == AggregationType::kMin ||
         agg.GetType() == AggregationType::kMax) {
       // MIN/MAX of one column only compare values of that column's single
       // scalar type (and collation); NULLs are skipped and NaN orders
       // without error, so no input can make them raise.
-      switch (plain_column_arg_type()) {
+      switch (arg_type) {
         case ValueType::kInt64:
         case ValueType::kVarChar:
         case ValueType::kDouble:

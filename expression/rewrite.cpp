@@ -1124,6 +1124,27 @@ OSB ResolveBinSB(const BinaryExpression& bin, const SB& lt, const SB& rt,
       return MakeSB(VT::kInt64);
     }
   }
+  if (op == BO::kDivide &&
+      (lt.type == VT::kNull ||
+       (!lt.is_boolean && (lt.type == VT::kInt64 || lt.type == VT::kDouble))) &&
+      !rt.is_boolean && rt.is_constant && !HasParam(bin.Right()) &&
+      !rt.const_val.IsNull()) {
+    // INT64/UINT64/DOUBLE `/` promotes to EvalDoubleArith (FLOAT64). A finite
+    // divisor with |c| >= 1 (excluding signed -1 to preserve hard-throw guards
+    // on integer-style `/ -1`) cannot divide by zero or overflow a finite LHS.
+    const bool safe_int_div =
+        rt.const_val.type == VT::kInt64 &&
+        (rt.const_val.IsUnsigned()
+             ? static_cast<uint64_t>(rt.const_val.value.int_value) != 0
+             : (rt.const_val.value.int_value != 0 &&
+                rt.const_val.value.int_value != -1));
+    const bool safe_dbl_div = rt.const_val.type == VT::kDouble &&
+                              std::isfinite(rt.const_val.value.double_value) &&
+                              std::abs(rt.const_val.value.double_value) >= 1.0;
+    if (safe_int_div || safe_dbl_div) {
+      return MakeSB(VT::kDouble);
+    }
+  }
   if (mode == SBResolveMode::kStaticType) {
     const auto is_num = [](VT t) {
       return t == VT::kInt64 || t == VT::kDouble || t == VT::kNumeric ||

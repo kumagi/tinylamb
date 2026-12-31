@@ -4144,5 +4144,198 @@ TEST(RboSargPropagationTest,
   }
 }
 
+TEST(RboSargPropagationTest, CteDisjPushHonorsHardThrowGateAndGroupKeys) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+
+  const auto run_case = [](Expression agg_or_proj_expr, bool is_agg,
+                           bool is_volatile) {
+    cascades::Memo memo;
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "v"), ValueType::kInt64),
+                            Column(ColumnName("p", "s"), ValueType::kVarChar)});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.is_volatile = is_volatile;
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+
+    NodePtr scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "p"}, {}, {"p"});
+    NodePtr prod_body;
+    if (is_agg) {
+      NodePtr agg = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kAggregation,
+             .target_list = {
+                 NamedExpression("k", ColumnValueExp(ColumnName("p", "k"))),
+                 NamedExpression("__gw_agg_0", std::move(agg_or_proj_expr))},
+             .grouping_sets = {ColumnValueExp(ColumnName("p", "k"))}},
+          std::move(scan));
+      prod_body = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection,
+             .target_list = {
+                 NamedExpression("k", ColumnValueExp(ColumnName("p", "k"))),
+                 NamedExpression(
+                     "total", ColumnValueExp(ColumnName("", "__gw_agg_0")))}},
+          std::move(agg));
+    } else {
+      prod_body = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection,
+             .target_list = {
+                 NamedExpression("k", ColumnValueExp(ColumnName("p", "k"))),
+                 NamedExpression("total", std::move(agg_or_proj_expr))}},
+          std::move(scan));
+    }
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(prod_body));
+    NodePtr c1 = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                               .table = "c1",
+                                               .cte_name = "c",
+                                               .cte_id = cid},
+                                            {}, {"c1"});
+    c1->scan_filter = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("c1", "k")), BO::kEquals,
+                            ConstantValueExp(Value(int64_t{1999}))),
+        BO::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("c1", "total")),
+                            BO::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0}))));
+    NodePtr c2 = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                               .table = "c2",
+                                               .cte_name = "c",
+                                               .cte_id = cid},
+                                            {}, {"c2"});
+    c2->scan_filter =
+        BinaryExpressionExp(ColumnValueExp(ColumnName("c2", "k")), BO::kEquals,
+                            ConstantValueExp(Value(int64_t{2000})));
+    std::vector<NodePtr> jkids;
+    jkids.push_back(std::move(c1));
+    jkids.push_back(std::move(c2));
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "total")), BO::kLessThan,
+               ColumnValueExp(ColumnName("c2", "total"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    NodePtr anchor = normalize::MakeLogicalNode(
+        LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+        std::move(akids), {"c1", "c2"});
+    normalize::LogicalTree tree{.root = std::move(anchor),
+                                .context_memo = &memo};
+
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const normalize::LogicalNode* cur = tree.root->kids[0]->kids[0].get();
+    while (cur != nullptr && cur->expr.operation != LO::kScan &&
+           !cur->kids.empty()) {
+      cur = cur->kids[0].get();
+    }
+    const bool pushed =
+        (tree.root->rbo_flags & normalize::kRboCteDisjPushed) != 0;
+    const bool scan_filtered = cur != nullptr && cur->scan_filter != nullptr;
+    const std::string scan_text =
+        scan_filtered ? cur->scan_filter->ToString() : std::string{};
+    const bool consumers_kept =
+        tree.root->kids[1]->kids[0]->scan_filter != nullptr &&
+        tree.root->kids[1]->kids[1]->scan_filter != nullptr;
+    return std::tuple{pushed, scan_filtered, scan_text, consumers_kept};
+  };
+
+  const auto [sum_pushed, sum_filtered, sum_text, sum_kept] =
+      run_case(AggregateExpressionExp(AggregationType::kSum,
+                                      ColumnValueExp(ColumnName("p", "v"))),
+               /*is_agg=*/true, /*is_volatile=*/false);
+  const auto [div_pushed, div_filtered, div_text, div_kept] = run_case(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{100})), BO::kDivide,
+                          ColumnValueExp(ColumnName("p", "v"))),
+      /*is_agg=*/false, /*is_volatile=*/false);
+  const auto [neg1_pushed, neg1_filtered, neg1_text, neg1_kept] = run_case(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("p", "v")), BO::kDivide,
+                          ConstantValueExp(Value(int64_t{-1}))),
+      /*is_agg=*/false, /*is_volatile=*/false);
+  const auto [cast_pushed, cast_filtered, cast_text, cast_kept] =
+      run_case(CastExpressionExp(ColumnValueExp(ColumnName("p", "s")), "INT64"),
+               /*is_agg=*/false, /*is_volatile=*/false);
+  const auto [vol_pushed, vol_filtered, vol_text, vol_kept] =
+      run_case(AggregateExpressionExp(AggregationType::kSum,
+                                      ColumnValueExp(ColumnName("p", "v"))),
+               /*is_agg=*/true, /*is_volatile=*/true);
+
+  EXPECT_TRUE(sum_pushed);
+  EXPECT_TRUE(sum_filtered);
+  EXPECT_NE(sum_text.find("1999"), std::string::npos) << sum_text;
+  EXPECT_NE(sum_text.find("2000"), std::string::npos) << sum_text;
+  EXPECT_EQ(sum_text.find("total"), std::string::npos) << sum_text;
+  EXPECT_TRUE(sum_kept);
+  EXPECT_FALSE(div_pushed);
+  EXPECT_FALSE(div_filtered);
+  EXPECT_FALSE(neg1_pushed);
+  EXPECT_FALSE(neg1_filtered);
+  EXPECT_FALSE(cast_pushed);
+  EXPECT_FALSE(cast_filtered);
+  EXPECT_FALSE(vol_pushed);
+  EXPECT_FALSE(vol_filtered);
+}
+
+TEST(RboSargPropagationTest, TotalAggregatesClearCteMayThrowBarrier) {
+  SargSql sql;
+  sql.Exec("CREATE TABLE ta (k INT64, v INT64, u UINT64, flag BOOL);");
+  sql.Exec(
+      "INSERT INTO ta VALUES (1, 6, 6, true), (1, 3, 3, false), "
+      "(2, 0, 0, true), (3, 1, 1, true);");
+  sql.Exec("ANALYZE ta;");
+
+  const auto run_union = [&](const std::string& agg_expr) {
+    const std::string q = "WITH c AS (SELECT k, " + agg_expr +
+                          " AS x FROM ta GROUP BY k) "
+                          "SELECT x FROM c WHERE k = 1 UNION ALL "
+                          "SELECT x FROM c WHERE k = 3 ORDER BY x";
+    return std::pair{sql.Explain(q), sql.Query(q)};
+  };
+  const auto [avg_i_plan, avg_i_rows] = run_union("AVG(v)");
+  const auto [avg_u_plan, avg_u_rows] = run_union("AVG(u)");
+  const auto [bit_plan, bit_rows] = run_union("BIT_AND(v)");
+  const auto [log_plan, log_rows] = run_union("LOGICAL_AND(flag)");
+  const auto [cntif_plan, cntif_rows] = run_union("COUNTIF(flag)");
+  const auto [sum_plan, sum_rows] = run_union("SUM(v)");
+
+  for (const std::string* p :
+       {&avg_i_plan, &avg_u_plan, &bit_plan, &log_plan, &cntif_plan}) {
+    EXPECT_EQ(p->find("SharedCteScan"), std::string::npos) << *p;
+    EXPECT_EQ(p->find("UnionAll"), std::string::npos) << *p;
+  }
+  EXPECT_NE(sum_plan.find("SharedCteScan"), std::string::npos) << sum_plan;
+  ASSERT_EQ(avg_i_rows.size(), 2U);
+  EXPECT_DOUBLE_EQ(avg_i_rows[0].values_[0].value.double_value, 1.0);
+  EXPECT_DOUBLE_EQ(avg_i_rows[1].values_[0].value.double_value, 4.5);
+  ASSERT_EQ(avg_u_rows.size(), 2U);
+  EXPECT_DOUBLE_EQ(avg_u_rows[0].values_[0].value.double_value, 1.0);
+  EXPECT_DOUBLE_EQ(avg_u_rows[1].values_[0].value.double_value, 4.5);
+  ASSERT_EQ(bit_rows.size(), 2U);
+  EXPECT_EQ(bit_rows[0].values_[0].value.int_value, 1);
+  EXPECT_EQ(bit_rows[1].values_[0].value.int_value, 2);
+  ASSERT_EQ(log_rows.size(), 2U);
+  EXPECT_EQ(log_rows[0].values_[0].value.int_value, 0);
+  EXPECT_EQ(log_rows[1].values_[0].value.int_value, 1);
+  ASSERT_EQ(cntif_rows.size(), 2U);
+  EXPECT_EQ(cntif_rows[0].values_[0].value.int_value, 1);
+  EXPECT_EQ(cntif_rows[1].values_[0].value.int_value, 1);
+  ASSERT_EQ(sum_rows.size(), 2U);
+  EXPECT_EQ(sum_rows[0].values_[0].value.int_value, 1);
+  EXPECT_EQ(sum_rows[1].values_[0].value.int_value, 9);
+}
+
 }  // namespace
 }  // namespace tinylamb

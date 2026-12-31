@@ -7520,6 +7520,48 @@ TEST(ExpressionRewriteTest, SummarizeEffectsNumericBytesLookupAndSoundness) {
   EXPECT_TRUE(null_s.may_throw);
   EXPECT_FALSE(null_s.is_deterministic);
 
+  const auto d_div_2 = SummarizeEffects(
+      BinaryExpressionExp(d, BO::kDivide, ConstantValueExp(Value(2.0))),
+      &schema);
+  const auto i_div_2 = SummarizeEffects(
+      BinaryExpressionExp(i, BO::kDivide, ConstantValueExp(Value(int64_t{2}))),
+      &schema);
+  const auto u_div_2 = SummarizeEffects(
+      BinaryExpressionExp(u, BO::kDivide,
+                          ConstantValueExp(Value(int64_t{2}).WithUnsigned())),
+      &schema);
+  const auto i_div_neg2 = SummarizeEffects(
+      BinaryExpressionExp(i, BO::kDivide, ConstantValueExp(Value(int64_t{-2}))),
+      &schema);
+  const auto d_div_half = SummarizeEffects(
+      BinaryExpressionExp(d, BO::kDivide, ConstantValueExp(Value(0.5))),
+      &schema);
+  const auto d_div_0 = SummarizeEffects(
+      BinaryExpressionExp(d, BO::kDivide, ConstantValueExp(Value(0.0))),
+      &schema);
+  const auto d_div_d =
+      SummarizeEffects(BinaryExpressionExp(d, BO::kDivide, d), &schema);
+  const auto i_div_0 = SummarizeEffects(
+      BinaryExpressionExp(i, BO::kDivide, ConstantValueExp(Value(int64_t{0}))),
+      &schema);
+  const auto i_div_neg1 = SummarizeEffects(
+      BinaryExpressionExp(i, BO::kDivide, ConstantValueExp(Value(int64_t{-1}))),
+      &schema);
+  const auto flag_div_2 =
+      SummarizeEffects(BinaryExpressionExp(ColumnValueExp("flag"), BO::kDivide,
+                                           ConstantValueExp(Value(int64_t{2}))),
+                       &schema);
+  EXPECT_FALSE(d_div_2.may_throw);
+  EXPECT_FALSE(i_div_2.may_throw);
+  EXPECT_FALSE(u_div_2.may_throw);
+  EXPECT_FALSE(i_div_neg2.may_throw);
+  EXPECT_TRUE(d_div_half.may_throw);
+  EXPECT_TRUE(d_div_0.may_throw);
+  EXPECT_TRUE(d_div_d.may_throw);
+  EXPECT_TRUE(i_div_0.may_throw);
+  EXPECT_TRUE(i_div_neg1.may_throw);
+  EXPECT_TRUE(flag_div_2.may_throw);
+
   const Expression or_chain =
       BinaryExpressionExp(BinaryExpressionExp(i, BO::kOr, d), BO::kOr, s);
   const auto parts = SplitDisjuncts(or_chain);

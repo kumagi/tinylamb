@@ -27,15 +27,17 @@ struct CteMeta {
   // predicate pushdown into its producer so a single materialized evaluation
   // preserves runtime errors. Unreferenced CTEs (ref_count == 0) are pure/lazy
   // in GoogleSQL SELECT/WITH and are not executed by Stage 1b or ImplCteAnchor.
-  // Narrow exception: OptimizeCteAnchorNode Step 2.5 (discriminated UNION ALL
-  // CTE specialization) may specialize a multi-ref CTE when every branch is
-  // covered by at least one surviving consumer and passes the tightened
-  // hard-throw check (no kQueryExp, ParameterSlot, volatile call, CAST,
-  // unknown function, variable divisor, divisor 0/-1, or throwing aggregate
-  // sub-clause/PARTITION BY). This matches g3's
+  // Narrow exceptions: OptimizeCteAnchorNode Step 2.5 (discriminated UNION ALL
+  // CTE specialization, when every branch is covered by at least one surviving
+  // consumer) and Step 4 (cte-disj-push, when non-volatile) may optimize a
+  // multi-ref CTE whose producer passes the tightened CteSubtreeHasHardThrow
+  // gate (no opaque/nested-CTE op, kQueryExp, ParameterSlot, volatile call,
+  // CAST, unknown function, variable divisor, divisor 0/-1, or throwing
+  // aggregate sub-clause/PARTITION BY). This matches g3's
   // SpecializeDiscriminatedUnionAllCtes, PushSharedCteRestrictions, and
-  // 1-ref CTE/derived-table semantics; plain cte_inline_consumer and
-  // cte-disj-push continue to require !may_throw_must_preserve.
+  // 1-ref CTE/derived-table semantics; CanInline(), Step 2 (1-ref inlining),
+  // Step 3.5, and cte_inline_consumer continue to require
+  // !may_throw_must_preserve.
   bool may_throw_must_preserve{false};
   Schema output_schema{};
   std::vector<ColumnId> producer_cols{};
