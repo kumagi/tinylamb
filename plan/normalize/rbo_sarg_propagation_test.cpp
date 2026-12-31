@@ -4885,5 +4885,250 @@ TEST(RboSargPropagationTest,
   EXPECT_EQ(uncovered.union_count, 1U);
 }
 
+TEST(RboSargPropagationTest, CteAndGroupByAuditRegressions) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+
+  const auto eq = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kEquals, std::move(b));
+  };
+  const auto col = [](const std::string& r, const std::string& c) {
+    return ColumnValueExp(ColumnName(r, c));
+  };
+  const auto i64 = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto find_scan =
+      [](auto&& self, const normalize::LogicalNode* n,
+         const std::string& rel) -> const normalize::LogicalNode* {
+    if (n == nullptr) {
+      return nullptr;
+    }
+    if (n->expr.operation == LO::kScan && n->relations.size() == 1 &&
+        n->relations[0] == rel) {
+      return n;
+    }
+    for (const auto& k : n->kids) {
+      if (const auto* hit = self(self, k.get(), rel)) {
+        return hit;
+      }
+    }
+    return nullptr;
+  };
+  const auto make_memo = []() {
+    cascades::Memo m;
+    const Schema l_sc("l", {Column(ColumnName("l", "k"), ValueType::kInt64)});
+    const Schema r_sc("r",
+                      {Column(ColumnName("r", "k"), ValueType::kInt64),
+                       Column(ColumnName("r", "v"), ValueType::kInt64),
+                       Column(ColumnName("r", "num"), ValueType::kNumeric)});
+    const Schema a_sc("a", {Column(ColumnName("a", "k"), ValueType::kInt64),
+                            Column(ColumnName("a", "id"), ValueType::kInt64),
+                            Column(ColumnName("a", "z"), ValueType::kInt64)});
+    const Schema b_sc("b", {Column(ColumnName("b", "id"), ValueType::kInt64),
+                            Column(ColumnName("b", "z"), ValueType::kInt64)});
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "z"), ValueType::kInt64)});
+    const Schema c_sc("c", {Column(ColumnName("", "x"), ValueType::kInt64),
+                            Column(ColumnName("", "z"), ValueType::kInt64)});
+    m.SetTableSchemas({{"l", l_sc},
+                       {"r", r_sc},
+                       {"a", a_sc},
+                       {"b", b_sc},
+                       {"p", p_sc},
+                       {"c1", c_sc},
+                       {"c2", c_sc}});
+    return m;
+  };
+
+  // P1 #1 & P2 #3: PropagateEquiFilterIntoSubtree across kAggregation rejects
+  // aggregate alias shadowing, duplicate output aliases, unknown columns,
+  // non-column SUM/AVG args, and NUMERIC SUM/AVG args.
+  const auto run_agg_left_join = [&](std::vector<NamedExpression> agg_tl,
+                                     Expression rhs_join_col,
+                                     std::string out_keep_col) -> bool {
+    cascades::Memo memo = make_memo();
+    NodePtr l = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "l"}, {}, {"l"});
+    l->scan_filter = eq(col("l", "k"), i64(5));
+    NodePtr r = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "r"}, {}, {"r"});
+    NodePtr agg =
+        normalize::MakeUnaryLogicalNode(LE{.operation = LO::kAggregation,
+                                           .target_list = std::move(agg_tl),
+                                           .grouping_sets = {col("r", "k")}},
+                                        std::move(r));
+    std::vector<NodePtr> jkids;
+    jkids.push_back(std::move(l));
+    jkids.push_back(std::move(agg));
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kOuterJoin,
+           .predicate = eq(col("l", "k"), std::move(rhs_join_col)),
+           .join_type = 0},
+        std::move(jkids), {"l", "r"});
+    NodePtr root = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("lk", col("l", "k")),
+                           NamedExpression("out", col("", out_keep_col))}},
+        std::move(join));
+    normalize::LogicalTree tree{.root = std::move(root), .context_memo = &memo};
+    const auto st = normalize::NormalizeLogicalTree(tree);
+    EXPECT_TRUE(st.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const auto* r_leaf = find_scan(find_scan, tree.root.get(), "r");
+    return r_leaf != nullptr && r_leaf->scan_filter != nullptr &&
+           r_leaf->scan_filter->ToString().find('5') != std::string::npos;
+  };
+  const Expression cnt_star = AggregateExpressionExp(
+      AggregationType::kCount, ColumnValueExp(ColumnName("", "*")));
+
+  EXPECT_FALSE(run_agg_left_join(
+      {NamedExpression("g", col("r", "k")), NamedExpression("k", cnt_star)},
+      col("", "k"), "k"));
+  EXPECT_FALSE(run_agg_left_join({NamedExpression("k", col("r", "k")),
+                                  NamedExpression("k", col("r", "k"))},
+                                 col("", "k"), "k"));
+  EXPECT_FALSE(run_agg_left_join(
+      {NamedExpression("k", col("r", "k")),
+       NamedExpression("s", AggregateExpressionExp(AggregationType::kSum,
+                                                   col("r", "missing")))},
+      col("r", "k"), "s"));
+  EXPECT_FALSE(run_agg_left_join(
+      {NamedExpression("k", col("r", "k")),
+       NamedExpression("s", AggregateExpressionExp(
+                                AggregationType::kSum,
+                                BinaryExpressionExp(col("r", "v"), BO::kAdd,
+                                                    col("r", "v"))))},
+      col("r", "k"), "s"));
+  EXPECT_FALSE(run_agg_left_join(
+      {NamedExpression("k", col("r", "k")),
+       NamedExpression("s", AggregateExpressionExp(AggregationType::kSum,
+                                                   col("r", "num")))},
+      col("r", "k"), "s"));
+
+  // P1 #2: SplitProjAggGroupKeyConjuncts rejects case-mismatched and qualified
+  // references to an aggregate output shadowing a grouping key.
+  for (const ColumnName& ref_col :
+       {ColumnName("", "K"), ColumnName("agg", "k"), ColumnName("p", "k")}) {
+    cascades::Memo memo = make_memo();
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.output_schema = memo.GetTableSchemas().at("c1");
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    NodePtr p = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "p"}, {}, {"p"});
+    NodePtr agg = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression("k", cnt_star),
+                           NamedExpression("z", col("p", "z"))},
+           .grouping_sets = {col("p", "k"), col("p", "z")}},
+        std::move(p));
+    NodePtr proj = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("x", ColumnValueExp(ref_col)),
+                           NamedExpression("z", col("p", "z"))}},
+        std::move(agg));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(proj));
+    NodePtr c1 = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                               .table = "c1",
+                                               .cte_name = "c",
+                                               .cte_id = cid},
+                                            {}, {"c1"});
+    c1->scan_filter = eq(col("c1", "x"), i64(5));
+    NodePtr c2 = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                               .table = "c2",
+                                               .cte_name = "c",
+                                               .cte_id = cid},
+                                            {}, {"c2"});
+    c2->scan_filter = eq(col("c2", "x"), i64(6));
+    std::vector<NodePtr> jkids;
+    jkids.push_back(std::move(c1));
+    jkids.push_back(std::move(c2));
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = eq(col("c1", "z"), col("c2", "z")),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    NodePtr anchor = normalize::MakeLogicalNode(
+        LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+        std::move(akids), {"c1", "c2"});
+    normalize::LogicalTree tree{.root = std::move(anchor),
+                                .context_memo = &memo};
+
+    const auto st = normalize::NormalizeLogicalTree(tree);
+
+    ASSERT_TRUE(st.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const auto* p_leaf = find_scan(find_scan, tree.root->kids[0].get(), "p");
+    ASSERT_NE(p_leaf, nullptr);
+    EXPECT_EQ(p_leaf->scan_filter, nullptr) << ref_col.ToString();
+  }
+
+  // P2 #4: guarded slot lookup blocks propagation past unsafe join predicate,
+  // unsafe sibling scan filter, or unsafe sort key, while permitting safe join.
+  const auto run_nested_rhs = [&](int mode) -> bool {
+    cascades::Memo memo = make_memo();
+    NodePtr l = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "l"}, {}, {"l"});
+    l->scan_filter = eq(col("l", "k"), i64(5));
+    NodePtr a = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "a"}, {}, {"a"});
+    NodePtr rhs;
+    std::vector<std::string> jrels;
+    if (mode == 2) {
+      rhs = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kSort,
+             .target_list = {NamedExpression(
+                 "s", BinaryExpressionExp(i64(1), BO::kDivide, col("a", "z")))},
+             .sort_ascending = {true}},
+          std::move(a));
+      jrels = {"a", "l"};
+    } else {
+      NodePtr b = normalize::MakeLogicalNode(
+          LE{.operation = LO::kScan, .table = "b"}, {}, {"b"});
+      Expression jpred = eq(col("a", "id"), col("b", "id"));
+      if (mode == 0) {
+        jpred = BinaryExpressionExp(
+            std::move(jpred), BO::kAnd,
+            eq(BinaryExpressionExp(i64(1), BO::kDivide, col("b", "z")),
+               i64(1)));
+      } else if (mode == 1) {
+        b->scan_filter =
+            eq(BinaryExpressionExp(i64(1), BO::kDivide, col("b", "z")), i64(1));
+      }
+      std::vector<NodePtr> rkids;
+      rkids.push_back(std::move(a));
+      rkids.push_back(std::move(b));
+      rhs = normalize::MakeLogicalNode(LE{.operation = LO::kJoin,
+                                          .predicate = std::move(jpred),
+                                          .join_type = 0},
+                                       std::move(rkids), {"a", "b"});
+      jrels = {"a", "b", "l"};
+    }
+    std::vector<NodePtr> jkids;
+    jkids.push_back(std::move(l));
+    jkids.push_back(std::move(rhs));
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kOuterJoin,
+           .predicate = eq(col("l", "k"), col("a", "k")),
+           .join_type = 0},
+        std::move(jkids), std::move(jrels));
+    normalize::LogicalTree tree{.root = std::move(join), .context_memo = &memo};
+    const auto st = normalize::NormalizeLogicalTree(tree);
+    EXPECT_TRUE(st.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const auto* a_leaf = find_scan(find_scan, tree.root.get(), "a");
+    return a_leaf != nullptr && a_leaf->scan_filter != nullptr &&
+           a_leaf->scan_filter->ToString().find('5') != std::string::npos;
+  };
+
+  EXPECT_FALSE(run_nested_rhs(0));  // throwing join predicate on RHS
+  EXPECT_FALSE(run_nested_rhs(1));  // throwing sibling scan_filter on b
+  EXPECT_FALSE(run_nested_rhs(2));  // throwing sort key above a
+  EXPECT_TRUE(run_nested_rhs(3));   // safe inner join on RHS
+}
+
 }  // namespace
 }  // namespace tinylamb

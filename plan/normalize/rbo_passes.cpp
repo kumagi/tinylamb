@@ -6811,7 +6811,8 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
         break;
       }
       if (!re.target_list.empty()) {
-        bool mapped = false;
+        std::optional<Col> mapped_col;
+        size_t alias_hits = 0;
         for (const NE& t : re.target_list) {
           const Str out_name =
               !t.name.empty()
@@ -6819,17 +6820,19 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
                   : (rd::IsCol(t.expression) ? rd::ColOf(t.expression).name
                                              : Str{});
           if (!out_name.empty() && IdentifierEquals(out_name, cur_rcol.name)) {
-            if (rd::IsCol(t.expression)) {
-              cur_rcol = rd::ColOf(t.expression);
-              mapped = true;
+            ++alias_hits;
+            if (!t.expression || !rd::IsCol(t.expression)) {
+              mapped_col.reset();
+              break;
             }
-            break;
+            mapped_col = rd::ColOf(t.expression);
           }
         }
-        if (!mapped) {
+        if (alias_hits != 1 || !mapped_col.has_value()) {
           rhs_walk_ok = false;
           break;
         }
+        cur_rcol = *mapped_col;
       }
     } else if (re.operation == LO::kAggregation) {
       if (!(*rhs_target)->kids[0]) {
@@ -6853,29 +6856,56 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
           if (!rd::SimpleAgg(a) ||
               a.GetNullHandling() != NullHandling::kDefault ||
               !rd::OneOf(a.GetType(), AT::kSum, AT::kAvg) || !a.Child() ||
-              CteExprHasHardThrow(m, a.Child())) {
+              !rd::IsCol(a.Child()) || CteExprHasHardThrow(m, a.Child())) {
             return false;
           }
-          if (rd::IsCol(a.Child())) {
-            const Column* cm = rd::LookupMemoCol(m, rd::ColOf(a.Child()));
-            if (cm != nullptr &&
-                (cm->IsBool() || cm->IsVector() ||
-                 !rd::OneOf(cm->Type(), VT::kInt64, VT::kDouble))) {
-              return false;
-            }
-          }
-          return true;
+          const Column* cm = rd::LookupMemoCol(m, rd::ColOf(a.Child()));
+          return cm != nullptr && !cm->IsBool() && !cm->IsVector() &&
+                 rd::OneOf(cm->Type(), VT::kInt64, VT::kDouble);
         });
         if (!targets_ok) {
           rhs_walk_ok = false;
           break;
         }
       }
-      for (const NE& t : re.target_list) {
-        if (!t.name.empty() && IdentifierEquals(t.name, cur_rcol.name) &&
-            rd::IsCol(t.expression)) {
-          cur_rcol = rd::ColOf(t.expression);
+      if (!re.target_list.empty()) {
+        std::optional<Col> mapped_col;
+        size_t alias_hits = 0;
+        bool shadowed_non_col = false;
+        for (const NE& t : re.target_list) {
+          const Str out_name =
+              !t.name.empty()
+                  ? t.name
+                  : (rd::IsCol(t.expression) ? rd::ColOf(t.expression).name
+                                             : Str{});
+          if (out_name.empty() || !IdentifierEquals(out_name, cur_rcol.name)) {
+            continue;
+          }
+          if (!cur_rcol.schema.empty() && t.name.empty() &&
+              rd::IsCol(t.expression) &&
+              !rd::ColOf(t.expression).schema.empty() &&
+              !IdentifierEquals(rd::ColOf(t.expression).schema,
+                                cur_rcol.schema)) {
+            continue;
+          }
+          ++alias_hits;
+          if (!t.expression || !rd::IsCol(t.expression)) {
+            shadowed_non_col = true;
+            break;
+          }
+          mapped_col = rd::ColOf(t.expression);
+        }
+        if (shadowed_non_col || alias_hits > 1) {
+          rhs_walk_ok = false;
           break;
+        }
+        if (mapped_col.has_value()) {
+          if (!cur_rcol.schema.empty() && !mapped_col->schema.empty() &&
+              !IdentifierEquals(mapped_col->schema, cur_rcol.schema)) {
+            rhs_walk_ok = false;
+            break;
+          }
+          cur_rcol = *mapped_col;
         }
       }
       const auto& gkeys =
@@ -6919,9 +6949,84 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
   if (ts == nullptr || ts == fs) {
     return 0;
   }
-  if (require_safe_dst_ops && (*ts)->scan_filter &&
-      !rd::SafePlannerExpression(m, (*ts)->scan_filter)) {
-    return 0;
+  if (require_safe_dst_ops) {
+    const auto contains_node = [](auto&& self, const LogicalNode& n,
+                                  const LogicalNode* target,
+                                  size_t depth = 0) -> bool {
+      if (depth > 64) {
+        return false;
+      }
+      if (&n == target) {
+        return true;
+      }
+      return rg::any_of(n.kids, [&](const NodePtr& k) {
+        return k && self(self, *k, target, depth + 1);
+      });
+    };
+    const auto path_safe = [&](auto&& self, const LogicalNode& n,
+                               const LogicalNode* target,
+                               size_t depth = 0) -> bool {
+      if (depth > 64 || n.sample_barrier) {
+        return false;
+      }
+      const LE& e = n.expr;
+      if ((e.demand_guard && *e.demand_guard &&
+           !rd::SafePlannerExpression(m, *e.demand_guard)) ||
+          (n.scan_filter && !rd::SafePlannerExpression(m, n.scan_filter))) {
+        return false;
+      }
+      if (&n == target) {
+        return true;
+      }
+      const LO op = e.operation;
+      if (rd::OneOf(op, LO::kJoin, LO::kCrossJoin)) {
+        if ((op == LO::kJoin && e.join_type != 0) || n.kids.size() != 2 ||
+            !n.kids[0] || !n.kids[1] ||
+            (rd::HasPred(e) && !rd::SafePlannerExpression(m, *e.predicate))) {
+          return false;
+        }
+        const bool in0 = contains_node(contains_node, *n.kids[0], target);
+        const bool in1 = contains_node(contains_node, *n.kids[1], target);
+        if (in0 == in1) {
+          return false;
+        }
+        const size_t t_idx = in0 ? 0U : 1U;
+        return self(self, *n.kids[t_idx], target, depth + 1) &&
+               SubtreeSafeToDrop(m, *n.kids[1U - t_idx], 0);
+      }
+      if (op == LO::kSemiJoin) {
+        if (n.kids.size() != 2 || !n.kids[0] || !n.kids[1] ||
+            (rd::HasPred(e) && !rd::SafePlannerExpression(m, *e.predicate))) {
+          return false;
+        }
+        return contains_node(contains_node, *n.kids[0], target) &&
+               self(self, *n.kids[0], target, depth + 1) &&
+               SubtreeSafeToDrop(m, *n.kids[1], 0);
+      }
+      if (op == LO::kSelection) {
+        return n.kids.size() == 1 && n.kids[0] &&
+               (!rd::HasPred(e) ||
+                rd::SafePlannerExpression(m, *e.predicate)) &&
+               self(self, *n.kids[0], target, depth + 1);
+      }
+      if (op == LO::kDistinct) {
+        return n.kids.size() == 1 && n.kids[0] &&
+               self(self, *n.kids[0], target, depth + 1);
+      }
+      if (op == LO::kSort) {
+        return n.kids.size() == 1 && n.kids[0] &&
+               rg::all_of(e.target_list,
+                          [&](const NE& t) {
+                            return SortKeyCannotRaise(m, *n.kids[0],
+                                                      t.expression);
+                          }) &&
+               self(self, *n.kids[0], target, depth + 1);
+      }
+      return false;
+    };
+    if (!path_safe(path_safe, **rhs_target, ts->get())) {
+      return 0;
+    }
   }
   size_t rw = 0;
   const Expr f = (*fs)->scan_filter;
@@ -14206,25 +14311,65 @@ bool SplitProjAggGroupKeyConjuncts(const Memo& m, const Expr& pred,
       }
       cur = *rw_p;
     }
-    auto rw_a = rd::RewriteThroughOutputs(cur, sa->expr.target_list);
-    const Expr cand_a = (rw_a && *rw_a) ? *rw_a : cur;
-    const auto touched = cand_a->TouchedColumns();
-    const bool all_gcols =
-        !touched.empty() && !rd::ContainsAggregate(cand_a) &&
-        rg::all_of(touched, [&](const Col& tc) {
-          return rg::any_of(sa->expr.grouping_sets, [&](const Expr& g) {
-            if (!rd::IsCol(g)) {
-              return false;
-            }
-            const Col& gc = rd::ColOf(g);
-            return IdentifierEquals(gc.name, tc.name) &&
-                   (gc.schema.empty() || tc.schema.empty() ||
-                    IdentifierEquals(gc.schema, tc.schema));
-          });
-        });
-    if (all_gcols && !ExprHasNonBinaryCollation(m, sa->relations, cand_a) &&
-        rd::SafePlannerExpression(m, cand_a)) {
-      push_out->push_back(rewrite_to_agg_input ? cand_a : sc);
+    const auto map_agg_col = [&](const Col& tc) -> OptExpr {
+      size_t alias_hits = 0;
+      const NE* hit = nullptr;
+      for (const NE& t : sa->expr.target_list) {
+        const Str out_name =
+            !t.name.empty()
+                ? t.name
+                : (rd::IsCol(t.expression) ? rd::ColOf(t.expression).name
+                                           : Str{});
+        if (out_name.empty() || !IdentifierEquals(out_name, tc.name)) {
+          continue;
+        }
+        if (!tc.schema.empty() && t.name.empty() && rd::IsCol(t.expression) &&
+            !rd::ColOf(t.expression).schema.empty() &&
+            !IdentifierEquals(rd::ColOf(t.expression).schema, tc.schema)) {
+          continue;
+        }
+        ++alias_hits;
+        hit = &t;
+      }
+      if (alias_hits > 1) {
+        return std::nullopt;
+      }
+      Col resolved = tc;
+      if (alias_hits == 1) {
+        if (!hit->expression || !rd::IsCol(hit->expression)) {
+          return std::nullopt;
+        }
+        resolved = rd::ColOf(hit->expression);
+        if (!tc.schema.empty() && !resolved.schema.empty() &&
+            !IdentifierEquals(resolved.schema, tc.schema)) {
+          return std::nullopt;
+        }
+      }
+      size_t g_hits = 0;
+      Col g_match;
+      for (const Expr& g : sa->expr.grouping_sets) {
+        if (!rd::IsCol(g)) {
+          continue;
+        }
+        const Col& gc = rd::ColOf(g);
+        if (IdentifierEquals(gc.name, resolved.name) &&
+            (gc.schema.empty() || resolved.schema.empty() ||
+             IdentifierEquals(gc.schema, resolved.schema))) {
+          ++g_hits;
+          g_match = !gc.schema.empty() ? gc : resolved;
+        }
+      }
+      if (g_hits != 1) {
+        return std::nullopt;
+      }
+      return ColumnValueExp(g_match);
+    };
+    const OptExpr rw_a = RewriteColumnsWithMap(cur, map_agg_col);
+    if (rw_a && *rw_a && !(*rw_a)->TouchedColumns().empty() &&
+        !rd::ContainsAggregate(*rw_a) &&
+        !ExprHasNonBinaryCollation(m, sa->relations, *rw_a) &&
+        rd::SafePlannerExpression(m, *rw_a)) {
+      push_out->push_back(rewrite_to_agg_input ? *rw_a : sc);
     } else if (keep_out != nullptr) {
       keep_out->push_back(sc);
     }
@@ -15001,6 +15146,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
           plan_ir::CteId cid{plan_ir::kInvalidCteId};
           Str name{};
           NodePtr prod{};
+          Str disj_key{};
           bool pruned{false};
         };
         std::vector<SharedBranchAnchor> created_anchors;
@@ -15138,6 +15284,12 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               shared_body->expr.output_schema = shared_schema;
             }
             shared_pruned = false;
+          } else if (br.expr.output_schema.ColumnCount() > 0) {
+            shared_schema = br.expr.output_schema;
+            if (shared_body->expr.output_schema.ColumnCount() == 0) {
+              shared_body->expr.output_schema = shared_schema;
+            }
+            shared_pruned = false;
           }
           Str new_name = orig_cte_name + "$br_" + std::to_string(bi);
           const auto name_taken = [&](const Str& cand) {
@@ -15186,10 +15338,44 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               cons->rbo_flags |= kRboCteColPruned;
             }
           }
+          Str seeded_disj_key;
+          if (disj_pred && !clear_consumer_filters) {
+            std::vector<Str> tids;
+            StrSet seen_tids;
+            bool key_ok = true;
+            for (const size_t ci : bcons) {
+              const LogicalNode& cons = **consumers[ci];
+              if (!cons.scan_filter || cons.relations.size() != 1) {
+                key_ok = false;
+                break;
+              }
+              const Expr tr = TranslateConsumerExprToProducer(
+                  m, cons.scan_filter, cons.relations[0], *new_prod->kids[0]);
+              if (!tr) {
+                key_ok = false;
+                break;
+              }
+              const Expr tr_canon = rd::CanonicalizeConjuncts(tr);
+              Str tid = rd::ExpressionIdentity(tr_canon ? tr_canon : tr);
+              if (seen_tids.insert(tid).second) {
+                tids.push_back(std::move(tid));
+              }
+            }
+            if (key_ok && !tids.empty()) {
+              rg::sort(tids);
+              for (size_t i = 0; i < tids.size(); ++i) {
+                if (i > 0) {
+                  seeded_disj_key.push_back('\n');
+                }
+                seeded_disj_key += tids[i];
+              }
+            }
+          }
           created_anchors.push_back(
               SharedBranchAnchor{.cid = new_cid,
                                  .name = std::move(new_name),
                                  .prod = std::move(new_prod),
+                                 .disj_key = std::move(seeded_disj_key),
                                  .pruned = shared_pruned});
         }
 
@@ -15268,6 +15454,12 @@ size_t OptimizeCteAnchorNode(const Memo& m,
                               "cte-spec-shared-anchor:");
           if (sba.pruned) {
             new_anchor->rbo_flags |= kRboCteColPruned;
+          }
+          if (!sba.disj_key.empty()) {
+            new_anchor->rbo_flags |= kRboCteDisjPushed;
+            new_anchor->rbo_input_fingerprint = HashStringNonZero(sba.disj_key);
+            state.pushed_cte_disj[new_anchor.get()].insert(
+                std::move(sba.disj_key));
           }
           wrapped = std::move(new_anchor);
         }

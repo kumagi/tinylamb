@@ -14753,9 +14753,12 @@ double EstimateSharedCteFilteredRows(const TS& stats, const Schema& sc,
   }
   if (stats.IsMeasured() && stats.Columns() >= sc.ColumnCount() &&
       stats.LiveRows() > 0) {
-    const double sel = std::clamp(Selectivity(stats, sc, gf, ctx), 0.0, 1.0);
-    return sel > 0.0 ? std::min(base_emit, std::max(1.0, base_emit * sel))
-                     : 0.0;
+    const double raw_sel = Selectivity(stats, sc, gf, ctx);
+    if (std::isfinite(raw_sel)) {
+      const double sel = std::clamp(raw_sel, 0.0, 1.0);
+      return sel > 0.0 ? std::min(base_emit, std::max(1.0, base_emit * sel))
+                       : 0.0;
+    }
   }
   return std::min(base_emit, std::max(1.0, base_emit * 0.25));
 }
