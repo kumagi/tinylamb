@@ -11758,5 +11758,212 @@ TEST(PipelineP3bTest, GroupAggDenseBaseCoversFirstChunkRange) {
   }
 }
 
+TEST(PipelineP3bTest,
+     WindowRankingTopKPartitionMapAccountingAndFinalizeSettle) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_win_meta_" + RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+
+  auto drain_and_count = [](PipelineSource& src, PipelineContext& ctx,
+                            size_t rn_col, int64_t max_rn) {
+    EXPECT_SUCCESS(src.Open(&ctx));
+    size_t got = 0;
+    DataChunk out;
+    while (true) {
+      auto more_or = TestNextChunk(src, &ctx, &out, 1024);
+      EXPECT_TRUE(more_or.HasValue());
+      if (!more_or.HasValue() || !more_or.Value()) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        if (out.RowAt(r)[rn_col].AsInt64() <= max_rn) {
+          ++got;
+        }
+      }
+    }
+    return got;
+  };
+
+  // Non-dense INT64 partition keys charge flat_int_part_map + part_heaps and
+  // settle ghost bytes on FinalizeRankingTopK.
+  {
+    const Schema in_sc(
+        "w", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema out_sc(
+        "wo", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+               Column("rn", ValueType::kInt64)});
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "ROW_NUMBER";
+    wf->partition_by = {ColumnValueExp("p")};
+    wf->order_by = {{.expression = ColumnValueExp("v"), .ascending = true}};
+    const std::vector<NamedExpression> outputs{{"rn", wf}};
+
+    constexpr size_t kParts = 4000;
+    auto run_sparse_int = [&](size_t op_budget, size_t workers,
+                              size_t* used_pre_fin, size_t* used_post_fin,
+                              bool* spilled_out) {
+      QueryMemoryCoordinator coord;
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            coord.AcquireGrant(op_budget));
+      PipelineContext ctx(&reader, std::move(grant), workers);
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics);
+      auto sink = std::make_shared<OocWindowSink>(
+          in_sc, out_sc, outputs, /*preserve_input_order=*/false,
+          /*spill_capable_plan=*/true, op_budget);
+      ASSERT_TRUE(sink->TryEnableRankingLimit(0, 1));
+      ASSERT_SUCCESS(sink->Init(&ctx, workers));
+      DataChunk chunk(in_sc, 1024);
+      size_t tile_idx = 0;
+      for (size_t i = 0; i < kParts; ++i) {
+        chunk.Append(Row({Value(static_cast<int64_t>(i) * 100'000),
+                          Value(static_cast<int64_t>(i))}));
+        if (chunk.Size() == 1024) {
+          ASSERT_SUCCESS(
+              TestConsumeChunk(*sink, &ctx, tile_idx++ % workers, chunk));
+          chunk = DataChunk(in_sc, 1024);
+        }
+      }
+      if (chunk.Size() > 0) {
+        ASSERT_SUCCESS(
+            TestConsumeChunk(*sink, &ctx, tile_idx++ % workers, chunk));
+      }
+
+      ASSERT_SUCCESS(sink->Combine(&ctx));
+      *used_pre_fin = ctx.grant.UsedBytes();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink->Finalize(&ctx));
+      *used_post_fin = ctx.grant.UsedBytes();
+      const size_t got = drain_and_count(*src, ctx, 2, 1);
+      src.reset();
+      sink.reset();
+      *spilled_out = metrics.Snapshot().spill_bytes > 0U;
+
+      EXPECT_EQ(got, kParts);
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    };
+
+    size_t pre = 0;
+    size_t post = 0;
+    bool spilled = false;
+    run_sparse_int(size_t{32} << 20, 1, &pre, &post, &spilled);
+    EXPECT_FALSE(spilled);
+    EXPECT_GT(pre, kParts * 100U);
+    EXPECT_LT(post, pre);
+
+    run_sparse_int(size_t{256} << 10, 1, &pre, &post, &spilled);
+    EXPECT_TRUE(spilled);
+
+    run_sparse_int(size_t{64} << 20, 4, &pre, &post, &spilled);
+    EXPECT_FALSE(spilled);
+    EXPECT_LT(post, pre);
+
+    run_sparse_int(size_t{256} << 10, 4, &pre, &post, &spilled);
+    EXPECT_TRUE(spilled);
+  }
+
+  // VARCHAR partition keys charge varchar_part_arena + flat_varchar_part_map.
+  {
+    const Schema in_sc("wv", {Column("p", ValueType::kVarChar),
+                              Column("v", ValueType::kInt64)});
+    const Schema out_sc("wvo", {Column("p", ValueType::kVarChar),
+                                Column("v", ValueType::kInt64),
+                                Column("rn", ValueType::kInt64)});
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "ROW_NUMBER";
+    wf->partition_by = {ColumnValueExp("p")};
+    wf->order_by = {{.expression = ColumnValueExp("v"), .ascending = true}};
+    const std::vector<NamedExpression> outputs{{"rn", wf}};
+
+    constexpr size_t kParts = 2000;
+    QueryMemoryCoordinator coord;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{128} << 10));
+    PipelineContext ctx(&reader, std::move(grant), 1);
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics);
+    auto sink = std::make_shared<OocWindowSink>(
+        in_sc, out_sc, outputs, /*preserve_input_order=*/false,
+        /*spill_capable_plan=*/true, size_t{128} << 10);
+    ASSERT_TRUE(sink->TryEnableRankingLimit(0, 1));
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    DataChunk chunk(in_sc, 1024);
+    for (size_t i = 0; i < kParts; ++i) {
+      std::string key = "k_" + std::to_string(i) + "_" + std::string(180, 'x');
+      chunk.Append(
+          Row({Value(std::move(key)), Value(static_cast<int64_t>(i))}));
+      if (chunk.Size() == 1024) {
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+        chunk = DataChunk(in_sc, 1024);
+      }
+    }
+    if (chunk.Size() > 0) {
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+    }
+
+    ASSERT_SUCCESS(sink->Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    const size_t got = drain_and_count(*src, ctx, 2, 1);
+    src.reset();
+    sink.reset();
+
+    EXPECT_EQ(got, kParts);
+    EXPECT_GT(metrics.Snapshot().spill_bytes, 0U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // Composite partition keys charge generic_part_map + part_heaps and spill.
+  {
+    const Schema in_sc("wg", {Column("p1", ValueType::kInt64),
+                              Column("p2", ValueType::kVarChar),
+                              Column("v", ValueType::kInt64)});
+    const Schema out_sc(
+        "wgo",
+        {Column("p1", ValueType::kInt64), Column("p2", ValueType::kVarChar),
+         Column("v", ValueType::kInt64), Column("rn", ValueType::kInt64)});
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "ROW_NUMBER";
+    wf->partition_by = {ColumnValueExp("p1"), ColumnValueExp("p2")};
+    wf->order_by = {{.expression = ColumnValueExp("v"), .ascending = true}};
+    const std::vector<NamedExpression> outputs{{"rn", wf}};
+
+    constexpr size_t kParts = 2000;
+    QueryMemoryCoordinator coord;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{128} << 10));
+    PipelineContext ctx(&reader, std::move(grant), 1);
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics);
+    auto sink = std::make_shared<OocWindowSink>(
+        in_sc, out_sc, outputs, /*preserve_input_order=*/false,
+        /*spill_capable_plan=*/true, size_t{128} << 10);
+    ASSERT_TRUE(sink->TryEnableRankingLimit(0, 1));
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    DataChunk chunk(in_sc, 1024);
+    for (size_t i = 0; i < kParts; ++i) {
+      chunk.Append(
+          Row({Value(static_cast<int64_t>(i)), Value("g_" + std::to_string(i)),
+               Value(static_cast<int64_t>(i))}));
+      if (chunk.Size() == 1024) {
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+        chunk = DataChunk(in_sc, 1024);
+      }
+    }
+    if (chunk.Size() > 0) {
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+    }
+
+    ASSERT_SUCCESS(sink->Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    const size_t got = drain_and_count(*src, ctx, 3, 1);
+    src.reset();
+    sink.reset();
+
+    EXPECT_EQ(got, kParts);
+    EXPECT_GT(metrics.Snapshot().spill_bytes, 0U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

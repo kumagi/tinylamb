@@ -7867,6 +7867,10 @@ struct OocWindowSink::RankingTopKState {
   int64_t dense_part_base{0};
   size_t dense_part_span{0};
   size_t dense_part_bytes{0};
+  size_t part_meta_bytes{0};
+  size_t varchar_part_arena_bytes{0};
+  size_t generic_map_entries_bytes{0};
+  size_t part_heap_reserved_bytes{0};
   std::vector<DenseId> dense_part_gids;
   FlatHashMap<int64_t, size_t> flat_int_part_map;
   StringArena varchar_part_arena;
@@ -8066,7 +8070,138 @@ struct OocWindowSink::RankingTopKState {
     return break_ties && a.seq < b.seq;
   }
 
-  size_t AllocatePartHeap() {
+  static constexpr size_t kGenericPartNodeOverhead = 48;
+
+  static bool TryReserveBudget(
+      size_t add, size_t in_mem_budget, size_t* buffered_bytes,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) noexcept {
+    if (add == 0) return true;
+    if (buffered_bytes != nullptr && in_mem_budget != 0 &&
+        WillAddExceed(*buffered_bytes, add, in_mem_budget)) {
+      return false;
+    }
+    if (cache != nullptr && cache->has_value() && !(*cache)->Reserve(add)) {
+      return false;
+    }
+    if (buffered_bytes != nullptr) {
+      *buffered_bytes += add;
+    }
+    return true;
+  }
+
+  static void ReleaseBudget(
+      size_t rel, size_t* buffered_bytes,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) noexcept {
+    if (rel == 0) return;
+    if (buffered_bytes != nullptr) {
+      *buffered_bytes = *buffered_bytes > rel ? (*buffered_bytes - rel) : 0;
+    }
+    if (cache != nullptr && cache->has_value()) {
+      (*cache)->Release(std::min(rel, (*cache)->HeldBytes()));
+    }
+  }
+
+  template <typename Map>
+  [[nodiscard]] static size_t PredictFlatMapAddBytes(
+      const Map& map, size_t target_count) noexcept {
+    const size_t cap = map.capacity();
+    if (cap > 0 && target_count <= (cap / 4) * 3) {
+      return 0;
+    }
+    constexpr size_t kMinCap = 16;
+    constexpr size_t kMaxCap = size_t{1} << (sizeof(size_t) * 8 - 1);
+    const size_t slot_bytes = cap > 0 ? (map.MemoryBytes() / cap)
+                                      : (1 + sizeof(typename Map::value_type));
+    size_t next_cap = cap == 0 ? kMinCap : cap;
+    while (next_cap < kMaxCap && target_count > (next_cap / 4) * 3) {
+      next_cap <<= 1;
+    }
+    if (next_cap <= cap) {
+      return 0;
+    }
+    if (slot_bytes == 0 || next_cap > SIZE_MAX / slot_bytes) {
+      return SIZE_MAX;
+    }
+    const size_t next_bytes = next_cap * slot_bytes;
+    const size_t cur_bytes = map.MemoryBytes();
+    return next_bytes > cur_bytes ? (next_bytes - cur_bytes) : 0;
+  }
+
+  [[nodiscard]] size_t PredictGenericMapBucketAddBytes(
+      size_t target_entries) const noexcept {
+    const size_t cur_buckets = generic_part_map.bucket_count();
+    if (cur_buckets > 0 && target_entries <= cur_buckets) {
+      return 0;
+    }
+    size_t next_buckets = cur_buckets == 0 ? size_t{13} : cur_buckets;
+    while (next_buckets < target_entries) {
+      if (next_buckets > (SIZE_MAX - 256U) / 2U) {
+        return SIZE_MAX;
+      }
+      next_buckets = next_buckets * 2U + 256U;
+    }
+    if (next_buckets > SIZE_MAX / sizeof(void*)) {
+      return SIZE_MAX;
+    }
+    const size_t cur_bytes = cur_buckets * sizeof(void*);
+    const size_t next_bytes = next_buckets * sizeof(void*);
+    return next_bytes > cur_bytes ? (next_bytes - cur_bytes) : 0;
+  }
+
+  [[nodiscard]] size_t PredictPartHeapAddBytes() const noexcept {
+    size_t add = 0;
+    if (part_heaps.size() == part_heaps.capacity()) {
+      const size_t cur_cap = part_heaps.capacity();
+      const size_t next_cap = cur_cap == 0 ? size_t{1} : cur_cap * 2;
+      if (next_cap < cur_cap || next_cap > SIZE_MAX / sizeof(PartHeap)) {
+        return SIZE_MAX;
+      }
+      add = (next_cap - cur_cap) * sizeof(PartHeap);
+    }
+    const size_t init_cap = std::min<size_t>(limit, 16);
+    if (init_cap > 0) {
+      if (init_cap > SIZE_MAX / sizeof(Entry)) return SIZE_MAX;
+      add = SaturatingAddSize(add, init_cap * sizeof(Entry));
+    }
+    return add;
+  }
+
+  [[nodiscard]] size_t CurrentPartMetaBytes() const noexcept {
+    size_t total = flat_int_part_map.MemoryBytes();
+    total = SaturatingAddSize(total, flat_varchar_part_map.MemoryBytes());
+    total = SaturatingAddSize(total, varchar_part_arena_bytes);
+    total = SaturatingAddSize(total, generic_map_entries_bytes);
+    total = SaturatingAddSize(total,
+                              generic_part_map.bucket_count() * sizeof(void*));
+    total = SaturatingAddSize(total, part_heaps.capacity() * sizeof(PartHeap));
+    total = SaturatingAddSize(total, part_heap_reserved_bytes);
+    return total;
+  }
+
+  void ReconcilePartMeta(
+      size_t reserved_add, size_t* buffered_bytes,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) noexcept {
+    const size_t new_total = CurrentPartMetaBytes();
+    const size_t charged_now = SaturatingAddSize(part_meta_bytes, reserved_add);
+    if (charged_now > new_total) {
+      ReleaseBudget(charged_now - new_total, buffered_bytes, cache);
+      part_meta_bytes = new_total;
+    } else if (new_total > charged_now) {
+      const size_t extra = new_total - charged_now;
+      if (cache == nullptr || !cache->has_value() || (*cache)->Reserve(extra)) {
+        if (buffered_bytes != nullptr) {
+          *buffered_bytes = SaturatingAddSize(*buffered_bytes, extra);
+        }
+        part_meta_bytes = new_total;
+      } else {
+        part_meta_bytes = charged_now;
+      }
+    } else {
+      part_meta_bytes = new_total;
+    }
+  }
+
+  size_t AllocatePartHeapRaw() {
     const size_t idx = part_heaps.size();
     part_heaps.emplace_back();
     if (limit > 0) {
@@ -8075,21 +8210,99 @@ struct OocWindowSink::RankingTopKState {
     return idx;
   }
 
-  PartHeap* LookupOrCreateNullPart() {
+  std::optional<size_t> TryAllocatePartHeap(
+      size_t in_mem_budget, size_t* buffered_bytes,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+    const size_t add = PredictPartHeapAddBytes();
+    if (!TryReserveBudget(add, in_mem_budget, buffered_bytes, cache)) {
+      return std::nullopt;
+    }
+    const size_t old_heaps = part_heaps.size();
+    size_t new_idx = old_heaps;
+    const Status st = RunAllocSafeWithRollback(
+        [&]() -> Status {
+          new_idx = AllocatePartHeapRaw();
+          return Status::kSuccess;
+        },
+        [&]() noexcept {
+          if (part_heaps.size() > old_heaps) {
+            part_heaps.resize(old_heaps);
+          }
+          ReleaseBudget(add, buffered_bytes, cache);
+        });
+    if (!st.ok()) {
+      return std::nullopt;
+    }
+    part_heap_reserved_bytes =
+        SaturatingAddSize(part_heap_reserved_bytes,
+                          part_heaps[new_idx].rows.capacity() * sizeof(Entry));
+    ReconcilePartMeta(add, buffered_bytes, cache);
+    return new_idx;
+  }
+
+  PartHeap* LookupOrCreateNullPart(
+      size_t in_mem_budget = 0, size_t* buffered_bytes = nullptr,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache = nullptr) {
     if (!null_part_idx.has_value()) {
-      null_part_idx = AllocatePartHeap();
+      const auto idx =
+          TryAllocatePartHeap(in_mem_budget, buffered_bytes, cache);
+      if (!idx.has_value()) {
+        return nullptr;
+      }
+      null_part_idx = *idx;
     }
     return &part_heaps[*null_part_idx];
   }
 
-  PartHeap* LookupOrCreateGenericPart() {
+  PartHeap* LookupOrCreateGenericPart(
+      size_t in_mem_budget = 0, size_t* buffered_bytes = nullptr,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache = nullptr) {
     auto found = generic_part_map.find(part_key_scratch);
-    if (found == generic_part_map.end()) {
-      const size_t idx = AllocatePartHeap();
-      generic_part_map.emplace(Row(part_key_scratch), idx);
-      return &part_heaps[idx];
+    if (found != generic_part_map.end()) {
+      return &part_heaps[found->second];
     }
-    return &part_heaps[found->second];
+    size_t key_est = sizeof(Row);
+    for (const Value& v : part_key_scratch) {
+      key_est = SaturatingAddSize(key_est, EstimateValueMemoryBytes(v));
+    }
+    const size_t entry_est =
+        SaturatingAddSize(kGenericPartNodeOverhead, key_est);
+    const size_t bucket_add =
+        PredictGenericMapBucketAddBytes(generic_part_map.size() + 1);
+    const size_t heap_add = PredictPartHeapAddBytes();
+    const size_t total_add =
+        SaturatingAddSize(SaturatingAddSize(entry_est, bucket_add), heap_add);
+    if (!TryReserveBudget(total_add, in_mem_budget, buffered_bytes, cache)) {
+      return nullptr;
+    }
+    const size_t old_heaps = part_heaps.size();
+    size_t new_idx = old_heaps;
+    size_t actual_entry_bytes = 0;
+    const Status st = RunAllocSafeWithRollback(
+        [&]() -> Status {
+          Row key_row(part_key_scratch);
+          actual_entry_bytes = SaturatingAddSize(
+              kGenericPartNodeOverhead, EstimateRowMemoryBytes(key_row));
+          new_idx = AllocatePartHeapRaw();
+          generic_part_map.emplace(std::move(key_row), new_idx);
+          return Status::kSuccess;
+        },
+        [&]() noexcept {
+          if (part_heaps.size() > old_heaps) {
+            part_heaps.resize(old_heaps);
+          }
+          ReleaseBudget(total_add, buffered_bytes, cache);
+        });
+    if (!st.ok()) {
+      return nullptr;
+    }
+    generic_map_entries_bytes =
+        SaturatingAddSize(generic_map_entries_bytes, actual_entry_bytes);
+    part_heap_reserved_bytes =
+        SaturatingAddSize(part_heap_reserved_bytes,
+                          part_heaps[new_idx].rows.capacity() * sizeof(Entry));
+    ReconcilePartMeta(total_add, buffered_bytes, cache);
+    return &part_heaps[new_idx];
   }
 
   template <typename Fn>
@@ -8355,50 +8568,206 @@ struct OocWindowSink::RankingTopKState {
             return &part_heaps[slot];
           }
           if (part_heaps.size() < kEmptyPart) {
-            slot = static_cast<DenseId>(AllocatePartHeap());
+            const auto idx =
+                TryAllocatePartHeap(in_mem_budget, buffered_bytes, cache);
+            if (!idx.has_value()) {
+              return nullptr;
+            }
+            slot = static_cast<DenseId>(*idx);
             return &part_heaps[slot];
           }
         }
       }
-      flat_int_part_map.reserve(part_heaps.size() + 1);
-      for (size_t i = 0; i < dense_part_gids.size(); ++i) {
-        if (dense_part_gids[i] != kEmptyPart) {
-          flat_int_part_map.try_emplace(
-              dense_part_base + static_cast<int64_t>(i), dense_part_gids[i]);
-        }
+      const size_t existing_non_null =
+          part_heaps.size() - (null_part_idx.has_value() ? 1U : 0U);
+      const size_t target_entries = existing_non_null + 1U;
+      const size_t map_add =
+          PredictFlatMapAddBytes(flat_int_part_map, target_entries);
+      const size_t heap_add = PredictPartHeapAddBytes();
+      const size_t total_add = SaturatingAddSize(map_add, heap_add);
+      if (!TryReserveBudget(total_add, in_mem_budget, buffered_bytes, cache)) {
+        return nullptr;
+      }
+      const size_t old_heaps = part_heaps.size();
+      size_t new_idx = old_heaps;
+      const Status st = RunAllocSafeWithRollback(
+          [&]() -> Status {
+            flat_int_part_map.reserve(target_entries);
+            for (size_t i = 0; i < dense_part_gids.size(); ++i) {
+              if (dense_part_gids[i] != kEmptyPart) {
+                const int64_t dk = static_cast<int64_t>(
+                    static_cast<uint64_t>(dense_part_base) +
+                    static_cast<uint64_t>(i));
+                flat_int_part_map.try_emplace(dk, dense_part_gids[i]);
+              }
+            }
+            new_idx = AllocatePartHeapRaw();
+            flat_int_part_map.emplace(kv, new_idx);
+            return Status::kSuccess;
+          },
+          [&]() noexcept {
+            if (part_heaps.size() > old_heaps) {
+              part_heaps.resize(old_heaps);
+            }
+            flat_int_part_map = {};
+            ReleaseBudget(total_add, buffered_bytes, cache);
+          });
+      if (!st.ok()) {
+        return nullptr;
       }
       ReleaseDensePart(buffered_bytes, cache);
+      part_heap_reserved_bytes = SaturatingAddSize(
+          part_heap_reserved_bytes,
+          part_heaps[new_idx].rows.capacity() * sizeof(Entry));
+      ReconcilePartMeta(total_add, buffered_bytes, cache);
+      return &part_heaps[new_idx];
     }
-    auto [it, inserted] = flat_int_part_map.try_emplace(kv, part_heaps.size());
-    if (inserted) AllocatePartHeap();
-    return &part_heaps[it->second];
+    if (auto it = flat_int_part_map.find(kv); it != flat_int_part_map.end()) {
+      return &part_heaps[it->second];
+    }
+    const size_t map_add =
+        PredictFlatMapAddBytes(flat_int_part_map, flat_int_part_map.size() + 1);
+    const size_t heap_add = PredictPartHeapAddBytes();
+    const size_t total_add = SaturatingAddSize(map_add, heap_add);
+    if (!TryReserveBudget(total_add, in_mem_budget, buffered_bytes, cache)) {
+      return nullptr;
+    }
+    const size_t old_heaps = part_heaps.size();
+    size_t new_idx = old_heaps;
+    const Status st = RunAllocSafeWithRollback(
+        [&]() -> Status {
+          // Allocate the PartHeap before inserting into the map so a failed
+          // allocation never leaves an out-of-bounds index behind.
+          new_idx = AllocatePartHeapRaw();
+          flat_int_part_map.emplace(kv, new_idx);
+          return Status::kSuccess;
+        },
+        [&]() noexcept {
+          if (part_heaps.size() > old_heaps) {
+            part_heaps.resize(old_heaps);
+          }
+          ReleaseBudget(total_add, buffered_bytes, cache);
+        });
+    if (!st.ok()) {
+      return nullptr;
+    }
+    part_heap_reserved_bytes =
+        SaturatingAddSize(part_heap_reserved_bytes,
+                          part_heaps[new_idx].rows.capacity() * sizeof(Entry));
+    ReconcilePartMeta(total_add, buffered_bytes, cache);
+    return &part_heaps[new_idx];
   }
 
-  PartHeap* LookupOrCreateVarCharPart(std::string_view sv) {
+  PartHeap* LookupOrCreateVarCharPart(
+      std::string_view sv, size_t in_mem_budget = 0,
+      size_t* buffered_bytes = nullptr,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache = nullptr) {
     if (auto it = flat_varchar_part_map.find(sv);
         it != flat_varchar_part_map.end()) {
       return &part_heaps[it->second];
     }
-    const size_t idx = AllocatePartHeap();
-    const char* ptr = sv.empty() ? "" : varchar_part_arena.Store(sv);
-    flat_varchar_part_map.emplace(std::string_view(ptr, sv.size()), idx);
-    return &part_heaps[idx];
+    const size_t arena_add =
+        sv.empty() ? size_t{0} : varchar_part_arena.Cursor().Consume(sv.size());
+    const size_t map_add = PredictFlatMapAddBytes(
+        flat_varchar_part_map, flat_varchar_part_map.size() + 1);
+    const size_t heap_add = PredictPartHeapAddBytes();
+    const size_t total_add =
+        SaturatingAddSize(SaturatingAddSize(arena_add, map_add), heap_add);
+    if (!TryReserveBudget(total_add, in_mem_budget, buffered_bytes, cache)) {
+      return nullptr;
+    }
+    const size_t old_heaps = part_heaps.size();
+    const StringArena::Watermark mark = varchar_part_arena.Mark();
+    size_t new_idx = old_heaps;
+    const Status st = RunAllocSafeWithRollback(
+        [&]() -> Status {
+          new_idx = AllocatePartHeapRaw();
+          const char* ptr = sv.empty() ? "" : varchar_part_arena.Store(sv);
+          flat_varchar_part_map.emplace(std::string_view(ptr, sv.size()),
+                                        new_idx);
+          return Status::kSuccess;
+        },
+        [&]() noexcept {
+          if (part_heaps.size() > old_heaps) {
+            part_heaps.resize(old_heaps);
+          }
+          varchar_part_arena.Rewind(mark);
+          ReleaseBudget(total_add, buffered_bytes, cache);
+        });
+    if (!st.ok()) {
+      return nullptr;
+    }
+    varchar_part_arena_bytes =
+        SaturatingAddSize(varchar_part_arena_bytes, arena_add);
+    part_heap_reserved_bytes =
+        SaturatingAddSize(part_heap_reserved_bytes,
+                          part_heaps[new_idx].rows.capacity() * sizeof(Entry));
+    ReconcilePartMeta(total_add, buffered_bytes, cache);
+    return &part_heaps[new_idx];
   }
 
-  void DemoteSingleVarCharToGeneric() {
+  bool DemoteSingleVarCharToGeneric(
+      size_t in_mem_budget = 0, size_t* buffered_bytes = nullptr,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache = nullptr) {
     if (!single_varchar_part) {
-      return;
+      return true;
     }
+    const size_t target_entries =
+        flat_varchar_part_map.size() + (null_part_idx.has_value() ? 1U : 0U);
+    size_t entries_est = 0;
+    const size_t per_scalar =
+        kGenericPartNodeOverhead + sizeof(Row) + sizeof(Value);
     for (const auto& [sv, id] : flat_varchar_part_map) {
-      generic_part_map.emplace(Row({Value(std::string(sv))}), id);
+      (void)id;
+      entries_est = SaturatingAddSize(entries_est,
+                                      SaturatingAddSize(per_scalar, sv.size()));
+    }
+    if (null_part_idx.has_value()) {
+      entries_est = SaturatingAddSize(entries_est, per_scalar);
+    }
+    const size_t bucket_add = PredictGenericMapBucketAddBytes(
+        generic_part_map.size() + target_entries);
+    const size_t total_add = SaturatingAddSize(entries_est, bucket_add);
+    if (!TryReserveBudget(total_add, in_mem_budget, buffered_bytes, cache)) {
+      return false;
+    }
+    size_t actual_entries_bytes = 0;
+    const Status st = RunAllocSafeWithRollback(
+        [&]() -> Status {
+          for (const auto& [sv, id] : flat_varchar_part_map) {
+            Row key_row({Value(std::string(sv))});
+            actual_entries_bytes = SaturatingAddSize(
+                actual_entries_bytes,
+                SaturatingAddSize(kGenericPartNodeOverhead,
+                                  EstimateRowMemoryBytes(key_row)));
+            generic_part_map.emplace(std::move(key_row), id);
+          }
+          if (null_part_idx.has_value()) {
+            Row key_row({Value()});
+            actual_entries_bytes = SaturatingAddSize(
+                actual_entries_bytes,
+                SaturatingAddSize(kGenericPartNodeOverhead,
+                                  EstimateRowMemoryBytes(key_row)));
+            generic_part_map.emplace(std::move(key_row), *null_part_idx);
+          }
+          return Status::kSuccess;
+        },
+        [&]() noexcept {
+          generic_part_map.clear();
+          ReleaseBudget(total_add, buffered_bytes, cache);
+        });
+    if (!st.ok()) {
+      return false;
     }
     flat_varchar_part_map = {};
     varchar_part_arena.Clear();
-    if (null_part_idx.has_value()) {
-      generic_part_map.emplace(Row({Value()}), *null_part_idx);
-      null_part_idx.reset();
-    }
+    varchar_part_arena_bytes = 0;
+    null_part_idx.reset();
+    generic_map_entries_bytes =
+        SaturatingAddSize(generic_map_entries_bytes, actual_entries_bytes);
     single_varchar_part = false;
+    ReconcilePartMeta(total_add, buffered_bytes, cache);
+    return true;
   }
 
   PartHeap* ResolvePartForRow(
@@ -8411,7 +8780,7 @@ struct OocWindowSink::RankingTopKState {
     if (single_int_part) {
       const Value& pv = KeyAt(row, group->partition_slots[0]);
       if (pv.IsNull()) {
-        return LookupOrCreateNullPart();
+        return LookupOrCreateNullPart(in_mem_budget, buffered_bytes, cache);
       }
       if (((pv.type == VT::kInt64 && !pv.IsUnsigned()) ||
            pv.type == VT::kDate || pv.type == VT::kTime) &&
@@ -8423,22 +8792,27 @@ struct OocWindowSink::RankingTopKState {
         return LookupOrCreateIntPart(pv.value.int_value, allow_dense_part,
                                      in_mem_budget, buffered_bytes, cache);
       }
-      DemoteSingleIntToGeneric(buffered_bytes, cache);
+      if (!DemoteSingleIntToGeneric(in_mem_budget, buffered_bytes, cache)) {
+        return nullptr;
+      }
     } else if (single_varchar_part) {
       const Value& pv = KeyAt(row, group->partition_slots[0]);
       if (pv.IsNull()) {
-        return LookupOrCreateNullPart();
+        return LookupOrCreateNullPart(in_mem_budget, buffered_bytes, cache);
       }
       if (pv.type == VT::kVarChar && !pv.IsJson() && pv.Collation() == 0) {
-        return LookupOrCreateVarCharPart(pv.RawBytesView());
+        return LookupOrCreateVarCharPart(pv.RawBytesView(), in_mem_budget,
+                                         buffered_bytes, cache);
       }
-      DemoteSingleVarCharToGeneric();
+      if (!DemoteSingleVarCharToGeneric(in_mem_budget, buffered_bytes, cache)) {
+        return nullptr;
+      }
     }
     for (size_t i = 0; i < group->partition_by.size(); ++i) {
       part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
           KeyAt(row, group->partition_slots[i]));
     }
-    return LookupOrCreateGenericPart();
+    return LookupOrCreateGenericPart(in_mem_budget, buffered_bytes, cache);
   }
 
   PartHeap* ResolvePartForStore(
@@ -8453,7 +8827,7 @@ struct OocWindowSink::RankingTopKState {
       if (pslot < src.cols.size()) {
         const ColumnBuf& cb = src.cols[pslot];
         if (cb.is_null[slot] != 0) {
-          return LookupOrCreateNullPart();
+          return LookupOrCreateNullPart(in_mem_budget, buffered_bytes, cache);
         }
         if (((cb.type == VT::kInt64 && !cb.is_unsigned) ||
              cb.type == VT::kDate || cb.type == VT::kTime) &&
@@ -8466,56 +8840,103 @@ struct OocWindowSink::RankingTopKState {
                                        in_mem_budget, buffered_bytes, cache);
         }
       }
-      DemoteSingleIntToGeneric(buffered_bytes, cache);
+      if (!DemoteSingleIntToGeneric(in_mem_budget, buffered_bytes, cache)) {
+        return nullptr;
+      }
     } else if (single_varchar_part) {
       const slot_t pslot = group->partition_slots[0];
       if (pslot < src.cols.size()) {
         const ColumnBuf& cb = src.cols[pslot];
         if (cb.is_null[slot] != 0) {
-          return LookupOrCreateNullPart();
+          return LookupOrCreateNullPart(in_mem_budget, buffered_bytes, cache);
         }
         if (cb.type == VT::kVarChar && cb.collation == Collation::kNone) {
-          return LookupOrCreateVarCharPart(cb.slices[slot].View());
+          return LookupOrCreateVarCharPart(
+              cb.slices[slot].View(), in_mem_budget, buffered_bytes, cache);
         }
       }
-      DemoteSingleVarCharToGeneric();
+      if (!DemoteSingleVarCharToGeneric(in_mem_budget, buffered_bytes, cache)) {
+        return nullptr;
+      }
     }
     for (size_t i = 0; i < group->partition_by.size(); ++i) {
       part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
           src.ReadValue(slot, group->partition_slots[i]));
     }
-    return LookupOrCreateGenericPart();
+    return LookupOrCreateGenericPart(in_mem_budget, buffered_bytes, cache);
   }
 
-  void DemoteSingleIntToGeneric(
-      size_t* buffered_bytes = nullptr,
+  bool DemoteSingleIntToGeneric(
+      size_t in_mem_budget = 0, size_t* buffered_bytes = nullptr,
       std::optional<QueryMemoryGrant::LocalBatchCache>* cache = nullptr) {
     if (!single_int_part) {
-      return;
+      return true;
     }
     auto box_part = [this](int64_t kv) {
       if (int_part_type == VT::kDate) return Value::DateFromDays(kv);
       if (int_part_type == VT::kTime) return Value::TimeFromNanos(kv);
       return Value(kv);
     };
+    const size_t target_entries = dense_part_active
+                                      ? (part_heaps.size())
+                                      : (flat_int_part_map.size() +
+                                         (null_part_idx.has_value() ? 1U : 0U));
+    const size_t per_scalar =
+        kGenericPartNodeOverhead + sizeof(Row) + sizeof(Value);
+    const size_t entries_est = target_entries > SIZE_MAX / per_scalar
+                                   ? SIZE_MAX
+                                   : target_entries * per_scalar;
+    const size_t bucket_add = PredictGenericMapBucketAddBytes(
+        generic_part_map.size() + target_entries);
+    const size_t total_add = SaturatingAddSize(entries_est, bucket_add);
+    if (!TryReserveBudget(total_add, in_mem_budget, buffered_bytes, cache)) {
+      return false;
+    }
+    size_t actual_entries_bytes = 0;
+    const Status st = RunAllocSafeWithRollback(
+        [&]() -> Status {
+          auto insert_entry = [&](Row&& key_row, size_t id) {
+            actual_entries_bytes = SaturatingAddSize(
+                actual_entries_bytes,
+                SaturatingAddSize(kGenericPartNodeOverhead,
+                                  EstimateRowMemoryBytes(key_row)));
+            generic_part_map.emplace(std::move(key_row), id);
+          };
+          if (dense_part_active) {
+            for (size_t i = 0; i < dense_part_gids.size(); ++i) {
+              if (dense_part_gids[i] != kEmptyPart) {
+                const int64_t kv = static_cast<int64_t>(
+                    static_cast<uint64_t>(dense_part_base) +
+                    static_cast<uint64_t>(i));
+                insert_entry(Row({box_part(kv)}), dense_part_gids[i]);
+              }
+            }
+          }
+          for (const auto& [key, id] : flat_int_part_map) {
+            insert_entry(Row({box_part(key)}), id);
+          }
+          if (null_part_idx.has_value()) {
+            insert_entry(Row({Value()}), *null_part_idx);
+          }
+          return Status::kSuccess;
+        },
+        [&]() noexcept {
+          generic_part_map.clear();
+          ReleaseBudget(total_add, buffered_bytes, cache);
+        });
+    if (!st.ok()) {
+      return false;
+    }
     if (dense_part_active) {
-      for (size_t i = 0; i < dense_part_gids.size(); ++i) {
-        if (dense_part_gids[i] != kEmptyPart) {
-          const int64_t kv = dense_part_base + static_cast<int64_t>(i);
-          generic_part_map.emplace(Row({box_part(kv)}), dense_part_gids[i]);
-        }
-      }
       ReleaseDensePart(buffered_bytes, cache);
     }
-    for (const auto& [key, id] : flat_int_part_map) {
-      generic_part_map.emplace(Row({box_part(key)}), id);
-    }
     flat_int_part_map = {};
-    if (null_part_idx.has_value()) {
-      generic_part_map.emplace(Row({Value()}), *null_part_idx);
-      null_part_idx.reset();
-    }
+    null_part_idx.reset();
+    generic_map_entries_bytes =
+        SaturatingAddSize(generic_map_entries_bytes, actual_entries_bytes);
     single_int_part = false;
+    ReconcilePartMeta(total_add, buffered_bytes, cache);
+    return true;
   }
 };
 
@@ -10023,10 +10444,30 @@ Status OocWindowSink::ConsumeRankingTopKState(
   const int64_t* fast_part_flat_i64 = nullptr;
   bool fast_part_all_null = false;
   bool fast_part_has_nulls = false;
+  auto spill_whole_tile = [&]() -> Status {
+    RETURN_IF_FAIL(transition_to_ooc());
+    return AppendTileRangeToSorter(ctx, input_schema, base_cols, grp, input, 0,
+                                   next_seq, seq_step, get_sorter(),
+                                   *runtime_spilled, worker_spilled);
+  };
+  auto spill_from_row = [&](uint32_t row_idx, uint64_t seq) -> Status {
+    Row spill_row = input.RowAt(row_idx);
+    RETURN_IF_FAIL(transition_to_ooc());
+    ExternalSorter* sorter = get_sorter();
+    RETURN_IF_FAIL(EncodeRowForGroup(ctx->txn, input_schema,
+                                     std::move(spill_row), base_cols, seq, grp,
+                                     sorter));
+    return AppendTileRangeToSorter(ctx, input_schema, base_cols, grp, input,
+                                   row_idx + 1, next_seq, seq_step, sorter,
+                                   *runtime_spilled, worker_spilled);
+  };
   if (st->single_int_part) {
     const slot_t pslot = grp.partition_slots[0];
     if (pslot >= input.ColumnCount()) {
-      st->DemoteSingleIntToGeneric(buffered_bytes, grant_cache);
+      if (!st->DemoteSingleIntToGeneric(in_mem_budget, buffered_bytes,
+                                        grant_cache)) {
+        return spill_whole_tile();
+      }
     } else {
       const TileColumnView& col = input.Col(pslot);
       const ValueType vt = col.logical_type;
@@ -10056,13 +10497,19 @@ Status OocWindowSink::ConsumeRankingTopKState(
           fast_part_flat_i64 = col.As<int64_t>();
         }
       } else {
-        st->DemoteSingleIntToGeneric(buffered_bytes, grant_cache);
+        if (!st->DemoteSingleIntToGeneric(in_mem_budget, buffered_bytes,
+                                          grant_cache)) {
+          return spill_whole_tile();
+        }
       }
     }
   } else if (st->single_varchar_part) {
     const slot_t pslot = grp.partition_slots[0];
     if (pslot >= input.ColumnCount()) {
-      st->DemoteSingleVarCharToGeneric();
+      if (!st->DemoteSingleVarCharToGeneric(in_mem_budget, buffered_bytes,
+                                            grant_cache)) {
+        return spill_whole_tile();
+      }
     } else {
       const TileColumnView& col = input.Col(pslot);
       const bool usable_col = !col.is_heterogeneous && !col.is_json &&
@@ -10081,7 +10528,10 @@ Status OocWindowSink::ConsumeRankingTopKState(
         fast_part_all_null = col.IsAllNull();
         fast_part_has_nulls = col.HasNulls();
       } else {
-        st->DemoteSingleVarCharToGeneric();
+        if (!st->DemoteSingleVarCharToGeneric(in_mem_budget, buffered_bytes,
+                                              grant_cache)) {
+          return spill_whole_tile();
+        }
       }
     }
   }
@@ -10198,7 +10648,8 @@ Status OocWindowSink::ConsumeRankingTopKState(
           phys_r == kNullRowIndex || fast_part_all_null ||
           (fast_part_has_nulls && fast_part_col->IsNullPhysical(phys_r));
       if (is_null) {
-        ph = st->LookupOrCreateNullPart();
+        ph = st->LookupOrCreateNullPart(in_mem_budget, buffered_bytes,
+                                        grant_cache);
       } else {
         const int64_t pv =
             fast_part_flat_i64 != nullptr
@@ -10207,15 +10658,23 @@ Status OocWindowSink::ConsumeRankingTopKState(
         ph = st->LookupOrCreateIntPart(pv, allow_dense_part, in_mem_budget,
                                        buffered_bytes, grant_cache);
       }
+      if (ph == nullptr) {
+        return spill_from_row(r, seq);
+      }
     } else if (st->single_varchar_part && fast_part_col != nullptr) {
       const bool is_null =
           phys_r == kNullRowIndex || fast_part_all_null ||
           (fast_part_has_nulls && fast_part_col->IsNullPhysical(phys_r));
       if (is_null) {
-        ph = st->LookupOrCreateNullPart();
+        ph = st->LookupOrCreateNullPart(in_mem_budget, buffered_bytes,
+                                        grant_cache);
       } else {
         ph = st->LookupOrCreateVarCharPart(
-            tile_detail::ReadSlicePhysical(*fast_part_col, phys_r).View());
+            tile_detail::ReadSlicePhysical(*fast_part_col, phys_r).View(),
+            in_mem_budget, buffered_bytes, grant_cache);
+      }
+      if (ph == nullptr) {
+        return spill_from_row(r, seq);
       }
     } else if (chunk_fast_order_compare || st->use_columnar) {
       // Direct slots can reject rows before copying the payload. Computed
@@ -10224,7 +10683,11 @@ Status OocWindowSink::ConsumeRankingTopKState(
         st->part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
             input.ValueAt(grp.partition_slots[i], r));
       }
-      ph = st->LookupOrCreateGenericPart();
+      ph = st->LookupOrCreateGenericPart(in_mem_budget, buffered_bytes,
+                                         grant_cache);
+      if (ph == nullptr) {
+        return spill_from_row(r, seq);
+      }
     }
 
     if (const RankingTopKState::Entry* bound =
@@ -10310,9 +10773,18 @@ Status OocWindowSink::ConsumeRankingTopKState(
     Row full_row = input.RowAt(r);
     RETURN_IF_FAIL(AppendWindowKeys(ctx->txn, input_schema, full_row,
                                     st->base_cols, seq, grp));
-    if (!ph)
+    if (!ph) {
       ph = st->ResolvePartForRow(full_row, allow_dense_part, in_mem_budget,
                                  buffered_bytes, grant_cache);
+      if (ph == nullptr) {
+        RETURN_IF_FAIL(transition_to_ooc());
+        ExternalSorter* sorter = get_sorter();
+        RETURN_IF_FAIL(sorter->AddRow(std::move(full_row)));
+        return AppendTileRangeToSorter(ctx, input_schema, base_cols, grp, input,
+                                       r + 1, next_seq, seq_step, sorter,
+                                       *runtime_spilled, worker_spilled);
+      }
+    }
     for (size_t t = 0; t < st->order_specs.size(); ++t) {
       RETURN_IF_FAIL(
           st->order_specs[t].Observe(KeyAt(full_row, grp.order_slots[t])));
@@ -10393,6 +10865,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     return make_empty_output();
   }
 
+  auto settle_grant_cache = [&](size_t retained_bytes) {
+    if (!grant_cache_.has_value()) {
+      return;
+    }
+    const size_t held = grant_cache_->HeldBytes();
+    if (held > retained_bytes) {
+      grant_cache_->Release(held - retained_bytes);
+    } else if (retained_bytes > held) {
+      (void)grant_cache_->Reserve(retained_bytes - held);
+    }
+    grant_cache_->FlushUnusedCache();
+  };
   const bool emit_tiles = (output_schema_.ColumnCount() == st->base_cols);
   if (st->use_columnar && st->rank_only && emit_tiles) {
     struct EmittedSlot {
@@ -10480,10 +10964,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
                 });
     }
     RETURN_IF_FAIL(flush_emitted());
+    std::vector<EmittedSlot>().swap(emitted);
     topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
     topk_state_.reset();
     ranking_topk_active_ = false;
     buffered_bytes_ = 0;
+    size_t retained_bytes = 0;
+    for (const TileView& t : out_tiles) {
+      retained_bytes = SaturatingAddSize(retained_bytes, t.EstimateBytes());
+    }
+    settle_grant_cache(retained_bytes);
     return std::make_shared<TileVectorSource>(
         std::move(out_tiles), "WindowOutput", std::move(consumer_guard_),
         std::move(grant_cache_));
@@ -10601,10 +11091,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
               });
     in_mem_rows_.clear();
     in_mem_rows_.reserve(generic_rows.size());
-    for (auto& sr : generic_rows) in_mem_rows_.push_back(std::move(sr.row));
+    size_t retained_bytes = 0;
+    for (auto& sr : generic_rows) {
+      retained_bytes =
+          SaturatingAddSize(retained_bytes, EstimateRowMemoryBytes(sr.row));
+      in_mem_rows_.push_back(std::move(sr.row));
+    }
+    std::vector<SequencedRow>().swap(generic_rows);
     topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
     topk_state_.reset();
     ranking_topk_active_ = false;
+    buffered_bytes_ = retained_bytes;
+    settle_grant_cache(retained_bytes);
     return Finalize(ctx);
   }
   if (preserve_input_order_ && !seq_rows.empty()) {
@@ -10622,6 +11120,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     for (auto& sr : seq_rows) {
       RETURN_IF_FAIL(emit_direct_row(std::move(sr.row)));
     }
+    std::vector<SequencedRow>().swap(seq_rows);
   }
   topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
   topk_state_.reset();
@@ -10629,10 +11128,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
   buffered_bytes_ = 0;
   if (emit_tiles) {
     RETURN_IF_FAIL(flush_tile_buf());
+    std::vector<Row>().swap(tile_row_buf);
+    size_t retained_bytes = 0;
+    for (const TileView& t : out_tiles) {
+      retained_bytes = SaturatingAddSize(retained_bytes, t.EstimateBytes());
+    }
+    settle_grant_cache(retained_bytes);
     return std::make_shared<TileVectorSource>(
         std::move(out_tiles), "WindowOutput", std::move(consumer_guard_),
         std::move(grant_cache_));
   }
+  size_t retained_bytes = 0;
+  for (const Row& r : out_rows) {
+    retained_bytes =
+        SaturatingAddSize(retained_bytes, EstimateRowMemoryBytes(r));
+  }
+  settle_grant_cache(retained_bytes);
   return std::make_shared<WindowBufferedSource>(
       output_schema_, std::move(out_rows), std::move(consumer_guard_),
       std::move(grant_cache_), outputs_.size(), "Window");
@@ -14559,16 +15070,26 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
     const bool allow_dense_part =
         RankingTopKState::ChooseDensePartSpan(in_mem_budget_) > 0;
 
+    for (auto& w : topk_workers_) {
+      if (w != nullptr && w->grant_cache.has_value()) {
+        w->grant_cache->FlushUnusedCache();
+      }
+    }
+
     for (size_t wi = 0; wi < topk_workers_.size(); ++wi) {
       auto& w = topk_workers_[wi];
       if (w == nullptr || w->topk_state == nullptr) {
+        if (w != nullptr && w->grant_cache.has_value()) {
+          w->grant_cache->ReleaseAll();
+        }
+        w.reset();
         continue;
-      }
-      if (w->grant_cache.has_value()) {
-        w->grant_cache->ReleaseAll();
       }
       if (st->limit == 0) {
         w->topk_state.reset();
+        if (w->grant_cache.has_value()) {
+          w->grant_cache->ReleaseAll();
+        }
         w.reset();
         continue;
       }
@@ -14630,6 +15151,9 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
             RankingTopKState::PartHeap* dst_ph = st->ResolvePartForStore(
                 src_st->store, cand.col_slot, allow_dense_part, in_mem_budget_,
                 &buffered_bytes_, &grant_cache_);
+            if (dst_ph == nullptr) {
+              return spill_remaining(ei, nullptr);
+            }
             if (const RankingTopKState::Entry* bound = st->RejectBound(*dst_ph);
                 bound != nullptr) {
               bool keep = st->with_ties;
@@ -14686,8 +15210,8 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
           RankingTopKState::PartHeap* dst_ph = st->ResolvePartForRow(
               cand.full_row, allow_dense_part, in_mem_budget_, &buffered_bytes_,
               &grant_cache_);
-
-          if (!st->TryPushCandidate(dst_ph, &cand, &buffered_bytes_,
+          if (dst_ph == nullptr ||
+              !st->TryPushCandidate(dst_ph, &cand, &buffered_bytes_,
                                     in_mem_budget_, &grant_cache_)) {
             return spill_remaining(ei + 1, &cand.full_row);
           }
@@ -14710,6 +15234,9 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
         }
       }
       w->topk_state.reset();
+      if (w->grant_cache.has_value()) {
+        w->grant_cache->ReleaseAll();
+      }
       w.reset();
     }
   }
