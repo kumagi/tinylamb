@@ -14118,5 +14118,77 @@ TEST(PipelineP3aTest, TransferFilterSaturationFollowsBloomLayout) {
   EXPECT_EQ(str_sink.BloomMaxBytes(0), 0U);
 }
 
+TEST(PipelineP3aTest, TransferFilterOverflowBloomSurvivesHighWorkerCounts) {
+  struct CaptureFilterSource final : PipelineSource {
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+        ValueType) override {
+      single[column] = group;
+      return true;
+    }
+    std::string Describe() const override { return "Capture"; }
+    std::map<slot_t, std::shared_ptr<const RuntimeFilterGroup>> single;
+  };
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{256} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 32);
+  // 1M string keys saturate the 256 KiB per-worker cap of 16+ workers
+  // (~3.8 keys/byte, split-block) but fit the 8-worker 512 KiB cap.
+  constexpr size_t kKeys = 1'000'000;
+  constexpr size_t kSatKeys = 7'200'000;
+  const Schema str_sc("s", {Column("s", ValueType::kVarChar)});
+  OocTransferFilterBuildSink str8({0}, {ValueType::kVarChar}, "Str8", {kKeys},
+                                  kKeys);
+  OocTransferFilterBuildSink str32({0}, {ValueType::kVarChar}, "Str32", {kKeys},
+                                   kKeys);
+  OocTransferFilterBuildSink sat8({0}, {ValueType::kInt64}, "Sat8", {kSatKeys},
+                                  kSatKeys);
+  OocTransferFilterBuildSink sat16({0}, {ValueType::kInt64}, "Sat16",
+                                   {kSatKeys}, kSatKeys);
+  OocTransferFilterBuildSink unknown16({0}, {ValueType::kVarChar}, "Unknown16");
+  auto target = std::make_shared<CaptureFilterSource>();
+  std::vector<std::string> keys;
+  for (int i = 0; i < 4096; ++i) {
+    keys.push_back("key_" + std::to_string(i * 7919));
+  }
+
+  ASSERT_SUCCESS(str8.Init(&ctx, 8));
+  ASSERT_SUCCESS(sat8.Init(&ctx, 8));
+  ASSERT_SUCCESS(sat16.Init(&ctx, 16));
+  ASSERT_SUCCESS(unknown16.Init(&ctx, 16));
+  {
+    OocTransferFilterBuildSink str16({0}, {ValueType::kVarChar}, "Str16",
+                                     {kKeys}, kKeys);
+    str16.AddTarget(target, {0});
+    ASSERT_SUCCESS(str16.Init(&ctx, 16));
+    ASSERT_EQ(str16.BloomMaxBytes(0), size_t{512} << 10);
+    DataChunk ch(str_sc, keys.size());
+    for (const std::string& k : keys) {
+      ch.Append(Row({Value(std::string(k))}));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(str16, &ctx, 3, ch));
+    ASSERT_SUCCESS(str16.OnSpillRequested(&ctx, 3));
+    ASSERT_SUCCESS(str16.Combine(&ctx));
+    ASSERT_TRUE(str16.Finalize(&ctx).HasValue());
+  }
+  ASSERT_SUCCESS(str32.Init(&ctx, 32));
+
+  EXPECT_EQ(str8.BloomMaxBytes(0), size_t{512} << 10);
+  EXPECT_EQ(str32.BloomMaxBytes(0), size_t{512} << 10);
+  EXPECT_EQ(sat8.BloomMaxBytes(0), 0U);
+  EXPECT_EQ(sat16.BloomMaxBytes(0), 0U);
+  EXPECT_EQ(unknown16.BloomMaxBytes(0), size_t{256} << 10);
+  ASSERT_TRUE(target->single.contains(0));
+  for (const std::string& k : keys) {
+    ASSERT_FALSE(target->single[0]->RejectString(k)) << k;
+  }
+  target.reset();
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -14021,10 +14021,36 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
       budget_bytes_ / worker_count_ / bloom_denom / 2;
   // A zero operator budget means unlimited (the OOC sink convention), so it
   // keeps the aggregate per-worker cap instead of disabling every Bloom.
-  const size_t col_cap = (ctx == nullptr || budget_bytes_ == 0)
-                             ? ClampRptBloomBudgetBytes(aggregate_worker_cap)
-                             : ClampRptBloomBudgetBytes(std::min(
-                                   worker_bloom_share, aggregate_worker_cap));
+  const auto budget_bounded_cap = [&](size_t worker_cap) {
+    return (ctx == nullptr || budget_bytes_ == 0)
+               ? ClampRptBloomBudgetBytes(worker_cap)
+               : ClampRptBloomBudgetBytes(
+                     std::min(worker_bloom_share, worker_cap));
+  };
+  const size_t col_cap = budget_bounded_cap(aggregate_worker_cap);
+  // Above 8 workers the aggregate cap shrinks each worker's Bloom below the
+  // 8-worker size, so a key set that 8 workers would publish saturates and
+  // loses its exact-set overflow fallback. Such a key set may use the
+  // 8-worker cap instead, still bounded by the worker's budget share. These
+  // Blooms are only allocated on overflow and are charged to ctx->grant.
+  constexpr size_t kOverflowFallbackWorkers = 8;
+  const size_t overflow_cap = std::max(
+      col_cap,
+      budget_bounded_cap(kMaxRptBloomBytes / kOverflowFallbackWorkers));
+  // Bloom bytes for `keys`: `col_cap` unless the estimate saturates it, then
+  // `overflow_cap` unless that saturates too (0 = no Bloom).
+  const auto bloom_bytes_for = [&](size_t keys, bool known_expected,
+                                   bool split_block) -> size_t {
+    for (const size_t cap : {col_cap, overflow_cap}) {
+      if (cap > 0 && (!known_expected ||
+                      EstimatedBlockedBloomFpr(keys, cap, split_block) <=
+                          BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+        return BlockedBloomRuntimeFilter::BoundedBytesForKeys(keys, cap,
+                                                              split_block);
+      }
+    }
+    return 0;
+  };
   const size_t fallback_keys = std::max<size_t>(1, (col_cap / 3) * 2);
   bool all_ndv_known = !column_metas_.empty();
   size_t tuple_ndv_prod = 1;
@@ -14049,16 +14075,8 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
     // INT64/DATE/DOUBLE keys demote to the register-blocked layout.
     const bool split_block =
         !IsIntOrDate(meta.type) && meta.type != ValueType::kDouble;
-    const bool bloom_saturated =
-        known_expected && col_cap > 0 &&
-        EstimatedBlockedBloomFpr(meta.bloom_expected_keys, col_cap,
-                                 split_block) >
-            BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr;
     meta.bloom_max_bytes =
-        (col_cap > 0 && !bloom_saturated)
-            ? BlockedBloomRuntimeFilter::BoundedBytesForKeys(
-                  meta.bloom_expected_keys, col_cap, split_block)
-            : 0;
+        bloom_bytes_for(meta.bloom_expected_keys, known_expected, split_block);
   }
   if (track_tuple_ && col_cap > 0) {
     size_t expected = all_ndv_known ? tuple_ndv_prod : src_est_rows_;
@@ -14069,16 +14087,8 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
       expected = src_est_rows_;
     }
     tuple_expected_keys_ = expected;
-    const bool tuple_saturated =
-        known_expected &&
-        EstimatedBlockedBloomFpr(tuple_expected_keys_, col_cap,
-                                 /*split_block=*/true) >
-            BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr;
-    tuple_bloom_max_bytes_ =
-        tuple_saturated
-            ? 0
-            : BlockedBloomRuntimeFilter::BoundedBytesForKeys(
-                  tuple_expected_keys_, col_cap, /*split_block=*/true);
+    tuple_bloom_max_bytes_ = bloom_bytes_for(
+        tuple_expected_keys_, known_expected, /*split_block=*/true);
   } else {
     tuple_expected_keys_ = 0;
     tuple_bloom_max_bytes_ = 0;
