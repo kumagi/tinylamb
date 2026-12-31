@@ -4981,6 +4981,8 @@ TEST(RboSargPropagationTest, CteAndGroupByAuditRegressions) {
   const Expression cnt_star = AggregateExpressionExp(
       AggregationType::kCount, ColumnValueExp(ColumnName("", "*")));
 
+  EXPECT_TRUE(run_agg_left_join({NamedExpression("k", col("r", "k"))},
+                                col("", "k"), "k"));
   EXPECT_FALSE(run_agg_left_join(
       {NamedExpression("g", col("r", "k")), NamedExpression("k", cnt_star)},
       col("", "k"), "k"));
@@ -5006,9 +5008,12 @@ TEST(RboSargPropagationTest, CteAndGroupByAuditRegressions) {
       col("r", "k"), "s"));
 
   // P1 #2: SplitProjAggGroupKeyConjuncts rejects case-mismatched and qualified
-  // references to an aggregate output shadowing a grouping key.
+  // references to an aggregate output shadowing a grouping key (note exact
+  // qualified `p.k` is intentionally exposed as the grouping key by
+  // TryPushFilterOnce, so we test `K`, `k`, `agg.k`, and `p.K`).
   for (const ColumnName& ref_col :
-       {ColumnName("", "K"), ColumnName("agg", "k"), ColumnName("p", "k")}) {
+       {ColumnName("", "K"), ColumnName("", "k"), ColumnName("agg", "k"),
+        ColumnName("p", "K")}) {
     cascades::Memo memo = make_memo();
     plan_ir::CteMeta meta;
     meta.name = "c";
@@ -5086,7 +5091,20 @@ TEST(RboSargPropagationTest, CteAndGroupByAuditRegressions) {
              .sort_ascending = {true}},
           std::move(a));
       jrels = {"a", "l"};
+    } else if (mode == 4) {
+      rhs = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kDistinct,
+             .target_list = {NamedExpression("z", col("a", "z"))}},
+          std::move(a));
+      jrels = {"a", "l"};
     } else {
+      NodePtr left_in = std::move(a);
+      if (mode == 5) {
+        left_in = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kDistinct,
+               .target_list = {NamedExpression("z", col("a", "z"))}},
+            std::move(left_in));
+      }
       NodePtr b = normalize::MakeLogicalNode(
           LE{.operation = LO::kScan, .table = "b"}, {}, {"b"});
       Expression jpred = eq(col("a", "id"), col("b", "id"));
@@ -5100,7 +5118,7 @@ TEST(RboSargPropagationTest, CteAndGroupByAuditRegressions) {
             eq(BinaryExpressionExp(i64(1), BO::kDivide, col("b", "z")), i64(1));
       }
       std::vector<NodePtr> rkids;
-      rkids.push_back(std::move(a));
+      rkids.push_back(std::move(left_in));
       rkids.push_back(std::move(b));
       rhs = normalize::MakeLogicalNode(LE{.operation = LO::kJoin,
                                           .predicate = std::move(jpred),
@@ -5128,6 +5146,8 @@ TEST(RboSargPropagationTest, CteAndGroupByAuditRegressions) {
   EXPECT_FALSE(run_nested_rhs(1));  // throwing sibling scan_filter on b
   EXPECT_FALSE(run_nested_rhs(2));  // throwing sort key above a
   EXPECT_TRUE(run_nested_rhs(3));   // safe inner join on RHS
+  EXPECT_FALSE(run_nested_rhs(4));  // DISTINCT ON directly above a
+  EXPECT_FALSE(run_nested_rhs(5));  // DISTINCT ON inside RHS join
 }
 
 }  // namespace

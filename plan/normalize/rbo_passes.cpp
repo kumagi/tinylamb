@@ -6799,6 +6799,11 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
         rhs_walk_ok = false;
         break;
       }
+    } else if (re.operation == LO::kDistinct) {
+      if (!re.target_list.empty()) {
+        rhs_walk_ok = false;
+        break;
+      }
     } else if (re.operation == LO::kProjection) {
       if (require_safe_dst_ops &&
           (re.target_list.empty() ||
@@ -7010,7 +7015,7 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
                self(self, *n.kids[0], target, depth + 1);
       }
       if (op == LO::kDistinct) {
-        return n.kids.size() == 1 && n.kids[0] &&
+        return e.target_list.empty() && n.kids.size() == 1 && n.kids[0] &&
                self(self, *n.kids[0], target, depth + 1);
       }
       if (op == LO::kSort) {
