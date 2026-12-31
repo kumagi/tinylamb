@@ -23731,24 +23731,25 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const bool defer_single_int_prefetch =
       use_prefetch && !use_varchar_keys && ng == 1 && !key_all_null[0] &&
       key_ptrs[0] != nullptr && key_dbl_ptrs[0] == nullptr &&
-      !group_limit_stop && !always_spill && !partition_.Partitioned() &&
-      active_rows <= kDefaultVectorSize;
+      !group_limit_stop && shared_limit_filter_ == nullptr && !always_spill &&
+      !partition_.Partitioned() && active_rows <= kDefaultVectorSize;
   const bool defer_int_pair_prefetch =
       use_prefetch && !use_varchar_keys && ng == 2 && !key_all_null[0] &&
       !key_all_null[1] && key_ptrs[0] != nullptr && key_ptrs[1] != nullptr &&
       key_dbl_ptrs[0] == nullptr && key_dbl_ptrs[1] == nullptr &&
-      !group_limit_stop && !always_spill && !partition_.Partitioned() &&
-      active_rows <= kDefaultVectorSize;
+      !group_limit_stop && shared_limit_filter_ == nullptr && !always_spill &&
+      !partition_.Partitioned() && active_rows <= kDefaultVectorSize;
   const bool defer_single_varchar_prefetch =
       use_prefetch && use_varchar_keys && ng == 1 && !key_all_null[0] &&
       key_str_ptrs[0] != nullptr && key_dict_codes[0] == nullptr &&
       key_dict_codes16[0] == nullptr && compact_->num_str_keys == 1 &&
-      compact_->str_key_ord[0] == 0 && !group_limit_stop && !always_spill &&
+      compact_->str_key_ord[0] == 0 && !group_limit_stop &&
+      shared_limit_filter_ == nullptr && !always_spill &&
       !partition_.Partitioned() && active_rows <= kDefaultVectorSize;
   size_t mixed_varchar_slot = SIZE_MAX;
   if (use_varchar_keys && ng >= 2 && ng <= 4 && compact_->num_str_keys == 1 &&
-      !group_limit_stop && !always_spill && !partition_.Partitioned() &&
-      active_rows <= kDefaultVectorSize) {
+      !group_limit_stop && shared_limit_filter_ == nullptr && !always_spill &&
+      !partition_.Partitioned() && active_rows <= kDefaultVectorSize) {
     bool ok = true;
     size_t found_slot = SIZE_MAX;
     for (size_t k = 0; k < ng; ++k) {
@@ -23776,8 +23777,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       use_prefetch && mixed_varchar_slot != SIZE_MAX;
   bool int_multi_eligible = false;
   if (!use_varchar_keys && ng >= 3 && ng <= 4 && !group_limit_stop &&
-      !always_spill && !partition_.Partitioned() &&
-      active_rows <= kDefaultVectorSize) {
+      shared_limit_filter_ == nullptr && !always_spill &&
+      !partition_.Partitioned() && active_rows <= kDefaultVectorSize) {
     int_multi_eligible = true;
     for (size_t k = 0; k < ng; ++k) {
       if (key_all_null[k] || key_ptrs[k] == nullptr ||
@@ -25135,7 +25136,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         !key_all_null[0] && !key_all_null[1] && key_ptrs[0] != nullptr &&
         key_ptrs[1] != nullptr && key_dbl_ptrs[0] == nullptr &&
         key_dbl_ptrs[1] == nullptr && !group_limit_stop &&
-        !large_any_str_tile && !always_spill && !partition_.Partitioned() &&
+        shared_limit_filter_ == nullptr && !large_any_str_tile &&
+        !always_spill && !partition_.Partitioned() &&
         agg_batch_start == tile_start && active_rows <= kDefaultVectorSize) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       const size_t count = active_rows - tile_start;
@@ -25217,9 +25219,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         !key_all_null[0] && key_str_ptrs[0] != nullptr &&
         key_dict_codes[0] == nullptr && key_dict_codes16[0] == nullptr &&
         compact_->num_str_keys == 1 && compact_->str_key_ord[0] == 0 &&
-        !group_limit_stop && !large_any_str_tile && !always_spill &&
-        !partition_.Partitioned() && agg_batch_start == tile_start &&
-        active_rows <= kDefaultVectorSize) {
+        !group_limit_stop && shared_limit_filter_ == nullptr &&
+        !large_any_str_tile && !always_spill && !partition_.Partitioned() &&
+        agg_batch_start == tile_start && active_rows <= kDefaultVectorSize) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       const size_t count = active_rows - tile_start;
       const size_t cur_ng = compact_->num_groups;
@@ -25502,7 +25504,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       ensure_general_prefetch_hashes();
     }
     bool use_two_phase = false;
-    if (group_limit_stop || large_any_str_tile) {
+    if (group_limit_stop || shared_limit_filter_ != nullptr ||
+        large_any_str_tile) {
       use_two_phase = false;
     } else if (compact_->miss_split_skip_tiles > 0) {
       --compact_->miss_split_skip_tiles;
