@@ -6765,6 +6765,195 @@ size_t TransferInequalityBounds(const Memo& m, PropCache& props, NodePtr& node,
   return rw;
 }
 
+// Propagates transferable single-column filters on `src_col` from a unique scan
+// (or filterable shared-CTE) leaf in `src_side` to the matching leaf for
+// `dst_col` inside `dst_side`, walking through unary Selection, Projection,
+// Distinct, and Aggregation (when `dst_col` resolves to a grouping key). Never
+// descends into kOuterJoin. When `require_safe_dst_ops` is true, guards every
+// crossed operator and the destination leaf's existing scan_filter so dropping
+// non-matching rows on `dst_side` cannot suppress a runtime error.
+size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
+                                      NodePtr& dst_side, const Col& src_col,
+                                      const Col& dst_col, bool bl,
+                                      bool require_safe_dst_ops,
+                                      PropCache& props) {
+  if (src_col.schema.empty() || !src_side || !dst_side) {
+    return 0;
+  }
+  NodePtr* fs = LookupUniqueScanSlot(src_side, src_col.schema);
+  if (fs == nullptr || !(*fs)->scan_filter) {
+    return 0;
+  }
+  NodePtr* rhs_target = &dst_side;
+  bool rhs_walk_ok = true;
+  bool crossed_agg = false;
+  Col cur_rcol = dst_col;
+  while (*rhs_target != nullptr &&
+         rd::OneOf((*rhs_target)->expr.operation, LO::kAggregation,
+                   LO::kDistinct, LO::kProjection, LO::kSelection) &&
+         (*rhs_target)->kids.size() == 1 && !(*rhs_target)->sample_barrier) {
+    const LE& re = (*rhs_target)->expr;
+    if (re.operation == LO::kSelection) {
+      if (require_safe_dst_ops && rd::HasPred(re) &&
+          !rd::SafePlannerExpression(m, *re.predicate)) {
+        rhs_walk_ok = false;
+        break;
+      }
+    } else if (re.operation == LO::kProjection) {
+      if (require_safe_dst_ops &&
+          (re.target_list.empty() ||
+           rg::any_of(re.target_list, [&](const NE& t) {
+             return !t.expression ||
+                    (!rd::IsCol(t.expression) &&
+                     !rd::SafePlannerExpression(m, t.expression));
+           }))) {
+        rhs_walk_ok = false;
+        break;
+      }
+      if (!re.target_list.empty()) {
+        bool mapped = false;
+        for (const NE& t : re.target_list) {
+          const Str out_name =
+              !t.name.empty()
+                  ? t.name
+                  : (rd::IsCol(t.expression) ? rd::ColOf(t.expression).name
+                                             : Str{});
+          if (!out_name.empty() && IdentifierEquals(out_name, cur_rcol.name)) {
+            if (rd::IsCol(t.expression)) {
+              cur_rcol = rd::ColOf(t.expression);
+              mapped = true;
+            }
+            break;
+          }
+        }
+        if (!mapped) {
+          rhs_walk_ok = false;
+          break;
+        }
+      }
+    } else if (re.operation == LO::kAggregation) {
+      if (!(*rhs_target)->kids[0]) {
+        rhs_walk_ok = false;
+        break;
+      }
+      if (require_safe_dst_ops) {
+        if (rd::HasPred(re) && !rd::SafePlannerExpression(m, *re.predicate)) {
+          rhs_walk_ok = false;
+          break;
+        }
+        const LogicalNode& agg_in = *(*rhs_target)->kids[0];
+        const bool targets_ok = rg::all_of(re.target_list, [&](const NE& t) {
+          if (AggTargetSafeToDrop(m, agg_in, t)) {
+            return true;
+          }
+          if (!t.expression || t.expression->Type() != TT::kAggregateExp) {
+            return false;
+          }
+          const auto& a = t.expression->AsAggregateExpression();
+          if (!rd::SimpleAgg(a) ||
+              a.GetNullHandling() != NullHandling::kDefault ||
+              !rd::OneOf(a.GetType(), AT::kSum, AT::kAvg) || !a.Child() ||
+              CteExprHasHardThrow(m, a.Child())) {
+            return false;
+          }
+          if (rd::IsCol(a.Child())) {
+            const Column* cm = rd::LookupMemoCol(m, rd::ColOf(a.Child()));
+            if (cm != nullptr &&
+                (cm->IsBool() || cm->IsVector() ||
+                 !rd::OneOf(cm->Type(), VT::kInt64, VT::kDouble))) {
+              return false;
+            }
+          }
+          return true;
+        });
+        if (!targets_ok) {
+          rhs_walk_ok = false;
+          break;
+        }
+      }
+      for (const NE& t : re.target_list) {
+        if (!t.name.empty() && IdentifierEquals(t.name, cur_rcol.name) &&
+            rd::IsCol(t.expression)) {
+          cur_rcol = rd::ColOf(t.expression);
+          break;
+        }
+      }
+      const auto& gkeys =
+          re.grouping_sets.empty() ? re.partition_by : re.grouping_sets;
+      const bool in_gkeys = rg::any_of(gkeys, [&](const Expr& g) {
+        if (!rd::IsCol(g)) {
+          return false;
+        }
+        const Col& gc = rd::ColOf(g);
+        if (!IdentifierEquals(gc.name, cur_rcol.name)) {
+          return false;
+        }
+        if (cur_rcol.schema.empty() || gc.schema.empty() ||
+            IdentifierEquals(gc.schema, cur_rcol.schema)) {
+          if (!gc.schema.empty()) {
+            cur_rcol = gc;
+          }
+          return true;
+        }
+        return false;
+      });
+      if (!in_gkeys) {
+        rhs_walk_ok = false;
+        break;
+      }
+      crossed_agg = true;
+    }
+    rhs_target = &(*rhs_target)->kids[0];
+  }
+  if (!rhs_walk_ok || *rhs_target == nullptr) {
+    return 0;
+  }
+  if (cur_rcol.schema.empty() && (*rhs_target)->relations.size() == 1) {
+    cur_rcol.schema = (*rhs_target)->relations[0];
+  }
+  if (cur_rcol.schema.empty() ||
+      !rd::ColumnsProvenSameEcType(m, src_col, cur_rcol)) {
+    return 0;
+  }
+  NodePtr* ts = LookupUniqueScanSlot(*rhs_target, cur_rcol.schema);
+  if (ts == nullptr || ts == fs) {
+    return 0;
+  }
+  if (require_safe_dst_ops && (*ts)->scan_filter &&
+      !rd::SafePlannerExpression(m, (*ts)->scan_filter)) {
+    return 0;
+  }
+  size_t rw = 0;
+  const Expr f = (*fs)->scan_filter;
+  bool inferred_eq = false;
+  for (const Expr& fc : SplitConjuncts(f)) {
+    rd::ForEachTransferableFilter(
+        fc, /*norm_eq_left=*/true,
+        [&](const Col& col, bool is_eq, const auto& mk) {
+          if (col == src_col && !(is_eq && inferred_eq) &&
+              CanTransferConjunct(m, fc, src_col, cur_rcol)) {
+            const Expr pushed = mk(cur_rcol);
+            if (require_safe_dst_ops && crossed_agg &&
+                ExprHasNonBinaryCollation(m, (*ts)->relations, pushed)) {
+              return;
+            }
+            if (rd::SafePlannerPushdownExpression(m, pushed)) {
+              const auto res = MergeFilterIntoScanSlot(m, *ts, pushed, bl);
+              if (res == MergeScanResult::kMerged ||
+                  res == MergeScanResult::kFoldedFalse) {
+                inferred_eq |= is_eq;
+                ++rw;
+                props.Invalidate();
+              } else if (res == MergeScanResult::kUnchanged) {
+                inferred_eq |= is_eq;
+              }
+            }
+          }
+        });
+  }
+  return rw;
+}
+
 size_t TreeEquivPropRec(const Memo& m,
                         PropCache& props,  // NOLINT(misc-no-recursion)
                         NodePtr& node, bool parent_is_pure_inner = false) {
@@ -6777,11 +6966,34 @@ size_t TreeEquivPropRec(const Memo& m,
     rw += TreeEquivPropRec(m, props, kid, self_pure_inner);
   }
 
+  const auto match_cross_eq =
+      [](const Expr& c, const StrSet& src_rels,
+         const StrSet& dst_rels) -> std::optional<std::pair<Col, Col>> {
+    const auto eq = rd::MatchColEq(c);
+    if (!eq) {
+      return std::nullopt;
+    }
+    const auto fits = [](const Col& s, const Col& d, const StrSet& sr,
+                         const StrSet& dr) {
+      return !s.schema.empty() && sr.contains(s.schema) &&
+             (d.schema.empty() ||
+              (dr.contains(d.schema) && !sr.contains(d.schema)));
+    };
+    if (fits(eq->first, eq->second, src_rels, dst_rels)) {
+      return std::pair{eq->first, eq->second};
+    }
+    if (fits(eq->second, eq->first, src_rels, dst_rels)) {
+      return std::pair{eq->second, eq->first};
+    }
+    return std::nullopt;
+  };
+
   // infer_join_predicates + OR envelope + redundant_join_predicate_elimination
   if (node->expr.operation == LO::kJoin && node->expr.join_type == 0 &&
       rd::HasPred(node->expr)) {
     const bool bl = node->branch_local;
-    if (!node->sample_barrier && !SubtreeBlocksScanPush(*node)) {
+    const bool blocked = node->sample_barrier || SubtreeBlocksScanPush(*node);
+    if (!blocked) {
       const auto transfer = [&](const Col& from, const Col& to) {
         if (from.schema.empty() || to.schema.empty() ||
             !rd::ColumnsProvenSameEcType(m, from, to)) {
@@ -6831,6 +7043,52 @@ size_t TreeEquivPropRec(const Memo& m,
         }
       }
     }
+    if (!node->sample_barrier && node->kids.size() == 2) {
+      const StrSet lrels = rd::RelSet(node->kids[0]->relations);
+      const StrSet rrels = rd::RelSet(node->kids[1]->relations);
+      for (const Expr& c : SplitConjuncts(*node->expr.predicate)) {
+        if (const auto lr = match_cross_eq(c, lrels, rrels)) {
+          if (blocked || lr->second.schema.empty() ||
+              LookupUniqueScanSlot(node->kids[1], lr->second.schema) ==
+                  nullptr) {
+            rw += PropagateEquiFilterIntoSubtree(
+                m, node->kids[0], node->kids[1], lr->first, lr->second, bl,
+                /*require_safe_dst_ops=*/true, props);
+          }
+        }
+        if (const auto rl = match_cross_eq(c, rrels, lrels)) {
+          if (blocked || rl->second.schema.empty() ||
+              LookupUniqueScanSlot(node->kids[0], rl->second.schema) ==
+                  nullptr) {
+            rw += PropagateEquiFilterIntoSubtree(
+                m, node->kids[1], node->kids[0], rl->first, rl->second, bl,
+                /*require_safe_dst_ops=*/true, props);
+          }
+        }
+      }
+    }
+  }
+
+  // Preserved -> nullable equi-filter propagation for LEFT/RIGHT outer joins
+  // (never FULL OUTER, never nullable -> preserved). Because `=` is
+  // null-rejecting, rows on the nullable side failing a filter on the
+  // preserved key can never match; unmatched preserved rows keep their NULL
+  // padding.
+  if (node->expr.operation == LO::kOuterJoin &&
+      (node->expr.join_type == 0 || node->expr.join_type == 1) &&
+      node->kids.size() == 2 && rd::HasPred(node->expr) &&
+      !node->sample_barrier) {
+    const size_t src_idx = node->expr.join_type == 0 ? 0U : 1U;
+    const size_t dst_idx = 1U - src_idx;
+    const StrSet srels = rd::RelSet(node->kids[src_idx]->relations);
+    const StrSet drels = rd::RelSet(node->kids[dst_idx]->relations);
+    for (const Expr& c : SplitConjuncts(*node->expr.predicate)) {
+      if (const auto sd = match_cross_eq(c, srels, drels)) {
+        rw += PropagateEquiFilterIntoSubtree(
+            m, node->kids[src_idx], node->kids[dst_idx], sd->first, sd->second,
+            node->branch_local, /*require_safe_dst_ops=*/true, props);
+      }
+    }
   }
 
   // semi_join_rhs_predicate_pushdown (#inpush): for L ⋉_{l.k = r.k} R, any
@@ -6839,127 +7097,13 @@ size_t TreeEquivPropRec(const Memo& m,
   // grouping key), because rows in R failing the filter can never match L.
   if (node->expr.operation == LO::kSemiJoin && node->kids.size() == 2 &&
       rd::HasPred(node->expr) && !node->sample_barrier) {
-    const bool bl = node->branch_local;
     const StrSet lrels = rd::RelSet(node->kids[0]->relations);
     const StrSet rrels = rd::RelSet(node->kids[1]->relations);
     for (const Expr& c : SplitConjuncts(*node->expr.predicate)) {
-      const auto eq = rd::MatchColEq(c);
-      if (!eq) {
-        continue;
-      }
-      Col lcol, rcol;
-      if (!eq->first.schema.empty() && lrels.contains(eq->first.schema) &&
-          (eq->second.schema.empty() || rrels.contains(eq->second.schema))) {
-        lcol = eq->first;
-        rcol = eq->second;
-      } else if (!eq->second.schema.empty() &&
-                 lrels.contains(eq->second.schema) &&
-                 (eq->first.schema.empty() ||
-                  rrels.contains(eq->first.schema))) {
-        lcol = eq->second;
-        rcol = eq->first;
-      } else {
-        continue;
-      }
-      NodePtr* fs = LookupUniqueScanSlot(node->kids[0], lcol.schema);
-      if (fs == nullptr || !(*fs)->scan_filter) {
-        continue;
-      }
-      NodePtr* rhs_target = &node->kids[1];
-      bool rhs_walk_ok = true;
-      Col cur_rcol = rcol;
-      while (*rhs_target != nullptr &&
-             rd::OneOf((*rhs_target)->expr.operation, LO::kAggregation,
-                       LO::kDistinct, LO::kProjection, LO::kSelection) &&
-             (*rhs_target)->kids.size() == 1 &&
-             !(*rhs_target)->sample_barrier) {
-        const LE& re = (*rhs_target)->expr;
-        if (re.operation == LO::kProjection) {
-          if (!re.target_list.empty()) {
-            bool mapped = false;
-            for (const NE& t : re.target_list) {
-              const Str out_name =
-                  !t.name.empty()
-                      ? t.name
-                      : (rd::IsCol(t.expression) ? rd::ColOf(t.expression).name
-                                                 : Str{});
-              if (!out_name.empty() &&
-                  IdentifierEquals(out_name, cur_rcol.name)) {
-                if (rd::IsCol(t.expression)) {
-                  cur_rcol = rd::ColOf(t.expression);
-                  mapped = true;
-                }
-                break;
-              }
-            }
-            if (!mapped) {
-              rhs_walk_ok = false;
-              break;
-            }
-          }
-        } else if (re.operation == LO::kAggregation) {
-          const auto& gkeys =
-              re.grouping_sets.empty() ? re.partition_by : re.grouping_sets;
-          const bool in_gkeys = rg::any_of(gkeys, [&](const Expr& g) {
-            if (!rd::IsCol(g)) {
-              return false;
-            }
-            const Col& gc = rd::ColOf(g);
-            if (!IdentifierEquals(gc.name, cur_rcol.name)) {
-              return false;
-            }
-            if (cur_rcol.schema.empty() || gc.schema.empty() ||
-                IdentifierEquals(gc.schema, cur_rcol.schema)) {
-              if (!gc.schema.empty()) {
-                cur_rcol = gc;
-              }
-              return true;
-            }
-            return false;
-          });
-          if (!in_gkeys) {
-            rhs_walk_ok = false;
-            break;
-          }
-        }
-        rhs_target = &(*rhs_target)->kids[0];
-      }
-      if (!rhs_walk_ok || *rhs_target == nullptr) {
-        continue;
-      }
-      if (cur_rcol.schema.empty() && (*rhs_target)->relations.size() == 1) {
-        cur_rcol.schema = (*rhs_target)->relations[0];
-      }
-      if (cur_rcol.schema.empty() ||
-          !rd::ColumnsProvenSameEcType(m, lcol, cur_rcol)) {
-        continue;
-      }
-      NodePtr* ts = LookupUniqueScanSlot(*rhs_target, cur_rcol.schema);
-      if (ts == nullptr) {
-        continue;
-      }
-      const Expr f = (*fs)->scan_filter;
-      bool inferred_eq = false;
-      for (const Expr& fc : SplitConjuncts(f)) {
-        rd::ForEachTransferableFilter(
-            fc, /*norm_eq_left=*/true,
-            [&](const Col& col, bool is_eq, const auto& mk) {
-              if (col == lcol && !(is_eq && inferred_eq) &&
-                  CanTransferConjunct(m, fc, lcol, cur_rcol)) {
-                const Expr pushed = mk(cur_rcol);
-                if (rd::SafePlannerPushdownExpression(m, pushed)) {
-                  const auto res = MergeFilterIntoScanSlot(m, *ts, pushed, bl);
-                  if (res == MergeScanResult::kMerged ||
-                      res == MergeScanResult::kFoldedFalse) {
-                    inferred_eq |= is_eq;
-                    ++rw;
-                    props.Invalidate();
-                  } else if (res == MergeScanResult::kUnchanged) {
-                    inferred_eq |= is_eq;
-                  }
-                }
-              }
-            });
+      if (const auto lr = match_cross_eq(c, lrels, rrels)) {
+        rw += PropagateEquiFilterIntoSubtree(
+            m, node->kids[0], node->kids[1], lr->first, lr->second,
+            node->branch_local, /*require_safe_dst_ops=*/false, props);
       }
     }
   }

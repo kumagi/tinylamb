@@ -4337,5 +4337,254 @@ TEST(RboSargPropagationTest, TotalAggregatesClearCteMayThrowBarrier) {
   EXPECT_EQ(sum_rows[1].values_[0].value.int_value, 9);
 }
 
+TEST(RboSargPropagationTest, EquiFilterPropagatesAcrossOuterAndInnerGroupBy) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+
+  const auto eq = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kEquals, std::move(b));
+  };
+  const auto run_cte_join = [&](LO join_op, uint8_t join_type,
+                                bool filter_on_left, AggregationType agg_type,
+                                bool cte_may_throw, bool run_cte_pass,
+                                bool group_by_state, bool mismatch_collation,
+                                bool throwing_dst_sel, bool throwing_dst_proj) {
+    cascades::Memo memo;
+    Column c2_state(ColumnName("c2", "state"), ValueType::kVarChar);
+    if (mismatch_collation) {
+      c2_state.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    }
+    const Schema p_sc("p",
+                      {Column(ColumnName("p", "state"), ValueType::kVarChar),
+                       Column(ColumnName("p", "amt"), ValueType::kInt64),
+                       Column(ColumnName("p", "x"), ValueType::kInt64)});
+    const Schema c1_sc("c1",
+                       {Column(ColumnName("c1", "state"), ValueType::kVarChar),
+                        Column(ColumnName("c1", "amt"), ValueType::kInt64),
+                        Column(ColumnName("c1", "x"), ValueType::kInt64)});
+    const Schema c2_sc(
+        "c2", {c2_state, Column(ColumnName("c2", "amt"), ValueType::kInt64),
+               Column(ColumnName("c2", "x"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c1_sc}, {"c2", c2_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "ctr";
+    meta.may_throw_must_preserve = cte_may_throw;
+    meta.output_schema = c1_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+
+    NodePtr prod_scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "p"}, {}, {"p"});
+    NodePtr prod_proj = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("state",
+                               ColumnValueExp(ColumnName("p", "state"))),
+               NamedExpression("amt", ColumnValueExp(ColumnName("p", "amt"))),
+               NamedExpression("x", ColumnValueExp(ColumnName("p", "x")))}},
+        std::move(prod_scan));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "ctr", .cte_id = cid},
+        std::move(prod_proj));
+
+    NodePtr c1 = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                               .table = "c1",
+                                               .cte_name = "ctr",
+                                               .cte_id = cid},
+                                            {}, {"c1"});
+    NodePtr c2 = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                               .table = "c2",
+                                               .cte_name = "ctr",
+                                               .cte_id = cid},
+                                            {}, {"c2"});
+    if (filter_on_left) {
+      c1->scan_filter = eq(ColumnValueExp(ColumnName("c1", "state")),
+                           ConstantValueExp(Value("IN")));
+    } else {
+      c2->scan_filter = eq(ColumnValueExp(ColumnName("c2", "state")),
+                           ConstantValueExp(Value("IN")));
+    }
+
+    NodePtr rhs = std::move(c2);
+    if (throwing_dst_sel) {
+      rhs = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kSelection,
+             .predicate =
+                 eq(BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                        BO::kDivide,
+                                        ColumnValueExp(ColumnName("c2", "x"))),
+                    ConstantValueExp(Value(int64_t{1})))},
+          std::move(rhs));
+    }
+    if (throwing_dst_proj) {
+      rhs = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection,
+             .target_list = {
+                 NamedExpression("state",
+                                 ColumnValueExp(ColumnName("c2", "state"))),
+                 NamedExpression(
+                     "amt",
+                     BinaryExpressionExp(
+                         ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                         ColumnValueExp(ColumnName("c2", "x"))))}},
+          std::move(rhs));
+    }
+    std::vector<Expression> gsets;
+    if (group_by_state) {
+      gsets.push_back(ColumnValueExp(ColumnName("c2", "state")));
+    }
+    NodePtr agg = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {
+               NamedExpression("state",
+                               ColumnValueExp(ColumnName("c2", "state"))),
+               NamedExpression("m", AggregateExpressionExp(
+                                        agg_type, ColumnValueExp(ColumnName(
+                                                      "c2", "amt"))))},
+           .grouping_sets = std::move(gsets)},
+        std::move(rhs));
+    std::vector<NodePtr> jkids;
+    jkids.push_back(std::move(c1));
+    jkids.push_back(std::move(agg));
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = join_op,
+           .predicate = eq(ColumnValueExp(ColumnName("c1", "state")),
+                           ColumnValueExp(ColumnName("c2", "state"))),
+           .join_type = join_type},
+        std::move(jkids), {"c1", "c2"});
+    NodePtr scope = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("state",
+                               ColumnValueExp(ColumnName("c1", "state"))),
+               NamedExpression("m", ColumnValueExp(ColumnName("", "m")))}},
+        std::move(join));
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(scope));
+    NodePtr anchor = normalize::MakeLogicalNode(
+        LE{.operation = LO::kCteAnchor, .cte_name = "ctr", .cte_id = cid},
+        std::move(akids), {"c1", "c2"});
+    normalize::LogicalTree tree{.root = std::move(anchor),
+                                .context_memo = &memo};
+
+    normalize::RboOptions opts;
+    if (!run_cte_pass) {
+      opts.disabled_passes = {"simplify_setops_unnest_cte"};
+    }
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const auto find_leaf =
+        [](auto&& self, const normalize::LogicalNode* n,
+           const std::string& rel) -> const normalize::LogicalNode* {
+      if (n == nullptr) {
+        return nullptr;
+      }
+      if ((n->expr.operation == LO::kScan ||
+           (n->expr.operation == LO::kCteConsumer && n->kids.empty())) &&
+          n->relations.size() == 1 && n->relations[0] == rel) {
+        return n;
+      }
+      for (const auto& k : n->kids) {
+        if (const auto* hit = self(self, k.get(), rel)) {
+          return hit;
+        }
+      }
+      return nullptr;
+    };
+    const auto has_in = [](const normalize::LogicalNode* leaf) {
+      return leaf != nullptr && leaf->scan_filter != nullptr &&
+             leaf->scan_filter->ToString().find("IN") != std::string::npos;
+    };
+    const auto* c1_leaf = find_leaf(find_leaf, tree.root->kids[1].get(), "c1");
+    const auto* c2_leaf = find_leaf(find_leaf, tree.root->kids[1].get(), "c2");
+    const auto* p_leaf = find_leaf(find_leaf, tree.root->kids[0].get(), "p");
+    return std::tuple{has_in(c1_leaf), has_in(c2_leaf), has_in(p_leaf)};
+  };
+
+  // LEFT JOIN preserved -> nullable pushes through GROUP BY (and into CTE).
+  const auto [lo_c1, lo_c2, lo_p] = run_cte_join(
+      LO::kOuterJoin, 0, true, AggregationType::kAvg, /*cte_may_throw=*/false,
+      /*run_cte_pass=*/false, true, false, false, false);
+  const auto [l_c1, l_c2, l_p] = run_cte_join(
+      LO::kOuterJoin, 0, true, AggregationType::kAvg, /*cte_may_throw=*/false,
+      /*run_cte_pass=*/true, true, false, false, false);
+  const auto [ls_c1, ls_c2, ls_p] = run_cte_join(
+      LO::kOuterJoin, 0, true, AggregationType::kSum, /*cte_may_throw=*/true,
+      /*run_cte_pass=*/true, true, false, false, false);
+  // RIGHT JOIN nullable(left) -> preserved(right) MUST NOT propagate, whereas
+  // preserved(right) -> nullable(left) does not fire when filter is on left.
+  const auto [r_no_c1, r_no_c2, r_no_p] =
+      run_cte_join(LO::kOuterJoin, 1, true, AggregationType::kAvg, false, false,
+                   true, false, false, false);
+  // LEFT JOIN nullable(right) -> preserved(left) MUST NOT propagate.
+  const auto [l_rev_c1, l_rev_c2, l_rev_p] =
+      run_cte_join(LO::kOuterJoin, 0, false, AggregationType::kAvg, false,
+                   false, true, false, false, false);
+  // FULL OUTER MUST NOT propagate either way.
+  const auto [f_c1, f_c2, f_p] =
+      run_cte_join(LO::kOuterJoin, 2, true, AggregationType::kAvg, false, false,
+                   true, false, false, false);
+  // INNER JOIN propagates across GROUP BY (SUM).
+  const auto [i_c1, i_c2, i_p] =
+      run_cte_join(LO::kJoin, 0, true, AggregationType::kSum, true, true, true,
+                   false, false, false);
+  // Keyless aggregate (non-grouping key) refuses propagation.
+  const auto [ng_c1, ng_c2, ng_p] =
+      run_cte_join(LO::kOuterJoin, 0, true, AggregationType::kAvg, false, false,
+                   false, false, false, false);
+  // Mismatched collation refuses propagation.
+  const auto [col_c1, col_c2, col_p] =
+      run_cte_join(LO::kOuterJoin, 0, true, AggregationType::kAvg, false, false,
+                   true, true, false, false);
+  // Throwing dst Selection or Projection refuses propagation.
+  const auto [ts_c1, ts_c2, ts_p] =
+      run_cte_join(LO::kOuterJoin, 0, true, AggregationType::kAvg, false, false,
+                   true, false, true, false);
+  const auto [tp_c1, tp_c2, tp_p] =
+      run_cte_join(LO::kOuterJoin, 0, true, AggregationType::kAvg, false, false,
+                   true, false, false, true);
+
+  EXPECT_TRUE(lo_c2);
+  EXPECT_TRUE(l_p);
+  EXPECT_TRUE(ls_p);
+  EXPECT_FALSE(r_no_c2);
+  EXPECT_FALSE(l_rev_c1);
+  EXPECT_FALSE(f_c2);
+  EXPECT_TRUE(i_p);
+  EXPECT_FALSE(ng_c2);
+  EXPECT_FALSE(col_c2);
+  EXPECT_FALSE(ts_c2);
+  EXPECT_FALSE(tp_c2);
+
+  SargSql sql;
+  sql.Exec("CREATE TABLE o18 (id INT64, st VARCHAR, amt INT64);");
+  sql.Exec(
+      "INSERT INTO o18 VALUES (1, 'IN', 100), (2, 'IN', 20), (3, 'TX', 50);");
+  sql.Exec("CREATE TABLE o18_l (id INT64, st VARCHAR);");
+  sql.Exec("INSERT INTO o18_l VALUES (1, 'IN'), (2, 'CA'), (3, 'IN');");
+  sql.Exec("ANALYZE o18;");
+  sql.Exec("ANALYZE o18_l;");
+
+  const std::vector<Row> rows = sql.Query(
+      "SELECT l.id, r.cnt FROM o18_l l LEFT JOIN "
+      "(SELECT st, COUNT(*) AS cnt FROM o18 GROUP BY st) r ON l.st = r.st "
+      "WHERE l.st = 'IN' ORDER BY l.id");
+  const std::vector<Row> unmatched = sql.Query(
+      "SELECT l.id, r.cnt FROM o18_l l LEFT JOIN "
+      "(SELECT st, COUNT(*) AS cnt FROM o18 GROUP BY st) r ON l.st = r.st "
+      "WHERE l.st = 'CA'");
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0].values_[0].value.int_value, 1);
+  EXPECT_EQ(rows[0].values_[1].value.int_value, 2);
+  EXPECT_EQ(rows[1].values_[0].value.int_value, 3);
+  EXPECT_EQ(rows[1].values_[1].value.int_value, 2);
+  ASSERT_EQ(unmatched.size(), 1U);
+  EXPECT_EQ(unmatched[0].values_[0].value.int_value, 2);
+  EXPECT_TRUE(unmatched[0].values_[1].IsNull());
+}
+
 }  // namespace
 }  // namespace tinylamb
