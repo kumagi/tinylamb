@@ -172,6 +172,15 @@ void SyncTileStageBytes(Stage* stage, size_t* total_stage_bytes) noexcept {
   stage->charged_bytes = next;
 }
 
+// A staged chunk may charge 0 bytes (e.g. a 0-column tile whose arena never
+// allocated), so `total_stage_bytes == 0` does not mean nothing is staged.
+template <typename Bucket>
+bool AnyTileStaged(const std::vector<Bucket>& writers) noexcept {
+  return std::ranges::any_of(writers, [](const Bucket& bw) noexcept {
+    return !bw.tile_stage.Empty() || bw.tile_stage.charged_bytes > 0;
+  });
+}
+
 template <typename Stage>
 void DropTileStage(Stage* stage, size_t* total_stage_bytes) noexcept {
   const size_t prev = stage->charged_bytes;
@@ -745,7 +754,7 @@ Status RecursivePartitioner::FlushStagedTiles() {
   if (!spilled_ || finalization_started_ || root_writers_.empty()) {
     return Status::kSuccess;
   }
-  if (root_tile_stage_bytes_ > 0) {
+  if (root_tile_stage_bytes_ > 0 || AnyTileStaged(root_writers_)) {
     RETURN_IF_FAIL(CheckPartStoreAlive(options_.spill_store, store_alive_));
     RETURN_IF_FAIL(FlushAllTileBuckets(
         &root_writers_, &encode_scratch_, root_writer_buf_bytes_,
@@ -930,7 +939,7 @@ Status RecursivePartitioner::ScatterTileToBuckets(
               total_stage_bytes != nullptr ? *total_stage_bytes : size_t{0},
               &per_bucket_cap, &total_cap);
           if (per_bucket_cap == 0 && total_stage_bytes != nullptr &&
-              *total_stage_bytes > 0) {
+              (*total_stage_bytes > 0 || AnyTileStaged(*writers))) {
             RETURN_IF_FAIL(FlushAllTileBuckets(
                 writers, scratch, writer_buf, total_stage_bytes,
                 flush_writer_if_unreserved, /*release_arena=*/true));
