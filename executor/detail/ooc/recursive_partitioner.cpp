@@ -1640,35 +1640,89 @@ Status RecursivePartitioner::SplitOversizedTilePartition(
 
         SpillSegmentReader reader(options_.spill_store, part.segment_id,
                                   bounded_writer_buf);
+        // One decoded frame is at most one vector batch; start the read arena
+        // at a small per-frame slab instead of the operator budget so it does
+        // not pre-claim the grant headroom the split stages need.
+        const size_t read_slab_hint =
+            std::min<size_t>(std::max<size_t>(bounded_writer_buf, 4096), 8192);
         const auto read_arena_ptr =
-            MakePartitionTileArena(options_.grant, EffectiveBudgetBytes());
+            MakePartitionTileArena(options_.grant, read_slab_hint);
         TileArena& read_arena = *read_arena_ptr;
         TileView tile;
         std::string read_scratch;
         std::string write_scratch;
         std::vector<uint64_t> hashes;
         size_t split_stage_bytes = 0;
+        // Set to nullptr once staging is disabled to free grant headroom.
+        size_t* stage_bytes = &split_stage_bytes;
+        bool grant_relieved = false;
         const uint32_t next_depth = part.depth + 1;
+        auto decode_frame = [&]() -> Status {
+          tile.Reset();
+          const TileArena::Watermark mark = read_arena.Mark();
+          std::string_view sv(read_scratch);
+          const Status st =
+              DecodeTile(&sv, read_arena, &tile,
+                         ChunkDecodeOptions{.populate_zone_maps = false});
+          if (st.ok() && sv.empty()) {
+            return Status::kSuccess;
+          }
+          tile.Reset();
+          read_arena.Rewind(mark);
+          return st.ok() ? StatusError(StatusCode::kCorrupt,
+                                       "trailing unconsumed bytes in "
+                                       "partition spill frame")
+                         : st;
+        };
+        // Gives the grant back everything this split holds besides the frame
+        // being decoded: staged tiles, the writer IO reservation, and future
+        // staging (writers flush per write once unreserved). It runs at most
+        // once, so a frame that still cannot decode fails instead of looping.
+        auto relieve_grant = [&]() -> Status {
+          grant_relieved = true;
+          RETURN_IF_FAIL(FlushAllTileBuckets(
+              &writers, &write_scratch, bounded_writer_buf, &split_stage_bytes,
+              /*flush_writer_if_unreserved=*/true, /*release_arena=*/true));
+          if (grant_cache_.has_value()) {
+            grant_cache_->ReleaseAll();
+          }
+          flush_writer_if_unreserved = true;
+          stage_bytes = nullptr;
+          return Status::kSuccess;
+        };
         while (true) {
           RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
           tile.Reset();
           read_arena.Reset();
-          ASSIGN_OR_RETURN(
-              bool, has_more,
-              ReadTile(&reader, read_arena, &tile, &read_scratch,
-                       ChunkDecodeOptions{.populate_zone_maps = false}));
-          if (!has_more) {
+          RETURN_IF_FAIL(reader.Open());
+          if (reader.Eof()) {
             break;
           }
+          uint32_t frame_bytes = 0;
+          RETURN_IF_FAIL(reader.ReadPod(&frame_bytes));
+          if (frame_bytes == 0 || frame_bytes > reader.Remaining()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "invalid or truncated partition spill frame");
+          }
+          read_scratch.resize(frame_bytes);
+          RETURN_IF_FAIL(reader.ReadExact(read_scratch.data(), frame_bytes));
+          Status decoded = decode_frame();
+          if (decoded.GetCode() == StatusCode::kMemoryLimitExceeded &&
+              !grant_relieved) {
+            read_arena.ReleaseAll();
+            RETURN_IF_FAIL(relieve_grant());
+            decoded = decode_frame();
+          }
+          RETURN_IF_FAIL(decoded);
           if (tile.Empty()) {
             continue;
           }
           hashes.resize(tile.Size());
           RETURN_IF_FAIL(HashTile(tile, hashes.data()));
-          RETURN_IF_FAIL(ScatterTileToBuckets(
-              tile, hashes, part.bit_offset, fanout_bits, bounded_writer_buf,
-              &writers, &write_scratch, &split_stage_bytes,
-              flush_writer_if_unreserved));
+          RETURN_IF_FAIL(
+              ScatterTileToBuckets(tile, hashes, part.bit_offset, fanout_bits,
+                                   bounded_writer_buf, &writers, &write_scratch,
+                                   stage_bytes, flush_writer_if_unreserved));
         }
 
         ReserveGeometric(*children_out, writers.size());

@@ -3245,20 +3245,51 @@ Status OocDistinctSink::Combine(PipelineContext* ctx) {
       spilled.push_back(wi);
     }
   }
+  // Staged tiles of every spilled worker share ctx->grant; write them all out
+  // before any split needs that headroom.
+  for (const size_t wi : spilled) {
+    RETURN_IF_FAIL(workers_[wi].partitioner->FlushStagedTiles());
+  }
   if (spilled.size() <= 1) {
     return Status::kSuccess;
   }
-  return RunParallelStatuses(
-      ctx, spilled.size(), /*with_ooc=*/true, [&](size_t idx) {
-        WorkerState& w = workers_[spilled[idx]];
-        PartitionLeafSet leaves;
-        const Status st = w.partitioner->Finalize(&leaves);
-        if (st.ok()) {
-          w.partitioner.reset();
-          w.combined_leaves.emplace(std::move(leaves));
-        }
-        return st;
-      });
+  auto finalize_worker = [&](size_t idx) -> Status {
+    WorkerState& w = workers_[spilled[idx]];
+    PartitionLeafSet leaves;
+    const Status st = w.partitioner->Finalize(&leaves);
+    if (st.ok()) {
+      w.partitioner.reset();
+      w.combined_leaves.emplace(std::move(leaves));
+    }
+    return st;
+  };
+  // Each recursive split may claim up to its partitioner's budget, so
+  // finalize concurrently only when the free grant comfortably covers all of
+  // them at once; otherwise run the splits one at a time.
+  bool concurrent = ctx != nullptr && ctx->grant.Unlimited();
+  if (ctx != nullptr && !concurrent) {
+    const size_t op_budget = ctx->grant.OperatorBudgetBytes();
+    size_t need = 0;
+    for (const size_t wi : spilled) {
+      size_t b = workers_[wi].budget_bytes;
+      if (b == 0 || (op_budget > 0 && op_budget < b)) {
+        b = op_budget;
+      }
+      need = SaturatingAddSize(need, b);
+    }
+    const size_t granted = ctx->grant.GrantedBytes();
+    const size_t used = ctx->grant.UsedBytes();
+    const size_t headroom = granted > used ? granted - used : 0;
+    concurrent = need > 0 && SaturatingAddSize(need, need / 4) <= headroom;
+  }
+  if (!concurrent) {
+    for (size_t idx = 0; idx < spilled.size(); ++idx) {
+      RETURN_IF_FAIL(finalize_worker(idx));
+    }
+    return Status::kSuccess;
+  }
+  return RunParallelStatuses(ctx, spilled.size(), /*with_ooc=*/true,
+                             finalize_worker);
 }
 
 Status OocDistinctSink::TransitionWorkerToSpill(PipelineContext* ctx,

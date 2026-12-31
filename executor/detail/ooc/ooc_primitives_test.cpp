@@ -8216,4 +8216,87 @@ TEST(ChunkCodecTest, ZstdScratchReuseRoundTripsGrowingAndShrinkingFrames) {
   }
 }
 
+TEST(RecursivePartitionerTest,
+     TileSplitUnderTightSharedGrantKeepsRowsZeroLeak) {
+  TempDirGuard dir("ooc_part_split_tight");
+  SpillStore store(
+      SpillStoreOptions{.temp_dir = dir.path, .temp_dir_set = true});
+  QueryMemoryCoordinator coord(nullptr);
+  constexpr size_t kGrant = 64ULL << 10;
+  constexpr size_t kSibling = 24ULL << 10;
+  constexpr size_t kBudget = 16ULL << 10;
+  constexpr uint32_t kNumTiles = 24;
+  constexpr uint32_t kRowsPerTile = 256;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(kGrant, kGrant));
+  ASSERT_TRUE(grant.TryConsume(kSibling));
+  const Schema schema("s", {Column("id", ValueType::kInt64),
+                            Column("msg", ValueType::kVarChar)});
+  RecursivePartitioner part(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = kBudget,
+          .grant = &grant,
+          .force_spill = true,
+          .fixed_root_fanout_bits = 1,
+      },
+      [](const TileView& t, uint64_t* out) {
+        for (uint32_t r = 0; r < t.Size(); ++r) {
+          out[r] = SplitMix64(static_cast<uint64_t>(t.RowAt(r)[0].AsInt64()));
+        }
+      });
+  std::vector<int64_t> expected;
+  expected.reserve(size_t{kNumTiles} * kRowsPerTile);
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  for (uint32_t ti = 0; ti < kNumTiles; ++ti) {
+    arena.Reset();
+    std::vector<Row> rows;
+    std::vector<RowPosition> positions;
+    std::vector<uint64_t> hashes(kRowsPerTile);
+    rows.reserve(kRowsPerTile);
+    positions.reserve(kRowsPerTile);
+    for (uint32_t r = 0; r < kRowsPerTile; ++r) {
+      const int64_t id =
+          static_cast<int64_t>(ti) * static_cast<int64_t>(kRowsPerTile) + r;
+      rows.emplace_back(std::vector<Value>{
+          Value(id), Value("split_payload_value_" + std::to_string(id))});
+      positions.emplace_back(static_cast<page_id_t>(ti + 1U),
+                             static_cast<slot_t>(r));
+      hashes[r] = SplitMix64(static_cast<uint64_t>(id));
+      expected.push_back(id);
+    }
+    TileView tile;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, rows, arena, &tile, positions));
+    ASSERT_SUCCESS(part.AddTile(tile, hashes));
+  }
+
+  PartitionLeafSet leaves;
+  ASSERT_SUCCESS(part.Finalize(&leaves));
+  const size_t used_after_finalize = grant.UsedBytes();
+  std::vector<int64_t> got;
+  got.reserve(expected.size());
+  for (size_t li = 0; li < leaves.leaves.size(); ++li) {
+    ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+        &store, leaves.leaves[li], [&](TileView&& out_tile) -> Status {
+          for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+            const Row row = out_tile.RowAt(r);
+            const int64_t id = row[0].AsInt64();
+            EXPECT_EQ(row[1].AsStringView(),
+                      "split_payload_value_" + std::to_string(id));
+            got.push_back(id);
+          }
+          return Status::kSuccess;
+        }));
+    leaves.DropLeaf(li);
+  }
+  std::sort(got.begin(), got.end());
+
+  EXPECT_GT(part.MaxObservedDepth(), 0U);
+  EXPECT_EQ(used_after_finalize, kSibling);
+  EXPECT_EQ(got, expected);
+  EXPECT_EQ(grant.UsedBytes(), kSibling);
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+  grant.ReleaseConsumed(kSibling);
+}
+
 }  // namespace tinylamb
