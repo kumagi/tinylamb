@@ -14744,6 +14744,47 @@ size_t CountSharedCteUses(const Plan& root, const PlanBase* producer) {
   return uses;
 }
 
+double EstimateSharedCteFilteredRows(const TS& stats, const Schema& sc,
+                                     const Expr& gf, double base_emit,
+                                     const RC* ctx) {
+  if (IsConstFalseOrNull(gf) || !(base_emit > 0.0) ||
+      !std::isfinite(base_emit)) {
+    return 0.0;
+  }
+  if (stats.IsMeasured() && stats.Columns() >= sc.ColumnCount() &&
+      stats.LiveRows() > 0) {
+    const double sel = std::clamp(Selectivity(stats, sc, gf, ctx), 0.0, 1.0);
+    return sel > 0.0 ? std::min(base_emit, std::max(1.0, base_emit * sel))
+                     : 0.0;
+  }
+  return std::min(base_emit, std::max(1.0, base_emit * 0.25));
+}
+
+double EstimateSharedCteSpoolReadCost(const RC& ctx, const Schema& sc,
+                                      const TS& stats, double rows,
+                                      bool has_filter) {
+  const double prows = (std::isfinite(rows) && rows > 0.0) ? rows : 0.0;
+  const size_t rbytes =
+      (stats.IsMeasured() && stats.Columns() >= sc.ColumnCount())
+          ? plan_detail::EstimatePlanRowBytes(sc, &stats, 16)
+          : c::EffectiveEstimatedRowBytes(ctx, sc, 16);
+  const double wf =
+      std::sqrt(std::max(1.0, static_cast<double>(rbytes) / 128.0));
+  const double total = prows * 0.125 * wf + (has_filter ? prows * 0.01 : 0.0);
+  return (std::isfinite(total) && total >= 0.0) ? total : 0.0;
+}
+
+Schema BuildAliasedCteSchema(const Schema& source, const std::string& alias) {
+  std::vector<Column> columns;
+  columns.reserve(source.ColumnCount());
+  for (size_t i = 0; i < source.ColumnCount(); ++i) {
+    Column col = source.GetColumn(i);
+    col.Name() = ColumnName(alias, col.Name().name);
+    columns.push_back(std::move(col));
+  }
+  return Schema("", std::move(columns));
+}
+
 Alts ImplCteProducer(const RuleArgs& a) {
   if (a.ch.size() != 1 || !a.ch[0].plan) {
     return {};
@@ -14792,8 +14833,9 @@ Alts ImplCteConsumer(const RuleArgs& a) {
   if (const Expr& gf = grp.filter;
       gf && !IsConstTrue(gf) && !relational_detail::ContainsQuery(gf)) {
     const TableStatistics stats = dp->GetStats();
+    emit =
+        EstimateSharedCteFilteredRows(stats, dp->GetSchema(), gf, emit, &a.ctx);
     dp = make_shared<SelectionPlan>(std::move(dp), gf, stats);
-    emit = emit > 0.0 ? std::max(1.0, emit * 0.25) : 0.0;
     local += std::max(0.0, st.producer_rows) * 0.01;
   }
   if (a.ctx.cardinality_override.has_value()) {
@@ -15501,28 +15543,49 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       if (!a.ch.empty() || !dp) {
         return {};
       }
-      const auto& cum = dp->ExplainInfo().cumulative_cost;
-      const double access =
-          (cum.has_value() && std::isfinite(*cum) && *cum >= 0.0)
-              ? *cum
-              : ToD(std::max<size_t>(1, dp->AccessRowCount()));
-      double emit = ToD(dp->EmitRowCount());
+      const double base_emit = ToD(dp->EmitRowCount());
+      double emit = base_emit;
       const bool is_shared_cte =
           dp->NodeKind() == PlanKind::kRelationRename &&
           static_cast<const RelationRenamePlan*>(dp.get())->IsSharedCte();
+      double access = 0.0;
+      cost_model::PlanCost bd{};
+      bool has_startup = false;
       if (is_shared_cte) {
+        const TableStatistics stats = dp->GetStats();
+        const Schema sc = dp->GetSchema();
+        bool has_filter = false;
         if (const Expr& gf = a.m.Get(a.g).filter;
             gf && !IsConstTrue(gf) && !relational_detail::ContainsQuery(gf)) {
-          const TableStatistics stats = dp->GetStats();
+          emit =
+              EstimateSharedCteFilteredRows(stats, sc, gf, base_emit, &a.ctx);
           dp = make_shared<SelectionPlan>(std::move(dp), gf, stats);
-          emit = emit > 0.0 ? std::max(1.0, emit * 0.25) : 0.0;
+          has_filter = true;
         }
+        access = EstimateSharedCteSpoolReadCost(a.ctx, sc, stats, base_emit,
+                                                has_filter);
+        const double cpu = std::max(0.0, base_emit) * 0.02;
+        bd = cost_model::PlanCost{.startup = 0.0,
+                                  .total = access,
+                                  .cpu = cpu,
+                                  .mem_bw = std::max(0.0, access - cpu)};
+        has_startup = true;
+      } else {
+        const auto& cum = dp->ExplainInfo().cumulative_cost;
+        access = (cum.has_value() && std::isfinite(*cum) && *cum >= 0.0)
+                     ? *cum
+                     : ToD(std::max<size_t>(1, dp->AccessRowCount()));
+        bd = {.total = access, .cpu = access};
       }
       if (a.ctx.cardinality_override.has_value()) {
         emit = *a.ctx.cardinality_override;
       }
       Alt alt = MkAlt(std::move(dp), access, emit);
-      alt.cost_breakdown = {.total = access, .cpu = access};
+      alt.cost_breakdown = bd;
+      if (has_startup) {
+        alt.startup_cost = 0.0;
+        alt.has_startup_cost = true;
+      }
       return {std::move(alt)};
     });
     add1("unnest", d::Unnest(), [](const RA& a) {
@@ -16249,7 +16312,23 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
       double emit = it->second.producer_rows;
       if (grp.filter && !IsConstTrue(grp.filter) &&
           !relational_detail::ContainsQuery(grp.filter)) {
-        emit = emit > 0.0 ? std::max(1.0, emit * 0.25) : 0.0;
+        if (it->second.producer_plan) {
+          const std::string alias =
+              !expr.table.empty()
+                  ? expr.table
+                  : (grp.relations.size() == 1 ? grp.relations[0]
+                                               : expr.cte_name);
+          const Schema sc = BuildAliasedCteSchema(
+              it->second.producer_plan->GetSchema(), alias);
+          emit = EstimateSharedCteFilteredRows(
+              it->second.producer_plan->GetStats(), sc, grp.filter, emit,
+              &context);
+        } else {
+          emit = IsConstFalseOrNull(grp.filter)
+                     ? 0.0
+                     : (emit > 0.0 ? std::min(emit, std::max(1.0, emit * 0.25))
+                                   : 0.0);
+        }
       }
       return c::GroupCardinality{.rows = emit,
                                  .filter_version = grp.filter_version,
@@ -16266,7 +16345,8 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
           static_cast<const RelationRenamePlan*>(dp.get())->IsSharedCte();
       if (is_shared_cte && grp.filter && !IsConstTrue(grp.filter) &&
           !relational_detail::ContainsQuery(grp.filter)) {
-        emit = emit > 0.0 ? std::max(1.0, emit * 0.25) : 0.0;
+        emit = EstimateSharedCteFilteredRows(dp->GetStats(), dp->GetSchema(),
+                                             grp.filter, emit, &context);
       }
       return c::GroupCardinality{.rows = emit,
                                  .filter_version = grp.filter_version,
@@ -16345,7 +16425,15 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
       const Table& tbl = *context.tables.at(rel);
       const TS& st = *context.statistics.at(rel);
       const Schema& sc = tbl.GetSchema();
-      Expr raw_f = RewriteQualifiers(grp.filter, rel, sc.Name());
+      const std::string& out_rel =
+          (grp.relations.size() == 1 && !grp.relations[0].empty() &&
+           !context.tables.contains(grp.relations[0]))
+              ? grp.relations[0]
+              : rel;
+      Expr raw_f = RewriteQualifiers(grp.filter, out_rel, sc.Name());
+      if (out_rel != rel) {
+        raw_f = RewriteQualifiers(raw_f, rel, sc.Name());
+      }
       const Expr filter = IsConstTrue(raw_f) ? nullptr : std::move(raw_f);
       if (filter && IsConstFalseOrNull(filter)) {
         return c::GroupCardinality{.rows = 0.0,

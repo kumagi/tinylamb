@@ -15913,5 +15913,127 @@ TEST_F(ImplementationRulesTest,
   EXPECT_DOUBLE_EQ(fj_implicit->binary_inter_cost, expected_two_steps);
 }
 
+TEST_F(ImplementationRulesTest,
+       SharedCteConsumerAndAliasedScanUseMeasuredSelectivityAndSpoolCost) {
+  const std::string tname = "o19_t_" + RandomString();
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db_->CreateTable(ctx, Schema(tname, {Column("k", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 1000; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 100)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(st_ctx, tname));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+  TransactionContext rctx_tx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rctx_tx.GetTable(tname));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                        rctx_tx.GetStats(tname));
+  Plan prod = std::make_shared<FullScanPlan>(*tbl, *st);
+  const auto eq_lit = [](const std::string& rel, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(rel, "v")),
+                               BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  const Expression broad = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("c", "k")), BinaryOperation::kLessThan,
+      ConstantValueExp(Value(int64_t{800})));
+  const Expression point = eq_lit("c", 7);
+  const Expression false_pred = ConstantValueExp(Value(false));
+
+  const auto eval_cte = [&](const Expression& pred) {
+    Memo memo;
+    const GroupId gc = memo.EnsureGroup({"c"});
+    memo.Get(gc).filter = pred;
+    memo.Get(gc).filter_version = 1;
+    std::unordered_map<plan_ir::CteId, cascades::ActiveCteState> active;
+    active.emplace(0, cascades::ActiveCteState{.producer_plan = prod,
+                                               .spool_read_cost = 125.0,
+                                               .producer_rows = 1000.0});
+    RuleContext ctx = RuleContext::Empty();
+    ctx.active_ctes = &active;
+    const LogicalExpression le{.operation = LogicalOperator::kCteConsumer,
+                               .cte_name = "c",
+                               .cte_id = 0};
+    const auto alts =
+        FindRule("cte").Apply(memo, gc, le, {}, PhysicalProperties{}, ctx);
+    EXPECT_EQ(alts.size(), 1U);
+    const auto leaf = EstimateLogicalLeafCardinality(memo, gc, le, ctx);
+    EXPECT_TRUE(leaf.has_value());
+    return std::pair{alts.empty() ? -1.0 : alts[0].estimated_rows,
+                     leaf.has_value() ? leaf->rows : -1.0};
+  };
+  const auto eval_derived = [&](const Expression& pred, bool shared) {
+    Memo memo;
+    const GroupId gc = memo.EnsureGroup({"c"});
+    if (pred) {
+      memo.Get(gc).filter = pred;
+      memo.Get(gc).filter_version = 1;
+    }
+    auto rn = std::make_shared<RelationRenamePlan>(prod, "c", "");
+    rn->SetSharedCte(shared);
+    RuleContext ctx = RuleContext::Empty();
+    const LogicalExpression le{.operation = LogicalOperator::kDerivedPlan,
+                               .derived_plan = rn};
+    const auto alts = FindRule("derived_plan")
+                          .Apply(memo, gc, le, {}, PhysicalProperties{}, ctx);
+    EXPECT_EQ(alts.size(), 1U);
+    const auto leaf = EstimateLogicalLeafCardinality(memo, gc, le, ctx);
+    EXPECT_TRUE(leaf.has_value());
+    return std::tuple{alts.empty() ? -1.0 : alts[0].estimated_rows,
+                      alts.empty() ? -1.0 : alts[0].local_cost,
+                      leaf.has_value() ? leaf->rows : -1.0};
+  };
+
+  const auto [c_pt_alt, c_pt_leaf] = eval_cte(point);
+  const auto [c_br_alt, c_br_leaf] = eval_cte(broad);
+  const auto [c_fl_alt, c_fl_leaf] = eval_cte(false_pred);
+  const auto [d_pt_alt, d_pt_cost, d_pt_leaf] = eval_derived(point, true);
+  const auto [d_br_alt, d_br_cost, d_br_leaf] = eval_derived(broad, true);
+  const auto [d_fl_alt, d_fl_cost, d_fl_leaf] = eval_derived(false_pred, true);
+  const auto [d_plain_alt, d_plain_cost, d_plain_leaf] =
+      eval_derived(nullptr, false);
+
+  Memo alias_memo;
+  const std::string alias = "__cte_sp_0_" + tname;
+  const GroupId ga = alias_memo.EnsureGroup({alias});
+  alias_memo.Get(ga).filter = eq_lit(alias, 7);
+  alias_memo.Get(ga).filter_version = 1;
+  RuleContext scan_ctx;
+  scan_ctx.tables[tname] = tbl;
+  scan_ctx.statistics[tname] = st;
+  const auto alias_leaf = EstimateLogicalLeafCardinality(
+      alias_memo, ga,
+      LogicalExpression{.operation = LogicalOperator::kScan, .table = tname},
+      scan_ctx);
+
+  EXPECT_DOUBLE_EQ(c_pt_alt, c_pt_leaf);
+  EXPECT_LT(c_pt_alt, 50.0);
+  EXPECT_DOUBLE_EQ(c_br_alt, c_br_leaf);
+  EXPECT_GT(c_br_alt, 600.0);
+  EXPECT_DOUBLE_EQ(c_fl_alt, 0.0);
+  EXPECT_DOUBLE_EQ(c_fl_leaf, 0.0);
+  EXPECT_DOUBLE_EQ(d_pt_alt, d_pt_leaf);
+  EXPECT_LT(d_pt_alt, 50.0);
+  EXPECT_DOUBLE_EQ(d_br_alt, d_br_leaf);
+  EXPECT_GT(d_br_alt, 600.0);
+  EXPECT_DOUBLE_EQ(d_fl_alt, 0.0);
+  EXPECT_DOUBLE_EQ(d_fl_leaf, 0.0);
+  EXPECT_LT(d_pt_cost, d_plain_cost * 0.5);
+  EXPECT_GT(d_pt_cost, 0.0);
+  ASSERT_TRUE(alias_leaf.has_value());
+  EXPECT_LT(alias_leaf->rows, 50.0);
+  EXPECT_GE(alias_leaf->rows, 1.0);
+  ASSERT_SUCCESS(rctx_tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
