@@ -923,6 +923,7 @@ class ParallelTableScanSource final : public PipelineSource {
     uint32_t tlcs_block_end{0};
     uint32_t tlcs_row_cursor{0};
     uint32_t tlcs_row_count{0};
+    uint32_t tlcs_row_end{0};
     bool has_tlcs_block{false};
     bool tlcs_started{false};
     std::vector<std::shared_ptr<TlcsFile::BufferPin>> tlcs_pins;
@@ -1138,6 +1139,8 @@ class ParallelTableScanSource final : public PipelineSource {
   size_t effective_morsel_pages_{8};
   std::vector<LSTableSlice> lstable_slices_;
   mutable std::atomic<size_t> next_lstable_block_{0};
+  mutable std::atomic<size_t> next_tlcs_morsel_{0};
+  uint32_t tlcs_slices_per_block_{1};
   relational_detail::ColumnarSnapshotGuard lstable_snapshot_{};
   txn_id_t lease_owner_{TableLease::kInvalidOwner};
   uint64_t lstable_snapshot_ts_{};
