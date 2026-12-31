@@ -227,7 +227,9 @@ TEST_F(RelationalRegressionTest, SingleUseCteFiltersCrossLeftJoinTowardBuild) {
   // rows of AggTable's 200.
   EXPECT_NE(profile.find("SharedCteScan"), std::string::npos) << profile;
   EXPECT_NE(profile.find("SharedCteMaterialize"), std::string::npos) << profile;
-  EXPECT_NE(profile.find("stage_io[0]{ rows=20 }"), std::string::npos)
+  EXPECT_NE(profile.find("Stage 1 (SharedCteMaterialize)"), std::string::npos)
+      << profile;
+  EXPECT_NE(profile.find("stage_io[1]{ rows=20 }"), std::string::npos)
       << profile;
   // A nullable-side ON condition must not restrict the preserved input.
   EXPECT_EQ(
