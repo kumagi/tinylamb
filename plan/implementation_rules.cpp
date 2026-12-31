@@ -16428,9 +16428,12 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
       const Table& tbl = *context.tables.at(rel);
       const TS& st = *context.statistics.at(rel);
       const Schema& sc = tbl.GetSchema();
+      // The group's filter is qualified by its own relation, which differs
+      // from the resolved context key for an aliased scan even when that
+      // alias also names another context table.
       const std::string& out_rel =
           (grp.relations.size() == 1 && !grp.relations[0].empty() &&
-           !context.tables.contains(grp.relations[0]))
+           grp.relations[0] != rel)
               ? grp.relations[0]
               : rel;
       Expr raw_f = RewriteQualifiers(grp.filter, out_rel, sc.Name());
