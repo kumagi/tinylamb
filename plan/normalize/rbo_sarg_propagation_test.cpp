@@ -4311,12 +4311,24 @@ TEST(RboSargPropagationTest, TotalAggregatesClearCteMayThrowBarrier) {
   const auto [cntif_plan, cntif_rows] = run_union("COUNTIF(flag)");
   const auto [sum_plan, sum_rows] = run_union("SUM(v)");
 
-  for (const std::string* p :
-       {&avg_i_plan, &avg_u_plan, &bit_plan, &log_plan, &cntif_plan}) {
+  // AVG(INT64) and AVG(UINT64) are total and enter OptimizeLogical, so Step 3.5
+  // collapses the disjoint UNION ALL even beneath ORDER BY and inlines the
+  // single surviving CTE consumer.
+  for (const std::string* p : {&avg_i_plan, &avg_u_plan}) {
     EXPECT_EQ(p->find("SharedCteScan"), std::string::npos) << *p;
     EXPECT_EQ(p->find("UnionAll"), std::string::npos) << *p;
+    EXPECT_EQ(p->find("MergeAppend"), std::string::npos) << *p;
+    EXPECT_EQ(p->find("SetOperation"), std::string::npos) << *p;
   }
+  // SUM(INT64) can overflow, keeping may_throw_must_preserve set and blocking
+  // Step 3.5 collapse.
   EXPECT_NE(sum_plan.find("SharedCteScan"), std::string::npos) << sum_plan;
+  // BIT_AND, LOGICAL_AND, and COUNTIF are outside Optimizer::SupportsGrouping
+  // (COUNT/SUM/MIN/MAX/AVG/ANY_VALUE), so they bypass LowerSelectToLogicalNode
+  // onto the pre-planned SetOperation fallback while returning exact results.
+  for (const std::string* p : {&bit_plan, &log_plan, &cntif_plan}) {
+    EXPECT_NE(p->find("DerivedInput"), std::string::npos) << *p;
+  }
   ASSERT_EQ(avg_i_rows.size(), 2U);
   EXPECT_DOUBLE_EQ(avg_i_rows[0].values_[0].value.double_value, 1.0);
   EXPECT_DOUBLE_EQ(avg_i_rows[1].values_[0].value.double_value, 4.5);

@@ -5945,17 +5945,6 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       return arg_col != nullptr && !arg_col->IsBool() &&
              (arg_type == ValueType::kDouble || arg_type == ValueType::kInt64);
     }
-    if (agg.GetType() == AggregationType::kBitAnd ||
-        agg.GetType() == AggregationType::kBitOr ||
-        agg.GetType() == AggregationType::kBitXor) {
-      return arg_col != nullptr && !arg_col->IsBool() &&
-             arg_type == ValueType::kInt64;
-    }
-    if (agg.GetType() == AggregationType::kLogicalAnd ||
-        agg.GetType() == AggregationType::kLogicalOr ||
-        agg.GetType() == AggregationType::kCountIf) {
-      return arg_col != nullptr && arg_col->IsBool();
-    }
     if (agg.GetType() == AggregationType::kMin ||
         agg.GetType() == AggregationType::kMax) {
       // MIN/MAX of one column only compare values of that column's single

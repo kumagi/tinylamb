@@ -15542,10 +15542,23 @@ size_t OptimizeCteAnchorNode(const Memo& m,
   // `SELECT cols FROM C WHERE P1 UNION ALL SELECT cols FROM C WHERE P2`
   // -> `SELECT cols FROM C WHERE P1 OR P2` when `P1 AND P2` folds to FALSE/NULL
   // (so bag multiplicity is preserved and the shared CTE/CSE collapses to 1
-  // ref).
+  // ref). Also unwrap enclosing bag-order-independent `kSort` nodes (e.g.
+  // `... UNION ALL ... ORDER BY x`).
+  NodePtr* union_slot = &node->kids[1];
+  std::vector<LogicalNode*> union_wrappers;
+  while (*union_slot && (*union_slot)->kids.size() == 1 &&
+         (*union_slot)->kids[0] != nullptr && !(*union_slot)->sample_barrier &&
+         !((*union_slot)->expr.demand_guard &&
+           *(*union_slot)->expr.demand_guard) &&
+         (*union_slot)->expr.operation == LO::kSort) {
+    union_wrappers.push_back(union_slot->get());
+    union_slot = &(*union_slot)->kids[0];
+  }
   if (consumers.size() == 2 && !is_recursive && !is_volatile && !has_sample &&
-      !meta_may_throw && node->kids[1]->expr.operation == LO::kUnionAll &&
-      node->kids[1]->kids.size() == 2 && !node->kids[1]->sample_barrier) {
+      !meta_may_throw && *union_slot &&
+      (*union_slot)->expr.operation == LO::kUnionAll &&
+      (*union_slot)->kids.size() == 2 && (*union_slot)->kids[0] != nullptr &&
+      (*union_slot)->kids[1] != nullptr && !(*union_slot)->sample_barrier) {
     const LogicalNode& prod_body = *node->kids[0]->kids[0];
     auto unwrap_branch_cons = [&](const LogicalNode& br) -> const LogicalNode* {
       if (br.expr.operation == LO::kCteConsumer && br.kids.empty() &&
@@ -15560,8 +15573,8 @@ size_t OptimizeCteAnchorNode(const Memo& m,
       }
       return nullptr;
     };
-    const LogicalNode& br0 = *node->kids[1]->kids[0];
-    const LogicalNode& br1 = *node->kids[1]->kids[1];
+    const LogicalNode& br0 = *(*union_slot)->kids[0];
+    const LogicalNode& br1 = *(*union_slot)->kids[1];
     const LogicalNode* c0 = unwrap_branch_cons(br0);
     const LogicalNode* c1 = unwrap_branch_cons(br1);
     bool proj_compat =
@@ -15596,6 +15609,33 @@ size_t OptimizeCteAnchorNode(const Memo& m,
             proj_compat = false;
             break;
           }
+        }
+      }
+    }
+    if (proj_compat && !union_wrappers.empty() &&
+        !IdentifierEquals(c0->relations[0], c1->relations[0])) {
+      for (const LogicalNode* wrap : union_wrappers) {
+        for (const NE& sk : wrap->expr.target_list) {
+          if (!sk.expression) {
+            continue;
+          }
+          if (ExpressionContainsQuery(sk.expression)) {
+            proj_compat = false;
+            break;
+          }
+          for (const Col& sc : sk.expression->TouchedColumns()) {
+            if (!sc.schema.empty() &&
+                IdentifierEquals(sc.schema, c1->relations[0])) {
+              proj_compat = false;
+              break;
+            }
+          }
+          if (!proj_compat) {
+            break;
+          }
+        }
+        if (!proj_compat) {
+          break;
         }
       }
     }
@@ -15704,17 +15744,23 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               simp.HasValue() && simp.Value() != nullptr) {
             combined = simp.MoveValue();
           }
-          NodePtr kept = std::move(node->kids[1]->kids[0]);
+          NodePtr kept = std::move((*union_slot)->kids[0]);
           LogicalNode* kc = (c0 == &br0) ? kept.get() : kept->kids[0].get();
           kc->scan_filter = std::move(combined);
           kc->is_base_group = false;
           kept->is_base_group = false;
-          const bool ubl = node->kids[1]->branch_local;
-          const bool usb = node->kids[1]->sample_barrier;
-          node->kids[1] = std::move(kept);
-          PropagateFlags(*node->kids[1], ubl, usb);
+          const bool ubl = (*union_slot)->branch_local;
+          const bool usb = (*union_slot)->sample_barrier;
+          *union_slot = std::move(kept);
+          PropagateFlags(**union_slot, ubl, usb);
+          for (auto it = union_wrappers.rbegin(); it != union_wrappers.rend();
+               ++it) {
+            (*it)->relations = (*it)->kids[0]->relations;
+            (*it)->is_base_group = false;
+          }
           node->relations = node->kids[1]->relations;
           node->is_base_group = false;
+          RefreshAncestorRelations(ancestors);
           return rw + 1;
         }
       }
