@@ -22140,6 +22140,125 @@ TEST(HighProgramTest,
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(HighProgramTest,
+     L1bWaveBoundaryKeepsHavingAggregateOpenForSmallerJoinSide) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("l1b_having_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc_a(
+      "ha", {Column("k", ValueType::kInt64), Column("g", ValueType::kInt64)});
+  const Schema sc_b(
+      "hb", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->CreateTable(w, sc_a));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(w, sc_b));
+    for (int64_t i = 0; i < 500; ++i) {
+      ASSERT_SUCCESS(
+          ta.Insert(w.txn_, Row({Value(i), Value(i % 10)})).GetStatus());
+    }
+    for (int64_t i = 0; i < 120; ++i) {
+      ASSERT_SUCCESS(
+          tb.Insert(w.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "ha"));
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "hb"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ro, "ha"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ro, "hb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_a,
+                        ro.GetStats("ha"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_b,
+                        ro.GetStats("hb"));
+  const Expression cnt_positive = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("", "cnt")), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(int64_t{0})));
+  auto make_agg = [&](bool with_having, bool over_distinct = false) -> Plan {
+    Plan input = std::make_shared<FullScanPlan>(ta, *st_a);
+    if (over_distinct) {
+      input = std::make_shared<DistinctPlan>(input);
+    }
+    AggregatePayload payload{
+        .group_keys = {NamedExpression("k", ColumnValueExp("ha.k"))},
+        .aggregates = {NamedExpression(
+            "cnt", std::make_shared<AggregateExpression>(
+                       AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .having = with_having ? cnt_positive : Expression{},
+        .estimated_groups = 5.0,
+    };
+    return std::make_shared<HashAggregatePlan>(std::move(input),
+                                               std::move(payload));
+  };
+  auto make_join = [&](const Plan& agg_side, size_t other_rows) {
+    Plan other =
+        std::make_shared<FullScanPlan>(tb, st_b->ScaleToRows(other_rows));
+    return std::make_shared<ProductPlan>(
+        agg_side, std::vector<ColumnName>{ColumnName("", "k")}, other,
+        std::vector<ColumnName>{ColumnName("hb", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+  };
+  auto lower = [&](const Plan& plan, size_t* rows_out) {
+    PipelineLoweringOptions opts;
+    opts.requested_dop = 2;
+    auto exec_or = PipelineLowering::LowerToExecutor(plan, ro, opts);
+    EXPECT_TRUE(exec_or.HasValue());
+    if (!exec_or.HasValue()) {
+      return false;
+    }
+    Executor exec = std::move(exec_or.Value());
+    const bool hoisted =
+        dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get()) != nullptr;
+    DataChunk ch;
+    *rows_out = 0;
+    while (exec->NextBatch(&ch) > 0) {
+      *rows_out += ch.Size();
+    }
+    EXPECT_TRUE(exec->GetStatus().ok()) << exec->GetStatus();
+    return hoisted;
+  };
+  const Plan having_agg = make_agg(/*with_having=*/true);
+  const Plan plain_agg = make_agg(/*with_having=*/false);
+  const Plan filtered_agg = std::make_shared<SelectionPlan>(
+      plain_agg, cnt_positive, plain_agg->GetStats());
+  const auto having_small_other = make_join(having_agg, 120);
+  const auto distinct_small_other =
+      make_join(make_agg(/*with_having=*/true, /*over_distinct=*/true), 120);
+  const auto selection_small_other = make_join(filtered_agg, 120);
+  const auto having_large_other = make_join(having_agg, 5000);
+  const auto plain_small_other = make_join(plain_agg, 120);
+  ASSERT_TRUE(having_small_other->BuildLeft());
+  ASSERT_TRUE(selection_small_other->BuildLeft());
+  size_t having_small_rows = 0;
+  size_t distinct_small_rows = 0;
+  size_t selection_small_rows = 0;
+  size_t having_large_rows = 0;
+  size_t plain_small_rows = 0;
+
+  const bool having_small_hoisted =
+      lower(having_small_other, &having_small_rows);
+  const bool distinct_small_hoisted =
+      lower(distinct_small_other, &distinct_small_rows);
+  const bool selection_small_hoisted =
+      lower(selection_small_other, &selection_small_rows);
+  const bool having_large_hoisted =
+      lower(having_large_other, &having_large_rows);
+  const bool plain_small_hoisted = lower(plain_small_other, &plain_small_rows);
+
+  EXPECT_FALSE(having_small_hoisted);
+  EXPECT_FALSE(distinct_small_hoisted);
+  EXPECT_FALSE(selection_small_hoisted);
+  EXPECT_TRUE(having_large_hoisted);
+  EXPECT_TRUE(plain_small_hoisted);
+  EXPECT_EQ(having_small_rows, 120U);
+  EXPECT_EQ(distinct_small_rows, 120U);
+  EXPECT_EQ(selection_small_rows, 120U);
+  EXPECT_EQ(having_large_rows, 120U);
+  EXPECT_EQ(plain_small_rows, 120U);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 TEST(HighProgramTest, L12PartitionChainOffsetsNestedSubqueryRegionChainIds) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("l12_nested_subq_" + RandomString()));
