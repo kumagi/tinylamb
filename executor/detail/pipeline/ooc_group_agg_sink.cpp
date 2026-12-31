@@ -15925,6 +15925,33 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   skew_hot_key_rows_absorbed_ = 0;
   flushed_groups_ = 0;
   ResetAllMemBytes();
+  if (compact_active_ && compact_ != nullptr && group_domain_ > 1024 &&
+      !ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    const size_t dop = std::max<size_t>(1, worker_count_);
+    const size_t worker_rows =
+        input_rows_estimate_ > 0
+            ? std::max<size_t>(1, (input_rows_estimate_ + dop - 1) / dop)
+            : group_domain_;
+    const size_t est_groups =
+        std::min<size_t>({group_domain_, worker_rows, size_t{524288}});
+    const size_t cap = CompactState::HashCapacityForGroups(est_groups);
+    const size_t bucket_bytes = cap * CompactState::kBucketEntryBytes;
+    if (est_groups > 1024 &&
+        (budget_bytes_ == 0 || bucket_bytes <= budget_bytes_ / 4) &&
+        (!grant_cache_.has_value() || grant_cache_->Reserve(bucket_bytes))) {
+      if (RunAllocSafe(
+              [&]() -> Status {
+                compact_->ReserveGroups(est_groups);
+                return Status::kSuccess;
+              },
+              "compact presize")
+              .ok()) {
+        ChargeMemBytes(bucket_bytes);
+      } else if (grant_cache_.has_value()) {
+        grant_cache_->Release(bucket_bytes);
+      }
+    }
+  }
   last_reported_peak_bytes_ = 0;
   total_input_rows_ = 0;
   lamb_agg_batches_ = lamb_agg_jit_attempts_ = 0;
@@ -16051,6 +16078,8 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   child->group_join_worker_id_ = worker_id;
   child->group_join_is_worker_ = true;
   child->partition_.Attach(partition_budget_);
+  child->group_domain_ = group_domain_;
+  child->input_rows_estimate_ = input_rows_estimate_;
   child->worker_count_ = worker_count_;
   child->shared_root_fanout_bits_ = shared_root_fanout_bits_;
   RETURN_IF_FAIL(child->InitSingleWorker(ctx, per_worker_budget_,
@@ -25761,6 +25790,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       w.reset();
     };
     auto release_all_workers = [&]() {
+      if (workers_.size() >= 4 && total_partial_groups >= 65536) {
+        (void)RunParallelScoped(ctx, workers_.size(), [&](size_t wi) -> Status {
+          if (workers_[wi] != nullptr) {
+            workers_[wi]->compact_.reset();
+            workers_[wi]->agg_table_.reset();
+          }
+          return Status::kSuccess;
+        });
+      }
       for (auto& w : workers_) {
         release_worker(w);
       }
