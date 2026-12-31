@@ -2,7 +2,7 @@
 
 - **基準リビジョン**: `6851e0f1bbd62c6e9b3185dd002170d570b4e5a4`（`master`、2026-12-21、`434b43404` から LambIR ステージ・RLE・`DISTINCT ON` ストリーミング・バッチハッシュ構築等 +33 コミット進行済み）
 - **作業運用**: 本計画書を `/home/kumagi/develop/tinylamb/docs/cascade.md` に置き、実装は隔離リポジトリ（最新 `master` `6851e0f1` 基準の作業ブランチ）にて Phase 0 から段階的に実施・検証・プッシュする。
-- **統合元**: 3 本の監査レポート（R1/R2/R3）＋ `434b43404` 再監査 ＋ `6851e0f1` での実コード直接ファクトチェック（未追跡残骸 `expression/state_ir.cpp` / `plan/index_skip_scan_plan.hpp` は既に解消済みであることを確認）。
+- **統合元**: 3 本の監査レポート（R1/R2/R3）＋ `434b43404` 再監査 ＋ `6851e0f1` での実コード直接ファクトチェック（未追跡残骸 `expression/state_ir.cpp` / `plan/index_skip_scan_plan.hpp` は既に削除済みであることを確認）。
 
 ---
 
@@ -106,7 +106,7 @@ flowchart LR
 
 #### 0D. 即時撤去できる死蔵コード
 - [ ] `executor/detail/planning_heuristics.{hpp,cpp}`（2,194 LOC、本番参照 0、`subquery_runtime.cpp:20` の dead `#include` と `CMakeLists.txt`・専用テスト整理）
-- [ ] `executor/detail/join_driver_filter.hpp`（103 LOC）、`subquery_runtime.{hpp,cpp}` の未定義 5 宣言・未使用関数、`optimizer.cpp` 常時 `false` `hid_semi`、`"relational_ir"`、`TINYLAMB_SCALAR_FN_CASCADES`、`parallel_thresholds.hpp` 未使用 4 定数、`AnyResolvedTableHasClusteredOrder`、`IndexSkipScanPlan` 残存コメント
+- [ ] `executor/detail/join_driver_filter.hpp`（103 LOC、削除済み）、`subquery_runtime.{hpp,cpp}` の未定義 5 宣言・未使用関数、`optimizer.cpp` 常時 `false` `hid_semi`、`"relational_ir"`、`TINYLAMB_SCALAR_FN_CASCADES`、`parallel_thresholds.hpp` 未使用 4 定数、`AnyResolvedTableHasClusteredOrder`、`IndexSkipScanPlan` 残存コメント
 
 **Phase 0 完了ゲート**: 全バグに最小再現単体テスト追加、ASan/UBSan/LSan 通過、`expr_oracle_fuzzer`（`set_schema` 有効化）・`rule_fuzzer`・`sql_oracle_fuzzer`・`sql_ooc_fuzzer` 通過、6 lint exit 0。
 
@@ -125,7 +125,7 @@ flowchart LR
 - [ ] **標準未改変 TPC-H**（Q19/Q20/Q21、PK あり/なし両系、旧改変版は `tpch_legacy` 併記）および **実 JOB（113 問、索引あり/なし）・実 STATS-CEB（146 問）・DSB** を `benchmark/comparison/` へ追加。
 - [ ] **Oracle-CE（True-Cardinality 注入）**（`OptimizerOptions::cardinality_oracle`）と、q-error（median/p90/p99/max）・**P-Error**・**Memo 到達率**・**Worst-Case Regression Gate**（10× 以上悪化ゼロ）の自動集計を導入。
 - [ ] `[plan_node]` / `[plan_no_node]` を `EXPLAIN (FORMAT JSON)` 木構造照合へ改修して `optimizer_*_high_expectations.test` を移行、`expr_oracle_fuzzer.cpp` に `set_schema(&schema)` を常時接続、Lean 4 仮定対応表（`docs/review/ir_lean_preconditions.md`）を拡張。
-- [ ] §3 に挙げた陳腐化ドキュメント（`AGENTS.md`, `plan/table/query/AGENTS.md`, `docs/cascades_optimizer.md`, `docs/page_format.md`, `docs/environment_variables.md`, `BenchmarkHistory.md` 等）を一括同期。
+- [ ] §3 に挙げた陳腐化ドキュメント（`AGENTS.md`, `plan/AGENTS.md`, `table/AGENTS.md`, `query/AGENTS.md`, `docs/cascades_optimizer.md`, `docs/page_format.md`, `docs/environment_variables.md`, `BenchmarkHistory.md` 等）を一括同期。
 
 #### 1C. 即効・高 ROI の「配線し直し」とコスト逆転修正
 - [ ] `IndexScanPlan::DoubleKeyOrderIsSound()`（`plan/index_scan_plan.cpp:558-584`）を `provided_order_` 全列ループ検査へ修正し複合索引の順序保証を復活。
