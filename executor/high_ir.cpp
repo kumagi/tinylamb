@@ -751,10 +751,11 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
         };
         // L1a inside PipelineRunner already handles sealed-vs-sealed equi-inner
         // build-side flipping in a single graph without extra materialization.
-        // In-memory dynamic-filter joins add RequirePublication on the probe
-        // side, which blocks L1a prefetch, so keep L1b wave cutting enabled.
-        const bool effective_df =
-            df && prod.GetHashJoinMode() != HashJoinMode::kHybrid;
+        // Dynamic-filter joins (including planner-marked kHybrid, which keep
+        // dynamic_filter enabled until runtime spill) add RequirePublication on
+        // the probe side, which blocks L1a prefetch, so keep L1b wave cutting
+        // enabled.
+        const bool effective_df = df;
         if (!(prod.AllowBuildSideFlip() && !effective_df &&
               left_breaker != nullptr && right_breaker != nullptr)) {
           auto check_side = [&](const Plan& side, const PlanBase* breaker,
@@ -2637,11 +2638,11 @@ size_t Importer::Add(const Plan& binding) {
       join->lookup = ins.Lookup();
       join->null_safe = ins.KeyNullSafe();
       join->nested_loop = ins.PrefersBatchNestedLoop();
-      // Reconcile ProductPlan::GetHashJoinMode(): a planner-predicted spilling
-      // hybrid build must not attach an in-memory dynamic filter (runtime
-      // spilling itself remains adaptive under QueryMemoryGrant).
-      join->dynamic_filter = ins.PrefersDynamicFilter() &&
-                             ins.GetHashJoinMode() != HashJoinMode::kHybrid;
+      // Preserve planner-selected dynamic filters even when static costing
+      // predicts HashJoinMode::kHybrid: runtime grants may grow to keep the
+      // build in memory, and OocHashBuildSink skips scan-filter publication
+      // dynamically on spill (emitting GraceBloom or skipped=build_spilled).
+      join->dynamic_filter = ins.PrefersDynamicFilter();
       join->semi_reduction = ins.PrefersSemiReduction();
       join->build_left = ins.BuildLeft();
       join->allow_build_side_flip = ins.AllowBuildSideFlip();

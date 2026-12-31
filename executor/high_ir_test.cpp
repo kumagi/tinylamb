@@ -23739,11 +23739,17 @@ TEST(HighProgramTest, L1bCutsDynamicFilterGroupedVsGroupedEquiInnerJoin) {
 
   {
     auto join = make_join(HashJoinMode::kHybrid, /*with_df=*/true);
+    ASSERT_TRUE(join->BuildLeft());
     ASSERT_TRUE(join->AllowBuildSideFlip());
     ASSIGN_OR_ASSERT_FAIL(Executor, exec,
                           PipelineLowering::LowerToExecutor(join, ro, opts));
-    EXPECT_EQ(dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get()), nullptr);
-    EXPECT_EQ(drain_rows(exec).size(), 120U);
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    ASSERT_NE(l1b, nullptr);
+    const auto rows = drain_rows(exec);
+    EXPECT_EQ(rows.size(), 120U);
+    EXPECT_EQ(l1b->LastStats().triggered, 1U);
+    EXPECT_EQ(l1b->LastStats().flipped_joins, 1U);
+    EXPECT_EQ(l1b->ActualWaveRows(), 500U);
   }
 
   ASSERT_SUCCESS(ro.Abort());
@@ -24714,6 +24720,96 @@ TEST(HighProgramTest, ScopedTransferFilterGateExcludesOnlyParticipatingStages) {
               mode == HubMode::kDisjoint)
         << explain;
   }
+}
+
+TEST(HighProgramTest,
+     HybridHashJoinRetainsDynamicFilterAcrossInMemoryAndSpill) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("hybrid_df_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema probe_sc(
+      "p", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema build_sc(
+      "b", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tp, db->CreateTable(w, probe_sc));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(w, build_sc));
+    for (int64_t i = 0; i < 400; ++i) {
+      const Value k = (i % 40 == 0) ? Value() : Value(i);
+      ASSERT_SUCCESS(tp.Insert(w.txn_, Row({k, Value(i)})).GetStatus());
+    }
+    for (int64_t i = 0; i < 20; ++i) {
+      const Value k = (i == 0) ? Value() : Value(i);
+      ASSERT_SUCCESS(tb.Insert(w.txn_, Row({k, Value(i * 10)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "p"));
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "b"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tp, db->GetTable(ro, "p"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ro, "b"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sp, ro.GetStats("p"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb, ro.GetStats("b"));
+  auto make_hybrid = [&](JoinKind kind) {
+    auto pp = std::make_shared<ProductPlan>(
+        std::make_shared<FullScanPlan>(tp, *sp),
+        std::vector<ColumnName>{ColumnName("p", "k")},
+        std::make_shared<FullScanPlan>(tb, *sb),
+        std::vector<ColumnName>{ColumnName("b", "k")}, HashJoinMode::kHybrid,
+        kind);
+    pp->PreferDynamicFilter(/*build_left=*/false);
+    return pp;
+  };
+  auto run_join = [&](bool force_spill) {
+    pipeline_p3b_test::TestKnobsGuard knobs(0, force_spill);
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    opts.enable_l1b = false;
+    opts.requested_dop = 1;
+    auto graph_or =
+        PipelineLowering::Lower(make_hybrid(JoinKind::kInner), ro, opts);
+    EXPECT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
+    if (!graph_or.HasValue()) {
+      return std::pair<std::vector<int64_t>, std::string>{};
+    }
+    PipelineExecutor exec(&ro, graph_or.MoveValue());
+    std::vector<int64_t> keys;
+    DataChunk ch;
+    while (exec.NextBatch(&ch) > 0) {
+      for (size_t i = 0; i < ch.Size(); ++i) {
+        keys.push_back(ch.RowAt(i)[0].AsInt64());
+      }
+    }
+    EXPECT_TRUE(exec.GetStatus().ok()) << exec.GetStatus();
+    std::ranges::sort(keys);
+    std::ostringstream oss;
+    exec.Explain(oss, 0);
+    return std::pair<std::vector<int64_t>, std::string>{std::move(keys),
+                                                        oss.str()};
+  };
+
+  const HighProgram hyb_ir = ImportHigh(make_hybrid(JoinKind::kInner));
+  const HighProgram lo_ir = ImportHigh(make_hybrid(JoinKind::kLeftOuter));
+  const auto [mem_keys, mem_exp] = run_join(/*force_spill=*/false);
+  const auto [spill_keys, spill_exp] = run_join(/*force_spill=*/true);
+
+  ASSERT_SUCCESS(hyb_ir.GetStatus());
+  ASSERT_TRUE(hyb_ir.Instructions().back().Join());
+  EXPECT_TRUE(hyb_ir.Instructions().back().Join()->dynamic_filter);
+  EXPECT_TRUE(hyb_ir.Instructions().back().HasProbeFilter());
+  ASSERT_SUCCESS(lo_ir.GetStatus());
+  EXPECT_FALSE(lo_ir.Instructions().back().HasProbeFilter());
+  EXPECT_EQ(mem_keys.size(), 19U);
+  EXPECT_EQ(spill_keys, mem_keys);
+  EXPECT_NE(mem_exp.find("DynamicFilter"), std::string::npos) << mem_exp;
+  EXPECT_NE(mem_exp.find("published=scan"), std::string::npos) << mem_exp;
+  EXPECT_EQ(spill_exp.find("published=scan"), std::string::npos) << spill_exp;
+  EXPECT_TRUE(spill_exp.find("grace_bloom") != std::string::npos ||
+              spill_exp.find("skipped=build_spilled") != std::string::npos)
+      << spill_exp;
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 }  // namespace
