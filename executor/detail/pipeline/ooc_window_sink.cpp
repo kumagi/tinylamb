@@ -8753,7 +8753,7 @@ struct OocWindowSink::RankingTopKState {
           return Status::kSuccess;
         },
         [&]() noexcept {
-          generic_part_map.clear();
+          relational_detail::GroupKeyMap().swap(generic_part_map);
           ReleaseBudget(total_add, buffered_bytes, cache);
         });
     if (!st.ok()) {
@@ -8921,7 +8921,7 @@ struct OocWindowSink::RankingTopKState {
           return Status::kSuccess;
         },
         [&]() noexcept {
-          generic_part_map.clear();
+          relational_detail::GroupKeyMap().swap(generic_part_map);
           ReleaseBudget(total_add, buffered_bytes, cache);
         });
     if (!st.ok()) {
