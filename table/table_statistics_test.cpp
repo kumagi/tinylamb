@@ -3268,4 +3268,63 @@ TEST(TableStatisticsCeTest, StreamingCollectorIncludesSchemaIndexAndFkForCs2) {
   EXPECT_TRUE(saw_tag_cs2);
 }
 
+TEST(StreamingStatsCollectorCollationTest,
+     JsonVarCharBlockOnCaseInsensitiveColumnMatchesAddRowOrderTracking) {
+  Column ci_col("doc", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("json_ci_tbl", {ci_col});
+  // Bytewise non-decreasing, but not under und:ci ("B" > "a"); the two long
+  // values differ bytewise inside the truncated order-tracking prefix while
+  // being equal case-insensitively.
+  const std::vector<std::string> vals = {R"("A")",
+                                         R"("B")",
+                                         R"("a")",
+                                         R"("b")",
+                                         R"("c")",
+                                         "\"c" + std::string(400, 'A') + "\"",
+                                         "\"c" + std::string(400, 'a') + "\""};
+  const auto make_row = [&](size_t r) {
+    return Row({Value(std::string(vals[r])).WithJson()});
+  };
+  StreamingStatsCollector row_major(schema);
+  StreamingStatsCollector col_major(schema);
+  for (size_t r = 0; r < vals.size(); ++r) {
+    row_major.AddRow(make_row(r));
+  }
+  const auto feed_block = [&](size_t begin, size_t end) {
+    std::string buf;
+    std::vector<uint32_t> ends;
+    for (size_t r = begin; r < end; ++r) {
+      buf.append(vals[r]);
+      ends.push_back(static_cast<uint32_t>(buf.size()));
+    }
+    col_major.RefreshBudget();
+    col_major.AddVarCharBlock(0, buf.data(), ends, nullptr, /*is_json=*/true);
+    std::vector<StreamingStatsCollector::SamplePick> picks;
+    col_major.AdvanceRowSample(end - begin, &picks);
+    for (const auto& pick : picks) {
+      col_major.StoreRowSample(pick.slot, pick.phys_ord,
+                               make_row(begin + pick.row_offset));
+    }
+    col_major.RefreshBudget();
+  };
+
+  feed_block(0, 3);
+  feed_block(3, 6);
+  feed_block(6, vals.size());
+  const auto row_stats = row_major.FinishStats();
+  const auto col_stats = col_major.FinishStats();
+  const std::string row_enc = row_major.FinishEncoded();
+  const std::string col_enc = col_major.FinishEncoded();
+
+  ASSERT_EQ(row_stats.size(), 1U);
+  ASSERT_EQ(col_stats.size(), 1U);
+  EXPECT_TRUE(row_stats[0].IsJson());
+  EXPECT_TRUE(col_stats[0].IsJson());
+  EXPECT_TRUE(row_stats[0].IsNonDecreasing());
+  EXPECT_TRUE(col_stats[0].IsNonDecreasing());
+  ASSERT_FALSE(row_enc.empty());
+  EXPECT_EQ(col_enc, row_enc);
+}
+
 }  // namespace tinylamb

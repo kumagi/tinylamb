@@ -2648,7 +2648,9 @@ class ColumnCollector {
     }
     const char* base = bytes != nullptr ? bytes : "";
     const bool json_val = is_json && type_ == ValueType::kVarChar;
-    const bool ci = IsCaseInsensitiveVarChar();
+    // JSON values carry the JSON tag instead of the column collation, so order
+    // tracking compares them bytewise exactly like Add(const Value&).
+    const bool ci = IsCaseInsensitiveVarChar() && !json_val;
     const bool enum_ranks =
         type_ == ValueType::kVarChar && HasComplianceEnumRanks();
     auto cmp_sv = [&](std::string_view a, std::string_view b) -> int {
@@ -2757,11 +2759,17 @@ class ColumnCollector {
     }
     if (set_first) {
       AssignVarCharValue(&first_, first_sv);
+      if (json_val) {
+        first_.SetJson();
+      }
       first_truncated_ = local_first_trunc;
       has_first_ = true;
     }
     if (saw_any) {
       AssignVarCharValue(&prev_, prev_sv);
+      if (json_val) {
+        prev_.SetJson();
+      }
       prev_truncated_ = local_prev_trunc;
       has_prev_ = true;
     }
@@ -4346,8 +4354,11 @@ class ColumnCollector {
     }
     if (has_prev_) {
       ++total_pairs_;
+      // JSON text ignores the column collation (CompareValue compares it
+      // bytewise), so the truncated-prefix check must too.
       if (IsPrefixOrderAmbiguous(prev_, prev_truncated_, bounded, truncated,
-                                 IsCaseInsensitiveVarChar())) {
+                                 IsCaseInsensitiveVarChar() &&
+                                     !prev_.IsJson() && !bounded.IsJson())) {
         order_ambiguous_ = true;
         rle_.valid = false;
       } else {
