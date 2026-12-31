@@ -37100,7 +37100,7 @@ std::vector<std::string> DrainSetOpCanonical(PipelineSource& src,
                                              bool call_release,
                                              bool already_open = false) {
   std::vector<std::string> out;
-  if (lanes <= 1 || !src.SupportsParallelPull()) {
+  if (!already_open && (lanes <= 1 || !src.SupportsParallelPull())) {
     EXPECT_SUCCESS(src.Open(ctx));
     TileArena arena = MakePipelineWireArena();
     for (;;) {
@@ -37519,6 +37519,9 @@ TEST(PipelineP3bTest, SetOpCoordinatorParallelSpillNativePullAndRetryableOom) {
                             p1.Finalize(&pctx));
       ASSERT_TRUE(psrc->SupportsParallelPull());
       ASSERT_SUCCESS(psrc->OpenParallel(&pctx, 2));
+      const bool supports_after_open = psrc->SupportsParallelPull();
+      const Status reopen_serial = psrc->Open(&pctx);
+      const Status reopen_parallel = psrc->OpenParallel(&pctx, 2);
       const size_t room = pctx.grant.GrantedBytes() - pctx.grant.UsedBytes();
       ASSERT_TRUE(pctx.grant.TryConsume(room));
       TileArena retry_arena = MakePipelineWireArena();
@@ -37533,6 +37536,9 @@ TEST(PipelineP3bTest, SetOpCoordinatorParallelSpillNativePullAndRetryableOom) {
       psrc.reset();
       pc.reset();
 
+      EXPECT_FALSE(supports_after_open);
+      EXPECT_EQ(reopen_serial.GetCode(), StatusCode::kInvalidArgument);
+      EXPECT_EQ(reopen_parallel.GetCode(), StatusCode::kInvalidArgument);
       ASSERT_FALSE(refused.HasValue());
       EXPECT_EQ(refused.GetStatus().GetCode(),
                 StatusCode::kMemoryLimitExceeded);
@@ -37589,13 +37595,21 @@ TEST(PipelineP3bTest, SetOpCoordinatorParallelSpillNativePullAndRetryableOom) {
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, psrc,
                           p1.Finalize(&pctx));
     ASSERT_TRUE(psrc->SupportsParallelPull());
+    ASSERT_SUCCESS(psrc->OpenParallel(&pctx, 4));
+    const bool supports_after_open = psrc->SupportsParallelPull();
+    const Status reopen_serial = psrc->Open(&pctx);
+    const Status reopen_parallel = psrc->OpenParallel(&pctx, 4);
     const std::vector<std::string> parallel =
-        DrainSetOpCanonical(*psrc, &pctx, 4, false, /*call_release=*/false);
+        DrainSetOpCanonical(*psrc, &pctx, 4, false, /*call_release=*/false,
+                            /*already_open=*/true);
     const size_t consumers_after = pctx.grant.ActiveConsumerCount();
     const size_t used_after = pctx.grant.UsedBytes();
     psrc.reset();
     pc.reset();
 
+    EXPECT_FALSE(supports_after_open);
+    EXPECT_EQ(reopen_serial.GetCode(), StatusCode::kInvalidArgument);
+    EXPECT_EQ(reopen_parallel.GetCode(), StatusCode::kInvalidArgument);
     EXPECT_GT(pctx.spill_store.Stats().bytes_written, 0U);
     EXPECT_EQ(pctx.spill_store.Stats().current_active_bytes, 0U);
     EXPECT_EQ(parallel, serial);

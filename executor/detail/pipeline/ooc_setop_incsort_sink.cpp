@@ -1303,6 +1303,14 @@ class OocSetOpOutputSource final : public PipelineSource {
     return (ready_rows_.size() + kDefaultVectorSize - 1U) / kDefaultVectorSize;
   }
 
+  Status Open(PipelineContext* /*ctx*/) override {
+    if (parallel_ != nullptr) {
+      return InvalidArg(
+          "OocSetOpOutputSource is already open for parallel pull");
+    }
+    return Status::kSuccess;
+  }
+
   Status OpenParallel(PipelineContext* /*ctx*/, size_t worker_count) override {
     if (!SupportsParallelPull()) {
       return InvalidArg("OocSetOpOutputSource cannot pull in parallel");
@@ -3197,6 +3205,10 @@ class OocSetOpAggFilterSource final : public PipelineSource {
   }
   Status Open(PipelineContext* ctx) override {
     if (parallel_ != nullptr) {
+      if (inner_ != nullptr && !inner_->CanReset()) {
+        return InvalidArg(
+            "OocSetOpAggFilterSource is already open for parallel pull");
+      }
       for (size_t w = 0; w < parallel_->lane_count; ++w) {
         ReleaseParallelWorker(w);
       }
@@ -3207,7 +3219,8 @@ class OocSetOpAggFilterSource final : public PipelineSource {
     return inner_->Open(ctx);
   }
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
-    return inner_ != nullptr && inner_->SupportsParallelPull();
+    return inner_ != nullptr && (parallel_ == nullptr || inner_->CanReset()) &&
+           inner_->SupportsParallelPull();
   }
   [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
     return inner_ != nullptr && inner_->SupportsParallelRoot();
@@ -3230,6 +3243,10 @@ class OocSetOpAggFilterSource final : public PipelineSource {
   }
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override {
     if (parallel_ != nullptr) {
+      if (inner_ != nullptr && !inner_->CanReset()) {
+        return InvalidArg(
+            "OocSetOpAggFilterSource is already open for parallel pull");
+      }
       for (size_t w = 0; w < parallel_->lane_count; ++w) {
         ReleaseParallelWorker(w);
       }
