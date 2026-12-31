@@ -64,8 +64,9 @@ waiting on an outer one.
 1d. Table / TLCS leaf locks (`table/lstable_bridge.hpp`, `table/tlcs_file.hpp`,
     `table/tlcs_file.cpp`): `LSTableBridge::full_pax_mutex_` (guards lazy
     `GetOrBuildFullPaxChunk` rebuild/cache), `TlcsFile::CacheReclaimBridge::mu`
-    (acquired via `std::try_to_lock` by the `kColumnar` reclaim hook and
-    exclusively on `TlcsFile` close), `TlcsFile::stream_cache_shards_[i].mu`
+    (acquired via `std::try_to_lock` by the `kColumnar` reclaim hook,
+    exclusively on `TlcsFile` close and by `HoldReclaimBridgeForTest`),
+    `TlcsFile::stream_cache_shards_[i].mu`
     (64 cache-line-aligned shards, never nested across shards),
     `TlcsFile::varchar_bounds_mu_`, `TlcsFile::parachute_mu_` (with
     `parachute_cv_` for cold singleflight decode), and `g_tlcs_col_access_mu` (optional
@@ -240,6 +241,14 @@ waiting on an outer one.
       sources) sits outside per-worker sink state and is never held across
       `QueryMemoryCoordinator` waits. `OocHashBuildSink::ci_index_mu_`
       (`std::shared_mutex`) is a leaf lock protecting lazy CI index creation.
+    - `GroupAggLeafSource` parallel pull `ParallelPull::parent_leaves_mu`
+      (`executor/detail/pipeline/ooc_group_agg_sink.cpp`) is operator-local:
+      lanes claim leaf groups through an atomic index, and the mutex only
+      guards `PartitionLeafSet::DropLeaf` on the parent set once a lane
+      finishes a claimed group. That drop may release grant bytes beneath it
+      (`QueryMemoryGrant::LifetimeAnchor::mu` shared,
+      `QueryMemoryCoordinator::ReleaseSignal::mu`); it is never held across
+      leaf reads, merges, grant reservations, spill I/O, or `source_mu`.
     - `TableIncarnation::columnar_cache_->mu` is a leaf lock (never held across
       `TryReserveWithReclaim` or page latches); `Relation` instances are
       single-owner during materialization and immutable during parallel scans
@@ -382,10 +391,14 @@ and `lock-order` jobs.
   `ReclaimStage::kSpillableQuery` registered by `QueryMemoryGrant` in
   `common/query_grant.cpp`) and **must never block**:
   - `TlcsFile::EvictDecodedCacheForReclaim` acquires `resident_mu_` with
-    `std::try_to_lock`, snapshots `resident_mmap_` (moving it out only when
-    `freed < target_bytes && resident_mmap_.use_count() == 1`), and releases
-    `resident_mu_` **before** calling `MemoryMap::AdviseDontNeed` or
-    `old_mmap.reset()`.
+    `std::try_to_lock`, snapshots `resident_mmap_` (moving it out only on a
+    tracked-budget pass, `!from_rss_pressure && freed < target_bytes &&
+    resident_mmap_.use_count() == 1`; an RSS-pressure pass only advises it),
+    and releases `resident_mu_` **before** calling `MemoryMap::AdviseDontNeed`
+    or `old_mmap.reset()`. The re-map (`ResolveMmap` for a scan read context →
+    `EnsureResidentMmap`) runs outside any hook, takes `resident_mu_` alone
+    after the `mmap` call, and is never invoked with another `TlcsFile` lock
+    held.
   - `ProcessMemoryBudget::hooks_mu_` snapshots hooks before invoking callbacks
     outside the lock, and `QueryMemoryCoordinator::ReleaseSignal::mu`
     coordinates grant waits without holding page, version, or pipeline source
@@ -404,6 +417,21 @@ and `lock-order` jobs.
     `varchar_bounds_mu_`, `parachute_mu_` — executor pool, and JIT reclaim hooks skip
     immediately on a failed `std::try_to_lock`). Reclaim hooks must never
     re-enter `TryReserveWithReclaim`.
+  - Waiting for a contended latch happens on the reserving side, never in a
+    hook: `TlcsFile` hooks count each skipped latch in a thread-local counter,
+    and `ReserveColumnarWithReclaim` (`table/tlcs_file.cpp`, used for
+    `PinBlockColumns` / `PinBlockColumn` and FOR/BP pin buffers, called with
+    no `TlcsFile` lock held) retries a failed `kColumnar` reservation only
+    when its own pass skipped a latch held by another thread, or when
+    `ColumnarReleaseEpoch()` advanced during the pass (`kColumnar` bytes were
+    released or a stage reclaimed some) and
+    `ReclaimableColumnarBytesEstimate()` still covers the request (a peer took
+    the bytes the pass freed). A pass with neither (an injected failure, or
+    `used_bytes` hints that the hooks could not evict, e.g. a pinned cache
+    under another pool's pressure) fails at once even when the estimate covers
+    the request. It makes at most 64 retries with yield / ≤ 1 ms
+    sleep backoff and stops on statement timeout or cancellation. It adds no
+    mutex, condition variable, or lock-order edge.
 - **Columnar-only reclaim, non-reclaiming reservations, `RevokeLentFloor`, and
   `used_bytes` hints (ADR 0003 / ADR 0004)**:
   - `ProcessMemoryBudget::TryReserveReclaimingColumnar` invokes

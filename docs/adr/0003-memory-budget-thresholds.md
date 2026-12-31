@@ -99,11 +99,18 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
   `platform::ReleaseFreeHeapToOs()`（および 2 回目の `SampledRssBytes(true)`）は
   `freed > 0 || total_used` が低下したときのみ呼び、20 ms の purge クールダウンを温存する。
 - `TlcsFile::EvictDecodedCacheForReclaim` は `freed < target_bytes || from_rss_pressure` のとき、
-  `MemoryMap::AdviseDontNeed`（POSIX では `MADV_DONTNEED`、Windows は no-op）で
-  クリーンなファイルマップページを OS へ返す。ピン止め中の `resident_mmap_` は
-  `from_rss_pressure == true` のときのみ繰り返しの `AdviseDontNeed` のため保持して返却し、
-  `freed < target_bytes && resident_mmap_.use_count() == 1`
-  のときのみアンマップする。追跡量は減らないため `Size()` は `freed` に加算しない。
+  `resident_mmap_` を次のように扱う。追跡量は減らないため `Size()` は `freed` に加算しない。
+  - `from_rss_pressure == true`: ピン止めの有無に関係なく `MemoryMap::AdviseDontNeed`
+    （POSIX では `MADV_DONTNEED`、Windows は no-op）でクリーンなファイルマップページを OS へ返し、
+    マッピング自体は保持する（アンマップと同じだけ RSS が減る）。
+  - 追跡量だけの不足（`!from_rss_pressure`）: `freed < target_bytes && resident_mmap_.use_count() == 1`
+    のときのみアンマップし、ピン止め中のマッピングには `AdviseDontNeed` しない。
+    アンマップしたファイルは `ResolveMmap` がスキャンの読み取りコンテキストごとに最大 1 回、
+    `AlwaysSpill` でなく `UnderMemoryPressure()`（追跡量のソフト上限・RSS 警戒線）でもなく、
+    `ColumnarUsed() - ReclaimableColumnarBytesEstimate()`（回収で解放できないピン等）が
+    `kColumnar` 実効上限の 3/4 未満のときに
+    `EnsureResidentMmap` で再マップする。マップは `kColumnar` に課金しないため他テーブルを追い出さず、
+    圧迫中は再マップしないので同じ圧迫下でのマップ/アンマップの往復も起きない。
 
 エポックベースの JIT 再試行:
 
@@ -117,6 +124,15 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
   一時的な予算不足後の再試行を判定する。
 
 回収フックは待たない。ラッチは `try_lock` で取り、取れなければその対象を諦める。
+待つのは予約側に限る: `TlcsFile` のフックはスキップしたラッチをスレッドローカルに数え、
+`ReserveColumnarWithReclaim`（`PinBlockColumns` / `PinBlockColumn` と FOR/BP ピンバッファ用、`TlcsFile` のロック非保持で呼ぶ）は
+失敗した `kColumnar` 予約を、自身の回収パスが他スレッド保持のラッチをスキップしたとき、
+または パス中に `ColumnarReleaseEpoch()` が進み（`kColumnar` の解放か、ステージの回収があった）
+かつ `ReclaimableColumnarBytesEstimate()` がまだ要求量以上のとき（解放した分を他スレッドに取られた）だけ再試行する
+（最大 64 回、yield / 最大 1 ms スリープのバックオフ、ステートメントタイムアウト・キャンセルで打ち切り）。
+並列ワーカー同士の回収競合だけによる偽の `kMemoryLimitExceeded` を防ぎ、
+本当に追い出せるものが無いパス（注入失敗や、フックが追い出せない `used_bytes` ヒント。
+例: 他プールの圧迫下でピンされたキャッシュ）は、推定値が要求量以上でも即座に失敗する。
 
 `kColumnar` 限定回収と回収可能バイト推定:
 

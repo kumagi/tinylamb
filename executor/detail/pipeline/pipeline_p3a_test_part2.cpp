@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -9036,6 +9037,110 @@ TEST(PipelineP3aTest, CompactAggTrimsUnusedSumReservationsUnder8TPressure) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3aTest, SharedSumTrimAmortizesGrantTrafficAcrossNewGroups) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  constexpr size_t kWorkers = 2;
+  constexpr int64_t kGroups = 60000;
+  // Past half of the worker budget every new group trims its own sum slots;
+  // flushing the cache each time sent the next reserve back to the grant.
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(4U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+  OocGroupAggSink sink(schema, {ColumnValueExp("k")},
+                       std::vector<Expression>{AggregateExpressionExp(
+                           AggregationType::kSum, ColumnValueExp("v"))},
+                       schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+  ASSERT_EQ(sink.WorkerCount(), kWorkers);
+  DataChunk input(schema);
+  for (int64_t g = 0; g < kGroups; ++g) {
+    input.Append(Row({Value(g * 1000003), Value(1.0)}));
+    if (input.Size() >= 1000 || g + 1 == kGroups) {
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
+      input.Reset(schema, 1024);
+    }
+  }
+
+  const OocGroupAggSink::SumTrimStats stats = sink.SumTrimStatsForTest();
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(source->Open(&ctx));
+  TileArena arena = MakePipelineWireArena();
+  size_t seen = 0;
+  for (;;) {
+    TileView res;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextTile(&ctx, arena, &res, 256));
+    if (!got) break;
+    for (size_t r = 0; r < res.Size(); ++r) {
+      EXPECT_EQ(res.RowAt(r)[1], Value(1.0));
+    }
+    seen += res.Size();
+    arena.Reset();
+  }
+  source.reset();
+
+  EXPECT_EQ(seen, static_cast<size_t>(kGroups));
+  EXPECT_GT(stats.trims, static_cast<uint64_t>(kGroups) / 4);
+  EXPECT_LT(stats.grant_returns * 64, static_cast<uint64_t>(kGroups));
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3aTest, SumTrimReclaimsUnusedSlotsBeforeSpilling) {
+  std::vector<Column> cols = {Column("k", ValueType::kInt64)};
+  std::vector<Expression> aggs;
+  for (int i = 0; i < 7; ++i) {
+    const std::string name = "v" + std::to_string(i);
+    cols.emplace_back(name, ValueType::kDouble);
+    aggs.push_back(
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp(name)));
+  }
+  const Schema schema("t", std::move(cols));
+  constexpr int64_t kGroups = 16000;
+  // 16000 * 7 * 72 B = 8 MB of phantom SumStorage against a 2 MB grant: only
+  // trimming on the refused reservation keeps the inline state resident.
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(2U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  OocGroupAggSink sink(schema, {ColumnValueExp("k")}, aggs, schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  DataChunk input(schema);
+  for (int64_t g = 0; g < kGroups; ++g) {
+    std::vector<Value> vals(8, Value(1.0));
+    vals[0] = Value(g * 1000003);
+    input.Append(Row(vals));
+    if (input.Size() >= 1000 || g + 1 == kGroups) {
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
+      input.Reset(schema, 1024);
+    }
+  }
+
+  const OocGroupAggSink::SumTrimStats stats = sink.SumTrimStatsForTest();
+  const uint64_t spilled = ctx.spill_store.Stats().bytes_written;
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(source->Open(&ctx));
+  TileArena arena = MakePipelineWireArena();
+  size_t seen = 0;
+  for (;;) {
+    TileView res;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextTile(&ctx, arena, &res, 256));
+    if (!got) break;
+    seen += res.Size();
+    arena.Reset();
+  }
+  source.reset();
+
+  EXPECT_GT(stats.trims, 0U);
+  EXPECT_EQ(spilled, 0U);
+  EXPECT_EQ(seen, static_cast<size_t>(kGroups));
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 TEST(PipelineP3aTest,
      ScanTileWriterAndRuntimeFiltersPreserveHeterogeneousNullLogicalType) {
   TileArena arena = MakePipelineWireArena();
@@ -12611,6 +12716,486 @@ TEST(PipelineP3aTest, DirectTupleBuildSingleKeyVarCharDynamicFilter) {
     EXPECT_EQ(got,
               expected_join(JoinKind::kInner, false, spill_build, small_probe));
   }
+}
+
+// P3-1a: `(probe_payload, build_payload)` multiset of a tuple join plus the
+// K18a slab layout it was built with. `-1` marks a NULL-padded build side and
+// `-2` a probe-only (semi/anti) output row.
+struct P31JoinRun {
+  std::multiset<std::pair<int64_t, int64_t>> rows;
+  bool tuple_ready{false};
+  bool spilled{false};
+  uint32_t key_words{0};
+  uint32_t int_words{0};
+  bool all_keys_inline{false};
+  size_t charged{0};
+  size_t ht_probe_llvm_rows{0};
+  size_t used_after{SIZE_MAX};
+};
+
+// Runs `probe <kind> build` over the leading `nk` key columns of `sc` (both
+// sides; payload in the last column) with `probe_rows` output batches.
+P31JoinRun RunP31TupleJoin(JoinKind kind, bool build_left, const Schema& sc,
+                           size_t nk, const std::vector<Row>& build,
+                           const std::vector<Row>& probe, bool always_spill,
+                           size_t out_rows = 16) {
+  P31JoinRun res;
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_spill([&mb, always_spill] {
+    if (always_spill) mb.SetTestAlwaysSpill(false);
+  });
+  if (always_spill) mb.SetTestAlwaysSpill(true);
+  OpBudgetOverrideGuard budget_guard(always_spill ? (64U << 10) : 0U);
+  QueryMemoryCoordinator coord(nullptr);
+  auto grant = coord.AcquireGrant(64ULL << 20);
+  EXPECT_TRUE(grant.HasValue());
+  if (!grant.HasValue()) return res;
+  PipelineContext ctx(nullptr, std::move(grant.Value()), 1);
+  {
+    OocQueryScope scope(&ctx.ooc_metrics);
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.build_left = build_left;
+    spec.left_schema = spec.right_schema = sc;
+    for (size_t k = 0; k < nk; ++k) {
+      spec.left_cols.push_back(k);
+      spec.right_cols.push_back(k);
+    }
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    {
+      OocHashBuildSink sink(jc, "P31Build");
+      EXPECT_SUCCESS(sink.Init(&ctx, 1));
+      for (size_t base = 0; base < build.size(); base += 512) {
+        DataChunk ch(sc, 512);
+        for (size_t i = base; i < std::min(build.size(), base + 512); ++i) {
+          ch.Append(build[i]);
+        }
+        EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+      }
+      EXPECT_SUCCESS(sink.Combine(&ctx));
+      EXPECT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+    res.tuple_ready = jc->tuple_index_ready;
+    res.spilled = jc->spilled;
+    res.key_words = jc->tuple_table.key_words;
+    res.int_words = jc->tuple_table.int_words;
+    res.all_keys_inline = jc->tuple_table.all_keys_inline;
+    res.charged = jc->tuple_table.charged_bytes;
+    std::vector<DataChunk> chunks;
+    for (size_t base = 0; base < probe.size(); base += 333) {
+      DataChunk ch(sc, 333);
+      for (size_t i = base; i < std::min(probe.size(), base + 333); ++i) {
+        ch.Append(probe[i]);
+      }
+      chunks.push_back(std::move(ch));
+    }
+    {
+      OocAdaptiveHashProbeSource src(
+          jc, MakeTestTileSource(std::move(chunks), "P31Probe"), {},
+          "P31Probe");
+      EXPECT_SUCCESS(src.Open(&ctx));
+      DataChunk out;
+      const size_t width = sc.ColumnCount();
+      for (;;) {
+        auto more = TestNextChunk(src, &ctx, &out, out_rows);
+        EXPECT_TRUE(more.HasValue());
+        if (!more.HasValue() || !more.Value()) break;
+        for (size_t i = 0; i < out.Size(); ++i) {
+          const Row r = out.RowAt(i);
+          if (r.Count() <= width) {
+            res.rows.emplace(r[width - 1].AsInt64(), -2);
+            continue;
+          }
+          const Value& lp = r[width - 1];
+          const Value& rp = r[2 * width - 1];
+          const Value& pp = build_left ? rp : lp;
+          const Value& bp = build_left ? lp : rp;
+          res.rows.emplace(pp.IsNull() ? -1 : pp.AsInt64(),
+                           bp.IsNull() ? -1 : bp.AsInt64());
+        }
+      }
+    }
+    res.ht_probe_llvm_rows = jc->probe_stats.ht_probe_llvm_rows;
+  }
+  res.used_after = ctx.grant.UsedBytes();
+  return res;
+}
+
+// Reference SQL `=` (NULL never matches; `und:ci` values fold ASCII case).
+bool P31KeyEq(const Value& a, const Value& b) {
+  if (a.IsNull() || b.IsNull()) return false;
+  if (a.type == ValueType::kVarChar) {
+    if (a.IsCaseInsensitive() || b.IsCaseInsensitive()) {
+      auto lower = [](std::string_view sv) {
+        std::string s(sv);
+        for (char& c : s) {
+          if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        }
+        return s;
+      };
+      return lower(a.value.varchar_value) == lower(b.value.varchar_value);
+    }
+    return a.value.varchar_value == b.value.varchar_value;
+  }
+  return a.value.int_value == b.value.int_value;
+}
+
+std::multiset<std::pair<int64_t, int64_t>> P31Expected(
+    JoinKind kind, size_t nk, const std::vector<Row>& build,
+    const std::vector<Row>& probe) {
+  std::multiset<std::pair<int64_t, int64_t>> want;
+  bool build_has_null = false;
+  for (const Row& b : build) {
+    for (size_t k = 0; k < nk; ++k) build_has_null |= b[k].IsNull();
+  }
+  for (const Row& p : probe) {
+    const int64_t pv = p[nk].AsInt64();
+    bool probe_null = false;
+    for (size_t k = 0; k < nk; ++k) probe_null |= p[k].IsNull();
+    bool found = false;
+    for (const Row& b : build) {
+      bool eq = true;
+      for (size_t k = 0; k < nk && eq; ++k) eq = P31KeyEq(p[k], b[k]);
+      if (!eq) continue;
+      found = true;
+      if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter ||
+          kind == JoinKind::kRightOuter) {
+        want.emplace(pv, b[nk].AsInt64());
+      }
+    }
+    if ((kind == JoinKind::kLeftOuter || kind == JoinKind::kRightOuter) &&
+        !found) {
+      want.emplace(pv, -1);
+    }
+    if ((kind == JoinKind::kSemi && found) ||
+        (kind == JoinKind::kAnti && !found)) {
+      want.emplace(pv, -2);
+    }
+    if (kind == JoinKind::kNullAwareAnti &&
+        (build.empty() || (!probe_null && !build_has_null && !found))) {
+      want.emplace(pv, -2);
+    }
+  }
+  return want;
+}
+
+// String vocabulary spanning empty, embedded NUL, <= 12 B inline, 13 B,
+// 40 B and 5000 B tails that differ only after the 4 B prefix, and ASCII
+// case variants.
+std::vector<std::string> P31Vocabulary() {
+  std::vector<std::string> v = {
+      "",
+      "a",
+      "A",
+      std::string("\0", 1),
+      std::string("a\0", 2),
+      std::string("a\0b", 3),
+      "abc",
+      "abcd",
+      "abcde",
+      "abcdefghijkl",
+      "abcdefghijkL",
+      "abcdefghijklm",
+      std::string(20, '\0'),
+      std::string(19, '\0') + "\x01",
+      std::string(39, 'q') + "1",
+      std::string(39, 'q') + "2",
+      "zzzz" + std::string(36, 'q'),
+      std::string(4999, 'x') + "1",
+      std::string(4999, 'x') + "2",
+      std::string(2500, 'x') + "y" + std::string(2499, 'x')};
+  for (int i = 0; i < 40; ++i) v.push_back("page-" + std::to_string(i));
+  return v;
+}
+
+TEST(PipelineP3aTest, P31InlineSliceTupleJoinParityAcrossShapesAndKinds) {
+  const std::vector<std::string> vocab = P31Vocabulary();
+  struct Shape {
+    std::vector<ValueType> keys;
+  };
+  const std::vector<Shape> shapes{
+      {{ValueType::kVarChar}},
+      {{ValueType::kInt64, ValueType::kVarChar}},
+      {{ValueType::kVarChar, ValueType::kInt64}},
+      {{ValueType::kVarChar, ValueType::kDate, ValueType::kVarChar}},
+  };
+  for (const Shape& shape : shapes) {
+    const size_t nk = shape.keys.size();
+    std::vector<Column> cols;
+    uint32_t want_int = 0;
+    uint32_t want_str = 0;
+    for (size_t k = 0; k < nk; ++k) {
+      cols.emplace_back("k" + std::to_string(k), shape.keys[k]);
+      if (shape.keys[k] == ValueType::kVarChar) {
+        ++want_str;
+      } else {
+        ++want_int;
+      }
+    }
+    cols.emplace_back("v", ValueType::kInt64);
+    const Schema sc("t", cols);
+    auto key_value = [&](size_t k, size_t id, bool probe) -> Value {
+      if (shape.keys[k] == ValueType::kVarChar) {
+        return Value(std::string(vocab[(id + k * 7) % vocab.size()]));
+      }
+      const int64_t d = static_cast<int64_t>((id / (probe ? 2 : 3)) % 3);
+      return shape.keys[k] == ValueType::kDate ? Value::DateFromDays(d)
+                                               : Value(d);
+    };
+    std::vector<Row> build;
+    std::vector<Row> probe;
+    int64_t bpay = 0;
+    for (size_t id = 0; id < vocab.size(); ++id) {
+      if (id % 5 == 4) continue;                  // probe-only keys
+      const size_t copies = id % 3 == 0 ? 3 : 1;  // 1:N chains
+      for (size_t c = 0; c < copies; ++c) {
+        std::vector<Value> vals;
+        for (size_t k = 0; k < nk; ++k) vals.push_back(key_value(k, id, false));
+        vals.emplace_back(bpay++);
+        build.emplace_back(vals);
+      }
+    }
+    for (size_t i = 0; i < 3; ++i) {  // NULL build keys never match
+      std::vector<Value> vals;
+      for (size_t k = 0; k < nk; ++k) {
+        vals.push_back(k == i % nk ? Value() : key_value(k, i, false));
+      }
+      vals.emplace_back(bpay++);
+      build.emplace_back(vals);
+    }
+    int64_t ppay = 10000;
+    for (size_t rep = 0; rep < 3; ++rep) {
+      for (size_t id = 0; id < vocab.size(); ++id) {
+        std::vector<Value> vals;
+        for (size_t k = 0; k < nk; ++k) {
+          vals.push_back(rep == 2 && id % 11 == k ? Value()
+                                                  : key_value(k, id, true));
+        }
+        vals.emplace_back(ppay++);
+        probe.emplace_back(vals);
+      }
+    }
+    struct KindCase {
+      JoinKind kind;
+      bool build_left;
+    };
+    std::vector<KindCase> kinds{
+        {JoinKind::kInner, false},     {JoinKind::kInner, true},
+        {JoinKind::kLeftOuter, false}, {JoinKind::kRightOuter, true},
+        {JoinKind::kSemi, false},      {JoinKind::kAnti, false}};
+    for (const KindCase& kc : kinds) {
+      for (const bool spill : {false, true}) {
+        SCOPED_TRACE(testing::Message()
+                     << "nk=" << nk << " kind=" << static_cast<int>(kc.kind)
+                     << " build_left=" << kc.build_left << " spill=" << spill);
+
+        const P31JoinRun r = RunP31TupleJoin(kc.kind, kc.build_left, sc, nk,
+                                             build, probe, spill);
+
+        EXPECT_EQ(r.rows, P31Expected(kc.kind, nk, build, probe));
+        EXPECT_EQ(r.used_after, 0U);
+        if (spill) {
+          EXPECT_TRUE(r.spilled);
+          continue;
+        }
+        ASSERT_TRUE(r.tuple_ready);
+        EXPECT_EQ(r.int_words, want_int);
+        EXPECT_EQ(r.key_words, want_int + 2U * want_str);
+        EXPECT_TRUE(r.all_keys_inline);
+      }
+    }
+  }
+}
+
+TEST(PipelineP3aTest, P31InlineSliceNullAwareAntiAndPureInt64Layout) {
+  const std::vector<std::string> vocab = P31Vocabulary();
+  const Schema sc(
+      "t", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  std::vector<Row> build;
+  std::vector<Row> probe;
+  for (size_t i = 0; i < vocab.size(); i += 2) {
+    build.push_back(
+        Row({Value(std::string(vocab[i])), Value(static_cast<int64_t>(i))}));
+  }
+  for (size_t i = 0; i < vocab.size(); ++i) {
+    probe.push_back(Row(
+        {Value(std::string(vocab[i])), Value(static_cast<int64_t>(1000 + i))}));
+  }
+  probe.push_back(Row({Value(), Value(int64_t{5000})}));
+
+  const P31JoinRun naa = RunP31TupleJoin(JoinKind::kNullAwareAnti, false, sc, 1,
+                                         build, probe, false);
+  std::vector<Row> build_null = build;
+  build_null.push_back(Row({Value(), Value(int64_t{777})}));
+  const P31JoinRun naa_null = RunP31TupleJoin(JoinKind::kNullAwareAnti, false,
+                                              sc, 1, build_null, probe, false);
+
+  EXPECT_EQ(naa.rows, P31Expected(JoinKind::kNullAwareAnti, 1, build, probe));
+  EXPECT_TRUE(naa_null.rows.empty());
+  EXPECT_EQ(naa.used_after, 0U);
+  EXPECT_EQ(naa_null.used_after, 0U);
+
+  // Pure INT64 keys keep the K18a layout byte-for-byte (no slice words).
+  const Schema isc(
+      "i", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  std::vector<Row> ib;
+  std::vector<Row> ip;
+  for (int64_t i = 0; i < 300; ++i) {
+    ib.push_back(Row({Value(i % 17), Value(i % 5), Value(i)}));
+    ip.push_back(Row({Value(i % 23), Value(i % 5), Value(1000 + i)}));
+  }
+  const P31JoinRun ir =
+      RunP31TupleJoin(JoinKind::kInner, false, isc, 2, ib, ip, false);
+  ASSERT_TRUE(ir.tuple_ready);
+  EXPECT_EQ(ir.key_words, 2U);
+  EXPECT_EQ(ir.int_words, 2U);
+  EXPECT_TRUE(ir.all_keys_inline);
+  EXPECT_EQ(ir.rows, P31Expected(JoinKind::kInner, 2, ib, ip));
+  EXPECT_EQ(ir.used_after, 0U);
+}
+
+TEST(PipelineP3aTest, P31InlineSliceRejectsCaseInsensitiveCollations) {
+  const std::vector<std::string> vocab = P31Vocabulary();
+  Column ci_col("k", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema ci_sc("t", {ci_col, Column("v", ValueType::kInt64)});
+  const Schema sc(
+      "t", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  std::vector<Row> build;
+  std::vector<Row> probe;
+  std::vector<Row> probe_rt_ci;
+  for (size_t i = 0; i < vocab.size(); ++i) {
+    build.push_back(
+        Row({Value(std::string(vocab[i])), Value(static_cast<int64_t>(i))}));
+    probe.push_back(Row({Value(std::string(vocab[(i * 3) % vocab.size()])),
+                         Value(static_cast<int64_t>(1000 + i))}));
+    probe_rt_ci.push_back(Row(
+        {Value(std::string(vocab[(i * 3) % vocab.size()]))
+             .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive)),
+         Value(static_cast<int64_t>(1000 + i))}));
+  }
+
+  // Schema `und:ci` keys never pack binary slices.
+  const auto ci_rows = [](const std::vector<Row>& rows) {
+    std::vector<Row> out;
+    for (const Row& r : rows) {
+      out.push_back(Row({r[0].WithCollation(
+                             static_cast<uint8_t>(Collation::kCaseInsensitive)),
+                         r[1]}));
+    }
+    return out;
+  };
+  const std::vector<Row> ci_build = ci_rows(build);
+  const std::vector<Row> ci_probe = ci_rows(probe);
+  for (const JoinKind kind :
+       {JoinKind::kInner, JoinKind::kSemi, JoinKind::kAnti}) {
+    const P31JoinRun r =
+        RunP31TupleJoin(kind, false, ci_sc, 1, ci_build, ci_probe, false);
+    if (r.tuple_ready) EXPECT_EQ(r.key_words, r.int_words);
+    EXPECT_EQ(r.used_after, 0U);
+    EXPECT_EQ(r.rows, P31Expected(kind, 1, ci_build, ci_probe));
+  }
+
+  // Runtime `und:ci` probe values bypass the inline slice compare.
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                              JoinKind::kSemi, JoinKind::kAnti}) {
+    const P31JoinRun r =
+        RunP31TupleJoin(kind, false, sc, 1, build, probe_rt_ci, false);
+    EXPECT_EQ(r.rows, P31Expected(kind, 1, build, probe_rt_ci));
+    EXPECT_EQ(r.used_after, 0U);
+  }
+}
+
+// P3-1b: the `kTupleSlice` LambSSA kernel serves binary VARCHAR / mixed
+// INT64 + VARCHAR tuple probes (`TINYLAMB_JIT_SYNC=1`) with results identical
+// to the C++ inline-slab probe (`TINYLAMB_DISABLE_STAGE_JIT=1`), and never
+// fires for runtime `und:ci` probe text.
+TEST(PipelineP3aTest, P31SliceKernelFiresAndMatchesDisabledStageJit) {
+  const std::vector<std::string> vocab = P31Vocabulary();
+  const std::vector<std::vector<ValueType>> shapes{
+      {ValueType::kVarChar},
+      {ValueType::kInt64, ValueType::kVarChar},
+      {ValueType::kVarChar, ValueType::kInt64}};
+  for (const auto& keys : shapes) {
+    const size_t nk = keys.size();
+    std::vector<Column> cols;
+    for (size_t k = 0; k < nk; ++k) {
+      cols.emplace_back("k" + std::to_string(k), keys[k]);
+    }
+    cols.emplace_back("v", ValueType::kInt64);
+    const Schema sc("t", cols);
+    auto key_value = [&](size_t k, size_t id, size_t div) -> Value {
+      if (keys[k] == ValueType::kVarChar) {
+        return Value(std::string(vocab[(id + k) % vocab.size()]));
+      }
+      return Value(static_cast<int64_t>((id / div) % 3));
+    };
+    std::vector<Row> build;
+    std::vector<Row> probe;
+    for (size_t id = 0; id < 3 * vocab.size(); ++id) {
+      if (id % 5 == 4) continue;
+      std::vector<Value> vals;
+      for (size_t k = 0; k < nk; ++k) vals.push_back(key_value(k, id, 3));
+      vals.emplace_back(static_cast<int64_t>(id));
+      build.emplace_back(vals);
+    }
+    for (size_t id = 0; id < 4 * vocab.size(); ++id) {
+      std::vector<Value> vals;
+      for (size_t k = 0; k < nk; ++k) {
+        vals.push_back(id % 17 == k ? Value() : key_value(k, id, 2));
+      }
+      vals.emplace_back(static_cast<int64_t>(10000 + id));
+      probe.emplace_back(vals);
+    }
+    std::vector<JoinKind> kinds{JoinKind::kInner, JoinKind::kLeftOuter,
+                                JoinKind::kSemi, JoinKind::kAnti};
+    if (nk == 1) kinds.push_back(JoinKind::kNullAwareAnti);
+    for (const JoinKind kind : kinds) {
+      SCOPED_TRACE(testing::Message()
+                   << "nk=" << nk << " kind=" << static_cast<int>(kind));
+      P31JoinRun on;
+      {
+        const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+        const ScopedEnvVar enable("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
+        on = RunP31TupleJoin(kind, false, sc, nk, build, probe, false);
+      }
+      P31JoinRun off;
+      {
+        const ScopedEnvVar disable("TINYLAMB_DISABLE_STAGE_JIT", "1");
+        off = RunP31TupleJoin(kind, false, sc, nk, build, probe, false);
+      }
+
+      EXPECT_EQ(on.rows, P31Expected(kind, nk, build, probe));
+      EXPECT_EQ(on.rows, off.rows);
+      EXPECT_EQ(off.ht_probe_llvm_rows, 0U);
+      if (JitInt64Kernels::Available()) {
+        EXPECT_GT(on.ht_probe_llvm_rows, 0U);
+      }
+      EXPECT_EQ(on.used_after, 0U);
+      EXPECT_EQ(off.used_after, 0U);
+    }
+  }
+
+  // Runtime `und:ci` probe text keeps the row compare (no slice kernel).
+  const Schema sc(
+      "t", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  std::vector<Row> build;
+  std::vector<Row> probe;
+  for (size_t i = 0; i < vocab.size(); ++i) {
+    build.push_back(
+        Row({Value(std::string(vocab[i])), Value(static_cast<int64_t>(i))}));
+    probe.push_back(Row(
+        {Value(std::string(vocab[i]))
+             .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive)),
+         Value(static_cast<int64_t>(1000 + i))}));
+  }
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  const P31JoinRun ci =
+      RunP31TupleJoin(JoinKind::kInner, false, sc, 1, build, probe, false);
+  EXPECT_EQ(ci.rows, P31Expected(JoinKind::kInner, 1, build, probe));
+  EXPECT_EQ(ci.ht_probe_llvm_rows, 0U);
+  EXPECT_EQ(ci.used_after, 0U);
 }
 
 }  // namespace

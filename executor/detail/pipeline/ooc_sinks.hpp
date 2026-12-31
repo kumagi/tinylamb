@@ -3,6 +3,7 @@
 #define TINYLAMB_EXECUTOR_DETAIL_PIPELINE_OOC_SINKS_HPP
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -542,6 +543,10 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] uint64_t R16PrunedGroups() const noexcept {
     return r16_pruned_groups_;
   }
+  // Worker long-VARCHAR-key arenas the radix merge referenced zero-copy.
+  [[nodiscard]] uint64_t RetainedKeyArenas() const noexcept {
+    return retained_key_arenas_;
+  }
   void SetSurrogateDimSource(
       std::shared_ptr<OocHashJoinContext> join_ctx,
       std::shared_ptr<OocAdaptiveHashProbeSource> probe_src);
@@ -571,13 +576,28 @@ class OocGroupAggSink final : public PipelineSink {
     size_t slice_n{0};
   };
   [[nodiscard]] bool CanConsumeStarProbeLeaf() const noexcept;
+  // Dimension-side uncollated VARCHAR group keys are fused through per-column
+  // surrogate codes (see `StarDimStringDict`): `compact_` stores the code
+  // while the fused kernel runs and is decoded back to VARCHAR keys before
+  // any other path reads it.
   [[nodiscard]] StatusOr<std::optional<size_t>> TryConsumeStarProbeLeaf(
       PipelineContext* ctx, size_t worker_id, const StarProbeLeafView& view,
       std::span<const size_t> col_map, std::span<uint64_t> out_step_hits,
       std::span<uint64_t> out_step_null_rej);
+  // Fused star batches committed with dimension VARCHAR surrogate codes
+  // (merged at Combine).
+  [[nodiscard]] uint64_t StarDimSurrogateBatches() const noexcept {
+    return star_dim_surrogate_batches_;
+  }
   [[nodiscard]] bool CompactCapableForTest() const noexcept {
     return compact_capable_;
   }
+  struct SumTrimStats {
+    uint64_t trims{0};
+    uint64_t grant_returns{0};
+  };
+  // Summed over this sink and its live workers.
+  [[nodiscard]] SumTrimStats SumTrimStatsForTest() const noexcept;
   [[nodiscard]] bool CompactDenseActiveForTest(
       size_t worker_id = 0) const noexcept;
   [[nodiscard]] uint64_t SurrogateFastRows() const noexcept {
@@ -756,13 +776,25 @@ class OocGroupAggSink final : public PipelineSink {
   void ChargeMemBytes(size_t delta) noexcept;
   void ReleaseMemBytes(size_t delta) noexcept;
   void ResetAllMemBytes() noexcept;
-  size_t TrimUnusedSumStorage() noexcept;
+  // Returns charged-but-unused `kSumStorageBytes` slots to `grant_cache_`.
+  // `flush_cache` also hands the cache's headroom back to the shared grant;
+  // callers under genuine pressure flush, while shared-pressure trims leave
+  // the return to `LocalBatchCache::Release` so new groups do not round-trip
+  // the grant.
+  size_t TrimUnusedSumStorage(bool flush_cache = true) noexcept;
   bool SyncCompactSumStorage() noexcept;
   [[nodiscard]] bool HasPendingGroups() const noexcept;
   void ReleaseCompactMissBuf() noexcept;
   void ReleaseCompactKeyCache() noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
+  struct StarDimStringDict;
+  [[nodiscard]] StatusOr<std::shared_ptr<const StarDimStringDict>>
+  AcquireStarDimDict(PipelineContext* ctx, const TileView& build_tile,
+                     size_t col_idx);
+  [[nodiscard]] bool EncodeStarDimKeys(
+      std::span<const std::shared_ptr<const StarDimStringDict>> dicts);
+  [[nodiscard]] Status DecodeStarDimKeys();
   struct ChildBatch;
   std::unique_ptr<ChildBatch> child_batch_;
   struct CompactKeyCache;
@@ -816,6 +848,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<DeferredPipelineSource> direct_topn_output_binding_;
   uint64_t l16_fused_topn_groups_{0};
   uint64_t r16_pruned_groups_{0};
+  uint64_t retained_key_arenas_{0};
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<std::optional<BatchExpression>> group_key_programs_;
@@ -871,6 +904,10 @@ class OocGroupAggSink final : public PipelineSink {
   uint64_t fused_filter_batches_{0};
   uint64_t fused_map_group_agg_batches_{0};
   uint64_t fused_star_group_agg_batches_{0};
+  uint64_t star_dim_surrogate_batches_{0};
+  // Per group key: the dictionary whose codes `compact_` currently stores in
+  // place of that VARCHAR key. Empty while `compact_` holds VARCHAR keys.
+  std::vector<std::shared_ptr<const StarDimStringDict>> star_dim_dicts_;
   uint8_t fused_map_consecutive_bailouts_{0};
   uint8_t fused_star_consecutive_bailouts_{0};
   bool in_fused_map_drain_{false};
@@ -917,6 +954,7 @@ class OocGroupAggSink final : public PipelineSink {
   // Number of `kSumStorageBytes` promotion slots currently charged in
   // `mem_bytes_` / `grant_cache_` for `compact_`.
   size_t charged_sum_slots_{0};
+  SumTrimStats sum_trim_stats_;
   std::vector<uint64_t> compact_hashes_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};
@@ -1451,12 +1489,23 @@ struct OocHashJoinContext {
       unsigned char bytes[64];
     };
     using Jit = JitHtProbeStage;
+    // P3-1a per-key inline slab form (`key_word[k]` is the record word index).
+    enum class KeyKind : uint8_t { kNone = 0, kInt64 = 1, kSlice = 2 };
     std::unique_ptr<uint64_t[]> dir;
     std::unique_ptr<Line[]> slab;
     size_t buckets{0};
     size_t rows{0};
     uint32_t stride{0};
+    // Total inline words: `int_words` leading INT64/DATE/TIME words, then
+    // `2 * slice keys` zero-padded 16 B binary VARCHAR `StringSlice` words.
+    // `stride == TupleRecordStride(key_words)`; pure-INT64 tables carry no
+    // slice words.
     uint32_t key_words{0};
+    uint32_t int_words{0};
+    // Every key column is inline, so probes may compare the record alone.
+    bool all_keys_inline{false};
+    std::array<KeyKind, JitHtProbeStage::kMaxCompositeKeys> key_kind{};
+    std::array<uint8_t, JitHtProbeStage::kMaxCompositeKeys> key_word{};
     size_t charged_bytes{0};
     [[nodiscard]] static size_t Bytes(size_t buckets, size_t rows,
                                       uint32_t stride) noexcept {
@@ -1483,8 +1532,11 @@ struct OocHashJoinContext {
     [[nodiscard]] uint16_t Salt(uint32_t rid) const noexcept {
       return Jit::TupleRecSalt(Rec(rid));
     }
+    [[nodiscard]] uint32_t SliceWords() const noexcept {
+      return key_words - int_words;
+    }
     [[nodiscard]] Jit::TupleTable View() const noexcept {
-      return {dir.get(), Rec(0), Mask(), stride, key_words};
+      return {dir.get(), Rec(0), Mask(), stride, int_words, SliceWords()};
     }
   };
   TupleHashTable tuple_table;
@@ -2199,6 +2251,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   bool probe_eof_{false};
   bool drain_unmatched_build_{false};
   bool parallel_drain_unmatched_{false};
+  // P3-1b: `JitHtProbeStage::kTupleSlice` tuple probes enabled, read once per
+  // `Open()` / `OpenParallel()` (never per probe batch).
+  bool tuple_slice_jit_{false};
   bool emit_surrogate_ids_{false};
   bool emit_build_row_ids_{false};
   std::atomic<size_t> parallel_remaining_probe_workers_{0};

@@ -363,6 +363,11 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   size_t EvictDecodedCacheForTest(size_t target_bytes) const noexcept {
     return EvictDecodedCacheForReclaim(target_bytes);
   }
+  // Holds the reclaim bridge latch the way a peer thread mid-eviction does, so
+  // this file's kColumnar reclaim hook skips it.
+  [[nodiscard]] std::unique_lock<std::mutex> HoldReclaimBridgeForTest() const {
+    return std::unique_lock<std::mutex>(cache_reclaim_bridge_->mu);
+  }
   [[nodiscard]] bool HasResidentMmapForTest() const noexcept {
     std::shared_lock lk(resident_mu_);
     return resident_mmap_ != nullptr && resident_mmap_->IsValid();
@@ -461,6 +466,12 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] StatusOr<BufferPin> PinBlockColumn(
       uint32_t block_idx, slot_t col, const Schema& schema,
       MmapReadContext* read_ctx = nullptr) const;
+  // Pins `cols` of one block into `out` (same length, same order) with a
+  // single decode, so on an unmapped file the cache-miss columns share
+  // coalesced reads. On error `out` holds no pins.
+  [[nodiscard]] Status PinBlockColumns(
+      uint32_t block_idx, std::span<const slot_t> cols, const Schema& schema,
+      std::span<BufferPin> out, MmapReadContext* read_ctx = nullptr) const;
 
   // Borrowed zero-copy FOR+BitPacking slice inside a `PinnedForBpBlock`.
   // Logical value is `base + unpack(first_row + i) * stride` (mod 2^64).
@@ -826,6 +837,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // combined std::scoped_lock — see table/AGENTS.md.
   mutable std::shared_mutex resident_mu_;
   mutable std::shared_ptr<const platform::MemoryMap> resident_mmap_;
+  // Set when tracked-budget reclaim dropped resident_mmap_; ResolveMmap
+  // re-maps it for a scan read context once pressure clears.
+  mutable std::atomic<bool> mmap_remap_pending_{false};
   mutable std::shared_ptr<LSTableStore> resident_store_;
   mutable size_t resident_store_bytes_{0};
   size_t meta_reserved_bytes_{0};

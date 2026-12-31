@@ -12396,7 +12396,21 @@ std::optional<double> EstimateTupleNdvFromSample(
     const double chao_unseen =
         (1.0 - q) * (Dbl(f1) * Dbl(f1)) / (2.0 * (Dbl(f2) + 1.0));
     const double gt_unseen = (Dbl(f1) / dn) * std::max(0.0, rows - dn);
-    const double unseen = std::min(chao_unseen, gt_unseen);
+    double unseen = std::min(chao_unseen, gt_unseen);
+    if (f1 * 10 >= eval_n * 9) {
+      // Chao1 is a lower bound, and its `f2 + 1` bias correction caps it at
+      // `dn^2 / 2` unseen values (~2.1M for a 2,048-row reservoir) no matter
+      // how large the population is. In a saturated sample (>= 90%
+      // singletons) the doubletons are the only collision evidence, so use
+      // the moment estimate for an equal-frequency population sampled without
+      // replacement, `E[f2] ~= C(dn, 2) * (rows / D - 1) / (rows - 1)`. It
+      // tracks Chao1 once collisions are observed and tends to `rows` (the
+      // Good-Turing bound below) when none are.
+      const double pairs = dn * (dn - 1.0) / 2.0;
+      const double moment_ndv =
+          rows / (1.0 + (Dbl(f2) * std::max(0.0, rows - 1.0) / pairs));
+      unseen = std::min(gt_unseen, std::max(chao_unseen, moment_ndv - Dbl(d)));
+    }
     return std::clamp(Dbl(d) + unseen, std::clamp(Dbl(d), eff_lo, eff_hi),
                       eff_hi);
   }

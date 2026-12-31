@@ -584,6 +584,41 @@ const PlanBase* UnderlyingCompactBreaker(const Plan& p) {
   return nullptr;
 }
 
+// True when the compact breaker under `side` is an Aggregation whose output
+// estimate is thinned by a HAVING clause or a post-aggregate Selection. That
+// selectivity rests on per-group size distributions derived from multi-column
+// NDV estimates, the least reliable cardinality in a plan. A scalar aggregate
+// (no GROUP BY) emits at most one row whatever its HAVING, and has no group
+// key a join-key runtime filter could prune, so it never qualifies.
+bool IsHavingFilteredAggregate(const Plan& side, const PlanBase* breaker) {
+  if (breaker == nullptr || breaker->NodeKind() != PK::kAggregation) {
+    return false;
+  }
+  if (As<AggregationPlan>(breaker)->GroupKeys().empty()) {
+    return false;
+  }
+  if (As<AggregationPlan>(breaker)->Having() != nullptr) {
+    return true;
+  }
+  const PlanBase* cur = side.get();
+  for (size_t depth = 0; cur != nullptr && cur != breaker && depth < 16;
+       ++depth) {
+    switch (cur->NodeKind()) {
+      case PK::kRelationRename:
+        cur = As<RelationRenamePlan>(cur)->GetSource().get();
+        continue;
+      case PK::kProjection:
+        cur = As<ProjectionPlan>(cur)->GetSource().get();
+        continue;
+      case PK::kSelection:
+        return true;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 struct L1bBoundaryCandidate {
   Plan cut_plan;
   uint64_t breaker_rid{0};
@@ -695,6 +730,25 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
         auto receives_df = [&](bool is_left) {
           return df && (df_left != is_left) && (build_left != is_left);
         };
+        // Wave 1 would run a HAVING-filtered aggregate over its whole
+        // unfiltered input before the join starts. When the opposite inner-join
+        // input is estimated smaller than that aggregate input, it is the
+        // natural source of a join-key runtime filter into the aggregate, and
+        // a reopt that finds the HAVING estimate wrong could only flip the join
+        // around an aggregate already materialized without that filter. Keep
+        // the whole side out of Wave 1.
+        auto rf_candidate = [&](bool is_left) {
+          const PlanBase* breaker = is_left ? left_breaker : right_breaker;
+          const Plan& side = is_left ? prod.Left() : prod.Right();
+          const Plan& other = is_left ? prod.Right() : prod.Left();
+          if (prod.Kind() != JoinKind::kInner || other == nullptr ||
+              !IsHavingFilteredAggregate(side, breaker)) {
+            return false;
+          }
+          const Plan& agg_input = As<AggregationPlan>(breaker)->Child();
+          return agg_input != nullptr &&
+                 other->EmitRowCount() < agg_input->EmitRowCount();
+        };
         // L1a inside PipelineRunner already handles sealed-vs-sealed equi-inner
         // build-side flipping in a single graph without extra materialization.
         // In-memory dynamic-filter joins add RequirePublication on the probe
@@ -709,7 +763,7 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
               return;
             }
             const bool side_is_build = (is_left == build_left);
-            if (!receives_df(is_left)) {
+            if (!receives_df(is_left) && !rf_candidate(is_left)) {
               consider(side, breaker, side_is_build ? 40 : 35,
                        /*consumer_is_agg=*/false);
             }
@@ -717,12 +771,15 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
           check_side(prod.Left(), left_breaker, /*is_left=*/true);
           check_side(prod.Right(), right_breaker, /*is_left=*/false);
         }
-        // Do not cut a descendant inside a DF-probed subtree into L1bWave1,
-        // which would execute it before this join builds its dynamic filter.
+        // Do not cut a descendant inside a DF-probed or runtime-filter
+        // candidate subtree into L1bWave1, which would execute it before this
+        // join can filter it.
         self(self, prod.Left(), has_small_limit, order_required,
-             inside_df_probe || receives_df(/*is_left=*/true));
+             inside_df_probe || receives_df(/*is_left=*/true) ||
+                 rf_candidate(/*is_left=*/true));
         self(self, prod.Right(), has_small_limit, order_required,
-             inside_df_probe || receives_df(/*is_left=*/false));
+             inside_df_probe || receives_df(/*is_left=*/false) ||
+                 rf_candidate(/*is_left=*/false));
         return;
       }
       default:

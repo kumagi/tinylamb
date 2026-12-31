@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -144,6 +146,57 @@ std::optional<uint64_t> ParseU64Env(const char* name, bool trim_tail) noexcept {
   return (ec == std::errc{} && e == s.data() + s.size())
              ? std::optional<uint64_t>(v)
              : std::nullopt;
+}
+
+// Latches a TlcsFile kColumnar reclaim hook skipped on this thread because
+// another thread held them. Hooks never block (docs/lock_order.md), so a pass
+// can come up short while a peer is mid-eviction on the same file; this
+// counter tells that pass apart from one that found nothing to evict.
+thread_local uint64_t tl_contended_reclaim_skips = 0;
+
+void NoteContendedReclaimSkip() noexcept { ++tl_contended_reclaim_skips; }
+
+// kColumnar TryReserveWithReclaim for TlcsFile pins that retries, with bounded
+// backoff, a pass that failed only because of peer threads: some TlcsFile hook
+// skipped a latch another thread held (once that holder finishes, the retry
+// sees its freed bytes or evicts what was skipped), or kColumnar bytes were
+// released or reclaimed during the pass (ColumnarReleaseEpoch() moved) yet a
+// peer consumed them while evictable cache bytes remain. A pass that made no
+// such progress (nothing evicted or released, an injected failure, or
+// reclaimable hints the hooks could not act on) fails at once. Call with no
+// TlcsFile lock held (as for every TryReserveWithReclaim); hooks never
+// re-enter, so a skipped latch is never held by this thread.
+bool ReserveColumnarWithReclaim(size_t bytes, Status* status_out) {
+  constexpr uint32_t kMaxRetries = 64;
+  constexpr uint32_t kYieldRetries = 2;
+  auto& budget = Budget::Global();
+  for (uint32_t attempt = 0;; ++attempt) {
+    const uint64_t skips_before = tl_contended_reclaim_skips;
+    const uint64_t epoch_before = budget.ColumnarReleaseEpoch();
+    if (budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, bytes,
+                                     status_out)) {
+      return true;
+    }
+    const bool progress = tl_contended_reclaim_skips != skips_before ||
+                          (budget.ColumnarReleaseEpoch() != epoch_before &&
+                           budget.ReclaimableColumnarBytesEstimate() >= bytes);
+    if (attempt >= kMaxRetries || !progress) {
+      return false;
+    }
+    if (Status st = Transaction::CheckThreadStatementTimeout(); !st.ok()) {
+      if (status_out != nullptr) {
+        *status_out = st;
+      }
+      return false;
+    }
+    if (attempt < kYieldRetries) {
+      std::this_thread::yield();
+    } else {
+      const uint32_t shift = std::min<uint32_t>(attempt - kYieldRetries, 6);
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(std::min<uint32_t>(1000, 25U << shift)));
+    }
+  }
 }
 
 size_t EffectiveColPoolMax() noexcept {
@@ -3075,14 +3128,29 @@ struct TlcsFile::Helper {
     return Status::kSuccess;
   }
 
-  static MmapPtr EnsureResidentMmap(const TlcsFile* f) {
+  // `ineligible_out`, when given, reports a decline that is permanent for this
+  // file under the current budget (empty file, or over the mmap caps), unlike
+  // pressure, AlwaysSpill, or a failed mmap call.
+  static MmapPtr EnsureResidentMmap(const TlcsFile* f,
+                                    bool* ineligible_out = nullptr) {
+    const auto ineligible = [&] {
+      if (ineligible_out != nullptr) {
+        *ineligible_out = true;
+      }
+      return nullptr;
+    };
+    if (ineligible_out != nullptr) {
+      *ineligible_out = false;
+    }
     if (auto cur = f->SnapshotResidentMmap();
         cur != nullptr && cur->IsValid()) {
       return cur;
     }
+    if (f->file_size_ == 0) {
+      return ineligible();
+    }
     const auto& budget = Budget::Global();
-    if (budget.AlwaysSpillEnabled() || budget.UnderMemoryPressure() ||
-        f->file_size_ == 0) {
+    if (budget.AlwaysSpillEnabled() || budget.UnderMemoryPressure()) {
       return nullptr;
     }
     const uint64_t col_max = EffectiveColPoolMax();
@@ -3092,7 +3160,7 @@ struct TlcsFile::Helper {
     const uint64_t map_cap =
         ComputeMapOnlyCap(budget.Limit(), col_max, env_mmap);
     if (mmap_cap == 0 || f->file_size_ > map_cap) {
-      return nullptr;
+      return ineligible();
     }
     auto mp = std::make_shared<platform::MemoryMap>();
     if (mp->OpenFd(f->fd_) != 0 || !mp->IsValid()) {
@@ -3105,8 +3173,46 @@ struct TlcsFile::Helper {
       return f->resident_mmap_;
     }
     f->resident_mmap_ = std::move(mp);
+    f->mmap_remap_pending_.store(false, std::memory_order_relaxed);
     f->TouchCacheRecency();
     return f->resident_mmap_;
+  }
+
+  // Re-maps a resident_mmap_ that tracked-budget reclaim dropped, at most once
+  // per scan read context. The mapping charges nothing to kColumnar, so it
+  // cannot evict another table; it waits until neither tracked usage nor RSS
+  // is over its soft line and kColumnar bytes reclaim cannot free (pins and
+  // other non-cache charges) are back under 3/4 of the pool, so a pass that is
+  // still short does not unmap it straight away. One reader claims the
+  // re-map; concurrent readers keep pread for their context. A file no longer
+  // eligible is not retried.
+  static MmapPtr RemapDroppedResidentMmap(const TlcsFile* f) noexcept {
+    const auto& budget = Budget::Global();
+    const size_t col_max = EffectiveColPoolMax();
+    const size_t used = budget.ColumnarUsed();
+    const size_t evictable = budget.ReclaimableColumnarBytesEstimate();
+    const size_t unevictable = used > evictable ? used - evictable : 0;
+    if (budget.AlwaysSpillEnabled() || budget.UnderMemoryPressure() ||
+        unevictable >= col_max - (col_max / 4)) {
+      return nullptr;
+    }
+    bool pending = true;
+    if (!f->mmap_remap_pending_.compare_exchange_strong(
+            pending, false, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      return nullptr;
+    }
+    MmapPtr mp;
+    bool ineligible = false;
+    try {
+      mp = EnsureResidentMmap(f, &ineligible);
+    } catch (const std::bad_alloc&) {
+      mp = nullptr;
+    }
+    if (mp == nullptr && !ineligible) {
+      f->mmap_remap_pending_.store(true, std::memory_order_release);
+    }
+    return mp;
   }
 
   static void ResolveSynopses(
@@ -3188,8 +3294,7 @@ struct TlcsFile::Helper {
   static StatusOr<std::shared_ptr<ChargedByteBuffer>> AllocChargedBytes(
       size_t bytes, const char* oom_msg) {
     Status reserve_st;
-    if (bytes > 0 && !Budget::Global().TryReserveWithReclaim(
-                         MemoryPoolKind::kColumnar, bytes, &reserve_st)) {
+    if (bytes > 0 && !ReserveColumnarWithReclaim(bytes, &reserve_st)) {
       return reserve_st;
     }
     std::shared_ptr<ChargedByteBuffer> buf;
@@ -3418,7 +3523,9 @@ struct TlcsFile::Helper {
         [weak = std::move(weak)](size_t target) -> size_t {
           if (auto br = weak.lock()) {
             std::unique_lock<std::mutex> lk(br->mu, std::try_to_lock);
-            if (lk.owns_lock() && br->self != nullptr) {
+            if (!lk.owns_lock()) {
+              NoteContendedReclaimSkip();
+            } else if (br->self != nullptr) {
               return br->self->EvictDecodedCacheForReclaim(target);
             }
           }
@@ -3617,6 +3724,10 @@ const platform::MemoryMap* TlcsFile::ResolveMmap(
   if (ctx == nullptr || !ctx->mmap_checked) {
     *slot = SnapshotResidentMmap();
     if (ctx != nullptr) {
+      if (*slot == nullptr &&
+          mmap_remap_pending_.load(std::memory_order_relaxed)) {
+        *slot = Helper::RemapDroppedResidentMmap(this);
+      }
       ctx->mmap_checked = true;
     }
   }
@@ -3631,7 +3742,9 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
   size_t freed = 0;
   {
     std::unique_lock lk(cache_mu_, std::try_to_lock);
-    if (lk.owns_lock() && (cache_bytes_ > 0 || encoded_cache_bytes_ > 0)) {
+    if (!lk.owns_lock()) {
+      NoteContendedReclaimSkip();
+    } else if (cache_bytes_ > 0 || encoded_cache_bytes_ > 0) {
       size_t cf = 0;
       const auto stop = [&] { return cf >= target_bytes; };
       try {
@@ -3657,7 +3770,9 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     size_t dir_freed = 0;
     {
       std::unique_lock lk(dir_cache_mu_, std::try_to_lock);
-      if (lk.owns_lock()) {
+      if (!lk.owns_lock()) {
+        NoteContendedReclaimSkip();
+      } else {
         DrainLru(
             dir_cache_lru_, dir_cache_map_, dir_cache_bytes_, dir_freed,
             [&] { return freed + dir_freed >= target_bytes; },
@@ -3725,7 +3840,11 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
         size_t drained = 0;
         {
           std::unique_lock lk(sh.mu, std::try_to_lock);
-          if (!lk.owns_lock() || sh.bytes == 0) {
+          if (!lk.owns_lock()) {
+            NoteContendedReclaimSkip();
+            break;
+          }
+          if (sh.bytes == 0) {
             break;
           }
           DrainLru(
@@ -3757,7 +3876,9 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     std::shared_ptr<const LSTableStore> old_res;
     {
       std::unique_lock lk(resident_mu_, std::try_to_lock);
-      if (lk.owns_lock() && resident_store_ != nullptr) {
+      if (!lk.owns_lock()) {
+        NoteContendedReclaimSkip();
+      } else if (resident_store_ != nullptr) {
         old_res = std::move(resident_store_);
         SubReclaimableBytes(resident_store_bytes_);
         resident_store_bytes_ = 0;
@@ -3779,7 +3900,9 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     size_t vbf = 0;
     {
       std::unique_lock lk(varchar_bounds_mu_, std::try_to_lock);
-      if (lk.owns_lock() && varchar_bounds_bytes_ > 0) {
+      if (!lk.owns_lock()) {
+        NoteContendedReclaimSkip();
+      } else if (varchar_bounds_bytes_ > 0) {
         dropped_vb.swap(varchar_bounds_cache_);
         vbf = varchar_bounds_bytes_;
         varchar_bounds_bytes_ = 0;
@@ -3797,8 +3920,10 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     size_t pf = 0;
     {
       std::unique_lock lk(parachute_mu_, std::try_to_lock);
-      if (lk.owns_lock() && cached_parachute_ != nullptr &&
-          cached_parachute_.use_count() == 1) {
+      if (!lk.owns_lock()) {
+        NoteContendedReclaimSkip();
+      } else if (cached_parachute_ != nullptr &&
+                 cached_parachute_.use_count() == 1) {
         dropped_p = std::move(cached_parachute_);
         pf = cached_parachute_bytes_;
         cached_parachute_bytes_ = 0;
@@ -3813,14 +3938,21 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     MmapPtr snap;
     {
       std::unique_lock lk(resident_mu_, std::try_to_lock);
-      if (lk.owns_lock() && resident_mmap_ != nullptr) {
-        // Only drop an unpinned mapping (preserves repeat AdviseDontNeed and
-        // avoids duplicate mmaps while readers hold a pin). Skip advising a
-        // pinned mapping when reclaim is purely tracked-budget pressure.
-        if (freed < target_bytes && resident_mmap_.use_count() == 1) {
-          old_mmap = std::move(resident_mmap_);
-        } else if (from_rss_pressure) {
+      if (!lk.owns_lock()) {
+        // Only an RSS pass had untracked pages to return here.
+        if (from_rss_pressure) {
+          NoteContendedReclaimSkip();
+        }
+      } else if (resident_mmap_ != nullptr) {
+        // RSS pressure advises the mapping, pinned or not, and keeps it:
+        // MADV_DONTNEED returns its pages as an unmap would. Only a
+        // tracked-budget pass still short drops an unpinned mapping (never
+        // advising a pinned one), and ResolveMmap re-maps it later.
+        if (from_rss_pressure) {
           snap = resident_mmap_;
+        } else if (resident_mmap_.use_count() == 1) {
+          old_mmap = std::move(resident_mmap_);
+          mmap_remap_pending_.store(true, std::memory_order_release);
         }
       }
     }
@@ -4101,8 +4233,28 @@ StatusOr<uint32_t> TlcsFile::BlockRowCount(uint32_t idx,
 StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
     uint32_t block_idx, slot_t col, const Schema& schema,
     MmapReadContext* read_ctx) const {
-  if (col >= column_count_) {
-    return BadArg("tlcs pin column out of range");
+  std::array<BufferPin, 1> pin;
+  const std::array<slot_t, 1> cols{col};
+  RETURN_IF_FAIL(PinBlockColumns(block_idx, cols, schema, pin, read_ctx));
+  return std::move(pin[0]);
+}
+
+Status TlcsFile::PinBlockColumns(uint32_t block_idx,
+                                 std::span<const slot_t> cols,
+                                 const Schema& schema, std::span<BufferPin> out,
+                                 MmapReadContext* read_ctx) const {
+  const auto unpin_all = [&] { std::ranges::fill(out, BufferPin{}); };
+  unpin_all();
+  if (out.size() != cols.size()) {
+    return BadArg("tlcs pin output size mismatch");
+  }
+  for (const slot_t col : cols) {
+    if (col >= column_count_) {
+      return BadArg("tlcs pin column out of range");
+    }
+  }
+  if (cols.empty()) {
+    return Status::kSuccess;
   }
   const BlkDir* blk_p = nullptr;
   ASSIGN_OR_RETURN(DirGrpPtr, dg,
@@ -4110,40 +4262,47 @@ StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
   (void)blk_p;
   MmapPtr mmap_pin;
   (void)ResolveMmap(read_ctx, &mmap_pin);
+  // One decode for every column: on an unmapped file its cache misses share
+  // coalesced StreamReader windows instead of one pread per stream.
   DecodedBlock blk;
-  const std::array<slot_t, 1> cols{col};
   RETURN_IF_FAIL(DecodeBlockColumnsWithOptions(
       block_idx, cols, schema, &blk, /*materialize_dict_ints=*/true,
       /*io_scratch=*/nullptr, {}, /*read_projected_streams_directly=*/false, {},
       /*allow_zero_copy_cache=*/true, read_ctx));
-  BufferPin pin;
-  pin.file_ = shared_from_this();
-  pin.mmap_ = std::move(mmap_pin);
-  pin.dir_group_ = std::move(dg);
-  if (!blk.cached_columns.empty() && blk.cached_columns[0] != nullptr) {
-    pin.chunk_ = std::move(blk.cached_columns[0]);
-  } else if (!blk.columns.empty()) {
-    std::shared_ptr<Helper::ChargedDecodedChunk> owner;
-    try {
-      owner = std::make_shared<Helper::ChargedDecodedChunk>(
-          std::move(blk.columns[0]));
-    } catch (const std::bad_alloc&) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "out of memory pinning tlcs block column");
-    }
-    const size_t cb = EstimateDecodedChunkBytes(owner->chunk);
-    Status reserve_st;
-    if (cb > 0 && !Budget::Global().TryReserveWithReclaim(
-                      MemoryPoolKind::kColumnar, cb, &reserve_st)) {
-      return reserve_st;
-    }
-    owner->charged_bytes = cb;
-    pin.chunk_ =
-        std::shared_ptr<const DecodedColumnChunk>(owner, &owner->chunk);
-  } else {
+  if (blk.columns.size() != cols.size() ||
+      blk.cached_columns.size() != cols.size()) {
     return StatusError(StatusCode::kCorrupt, "tlcs pin decoded empty block");
   }
-  return pin;
+  const std::shared_ptr<const TlcsFile> self = shared_from_this();
+  for (size_t i = 0; i < cols.size(); ++i) {
+    std::shared_ptr<const DecodedColumnChunk> chunk =
+        std::move(blk.cached_columns[i]);
+    if (chunk == nullptr) {
+      std::shared_ptr<Helper::ChargedDecodedChunk> owner;
+      try {
+        owner = std::make_shared<Helper::ChargedDecodedChunk>(
+            std::move(blk.columns[i]));
+      } catch (const std::bad_alloc&) {
+        unpin_all();
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "out of memory pinning tlcs block column");
+      }
+      const size_t cb = EstimateDecodedChunkBytes(owner->chunk);
+      Status reserve_st;
+      if (cb > 0 && !ReserveColumnarWithReclaim(cb, &reserve_st)) {
+        unpin_all();
+        return reserve_st;
+      }
+      owner->charged_bytes = cb;
+      chunk = std::shared_ptr<const DecodedColumnChunk>(owner, &owner->chunk);
+    }
+    BufferPin& pin = out[i];
+    pin.file_ = self;
+    pin.mmap_ = mmap_pin;
+    pin.dir_group_ = dg;
+    pin.chunk_ = std::move(chunk);
+  }
+  return Status::kSuccess;
 }
 
 std::optional<TlcsFile::ForBpSliceView> TlcsFile::PinnedForBpBlock::SliceAt(

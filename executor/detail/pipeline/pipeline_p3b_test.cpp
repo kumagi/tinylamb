@@ -9393,8 +9393,9 @@ TEST(PipelineP3bTest, K18aTupleTableStridePackedInlineKeysAndLoadFactor) {
 
     ASSERT_TRUE(r.tuple_ready);
     EXPECT_FALSE(r.spilled);
-    EXPECT_EQ(r.key_words, 1U);
-    EXPECT_EQ(r.stride, 16U);
+    // 1 INT64 word + 1 binary VARCHAR P3-1a inline slice (2 words).
+    EXPECT_EQ(r.key_words, 3U);
+    EXPECT_EQ(r.stride, 32U);
     EXPECT_EQ(r.buckets, expected_buckets(build.size()));
     EXPECT_EQ(r.buckets, 8U);
     EXPECT_LE(
@@ -9434,8 +9435,9 @@ TEST(PipelineP3bTest, K18aTupleTableStridePackedInlineKeysAndLoadFactor) {
 
     ASSERT_TRUE(r.tuple_ready);
     EXPECT_FALSE(r.spilled);
-    EXPECT_EQ(r.key_words, 0U);
-    EXPECT_EQ(r.stride, 8U);
+    // 2 binary VARCHAR P3-1a inline slices (2 words each).
+    EXPECT_EQ(r.key_words, 4U);
+    EXPECT_EQ(r.stride, 40U);
     EXPECT_EQ(r.buckets, expected_buckets(build.size()));
     EXPECT_EQ(r.buckets, 16U);
     EXPECT_LE(

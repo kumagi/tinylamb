@@ -3,19 +3,24 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -28523,6 +28528,794 @@ TEST(PipelineP3bTest, CompactStringKeyTwelveByteKeysStayOutOfTheArena) {
   EXPECT_LE(used_is, used_ij + descriptors + kSlack);
 }
 
+struct RetainedKeyAggRun {
+  std::vector<Row> rows;
+  size_t used_after_consume{0};
+  // Grant bytes once the sink and its source are destroyed while every
+  // output tile is still held (only retained key arenas stay charged).
+  size_t used_while_held{SIZE_MAX};
+  size_t used_after_release{SIZE_MAX};
+  uint64_t spill_bytes{0};
+  // Output tiles the source built in the caller's arena (a streaming
+  // CompactStateSource; materialized tiles are handed over as built).
+  size_t tiles_in_caller_arena{0};
+  uint64_t retained_key_arenas{0};
+  // Held output tile bytes (EstimateTileMemoryBytes) without the
+  // out-of-line bytes of their VARCHAR key columns, which zero-copy tiles
+  // borrow.
+  size_t owned_output_bytes{0};
+  // EXPLAIN ANALYZE after Finalize: an admitted radix merge reports
+  // `compact_merge_width`, the serial fallback does not.
+  std::string explain;
+};
+
+struct RetainedKeyAggOptions {
+  size_t workers{4};
+  size_t grant_bytes{size_t{64} << 20};
+  size_t op_budget{0};
+  bool always_spill{false};
+  bool spill_before_combine{false};
+  std::function<void(OocGroupAggSink&)> configure{};
+};
+
+// Like RunStrKeyGroupAgg, but holds every output TileView past the
+// destruction of the sink and its source, then reads the rows from them.
+RetainedKeyAggRun RunRetainedKeyAgg(
+    const Schema& in_schema, const Schema& out_schema,
+    const std::vector<std::string>& key_cols,
+    const std::vector<const AggregateExpression*>& aggs,
+    const std::vector<DataChunk>& chunks, const RetainedKeyAggOptions& opt) {
+  RetainedKeyAggRun run;
+  const TestKnobsGuard knobs(opt.op_budget, opt.always_spill);
+  auto grant =
+      QueryMemoryCoordinator::Global().AcquireGrant(opt.grant_bytes, 0);
+  EXPECT_TRUE(grant.HasValue());
+  if (!grant.HasValue()) return run;
+  PipelineContext ctx(nullptr, grant.MoveValue(), opt.workers);
+  std::vector<TileView> held;
+  {
+    std::vector<Expression> keys;
+    keys.reserve(key_cols.size());
+    for (const std::string& c : key_cols) keys.push_back(ColumnValueExp(c));
+    OocGroupAggSink sink(in_schema, keys, aggs, out_schema);
+    if (opt.configure) opt.configure(sink);
+    EXPECT_SUCCESS(sink.Init(&ctx, opt.workers));
+    EXPECT_TRUE(sink.CompactCapableForTest());
+    for (size_t i = 0; i < chunks.size(); ++i) {
+      EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, i % opt.workers, chunks[i]));
+    }
+    run.used_after_consume = ctx.grant.UsedBytes();
+    if (opt.spill_before_combine) EXPECT_SUCCESS(sink.OnSpillRequested(&ctx));
+    EXPECT_SUCCESS(sink.Combine(&ctx));
+    auto src_or = sink.Finalize(&ctx);
+    EXPECT_TRUE(src_or.HasValue()) << src_or.GetStatus();
+    std::ostringstream explain;
+    sink.DumpExplain(explain, 0);
+    run.explain = explain.str();
+    run.retained_key_arenas = sink.RetainedKeyArenas();
+    if (src_or.HasValue()) {
+      std::shared_ptr<PipelineSource> src = src_or.MoveValue();
+      EXPECT_SUCCESS(src->Open(&ctx));
+      for (;;) {
+        auto arena = std::make_shared<TileArena>(
+            nullptr, TileArenaBilling::kExternallyAccounted);
+        TileView tile;
+        const TileArena::Watermark before = arena->Mark();
+        auto more = src->NextTile(&ctx, *arena, &tile, kDefaultVectorSize);
+        EXPECT_SUCCESS(more.GetStatus());
+        if (!more.HasValue() || !more.Value()) break;
+        if (arena->Mark() != before) ++run.tiles_in_caller_arena;
+        tile.AddPin(BufferPin::Wrap(arena));
+        held.push_back(std::move(tile));
+      }
+    }
+    run.spill_bytes = ctx.spill_store.Stats().bytes_written;
+  }
+  run.used_while_held = ctx.grant.UsedBytes();
+  for (const TileView& t : held) {
+    size_t borrowed = 0;
+    for (size_t c = 0; c < key_cols.size() && c < t.ColumnCount(); ++c) {
+      const TileColumnView& col = t.Col(c);
+      if (col.phys_type.kind != PhysTypeKind::kSlice16 ||
+          col.encoding != TileEncoding::kFlat || col.data == nullptr) {
+        continue;
+      }
+      const auto* slices = static_cast<const StringSlice*>(col.data);
+      for (uint32_t r = 0; r < col.phys_rows; ++r) {
+        if (!slices[r].IsInlined() && !col.IsNullPhysical(r)) {
+          borrowed += slices[r].length;
+        }
+      }
+    }
+    run.owned_output_bytes += EstimateTileMemoryBytes(t) - borrowed;
+    for (uint32_t r = 0; r < t.Size(); ++r) run.rows.push_back(t.RowAt(r));
+  }
+  held.clear();
+  run.used_after_release = ctx.grant.UsedBytes();
+  return run;
+}
+
+// Group key shapes for zero-copy retention: <= 12 bytes, 13/32/64 bytes
+// (some sharing the "http" prefix or holding embedded NULs), 5000 bytes for
+// a few ids, plus one NULL and one empty group.
+Value RetainedKeyOf(int64_t id) {
+  if (id % 97 == 0) return {};
+  if (id % 89 == 0) return Value(std::string());
+  switch (id % 7) {
+    case 0:
+      return Value(PaddedKey(id, 8));
+    case 1:
+      return Value(PaddedKey(id, 12));
+    case 2:
+      return Value("http" + PaddedKey(id, 9));
+    case 3:
+      return Value("http" + PaddedKey(id, 28));
+    case 4: {
+      std::string s = PaddedKey(id, 64);
+      s[20] = '\0';
+      return Value(std::move(s));
+    }
+    case 5:
+      return Value(std::string("http\0\0\0\0", 8) + PaddedKey(id, 24));
+    default:
+      return Value(PaddedKey(id, id % 1499 == 6 ? 5000 : 13));
+  }
+}
+
+// Exact bytes the long (> 12-byte) VARCHAR keys occupy in the worker key
+// arenas when chunk `i` goes to worker `i % workers`: every distinct group
+// of a worker interns each of its long key slots once.
+size_t ExpectedWorkerArenaBytes(const std::vector<DataChunk>& chunks,
+                                const std::vector<size_t>& key_idx,
+                                size_t workers) {
+  std::vector<std::set<std::string>> seen(workers);
+  size_t total = 0;
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    for (size_t r = 0; r < chunks[i].Size(); ++r) {
+      const Row row = chunks[i].RowAt(r);
+      std::string group;
+      size_t long_bytes = 0;
+      for (const size_t k : key_idx) {
+        group += CanonicalKeyCell(row[k]);
+        if (!row[k].IsNull() && row[k].type == ValueType::kVarChar &&
+            row[k].value.varchar_value.size() > StringSlice::kInlineLimit) {
+          long_bytes += row[k].value.varchar_value.size();
+        }
+      }
+      if (seen[i % workers].insert(group).second) total += long_bytes;
+    }
+  }
+  return total;
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeRetainsLongKeyArenasZeroCopy) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  constexpr int64_t kIds = 12000;
+  std::vector<Row> rows;
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  // Every even id appears again in a later chunk (usually another worker),
+  // so the radix merge folds cross-worker duplicates.
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < kIds; ++id) {
+      if (round == 1 && id % 2 != 0) continue;
+      const int64_t v = (id * 3) + round;
+      Value key = RetainedKeyOf(id);
+      auto& [c, s] = expected[CanonicalKeyCell(key)];
+      ++c;
+      s += v;
+      rows.push_back(Row({std::move(key), Value(v)}));
+    }
+  }
+  ASSERT_GT(expected.size(), size_t{8192});
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+  auto check_rows = [&](const RetainedKeyAggRun& run) {
+    ASSERT_EQ(run.rows.size(), expected.size());
+    std::set<std::string> seen;
+    for (const Row& r : run.rows) {
+      const std::string k = CanonicalKeyCell(r[0]);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+  };
+
+  for (size_t workers : {size_t{4}, size_t{8}}) {
+    for (bool spill : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "workers=" << workers << " spill=" << spill);
+      const RetainedKeyAggRun run =
+          RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks,
+                            {.workers = workers,
+                             .op_budget = spill ? (size_t{64} << 10) : 0,
+                             .always_spill = spill});
+
+      check_rows(run);
+      // Zero-copy output tiles keep exactly the frozen worker key arenas
+      // (and their grant charge) alive after the sink is gone; the spilled
+      // run copies keys out instead.
+      EXPECT_EQ(run.used_while_held,
+                spill ? 0U : ExpectedWorkerArenaBytes(chunks, {0}, workers));
+      EXPECT_EQ(run.retained_key_arenas, spill ? 0U : workers);
+      if (spill) EXPECT_GT(run.spill_bytes, 0U);
+      EXPECT_EQ(run.used_after_release, 0U);
+    }
+  }
+
+  // Tight grants push the merge through streaming output, the serial merge
+  // fallback over frozen arenas, and worker spills; an explicit spill
+  // request before Combine partitions every worker table.
+  const RetainedKeyAggRun base = RunRetainedKeyAgg(
+      in_schema, out_schema, {"s"}, aggs, chunks, {.workers = 4});
+  check_rows(base);
+  for (size_t extra :
+       {size_t{0}, size_t{16} << 10, size_t{32} << 10, size_t{64} << 10,
+        size_t{96} << 10, size_t{128} << 10, size_t{192} << 10,
+        size_t{256} << 10, size_t{384} << 10, size_t{512} << 10,
+        size_t{768} << 10, size_t{1} << 20, size_t{4} << 20}) {
+    SCOPED_TRACE(testing::Message() << "grant extra=" << extra);
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4, .grant_bytes = base.used_after_consume + extra});
+
+    check_rows(run);
+    EXPECT_LE(run.used_while_held,
+              ExpectedWorkerArenaBytes(chunks, {0}, size_t{4}));
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    const RetainedKeyAggRun run =
+        RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks,
+                          {.workers = 4, .spill_before_combine = true});
+
+    check_rows(run);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeRetainsCompositeLongKeyArenas) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("t", ValueType::kVarChar),
+            Column("i", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  constexpr int64_t kIds = 12000;
+  std::vector<Row> rows;
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < kIds; ++id) {
+      if (round == 1 && id % 4 == 0) continue;
+      // A long `s` is shared by four groups; `t` is <= 12 bytes or NULL.
+      Value s = id % 101 == 0
+                    ? Value()
+                    : Value("http" + PaddedKey(id % 3001, 20 + (id % 3)));
+      Value t = id % 13 == 0 ? Value() : Value(PaddedKey(id % 5, 4 + (id % 9)));
+      rows.push_back(Row(
+          {std::move(s), std::move(t), Value(id / 3001), Value(id + round)}));
+    }
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 512);
+
+  struct Shape {
+    std::vector<std::string> keys;
+    std::vector<size_t> idx;
+  };
+  for (const Shape& shape :
+       {Shape{{"s", "i"}, {0, 2}}, Shape{{"t", "s"}, {1, 0}}}) {
+    std::vector<Column> out_cols;
+    for (const std::string& k : shape.keys) {
+      out_cols.emplace_back(k,
+                            k == "i" ? ValueType::kInt64 : ValueType::kVarChar);
+    }
+    out_cols.emplace_back("cnt", ValueType::kInt64);
+    out_cols.emplace_back("sm", ValueType::kInt64);
+    const Schema out_schema("o", out_cols);
+    std::map<std::string, std::pair<int64_t, int64_t>> expected;
+    for (const Row& r : rows) {
+      std::string k;
+      for (const size_t i : shape.idx) k += CanonicalKeyCell(r[i]);
+      auto& [c, s] = expected[k];
+      ++c;
+      s += r[3].AsInt64();
+    }
+    ASSERT_GT(expected.size(), size_t{4096});
+    for (size_t workers : {size_t{4}, size_t{8}}) {
+      SCOPED_TRACE(testing::Message()
+                   << "keys=" << shape.keys[0] << "," << shape.keys[1]
+                   << " workers=" << workers);
+      const RetainedKeyAggRun run =
+          RunRetainedKeyAgg(in_schema, out_schema, shape.keys, aggs, chunks,
+                            {.workers = workers});
+
+      ASSERT_EQ(run.rows.size(), expected.size());
+      std::set<std::string> seen;
+      for (const Row& r : run.rows) {
+        const std::string k = CanonicalKeyOf(r, 2);
+        ASSERT_TRUE(expected.contains(k)) << k;
+        EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+        EXPECT_EQ(r[2].AsInt64(), expected.at(k).first) << k;
+        EXPECT_EQ(r[3].AsInt64(), expected.at(k).second) << k;
+      }
+      EXPECT_EQ(run.used_while_held,
+                ExpectedWorkerArenaBytes(chunks, shape.idx, workers));
+      EXPECT_EQ(run.retained_key_arenas, workers);
+      EXPECT_EQ(run.used_after_release, 0U);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeCopiesLongKeysWithAnyValueStrings) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("a", ValueType::kVarChar),
+            Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("av", ValueType::kVarChar)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto any = std::make_shared<AggregateExpression>(AggregationType::kAnyValue,
+                                                   ColumnValueExp("a"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), any.get()};
+  constexpr int64_t kIds = 9000;
+  std::vector<Row> rows;
+  std::map<std::string, int64_t> expected;
+  std::map<std::string, std::set<std::string>> expected_any;
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < kIds; ++id) {
+      Value key = RetainedKeyOf(id);
+      // ANY_VALUE strings of 5, 10 (> 7, arena-backed) and 30 bytes.
+      const std::array<size_t, 3> lens = {5, 10, 30};
+      Value a(PaddedKey(id, lens[static_cast<size_t>((id + round) % 3)]));
+      const std::string k = CanonicalKeyCell(key);
+      ++expected[k];
+      expected_any[k].insert(std::string(a.value.varchar_value));
+      rows.push_back(Row({std::move(key), std::move(a), Value(id)}));
+    }
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+
+  for (size_t workers : {size_t{4}, size_t{8}}) {
+    SCOPED_TRACE(testing::Message() << "workers=" << workers);
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks, {.workers = workers});
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    std::set<std::string> seen;
+    for (const Row& r : run.rows) {
+      const std::string k = CanonicalKeyCell(r[0]);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k)) << k;
+      ASSERT_FALSE(r[2].IsNull()) << k;
+      EXPECT_TRUE(
+          expected_any.at(k).contains(std::string(r[2].value.varchar_value)))
+          << k;
+    }
+    // ANY_VALUE strings share the worker arenas, so keys are copied.
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeSkipsRetentionForDuplicateHeavyKeys) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  constexpr size_t kWorkers = 8;
+  auto run_case = [&](const std::vector<std::string>& keys) {
+    // Round r sends block (j + r) % blocks to worker j, so every worker
+    // sees every key: retaining all worker arenas would pin 8 copies.
+    const size_t blocks = kWorkers;
+    const size_t block = (keys.size() + blocks - 1) / blocks;
+    std::vector<DataChunk> chunks;
+    std::map<std::string, std::pair<int64_t, int64_t>> expected;
+    for (size_t r = 0; r < kWorkers; ++r) {
+      for (size_t j = 0; j < kWorkers; ++j) {
+        const size_t b = (j + r) % blocks;
+        std::vector<Row> part;
+        for (size_t i = b * block; i < std::min(keys.size(), (b + 1) * block);
+             ++i) {
+          const auto v = static_cast<int64_t>((i * 10) + r);
+          auto& [c, s] = expected[keys[i]];
+          ++c;
+          s += v;
+          part.push_back(Row({Value(std::string(keys[i])), Value(v)}));
+        }
+        DataChunk ch(in_schema, part.size());
+        for (const Row& row : part) ch.Append(row);
+        chunks.push_back(std::move(ch));
+      }
+    }
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks, {.workers = kWorkers});
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    for (const Row& r : run.rows) {
+      const std::string k(r[0].value.varchar_value);
+      ASSERT_TRUE(expected.contains(k));
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first);
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second);
+    }
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  };
+  {
+    SCOPED_TRACE("8192 keys of 40 bytes in every worker");
+    std::vector<std::string> keys;
+    for (int64_t id = 0; id < 8192; ++id) keys.push_back(PaddedKey(id, 40));
+    run_case(keys);
+  }
+  {
+    SCOPED_TRACE("16 keys of 4 KiB in every worker");
+    std::vector<std::string> keys;
+    for (int64_t id = 0; id < 16; ++id) keys.push_back(PaddedKey(id, 4096));
+    run_case(keys);
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeStreamsRetainedLongKeysZeroCopy) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  std::vector<Row> rows;
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  for (int64_t id = 0; id < 16000; ++id) {
+    Value key = RetainedKeyOf(id);
+    auto& [c, s] = expected[CanonicalKeyCell(key)];
+    ++c;
+    s += id;
+    rows.push_back(Row({std::move(key), Value(id)}));
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+  const size_t arena_bytes = ExpectedWorkerArenaBytes(chunks, {0}, 4);
+  const RetainedKeyAggRun base = RunRetainedKeyAgg(
+      in_schema, out_schema, {"s"}, aggs, chunks, {.workers = 4});
+  ASSERT_GT(base.used_after_consume, size_t{512} << 10);
+
+  // Below the consume peak the worker hash indexes released before the
+  // merge leave room for the permutation but not the materialized output,
+  // so Combine streams worker slices through a CompactStateSource.
+  size_t streamed_runs = 0;
+  for (size_t below = 0; below <= (size_t{320} << 10); below += 32 << 10) {
+    SCOPED_TRACE(testing::Message() << "grant below peak=" << below);
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4, .grant_bytes = base.used_after_consume - below});
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    std::set<std::string> seen;
+    for (const Row& r : run.rows) {
+      const std::string k = CanonicalKeyCell(r[0]);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+    // Either every frozen worker arena is still pinned by the held tiles
+    // (zero-copy) or the keys were copied out (no retention, or spilled
+    // worker tables that never reach the radix merge).
+    EXPECT_TRUE(run.used_while_held == 0 || run.used_while_held == arena_bytes)
+        << run.used_while_held;
+    // Streamed tiles reference the frozen worker arenas instead of copying
+    // into the caller arena.
+    if (run.tiles_in_caller_arena > 0 && run.used_while_held == arena_bytes) {
+      ++streamed_runs;
+    }
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  EXPECT_GT(streamed_runs, 0U);
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeRetainsOnlyForZeroCopyFullOutputs) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  constexpr int64_t kIds = 12000;
+  std::vector<Row> rows;
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < kIds; ++id) {
+      if (round == 1 && id % 2 != 0) continue;
+      const int64_t v = (id * 3) + round;
+      Value key = RetainedKeyOf(id);
+      auto& [c, s] = expected[CanonicalKeyCell(key)];
+      ++c;
+      s += v;
+      rows.push_back(Row({std::move(key), Value(v)}));
+    }
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+  auto check_subset = [&](const RetainedKeyAggRun& run) {
+    std::set<std::string> seen;
+    for (const Row& r : run.rows) {
+      const std::string k = CanonicalKeyCell(r[0]);
+      if (!expected.contains(k)) {
+        ADD_FAILURE() << "unexpected group " << k;
+        continue;
+      }
+      EXPECT_TRUE(seen.insert(k).second) << "duplicate group " << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+    return seen;
+  };
+  {
+    SCOPED_TRACE("full output retains");
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks, {.workers = 4});
+
+    EXPECT_EQ(check_subset(run).size(), expected.size());
+    EXPECT_EQ(run.retained_key_arenas, 4U);
+    EXPECT_GT(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    // A one-row output must not pin every worker arena.
+    SCOPED_TRACE("LIMIT 1");
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4,
+         .configure = [](OocGroupAggSink& sink) { sink.SetOutputLimit(1); }});
+
+    EXPECT_EQ(check_subset(run).size(), 1U);
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    SCOPED_TRACE("HAVING cnt > 1");
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4, .configure = [](OocGroupAggSink& sink) {
+           sink.SetHavingPredicate(BinaryExpressionExp(
+               ColumnValueExp("cnt"), BinaryOperation::kGreaterThan,
+               ConstantValueExp(Value(int64_t{1}))));
+         }});
+
+    size_t want = 0;
+    for (const auto& [k, cs] : expected) want += cs.first > 1 ? 1 : 0;
+    const std::set<std::string> got = check_subset(run);
+    EXPECT_EQ(got.size(), want);
+    for (const std::string& k : got) EXPECT_GT(expected.at(k).first, 1) << k;
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    SCOPED_TRACE("TopK hint");
+    const RetainedKeyAggRun run = RunRetainedKeyAgg(
+        in_schema, out_schema, {"s"}, aggs, chunks,
+        {.workers = 4, .configure = [](OocGroupAggSink& sink) {
+           sink.SetTopKHint(
+               {.keys = {{.agg_output_slot = 2, .ascending = false}},
+                .keep_count = 10});
+         }});
+
+    const std::set<std::string> got = check_subset(run);
+    std::vector<std::pair<int64_t, std::string>> by_sum;
+    for (const auto& [k, cs] : expected) by_sum.emplace_back(cs.second, k);
+    std::ranges::sort(by_sum, std::greater<>());
+    for (size_t i = 0; i < 10; ++i) {
+      EXPECT_TRUE(got.contains(by_sum[i].second)) << by_sum[i].second;
+    }
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  {
+    // A collated output column copies binary-grouped keys on emission.
+    SCOPED_TRACE("und:ci output key column");
+    const auto kCi = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(kCi);
+    const Schema ci_in("t", {Column("s", ValueType::kVarChar),
+                             Column("v", ValueType::kInt64)});
+    const Schema ci_out("o", {ci_col, Column("cnt", ValueType::kInt64),
+                              Column("sm", ValueType::kInt64)});
+    std::vector<Row> ci_rows;
+    std::map<std::string, std::pair<int64_t, int64_t>> ci_expected;
+    for (int64_t id = 0; id < kIds; ++id) {
+      std::string s = "url-" + PaddedKey(id, 20 + (id % 3));
+      auto& [c, sm] = ci_expected[s];
+      ++c;
+      sm += id;
+      ci_rows.push_back(Row({Value(std::move(s)), Value(id)}));
+    }
+    const RetainedKeyAggRun run =
+        RunRetainedKeyAgg(ci_in, ci_out, {"s"}, aggs,
+                          ChunkRows(ci_in, ci_rows, 256), {.workers = 4});
+
+    ASSERT_EQ(run.rows.size(), ci_expected.size());
+    for (const Row& r : run.rows) {
+      const std::string k(r[0].value.varchar_value);
+      ASSERT_TRUE(ci_expected.contains(k)) << k;
+      EXPECT_EQ(r[1].AsInt64(), ci_expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), ci_expected.at(k).second) << k;
+    }
+    EXPECT_EQ(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.used_while_held, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, CompactRadixMergeChargesRetainedArenasToOperatorBudget) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  // Long keys dominate the worker tables.
+  std::vector<Row> rows;
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  for (int64_t round = 0; round < 2; ++round) {
+    for (int64_t id = 0; id < 8000; ++id) {
+      if (round == 1 && id % 2 != 0) continue;
+      std::string key = "https://" + PaddedKey(id, 120 + (id % 64));
+      auto& [c, s] = expected[key];
+      ++c;
+      s += id + round;
+      rows.push_back(Row({Value(std::move(key)), Value(id + round)}));
+    }
+  }
+  const std::vector<DataChunk> chunks = ChunkRows(in_schema, rows, 256);
+
+  const RetainedKeyAggRun base = RunRetainedKeyAgg(
+      in_schema, out_schema, {"s"}, aggs, chunks, {.workers = 4});
+  ASSERT_EQ(base.rows.size(), expected.size());
+
+  // Operator budgets around the consume peak: worker tables fit, while the
+  // radix merge, the serial fallback and the output publication must count
+  // the retained arenas still resident behind zero-copy tiles. A
+  // materialized zero-copy output keeps arenas plus its own tile bytes
+  // within the budget.
+  size_t retained_runs = 0;
+  for (size_t step = 24; step <= 56; ++step) {
+    const size_t budget = base.used_after_consume / 32 * step;
+    SCOPED_TRACE(testing::Message() << "op budget=" << budget);
+    const RetainedKeyAggRun run =
+        RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks,
+                          {.workers = 4, .op_budget = budget});
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    for (const Row& r : run.rows) {
+      const std::string k(r[0].value.varchar_value);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+    if (run.retained_key_arenas > 0) {
+      ++retained_runs;
+      if (run.tiles_in_caller_arena == 0 && run.used_while_held > 0) {
+        EXPECT_LE(run.used_while_held + run.owned_output_bytes, budget);
+      }
+    }
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+  EXPECT_GT(retained_runs, 0U);
+}
+
+// The serial fallback merges frozen worker tables under a grant that cannot
+// afford the radix merge. A retired donor whose groups all folded into the
+// destination leaves its frozen arena unreferenced; that arena must return
+// its charge right away, or the next donor's new groups overflow the grant
+// and spill.
+TEST(PipelineP3bTest, CompactRadixMergeSerialFallbackReleasesRetiredArenas) {
+  const Schema in_schema(
+      "t", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("s", ValueType::kVarChar), Column("cnt", ValueType::kInt64),
+            Column("sm", ValueType::kInt64)});
+  auto cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("v"), false);
+  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  const std::vector<const AggregateExpression*> aggs = {cnt.get(), sum.get()};
+  // Worker 0 (the largest, adopted first) holds 1000 400-byte keys plus 14001
+  // short long keys, workers 1 and 2 repeat the 400-byte keys, and worker 3
+  // brings 12000 new short long keys.
+  constexpr size_t kWorkers = 4;
+  constexpr size_t kChunksPerWorker = 4;
+  std::vector<std::vector<Row>> worker_rows(kWorkers);
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  auto add = [&](size_t w, std::string key, int64_t v) {
+    auto& [c, sm] = expected[key];
+    ++c;
+    sm += v;
+    worker_rows[w].push_back(Row({Value(std::move(key)), Value(v)}));
+  };
+  for (int64_t id = 0; id < 1000; ++id) {
+    for (size_t w = 0; w < 3; ++w) {
+      add(w, "a-" + PaddedKey(id, 400), id + static_cast<int64_t>(w));
+    }
+  }
+  for (int64_t id = 0; id < 14001; ++id) add(0, "c-" + PaddedKey(id, 14), id);
+  for (int64_t id = 0; id < 12000; ++id) add(3, "b-" + PaddedKey(id, 14), id);
+  std::vector<DataChunk> chunks;
+  for (size_t c = 0; c < kChunksPerWorker; ++c) {
+    for (size_t w = 0; w < kWorkers; ++w) {
+      const size_t per =
+          (worker_rows[w].size() + kChunksPerWorker - 1) / kChunksPerWorker;
+      const size_t end = std::min(worker_rows[w].size(), (c + 1) * per);
+      DataChunk chunk(in_schema, per);
+      for (size_t r = c * per; r < end; ++r) chunk.Append(worker_rows[w][r]);
+      chunks.push_back(std::move(chunk));
+    }
+  }
+  const RetainedKeyAggOptions opt{.workers = kWorkers,
+                                  .op_budget = size_t{64} << 20};
+  const RetainedKeyAggRun base =
+      RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks, opt);
+  ASSERT_EQ(base.rows.size(), expected.size());
+  ASSERT_NE(base.explain.find("compact_merge_width"), std::string::npos)
+      << base.explain;
+  RetainedKeyAggOptions tight = opt;
+  tight.grant_bytes = base.used_after_consume + (size_t{64} << 10);
+  // The same bound as the operator budget, which the fallback checks against
+  // the destination's bytes plus every donor byte and arena still resident.
+  RetainedKeyAggOptions tight_op = tight;
+  tight_op.op_budget = tight.grant_bytes;
+
+  for (const RetainedKeyAggOptions& o : {tight, tight_op}) {
+    SCOPED_TRACE(testing::Message() << "op budget=" << o.op_budget);
+
+    const RetainedKeyAggRun run =
+        RunRetainedKeyAgg(in_schema, out_schema, {"s"}, aggs, chunks, o);
+
+    ASSERT_EQ(run.rows.size(), expected.size());
+    for (const Row& r : run.rows) {
+      const std::string k(r[0].value.varchar_value);
+      ASSERT_TRUE(expected.contains(k)) << k;
+      EXPECT_EQ(r[1].AsInt64(), expected.at(k).first) << k;
+      EXPECT_EQ(r[2].AsInt64(), expected.at(k).second) << k;
+    }
+    EXPECT_GT(run.retained_key_arenas, 0U);
+    EXPECT_EQ(run.explain.find("compact_merge_width"), std::string::npos)
+        << run.explain;
+    EXPECT_EQ(run.spill_bytes, 0U);
+    EXPECT_EQ(run.used_after_release, 0U);
+  }
+}
+
 TEST(PipelineP3bTest, CompactKeyCacheParityAcrossPrefetchMissSplitAndSpill) {
   const Schema in_schema(
       "t", {Column("s", ValueType::kVarChar), Column("i", ValueType::kInt64),
@@ -34633,6 +35426,1597 @@ TEST(PipelineP3bTest, C15bEncodedRfFusionAndActiveMaskParity) {
     EXPECT_EQ(jit_rows, ast_rows);
     EXPECT_EQ(jit_rows, ref_rows);
   }
+}
+
+// P3-2: star-fused GROUP BY over dimension VARCHAR keys (surrogate codes)
+// mixed with a fact INT64 key, driven through `TryConsumeStarProbeLeaf` with
+// a kFlat and a kDict build tile, a raw-fallback worker, and a mid-stream
+// spill request on code-holding workers.
+TEST(PipelineP3bTest, StarDimVarcharSurrogateKeysDirectParity) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "16");
+  using OptStr = std::optional<std::string>;
+  const std::string long_region = "Northern-Territory-X";
+  const std::string long_cat(40, 'c');
+  const std::vector<OptStr> regions{
+      "East",      "West", "East", std::nullopt, "", std::string("e\0st", 4),
+      long_region, "west"};
+  const std::vector<OptStr> cats{
+      long_cat, "books",        "books",         std::nullopt,
+      "",       "abcdefghijkl", "abcdefghijklm", std::string("x\0y", 3),
+      "Books"};
+  const Schema store_schema("st", {Column("id", ValueType::kInt64),
+                                   Column("region", ValueType::kVarChar)});
+  const Schema item_schema("it", {Column("id", ValueType::kInt64),
+                                  Column("category", ValueType::kVarChar)});
+  const Schema leaf_schema("ss", {Column("store_fk", ValueType::kInt64),
+                                  Column("item_fk", ValueType::kInt64),
+                                  Column("yr", ValueType::kInt64),
+                                  Column("amt", ValueType::kInt64)});
+  const Schema sink_schema("in", {Column("region", ValueType::kVarChar),
+                                  Column("category", ValueType::kVarChar),
+                                  Column("yr", ValueType::kInt64),
+                                  Column("amt", ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("region", ValueType::kVarChar),
+       Column("category", ValueType::kVarChar), Column("yr", ValueType::kInt64),
+       Column("s", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+      AggregateExpressionExp(AggregationType::kCount, nullptr)};
+  auto opt_value = [](const OptStr& s) {
+    return s.has_value() ? Value(std::string(*s)) : Value();
+  };
+
+  // Store dim: flat VARCHAR. Item dim: dictionary-encoded VARCHAR (u8 codes).
+  TileArena dim_arena;
+  DataChunk store_chunk(store_schema, regions.size());
+  for (size_t r = 0; r < regions.size(); ++r) {
+    store_chunk.Append(
+        Row({Value(static_cast<int64_t>(r)), opt_value(regions[r])}));
+  }
+  TileView store_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(store_chunk, dim_arena, &store_tile));
+  DataChunk item_ids(Schema("ii", {Column("id", ValueType::kInt64)}),
+                     cats.size());
+  for (size_t r = 0; r < cats.size(); ++r) {
+    item_ids.Append(Row({Value(static_cast<int64_t>(r))}));
+  }
+  TileView item_id_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(item_ids, dim_arena, &item_id_tile));
+  std::vector<std::string> dict_entries;
+  for (const OptStr& c : cats) {
+    if (c.has_value() &&
+        std::ranges::find(dict_entries, *c) == dict_entries.end()) {
+      dict_entries.push_back(*c);
+    }
+  }
+  const auto item_rows = static_cast<uint32_t>(cats.size());
+  ASSIGN_OR_ASSERT_FAIL(
+      StringSlice*, dict_vals,
+      dim_arena.AllocTypedPadded<StringSlice>(dict_entries.size(), false));
+  for (size_t d = 0; d < dict_entries.size(); ++d) {
+    ASSIGN_OR_ASSERT_FAIL(StringSlice, stored,
+                          dim_arena.StoreSlice(dict_entries[d]));
+    dict_vals[d] = stored;
+  }
+  ASSIGN_OR_ASSERT_FAIL(uint8_t*, codes,
+                        dim_arena.AllocTypedPadded<uint8_t>(item_rows, true));
+  ASSIGN_OR_ASSERT_FAIL(uint64_t*, cat_nulls,
+                        dim_arena.AllocNullBitmap(item_rows, true));
+  uint32_t cat_null_count = 0;
+  for (uint32_t r = 0; r < item_rows; ++r) {
+    if (!cats[r].has_value()) {
+      cat_nulls[r >> 6U] |= uint64_t{1} << (r & 63U);
+      ++cat_null_count;
+      continue;
+    }
+    codes[r] = static_cast<uint8_t>(std::ranges::find(dict_entries, *cats[r]) -
+                                    dict_entries.begin());
+  }
+  TileColumnView cat_col;
+  cat_col.data = codes;
+  cat_col.null_bm = cat_nulls;
+  cat_col.null_count = cat_null_count;
+  cat_col.phys_rows = item_rows;
+  cat_col.logical_type = ValueType::kVarChar;
+  cat_col.phys_type = PhysType::FromLogical(ValueType::kVarChar);
+  cat_col.encoding = TileEncoding::kDict;
+  cat_col.repr = {.alignment = kTileAlignBytes,
+                  .tail_padding_bytes = kTileTailPadBytes,
+                  .slice_zero_padded = true};
+  cat_col.meta.dict = {.values = dict_vals,
+                       .dict_size = static_cast<uint32_t>(dict_entries.size()),
+                       .code_bytes = 1,
+                       .ordered = false,
+                       .dict_id = 0x5d1c7,
+                       .gen = 1};
+  TileView item_tile;
+  item_tile.SetColumns(item_rows, {item_id_tile.Col(0), cat_col});
+  ASSERT_EQ(item_tile.Col(1).encoding, TileEncoding::kDict);
+
+  std::vector<uint32_t> store_heads(regions.size());
+  std::vector<uint32_t> item_heads(cats.size());
+  for (size_t i = 0; i < store_heads.size(); ++i) {
+    store_heads[i] = static_cast<uint32_t>(i);
+  }
+  for (size_t i = 0; i < item_heads.size(); ++i) {
+    item_heads[i] = static_cast<uint32_t>(i);
+  }
+  const std::array<OocGroupAggSink::StarProbeLeafView::StepView, 2> steps{{
+      {.layout = StageProgram::HtLayout::kDirectArray,
+       .key_from_leaf = true,
+       .key_dim_idx = 0,
+       .key_col_idx = 0,
+       .table_ptr = store_heads.data(),
+       .param0 = 0,
+       .param1 = static_cast<uint64_t>(store_heads.size() - 1),
+       .entries_ptr = nullptr,
+       .build_tile = &store_tile,
+       .is_semi = false,
+       .is_anti = false},
+      {.layout = StageProgram::HtLayout::kDirectArray,
+       .key_from_leaf = true,
+       .key_dim_idx = 0,
+       .key_col_idx = 1,
+       .table_ptr = item_heads.data(),
+       .param0 = 0,
+       .param1 = static_cast<uint64_t>(item_heads.size() - 1),
+       .entries_ptr = nullptr,
+       .build_tile = &item_tile,
+       .is_semi = false,
+       .is_anti = false},
+  }};
+  const std::array<OocGroupAggSink::StarProbeLeafView::ColOrigin, 4> out_cols{{
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = false, .dim_idx = 1, .col_idx = 1},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 2},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 3},
+  }};
+
+  struct Fact {
+    std::optional<int64_t> store_fk;
+    std::optional<int64_t> item_fk;
+    int64_t yr;
+    int64_t amt;
+  };
+  constexpr size_t kTiles = 24;
+  constexpr size_t kTileRows = 256;
+  std::vector<std::vector<Fact>> tiles(kTiles);
+  using Key = std::tuple<OptStr, OptStr, int64_t>;
+  std::map<Key, std::pair<int64_t, int64_t>> expected;
+  for (size_t t = 0; t < kTiles; ++t) {
+    for (size_t j = 0; j < kTileRows; ++j) {
+      const auto i = static_cast<int64_t>((t * kTileRows) + j);
+      Fact f{.store_fk = (i % 37 == 0) ? std::nullopt
+                                       : std::optional<int64_t>((i * 7) % 10),
+             .item_fk = (i % 41 == 0)
+                            ? std::nullopt
+                            : std::optional<int64_t>(((i * 5) + 3) % 11),
+             .yr = 2011 + (i % 3),
+             .amt = (i % 100) - 20};
+      tiles[t].push_back(f);
+      if (!f.store_fk || !f.item_fk || *f.store_fk >= 8 || *f.item_fk >= 9) {
+        continue;
+      }
+      auto& e = expected[{regions[static_cast<size_t>(*f.store_fk)],
+                          cats[static_cast<size_t>(*f.item_fk)], f.yr}];
+      e.first += f.amt;
+      ++e.second;
+    }
+  }
+  // Duplicate dim strings fold, "" stays apart from NULL, case and embedded
+  // NUL bytes stay distinct.
+  ASSERT_EQ(expected.size(), 7U * 8U * 3U);
+
+  auto make_leaf = [&](const std::vector<Fact>& facts, TileArena& arena,
+                       TileView* out) -> Status {
+    DataChunk chunk(leaf_schema, facts.size());
+    for (const Fact& f : facts) {
+      chunk.Append(Row({f.store_fk ? Value(*f.store_fk) : Value(),
+                        f.item_fk ? Value(*f.item_fk) : Value(), Value(f.yr),
+                        Value(f.amt)}));
+    }
+    return TileViewFromDataChunk(chunk, arena, out);
+  };
+  auto consume_raw = [&](OocGroupAggSink& sink, PipelineContext& ctx,
+                         size_t worker,
+                         const std::vector<Fact>& facts) -> Status {
+    DataChunk joined(sink_schema, facts.size());
+    for (const Fact& f : facts) {
+      if (!f.store_fk || !f.item_fk || *f.store_fk >= 8 || *f.item_fk >= 9) {
+        continue;
+      }
+      joined.Append(Row({opt_value(regions[static_cast<size_t>(*f.store_fk)]),
+                         opt_value(cats[static_cast<size_t>(*f.item_fk)]),
+                         Value(f.yr), Value(f.amt)}));
+    }
+    if (joined.Size() == 0) return Status::kSuccess;
+    TileArena arena;
+    TileView tile;
+    RETURN_IF_FAIL(TileViewFromDataChunk(joined, arena, &tile));
+    return sink.ConsumeTile(&ctx, worker, tile);
+  };
+
+  struct Config {
+    size_t workers;
+    bool raw_worker1;
+    bool spill_mid;
+    // Operator budget small enough that the generic seed of the first fused
+    // tile already spills (the fused path must not encode a spilled table).
+    size_t op_bytes;
+  };
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_op([&mb] { mb.SetTestOpMemoryBytes(0); });
+  for (const Config cfg :
+       {Config{1, false, false, 0}, Config{4, true, false, 0},
+        Config{4, false, true, 0}, Config{1, false, false, size_t{4} << 10}}) {
+    SCOPED_TRACE(::testing::Message() << "workers=" << cfg.workers
+                                      << " raw_worker1=" << cfg.raw_worker1
+                                      << " spill_mid=" << cfg.spill_mid
+                                      << " op_bytes=" << cfg.op_bytes);
+    mb.SetTestOpMemoryBytes(cfg.op_bytes);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{16} << 20, size_t{16} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), cfg.workers);
+    std::map<Key, std::pair<int64_t, int64_t>> got;
+    uint64_t surrogate_batches = 0;
+    std::string strategy;
+    {
+      OocGroupAggSink sink(sink_schema,
+                           {ColumnValueExp("region"),
+                            ColumnValueExp("category"), ColumnValueExp("yr")},
+                           aggs, out_schema);
+      ASSERT_SUCCESS(sink.Init(&ctx, cfg.workers));
+      ASSERT_TRUE(sink.CanConsumeStarProbeLeaf());
+      for (size_t t = 0; t < kTiles; ++t) {
+        const size_t worker = t % cfg.workers;
+        if (cfg.spill_mid && t == kTiles / 2) {
+          for (size_t w = 0; w < cfg.workers; ++w) {
+            ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, w));
+          }
+        }
+        if (cfg.raw_worker1 && worker == 1) {
+          ASSERT_SUCCESS(consume_raw(sink, ctx, worker, tiles[t]));
+          continue;
+        }
+        TileArena arena;
+        TileView leaf;
+        ASSERT_SUCCESS(make_leaf(tiles[t], arena, &leaf));
+        const OocGroupAggSink::StarProbeLeafView view{
+            .steps = steps,
+            .out_cols = out_cols,
+            .leaf = &leaf,
+            .leaf_row_map = nullptr,
+            .slice_n = tiles[t].size(),
+        };
+        std::array<uint64_t, 2> hits{};
+        std::array<uint64_t, 2> nrej{};
+        ASSIGN_OR_ASSERT_FAIL(
+            std::optional<size_t>, matched,
+            sink.TryConsumeStarProbeLeaf(&ctx, worker, view, {}, hits, nrej));
+        if (!matched.has_value()) {
+          ASSERT_SUCCESS(consume_raw(sink, ctx, worker, tiles[t]));
+        }
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      surrogate_batches = sink.StarDimSurrogateBatches();
+      std::ostringstream explain;
+      sink.Explain(explain, 0);
+      strategy = explain.str();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      for (;;) {
+        DataChunk out;
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+        if (!more) break;
+        for (size_t i = 0; i < out.Size(); ++i) {
+          const Row r = out.RowAt(i);
+          auto as_opt = [](const Value& v) -> OptStr {
+            return v.IsNull() ? std::nullopt
+                              : OptStr(std::string(v.AsStringView()));
+          };
+          const Key key{as_opt(r[0]), as_opt(r[1]), r[2].AsInt64()};
+          EXPECT_FALSE(got.contains(key));
+          got[key] = {r[3].AsInt64(), r[4].AsInt64()};
+        }
+      }
+      src.reset();
+    }
+    EXPECT_EQ(got, expected);
+    if (cfg.op_bytes == 0) {
+      EXPECT_GT(surrogate_batches, 0U);
+      EXPECT_GT(ctx.fused_star_group_agg_batches.load(), 0U);
+    } else {
+      EXPECT_NE(strategy.find("strategy=hash-combine"), std::string::npos)
+          << strategy;
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+  mb.SetTestOpMemoryBytes(0);
+
+  // A spill request releases the cached dictionaries right away.
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{16} << 20, size_t{16} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  OocGroupAggSink sink(sink_schema,
+                       {ColumnValueExp("region"), ColumnValueExp("category"),
+                        ColumnValueExp("yr")},
+                       aggs, out_schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  std::vector<Fact> unmatched(kTileRows);
+  for (size_t j = 0; j < kTileRows; ++j) {
+    unmatched[j] = {.store_fk = 100, .item_fk = 1, .yr = 2011, .amt = 1};
+  }
+  TileArena leaf_arena;
+  TileView leaf;
+  ASSERT_SUCCESS(make_leaf(unmatched, leaf_arena, &leaf));
+  const OocGroupAggSink::StarProbeLeafView view{
+      .steps = steps,
+      .out_cols = out_cols,
+      .leaf = &leaf,
+      .leaf_row_map = nullptr,
+      .slice_n = unmatched.size(),
+  };
+  std::array<uint64_t, 2> hits{};
+  std::array<uint64_t, 2> nrej{};
+  ASSIGN_OR_ASSERT_FAIL(
+      std::optional<size_t>, matched,
+      sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
+  const size_t with_dicts = ctx.grant.UsedBytes();
+
+  ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+
+  EXPECT_EQ(matched.value_or(0), 0U);
+  EXPECT_GT(with_dicts, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+// One dimension (64 rows: a short `region` and a 1 KiB `blob` per row) joined
+// to fact leaves, for the star-fused GROUP BY admission tests below.
+struct StarDimDictFixture {
+  static constexpr size_t kDimRows = 64;
+  static constexpr size_t kLeafRows = 256;
+  TileArena arena;
+  TileView dim_tile;
+  TileView leaf;
+  std::vector<uint32_t> heads;
+  std::array<OocGroupAggSink::StarProbeLeafView::StepView, 1> steps{};
+  // Join output columns: region, blob, yr, amt, url.
+  std::array<OocGroupAggSink::StarProbeLeafView::ColOrigin, 5> out_cols{{
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 2},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 2},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 3},
+  }};
+
+  Status Init() {
+    const Schema dim_schema("d", {Column("id", ValueType::kInt64),
+                                  Column("region", ValueType::kVarChar),
+                                  Column("blob", ValueType::kVarChar)});
+    DataChunk dim(dim_schema, kDimRows);
+    for (size_t r = 0; r < kDimRows; ++r) {
+      dim.Append(Row({Value(static_cast<int64_t>(r)),
+                      Value("region-" + std::to_string(r % 8)),
+                      Value(PaddedKey(static_cast<int64_t>(r), 1024))}));
+    }
+    RETURN_IF_FAIL(TileViewFromDataChunk(dim, arena, &dim_tile));
+    const Schema leaf_schema(
+        "f",
+        {Column("fk", ValueType::kInt64), Column("yr", ValueType::kInt64),
+         Column("amt", ValueType::kInt64), Column("url", ValueType::kVarChar)});
+    DataChunk facts(leaf_schema, kLeafRows);
+    for (size_t i = 0; i < kLeafRows; ++i) {
+      const auto id = static_cast<int64_t>(i);
+      facts.Append(Row({Value(id % static_cast<int64_t>(kDimRows)),
+                        Value(2000 + (id % 3)), Value(id),
+                        Value("u" + std::to_string(i % 5))}));
+    }
+    RETURN_IF_FAIL(TileViewFromDataChunk(facts, arena, &leaf));
+    heads.resize(kDimRows);
+    for (size_t i = 0; i < kDimRows; ++i) heads[i] = static_cast<uint32_t>(i);
+    steps[0] = {.layout = StageProgram::HtLayout::kDirectArray,
+                .key_from_leaf = true,
+                .key_dim_idx = 0,
+                .key_col_idx = 0,
+                .table_ptr = heads.data(),
+                .param0 = 0,
+                .param1 = static_cast<uint64_t>(kDimRows - 1),
+                .entries_ptr = nullptr,
+                .build_tile = &dim_tile,
+                .is_semi = false,
+                .is_anti = false};
+    return Status::kSuccess;
+  }
+
+  StatusOr<std::optional<size_t>> Consume(OocGroupAggSink& sink,
+                                          PipelineContext& ctx,
+                                          std::span<const size_t> col_map) {
+    const OocGroupAggSink::StarProbeLeafView view{
+        .steps = steps,
+        .out_cols = out_cols,
+        .leaf = &leaf,
+        .leaf_row_map = nullptr,
+        .slice_n = kLeafRows,
+    };
+    std::array<uint64_t, 1> hits{};
+    std::array<uint64_t, 1> nrej{};
+    return sink.TryConsumeStarProbeLeaf(&ctx, 0, view, col_map, hits, nrej);
+  }
+};
+
+// P3-2: a dimension VARCHAR key's surrogate dictionary is built only for a
+// batch that fuses. Shapes that bail later in admission (a fact VARCHAR key,
+// an ANY_VALUE(VARCHAR), a batch below the JIT threshold), a pair of dim keys
+// whose second column was already refused, and an operator budget too small
+// for any dictionary build nothing.
+TEST(PipelineP3bTest, StarDimVarcharSurrogateDictsWaitForAFusibleBatch) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_op([&mb] { mb.SetTestOpMemoryBytes(0); });
+  StarDimDictFixture fx;
+  ASSERT_SUCCESS(fx.Init());
+  struct Case {
+    const char* name;
+    const char* threshold_rows;
+    // The default refuses dictionaries over 32 KiB (the 64 KiB `blob`).
+    size_t op_bytes{size_t{128} << 10};
+    std::vector<Column> sink_cols;
+    std::vector<std::string> keys;
+    std::vector<Expression> aggs;
+    std::vector<ValueType> agg_types;
+    // Join output column of each sink column, one view per call.
+    std::vector<std::vector<size_t>> calls;
+  };
+  const std::vector<Case> cases{
+      {.name = "dim VARCHAR key then fact VARCHAR key",
+       .threshold_rows = "16",
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kVarChar),
+                     Column("amt", ValueType::kInt64)},
+       .keys = {"k0", "k1"},
+       .aggs = {AggregateExpressionExp(AggregationType::kSum,
+                                       ColumnValueExp("amt"))},
+       .agg_types = {ValueType::kInt64},
+       .calls = {{0, 4, 3}}},
+      {.name = "ANY_VALUE(fact VARCHAR)",
+       .threshold_rows = "16",
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kInt64),
+                     Column("url", ValueType::kVarChar)},
+       .keys = {"k0", "k1"},
+       .aggs = {AggregateExpressionExp(AggregationType::kAnyValue,
+                                       ColumnValueExp("url"))},
+       .agg_types = {ValueType::kVarChar},
+       .calls = {{0, 2, 4}}},
+      {.name = "below the JIT threshold",
+       .threshold_rows = "1000000000",
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kInt64),
+                     Column("amt", ValueType::kInt64)},
+       .keys = {"k0", "k1"},
+       .aggs = {
+           AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+           AggregateExpressionExp(AggregationType::kMax,
+                                  ColumnValueExp("amt"))},
+       .agg_types = {ValueType::kInt64, ValueType::kInt64},
+       .calls = {{0, 2, 3}}},
+      // The first call binds an INT64 first key and caches the refused
+      // `blob` dictionary; the second must not build `region` first.
+      {.name = "dim VARCHAR key with a refused second dim key",
+       .threshold_rows = "16",
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kVarChar),
+                     Column("amt", ValueType::kInt64)},
+       .keys = {"k0", "k1"},
+       .aggs = {
+           AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+           AggregateExpressionExp(AggregationType::kCount, nullptr)},
+       .agg_types = {ValueType::kInt64, ValueType::kInt64},
+       .calls = {{2, 1, 3}, {0, 1, 3}}},
+      // A 1-byte operator budget leaves a 0-byte dictionary budget.
+      {.name = "operator budget under 4 bytes",
+       .threshold_rows = "16",
+       .op_bytes = 1,
+       .sink_cols = {Column("k0", ValueType::kVarChar),
+                     Column("k1", ValueType::kInt64),
+                     Column("amt", ValueType::kInt64)},
+       .keys = {"k0", "k1"},
+       .aggs = {
+           AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+           AggregateExpressionExp(AggregationType::kCount, nullptr)},
+       .agg_types = {ValueType::kInt64, ValueType::kInt64},
+       .calls = {{0, 2, 3}}},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS",
+                                 c.threshold_rows);
+    mb.SetTestOpMemoryBytes(c.op_bytes);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{16} << 20, size_t{16} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    const Schema sink_schema("in", c.sink_cols);
+    std::vector<Column> out_cols(c.sink_cols.begin(),
+                                 c.sink_cols.begin() + c.keys.size());
+    for (size_t a = 0; a < c.agg_types.size(); ++a) {
+      out_cols.emplace_back("a" + std::to_string(a), c.agg_types[a]);
+    }
+    std::vector<Expression> keys;
+    for (const std::string& k : c.keys) keys.push_back(ColumnValueExp(k));
+    OocGroupAggSink sink(sink_schema, keys, c.aggs, Schema("out", out_cols));
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    ASSERT_TRUE(sink.CanConsumeStarProbeLeaf());
+
+    for (const std::vector<size_t>& col_map : c.calls) {
+      ASSIGN_OR_ASSERT_FAIL(std::optional<size_t>, matched,
+                            fx.Consume(sink, ctx, col_map));
+
+      EXPECT_FALSE(matched.has_value());
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    }
+  }
+}
+
+// P3-2: a dictionary whose strings need between half and all of the bytes its
+// budget leaves must still build instead of failing on its last doubling,
+// whether `max_bytes` or the query grant bounds it, and strings arriving once
+// the grant leaves under 256 bytes must not retry refused cushions.
+TEST(PipelineP3bTest, StarDimVarcharSurrogateDictFillsItsBudget) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "16");
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_op([&mb] { mb.SetTestOpMemoryBytes(0); });
+  constexpr size_t kDimRows = 1100;
+  struct Config {
+    const char* name;
+    size_t str_len;
+    int64_t fk_mod;
+    size_t op_bytes;
+    size_t grant_bytes;
+    // Dim rows from this one on hold distinct 2-byte strings.
+    size_t short_from{kDimRows};
+    // Tiles before this one skip the star path; this one builds the
+    // dictionary.
+    size_t build_tile{0};
+    // When set, the build finds this many bytes of grant headroom past its
+    // row buffers and the long strings.
+    std::optional<size_t> tail_headroom{};
+    uint64_t max_build_denials{4};
+  };
+  for (const Config cfg : {
+           // A 128 KiB dictionary budget: 70400 string bytes fit beside the
+           // ~34 KiB of row buffers, while doubling the 64 KiB string buffer
+           // to 128 KiB does not.
+           Config{.name = "max_bytes bound",
+                  .str_len = 64,
+                  .fk_mod = 1100,
+                  .op_bytes = size_t{512} << 10,
+                  .grant_bytes = size_t{16} << 20},
+           // A 16 MiB dictionary budget under a grant that cannot double the
+           // 1000 KiB string buffer (2 MiB with the row buffers) but fits
+           // the 1.1 MB of strings plus a halved cushion, 64 groups and the
+           // output.
+           Config{.name = "grant bound",
+                  .str_len = 1000,
+                  .fk_mod = 64,
+                  .op_bytes = size_t{64} << 20,
+                  .grant_bytes = 2040000},
+           // The 1024 long strings fill exactly the last doubling (1024000
+           // bytes); the 76 short ones (152 bytes) must fit in the 200 bytes
+           // the grant leaves. Each refused step caps the next ones, so the
+           // short strings neither retry a large cushion nor give up on the
+           // sub-256-byte headroom. The first tile's groups (every group)
+           // are in place before, so the build's batch needs no more grant.
+           Config{.name = "grant bound with a short tail",
+                  .str_len = 1000,
+                  .fk_mod = 64,
+                  .op_bytes = size_t{64} << 20,
+                  .grant_bytes = size_t{8} << 20,
+                  .short_from = 1024,
+                  .build_tile = 1,
+                  .tail_headroom = 200,
+                  .max_build_denials = 20},
+       }) {
+    SCOPED_TRACE(cfg.name);
+    mb.SetTestOpMemoryBytes(cfg.op_bytes);
+    const Schema dim_schema("d", {Column("id", ValueType::kInt64),
+                                  Column("s", ValueType::kVarChar)});
+    DataChunk dim(dim_schema, kDimRows);
+    auto dim_str = [&cfg](int64_t r) {
+      if (static_cast<size_t>(r) < cfg.short_from) {
+        return PaddedKey(r, cfg.str_len);
+      }
+      const size_t t = static_cast<size_t>(r) - cfg.short_from;
+      return std::string{static_cast<char>('a' + (t / 26)),
+                         static_cast<char>('a' + (t % 26))};
+    };
+    for (size_t r = 0; r < kDimRows; ++r) {
+      dim.Append(Row({Value(static_cast<int64_t>(r)),
+                      Value(dim_str(static_cast<int64_t>(r)))}));
+    }
+    TileArena dim_arena;
+    TileView dim_tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(dim, dim_arena, &dim_tile));
+    std::vector<uint32_t> heads(kDimRows);
+    for (size_t i = 0; i < kDimRows; ++i) heads[i] = static_cast<uint32_t>(i);
+    const std::array<OocGroupAggSink::StarProbeLeafView::StepView, 1> steps{{
+        {.layout = StageProgram::HtLayout::kDirectArray,
+         .key_from_leaf = true,
+         .key_dim_idx = 0,
+         .key_col_idx = 0,
+         .table_ptr = heads.data(),
+         .param0 = 0,
+         .param1 = static_cast<uint64_t>(kDimRows - 1),
+         .entries_ptr = nullptr,
+         .build_tile = &dim_tile,
+         .is_semi = false,
+         .is_anti = false},
+    }};
+    const std::array<OocGroupAggSink::StarProbeLeafView::ColOrigin, 3> out_cols{
+        {
+            {.from_leaf = false, .dim_idx = 0, .col_idx = 1},
+            {.from_leaf = true, .dim_idx = 0, .col_idx = 1},
+            {.from_leaf = true, .dim_idx = 0, .col_idx = 2},
+        }};
+    const Schema leaf_schema(
+        "f", {Column("fk", ValueType::kInt64), Column("yr", ValueType::kInt64),
+              Column("amt", ValueType::kInt64)});
+    const Schema sink_schema("in", {Column("s", ValueType::kVarChar),
+                                    Column("yr", ValueType::kInt64),
+                                    Column("amt", ValueType::kInt64)});
+    const Schema out_schema(
+        "out",
+        {Column("s", ValueType::kVarChar), Column("yr", ValueType::kInt64),
+         Column("sm", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+    constexpr size_t kTiles = 8;
+    constexpr size_t kTileRows = 256;
+    std::map<std::pair<std::string, int64_t>, std::pair<int64_t, int64_t>>
+        expected;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              cfg.grant_bytes, cfg.grant_bytes));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    std::map<std::pair<std::string, int64_t>, std::pair<int64_t, int64_t>> got;
+    uint64_t surrogate_batches = 0;
+    uint64_t build_denials = 0;
+    {
+      OocGroupAggSink sink(
+          sink_schema, {ColumnValueExp("s"), ColumnValueExp("yr")},
+          {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("amt")),
+           AggregateExpressionExp(AggregationType::kCount, nullptr)},
+          out_schema);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      ASSERT_TRUE(sink.CanConsumeStarProbeLeaf());
+      for (size_t t = 0; t < kTiles; ++t) {
+        DataChunk facts(leaf_schema, kTileRows);
+        DataChunk joined(sink_schema, kTileRows);
+        for (size_t j = 0; j < kTileRows; ++j) {
+          const auto i = static_cast<int64_t>((t * kTileRows) + j);
+          const int64_t fk = (i * 7) % cfg.fk_mod;
+          const int64_t yr = 2000 + (i % 3);
+          facts.Append(Row({Value(fk), Value(yr), Value(i)}));
+          std::string key = dim_str(fk);
+          joined.Append(Row({Value(std::string(key)), Value(yr), Value(i)}));
+          auto& [sm, cnt] = expected[{std::move(key), yr}];
+          sm += i;
+          ++cnt;
+        }
+        TileArena arena;
+        TileView leaf;
+        ASSERT_SUCCESS(TileViewFromDataChunk(facts, arena, &leaf));
+        const OocGroupAggSink::StarProbeLeafView view{
+            .steps = steps,
+            .out_cols = out_cols,
+            .leaf = &leaf,
+            .leaf_row_map = nullptr,
+            .slice_n = kTileRows,
+        };
+        std::array<uint64_t, 1> hits{};
+        std::array<uint64_t, 1> nrej{};
+        QueryMemoryGrant::LocalBatchCache blocker(&ctx.grant, 0);
+        if (t == cfg.build_tile && cfg.tail_headroom.has_value()) {
+          // The build's row buffers, the long strings and the headroom.
+          const size_t slots = kDimRows + 1;
+          const size_t build_bytes =
+              (kDimRows * sizeof(int64_t)) +
+              (std::bit_ceil(2 * slots) * sizeof(uint32_t)) +
+              (slots * sizeof(size_t)) + (cfg.short_from * cfg.str_len) +
+              *cfg.tail_headroom;
+          ASSERT_LT(ctx.grant.UsedBytes() + build_bytes, cfg.grant_bytes);
+          ASSERT_TRUE(blocker.Reserve(cfg.grant_bytes - ctx.grant.UsedBytes() -
+                                      build_bytes));
+        }
+        OocQueryMetrics metrics;
+        std::optional<size_t> matched;
+        if (t >= cfg.build_tile) {
+          const OocQueryScope scope(&metrics);
+          ASSIGN_OR_ASSERT_FAIL(
+              std::optional<size_t>, fused,
+              sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
+          matched = fused;
+        }
+        if (t == cfg.build_tile) {
+          build_denials = metrics.Snapshot().grant_denials;
+        }
+        blocker.ReleaseAll();
+        if (!matched.has_value()) {
+          TileView tile;
+          ASSERT_SUCCESS(TileViewFromDataChunk(joined, arena, &tile));
+          ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+        }
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      surrogate_batches = sink.StarDimSurrogateBatches();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      for (;;) {
+        DataChunk out;
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+        if (!more) break;
+        for (size_t i = 0; i < out.Size(); ++i) {
+          const Row r = out.RowAt(i);
+          got[{std::string(r[0].AsStringView()), r[1].AsInt64()}] = {
+              r[2].AsInt64(), r[3].AsInt64()};
+        }
+      }
+    }
+
+    EXPECT_EQ(got, expected);
+    EXPECT_GT(surrogate_batches, 0U);
+    // A refused doubling costs one grant denial and a few halved cushions,
+    // not one per later string.
+    EXPECT_LE(build_denials, cfg.max_build_denials);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
+// P3-2 (BigBench B3 shape): 3-dim star join grouped by two dimension VARCHAR
+// columns and a fact INT64 column, compared against the unfused reference
+// across 1/4 threads, forced spill, ORDER BY / HAVING on a surrogate key and
+// an und:ci dimension column that must stay off the surrogate path.
+TEST(PipelineP3bTest, StarDimVarcharSurrogateB3SqlParity) {
+  const std::string prefix = "p3b_b3sur_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  // Unique table names keep repeated runs in one process (`--gtest_repeat`)
+  // from inheriting name-keyed estimates of an earlier iteration.
+  const std::string sfx = "_" + RandomString(8);
+  const std::string long_cat(40, 'k');
+  const std::vector<std::optional<std::string>> regions{"East",
+                                                        "West",
+                                                        std::nullopt,
+                                                        "",
+                                                        std::string("e\0st", 4),
+                                                        "Northern-Territory-X"};
+  const std::vector<std::optional<std::string>> cats{
+      long_cat, "books", std::nullopt, "", "clothing"};
+  const std::vector<std::string> ci_regions{"East", "EAST", "east", "West"};
+  {
+    TransactionContext tx = db->BeginContext();
+    for (const std::string& ddl :
+         {"CREATE TABLE store" + sfx + "(id INT64, region STRING);",
+          "CREATE TABLE store_ci" + sfx +
+              "(id INT64, region STRING COLLATE 'und:ci');",
+          "CREATE TABLE item" + sfx + "(id INT64, category STRING);",
+          "CREATE TABLE customer" + sfx + "(id INT64, since_yr INT64);",
+          "CREATE TABLE store_sales" + sfx +
+              "(store_id INT64, item_id INT64, customer_id INT64, yr INT64, "
+              "amt INT64);"}) {
+      ASSERT_SUCCESS(run_sql(tx, ddl).GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, st, db->GetTable(tx, "store" + sfx));
+    ASSIGN_OR_ASSERT_FAIL(Table, st_ci, db->GetTable(tx, "store_ci" + sfx));
+    ASSIGN_OR_ASSERT_FAIL(Table, it, db->GetTable(tx, "item" + sfx));
+    ASSIGN_OR_ASSERT_FAIL(Table, cu, db->GetTable(tx, "customer" + sfx));
+    ASSIGN_OR_ASSERT_FAIL(Table, ss, db->GetTable(tx, "store_sales" + sfx));
+    for (int64_t i = 0; i < 200; ++i) {
+      const auto& r = regions[static_cast<size_t>(i) % regions.size()];
+      ASSERT_SUCCESS(
+          st.Insert(tx.txn_,
+                    Row({Value(i), r ? Value(std::string(*r)) : Value()}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          st_ci
+              .Insert(tx.txn_,
+                      Row({Value(i),
+                           Value(std::string(ci_regions[static_cast<size_t>(i) %
+                                                        ci_regions.size()]))}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 300; ++i) {
+      const auto& c = cats[static_cast<size_t>(i) % cats.size()];
+      ASSERT_SUCCESS(
+          it.Insert(tx.txn_,
+                    Row({Value(i), c ? Value(std::string(*c)) : Value()}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 500; ++i) {
+      ASSERT_SUCCESS(cu.Insert(tx.txn_, Row({Value(i), Value(2000 + (i % 20))}))
+                         .GetStatus());
+    }
+    for (int64_t i = 0; i < 6000; ++i) {
+      ASSERT_SUCCESS(
+          ss.Insert(tx.txn_, Row({Value((i * 7) % 210), Value((i * 11) % 310),
+                                  Value((i * 3) % 520), Value(2009 + (i % 9)),
+                                  Value((i % 97) - 10)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  const std::string from =
+      " FROM store_sales" + sfx + " ss JOIN store" + sfx +
+      " s ON ss.store_id = s.id JOIN item" + sfx +
+      " i ON ss.item_id = i.id JOIN customer" + sfx +
+      " c ON ss.customer_id = c.id WHERE "
+      "c.since_yr <= 2003 AND ss.yr BETWEEN 2011 AND 2016 GROUP BY s.region, "
+      "i.category, ss.yr";
+  const std::string select =
+      "SELECT s.region, i.category, ss.yr, SUM(ss.amt) AS total, COUNT(*)";
+  const std::string q_total =
+      select + from + " ORDER BY total DESC, s.region, i.category, ss.yr";
+  const std::string q_region =
+      select + from + " ORDER BY s.region ASC, i.category, ss.yr";
+  const std::string q_having = select + from +
+                               " HAVING s.region LIKE 'E%' ORDER BY "
+                               "s.region, i.category, ss.yr";
+  const std::string q_ci =
+      "SELECT LOWER(s.region) AS r, i.category, ss.yr, SUM(ss.amt) AS total, "
+      "COUNT(*) FROM store_sales" +
+      sfx + " ss JOIN store_ci" + sfx + " s ON ss.store_id = s.id JOIN item" +
+      sfx +
+      " i ON ss.item_id = i.id WHERE ss.yr BETWEEN 2011 AND 2016 "
+      "GROUP BY s.region, i.category, ss.yr ORDER BY r, i.category, ss.yr";
+  const std::vector<std::string> queries{q_total, q_region, q_having, q_ci};
+  auto run_all = [&](std::vector<std::vector<Row>>* out) {
+    TransactionContext ro = db->BeginContext();
+    out->clear();
+    for (const std::string& q : queries) {
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run_sql(ro, q + ";"));
+      out->push_back(std::move(rows));
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  };
+  auto explain = [&](const std::string& q) -> std::string {
+    TransactionContext ro = db->BeginContext();
+    std::string s;
+    auto rows = run_sql(ro, "EXPLAIN ANALYZE " + q + ";");
+    EXPECT_TRUE(rows.HasValue()) << rows.GetStatus();
+    if (rows.HasValue()) {
+      for (const Row& r : rows.Value()) {
+        s += std::string(r[0].AsStringView()) + "\n";
+      }
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return s;
+  };
+
+  std::vector<std::vector<Row>> ref;
+  {
+    const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    const ScopedEnvVar one_t("TINYLAMB_MAX_THREADS", "1");
+    run_all(&ref);
+  }
+  ASSERT_EQ(ref.size(), queries.size());
+  ASSERT_FALSE(ref[0].empty());
+  // Byte-lexicographic region order (not code / insertion order).
+  std::optional<std::string> prev;
+  for (const Row& r : ref[1]) {
+    if (r[0].IsNull()) continue;
+    std::string cur(r[0].AsStringView());
+    if (prev.has_value()) EXPECT_LE(*prev, cur);
+    prev = std::move(cur);
+  }
+  ASSERT_FALSE(ref[2].empty());
+  for (const Row& r : ref[2]) {
+    ASSERT_FALSE(r[0].IsNull());
+    EXPECT_EQ(r[0].AsStringView().substr(0, 1), "E");
+  }
+  // und:ci folds East/EAST/east into one group per (category, yr).
+  std::set<std::string> ci_groups;
+  for (const Row& r : ref[3]) ci_groups.emplace(r[0].AsStringView());
+  EXPECT_EQ(ci_groups, (std::set<std::string>{"east", "west"}));
+
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const bool fused = StageEvalEnabled() && JitInt64Kernels::Available();
+  for (const char* threads : {"1", "4"}) {
+    SCOPED_TRACE(::testing::Message() << "threads=" << threads);
+    const ScopedEnvVar th("TINYLAMB_MAX_THREADS", threads);
+    std::vector<std::vector<Row>> got;
+    run_all(&got);
+    EXPECT_EQ(got, ref);
+    const std::string ex = explain(q_total);
+    if (fused) {
+      EXPECT_NE(ex.find("star_dim_surrogate_batches="), std::string::npos)
+          << ex;
+    }
+    const std::string ex_ci = explain(q_ci);
+    EXPECT_EQ(ex_ci.find("star_dim_surrogate_batches="), std::string::npos)
+        << ex_ci;
+    {
+      const ScopedEnvVar spill("TINYLAMB_ALWAYS_SPILL", "1");
+      std::vector<std::vector<Row>> spilled;
+      run_all(&spilled);
+      EXPECT_EQ(spilled, ref);
+    }
+  }
+}
+
+constexpr int64_t kLeafPullGroups = 6000;
+
+Schema LeafPullInputSchema() {
+  return Schema(
+      "t", {Column("s", ValueType::kVarChar), Column("k", ValueType::kInt64),
+            Column("v", ValueType::kInt64), Column("w", ValueType::kVarChar)});
+}
+
+Schema LeafPullOutputSchema(bool generic) {
+  std::vector<Column> cols = {
+      Column("s", ValueType::kVarChar), Column("k", ValueType::kInt64),
+      Column("sum_v", ValueType::kInt64), Column("cnt_v", ValueType::kInt64)};
+  if (generic) cols.emplace_back("xor_v", ValueType::kInt64);
+  return Schema("o", std::move(cols));
+}
+
+// >12-byte VARCHAR keys, NULL keys in both columns and NULL inputs. Rows are
+// split across `workers` producers so root buckets hold multi-producer
+// leaves that must merge together.
+std::unique_ptr<OocGroupAggSink> MakeSpilledLeafAgg(
+    PipelineContext* ctx, size_t workers, bool generic, int64_t groups,
+    std::set<std::string>* keys, Expression having = {}) {
+  const Schema in = LeafPullInputSchema();
+  std::vector<Expression> aggs = {
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("v"))};
+  if (generic) {
+    aggs.push_back(
+        AggregateExpressionExp(AggregationType::kBitXor, ColumnValueExp("v")));
+  }
+  auto sink = std::make_unique<OocGroupAggSink>(
+      in, std::vector<Expression>{ColumnValueExp("s"), ColumnValueExp("k")},
+      aggs, LeafPullOutputSchema(generic));
+  if (having) sink->SetHavingPredicate(std::move(having));
+  EXPECT_SUCCESS(sink->Init(ctx, workers));
+  std::vector<DataChunk> inputs;
+  for (size_t w = 0; w < workers; ++w) inputs.emplace_back(in);
+  for (int64_t i = 0; i < groups * 3; ++i) {
+    const int64_t g = i % groups;
+    const Value s = g % 50 == 0
+                        ? Value()
+                        : Value("leaf-pull-key-" + std::to_string(g % 1500));
+    const Value k = g % 7 == 0 ? Value() : Value(g / 1500);
+    const Value v = i % 11 == 0 ? Value() : Value(i);
+    if (keys != nullptr) {
+      std::ostringstream key;
+      key << s << "|" << k;
+      keys->insert(key.str());
+    }
+    const size_t w = static_cast<size_t>(i) % workers;
+    inputs[w].Append(Row({s, k, v, Value("w" + std::to_string(i % 97))}));
+    if (inputs[w].Size() >= 1000) {
+      EXPECT_SUCCESS(TestConsumeChunk(*sink, ctx, w, inputs[w]));
+      inputs[w].Reset(in, 1024);
+    }
+  }
+  for (size_t w = 0; w < workers; ++w) {
+    if (inputs[w].Size() > 0) {
+      EXPECT_SUCCESS(TestConsumeChunk(*sink, ctx, w, inputs[w]));
+    }
+  }
+  EXPECT_SUCCESS(sink->Combine(ctx));
+  return sink;
+}
+
+std::vector<std::string> DrainLeafSourceSerial(PipelineSource& src,
+                                               PipelineContext* ctx) {
+  std::vector<std::string> rows;
+  EXPECT_SUCCESS(src.Open(ctx));
+  TileArena arena = MakePipelineWireArena();
+  for (;;) {
+    TileView tile;
+    StatusOr<bool> got = src.NextTile(ctx, arena, &tile, 256);
+    EXPECT_TRUE(got.HasValue()) << got.GetStatus();
+    if (!got.HasValue() || !got.Value()) break;
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      rows.push_back(tile.RowAt(r).ToString());
+    }
+    arena.Reset();
+  }
+  std::ranges::sort(rows);
+  return rows;
+}
+
+struct LeafPullResult {
+  std::vector<std::string> rows;
+  std::vector<size_t> lane_rows;
+  std::vector<Status> lane_status;
+  size_t max_used{0};
+};
+
+struct LeafPullOptions {
+  bool open = true;
+  // Mimics wrappers that drain lanes without ReleaseParallelWorker.
+  bool release = true;
+  // Fails this lane with an expired deadline before the others run.
+  std::optional<size_t> expired_lane;
+};
+
+LeafPullResult DrainLeafSourceParallel(PipelineSource& src,
+                                       PipelineContext* ctx, size_t lanes,
+                                       const LeafPullOptions& opts = {}) {
+  LeafPullResult out;
+  std::vector<std::vector<std::string>> per_lane(lanes);
+  std::vector<size_t> max_used(lanes, 0);
+  out.lane_status.assign(lanes, Status::kSuccess);
+  if (opts.open) EXPECT_SUCCESS(src.OpenParallel(ctx, lanes));
+  auto drain_lane = [&](size_t w) {
+    std::optional<Transaction::ScopedThreadStatementDeadline> expired;
+    if (opts.expired_lane == w) expired.emplace(int64_t{1});
+    TileArena arena = MakePipelineWireArena();
+    for (;;) {
+      TileView tile;
+      StatusOr<bool> got = src.NextTileParallel(ctx, w, arena, &tile, 256);
+      if (!got.HasValue()) {
+        out.lane_status[w] = got.GetStatus();
+        break;
+      }
+      if (!got.Value()) break;
+      max_used[w] = std::max(max_used[w], ctx->grant.UsedBytes());
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        per_lane[w].push_back(tile.RowAt(r).ToString());
+      }
+      arena.Reset();
+    }
+    if (opts.release) src.ReleaseParallelWorker(w);
+  };
+  if (opts.expired_lane.has_value()) drain_lane(*opts.expired_lane);
+  EXPECT_SUCCESS(RunParallelTasks(lanes, [&](size_t w) {
+    if (opts.expired_lane != w) drain_lane(w);
+  }));
+  for (size_t w = 0; w < lanes; ++w) {
+    out.lane_rows.push_back(per_lane[w].size());
+    out.rows.insert(out.rows.end(), per_lane[w].begin(), per_lane[w].end());
+    out.max_used = std::max(out.max_used, max_used[w]);
+  }
+  std::ranges::sort(out.rows);
+  return out;
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullMatchesSerialDrain) {
+  constexpr size_t kLanes = 4;
+  constexpr size_t kProducers = 4;
+  constexpr int64_t kGroups = 40000;
+  // 2 MiB per producer spills while consuming, so root buckets hold leaves
+  // of several producers that one lane must merge together.
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  for (bool generic : {false, true}) {
+    SCOPED_TRACE(generic);
+    QueryMemoryCoordinator coordinator(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, serial_grant,
+                          coordinator.AcquireGrant(size_t{64} << 20));
+    PipelineContext serial_ctx(nullptr, std::move(serial_grant), kProducers);
+    std::set<std::string> keys;
+    auto serial_sink =
+        MakeSpilledLeafAgg(&serial_ctx, kProducers, generic, kGroups, &keys);
+    ASSERT_EQ(serial_sink->CompactCapableForTest(), !generic);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, serial_src,
+                          serial_sink->Finalize(&serial_ctx));
+    const std::vector<std::string> serial =
+        DrainLeafSourceSerial(*serial_src, &serial_ctx);
+    serial_src.reset();
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(size_t{64} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), kLanes);
+    auto sink = MakeSpilledLeafAgg(&ctx, kProducers, generic, kGroups, nullptr);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    ASSERT_TRUE(src->SupportsParallelPull());
+    const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+
+    const LeafPullResult parallel = DrainLeafSourceParallel(*src, &ctx, kLanes);
+    const size_t consumers_after = ctx.grant.ActiveConsumerCount();
+    src.reset();
+
+    ASSERT_TRUE(max_lanes.has_value());
+    EXPECT_EQ(sink->OutputGroupsSnapshot(), serial.size());
+    EXPECT_EQ(consumers_after, 0U);
+    EXPECT_GE(*max_lanes, kLanes);
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    for (const Status& st : parallel.lane_status) EXPECT_SUCCESS(st);
+    EXPECT_GE(std::ranges::count_if(parallel.lane_rows,
+                                    [](size_t n) { return n > 0; }),
+              2);
+    EXPECT_EQ(serial.size(), keys.size());
+    EXPECT_EQ(parallel.rows, serial);
+    EXPECT_LE(parallel.max_used, ctx.grant.GrantedBytes());
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(serial_ctx.grant.UsedBytes(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullSerializesTightBudgets) {
+  constexpr size_t kLanes = 4;
+  constexpr int64_t kGroups = 40000;
+  const TestKnobsGuard knobs(size_t{256} << 10, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, serial_grant,
+                        coordinator.AcquireGrant(size_t{32} << 20));
+  PipelineContext serial_ctx(nullptr, std::move(serial_grant), 2);
+  std::set<std::string> keys;
+  auto serial_sink =
+      MakeSpilledLeafAgg(&serial_ctx, 2, /*generic=*/false, kGroups, &keys);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, serial_src,
+                        serial_sink->Finalize(&serial_ctx));
+  const std::vector<std::string> serial =
+      DrainLeafSourceSerial(*serial_src, &serial_ctx);
+  serial_src.reset();
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{32} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  auto sink = MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kGroups, nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  const uint64_t spilled_at_finalize = ctx.spill_store.Stats().bytes_written;
+  ASSERT_TRUE(src->SupportsParallelPull());
+
+  const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+  const LeafPullResult parallel = DrainLeafSourceParallel(*src, &ctx, kLanes);
+  src.reset();
+
+  EXPECT_EQ(max_lanes, std::optional<size_t>(1));
+  EXPECT_GT(ctx.spill_store.Stats().bytes_written, spilled_at_finalize);
+  for (const Status& st : parallel.lane_status) EXPECT_SUCCESS(st);
+  EXPECT_GT(parallel.lane_rows[0], 0U);
+  for (size_t w = 1; w < kLanes; ++w) EXPECT_EQ(parallel.lane_rows[w], 0U);
+  EXPECT_EQ(serial.size(), keys.size());
+  EXPECT_EQ(parallel.rows, serial);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullPropagatesLaneErrors) {
+  constexpr size_t kLanes = 4;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  std::set<std::string> keys;
+  auto sink =
+      MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kLeafPullGroups, &keys);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+
+  const LeafPullResult parallel =
+      DrainLeafSourceParallel(*src, &ctx, kLanes, {.expired_lane = size_t{1}});
+  const size_t consumers_after = ctx.grant.ActiveConsumerCount();
+  src.reset();
+
+  EXPECT_EQ(parallel.lane_status[1].GetCode(), StatusCode::kQueryCanceled);
+  for (size_t w : {0, 2, 3}) EXPECT_SUCCESS(parallel.lane_status[w]);
+  EXPECT_GT(keys.size(), 0U);
+  EXPECT_TRUE(parallel.rows.empty());
+  EXPECT_TRUE(sink->HasDeferredGroupCount());
+  EXPECT_EQ(consumers_after, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullRetriesLaneAfterMemoryLimit) {
+  constexpr size_t kLanes = 2;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, serial_grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext serial_ctx(nullptr, std::move(serial_grant), 2);
+  auto serial_sink = MakeSpilledLeafAgg(&serial_ctx, 2, /*generic=*/false,
+                                        kLeafPullGroups, nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, serial_src,
+                        serial_sink->Finalize(&serial_ctx));
+  const std::vector<std::string> serial =
+      DrainLeafSourceSerial(*serial_src, &serial_ctx);
+  serial_src.reset();
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  auto sink =
+      MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kLeafPullGroups, nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+  ASSERT_SUCCESS(src->OpenParallel(&ctx, kLanes));
+  const size_t room = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+  ASSERT_TRUE(ctx.grant.TryConsume(room));
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  const StatusOr<bool> refused =
+      src->NextTileParallel(&ctx, 0, arena, &tile, 256);
+  ctx.grant.ReleaseConsumed(room);
+
+  const LeafPullResult parallel =
+      DrainLeafSourceParallel(*src, &ctx, kLanes, {.open = false});
+  src.reset();
+
+  ASSERT_FALSE(refused.HasValue());
+  EXPECT_EQ(refused.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  for (const Status& st : parallel.lane_status) EXPECT_SUCCESS(st);
+  EXPECT_EQ(parallel.rows, serial);
+  EXPECT_EQ(sink->OutputGroupsSnapshot(), serial.size());
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullReleasesLanesAtEof) {
+  constexpr size_t kLanes = 4;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  // HAVING rejects every group, so the count must still be published at EOF.
+  auto sink = MakeSpilledLeafAgg(
+      &ctx, 2, /*generic=*/false, kLeafPullGroups, nullptr,
+      BinaryExpressionExp(ColumnValueExp("cnt_v"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{0}))));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+  ASSERT_TRUE(sink->HasDeferredGroupCount());
+
+  const LeafPullResult parallel =
+      DrainLeafSourceParallel(*src, &ctx, kLanes, {.release = false});
+  const size_t consumers_after = ctx.grant.ActiveConsumerCount();
+  const size_t used_after = ctx.grant.UsedBytes();
+  src.reset();
+
+  for (const Status& st : parallel.lane_status) EXPECT_SUCCESS(st);
+  EXPECT_TRUE(parallel.rows.empty());
+  EXPECT_EQ(sink->OutputGroupsSnapshot(), 0U);
+  EXPECT_EQ(consumers_after, 0U);
+  EXPECT_EQ(used_after, 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullDropsTopKWhenSiblingLaneFails) {
+  constexpr size_t kLanes = 2;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  std::set<std::string> keys;
+  auto sink =
+      MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kLeafPullGroups, &keys);
+  sink->SetTopKHint(
+      {.keys = {{.agg_output_slot = 2, .ascending = false}}, .keep_count = 10});
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+  ASSERT_SUCCESS(src->OpenParallel(&ctx, kLanes));
+  const std::shared_ptr<const QueryMemoryGrant::LifetimeAnchor> anchor =
+      ctx.grant.LifetimeToken().lock();
+  ASSERT_NE(anchor, nullptr);
+  std::atomic<int> stage{0};
+  const auto wait_for_stage = [&](int s) {
+    for (int i = 0; i < 5000 && stage.load(std::memory_order_acquire) < s;
+         ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  std::optional<StatusOr<bool>> lane0;
+  uint32_t lane0_rows = 0;
+  Status lane1 = Status::kSuccess;
+
+  // Lane 1 holds the grant's lifetime latch, which parks lane 0 at its first
+  // grant refill: past its own failure check, in the middle of buffering its
+  // local top-K. Lane 1 then fails with a non-OOM error and lets lane 0 go.
+  const Status run = RunParallelTasks(kLanes, [&](size_t t) {
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    if (t == 1) {
+      wait_for_stage(1);
+      lane0 = src->NextTileParallel(&ctx, 0, arena, &tile, 256);
+      lane0_rows = tile.Size();
+      return;
+    }
+    const std::unique_lock<std::shared_mutex> parked(anchor->mu);
+    stage.store(1, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const Transaction::ScopedThreadStatementDeadline expired(int64_t{1});
+    lane1 = src->NextTileParallel(&ctx, 1, arena, &tile, 256).GetStatus();
+  });
+  for (size_t w = 0; w < kLanes; ++w) src->ReleaseParallelWorker(w);
+  const size_t consumers_after = ctx.grant.ActiveConsumerCount();
+  src.reset();
+
+  ASSERT_SUCCESS(run);
+  EXPECT_EQ(lane1.GetCode(), StatusCode::kQueryCanceled);
+  ASSERT_TRUE(lane0.has_value());
+  ASSERT_TRUE(lane0->HasValue()) << lane0->GetStatus();
+  EXPECT_FALSE(lane0->Value());
+  EXPECT_EQ(lane0_rows, 0U);
+  EXPECT_GT(keys.size(), 0U);
+  EXPECT_TRUE(sink->HasDeferredGroupCount());
+  EXPECT_EQ(consumers_after, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafEarlyTeardownReleasesBytesBeforeConsumer) {
+  constexpr size_t kLanes = 4;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  auto sink =
+      MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kLeafPullGroups, nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+  ASSERT_SUCCESS(src->OpenParallel(&ctx, kLanes));
+  // Two lanes stop mid-group (small tiles keep their group tables charged)
+  // and two never start; no lane is released.
+  for (size_t w = 0; w < 2; ++w) {
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    ASSERT_SUCCESS_AND_EQ(src->NextTileParallel(&ctx, w, arena, &tile, 8),
+                          true);
+  }
+  const size_t consumers_open = ctx.grant.ActiveConsumerCount();
+  const size_t used_open = ctx.grant.UsedBytes();
+  std::atomic<bool> watching{false};
+  std::atomic<bool> torn_down{false};
+  bool charged_after_leaving = false;
+
+  // The watcher reads the consumer count before the used bytes: once the
+  // source has left the grant, nothing it owned may still be charged.
+  const Status run = RunParallelTasks(2, [&](size_t t) {
+    if (t == 0) {
+      for (int i = 0; i < 5000 && !watching.load(std::memory_order_acquire);
+           ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      src.reset();
+      torn_down.store(true, std::memory_order_release);
+      return;
+    }
+    watching.store(true, std::memory_order_release);
+    while (!torn_down.load(std::memory_order_acquire)) {
+      if (ctx.grant.ActiveConsumerCount() == 0 && ctx.grant.UsedBytes() > 0) {
+        charged_after_leaving = true;
+      }
+    }
+  });
+
+  ASSERT_SUCCESS(run);
+  EXPECT_EQ(consumers_open, 1U);
+  EXPECT_GT(used_open, 0U);
+  EXPECT_FALSE(charged_after_leaving);
+  EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafSourceKeepsSubqueryHavingSerial) {
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 2);
+  auto sink = MakeSpilledLeafAgg(
+      &ctx, 2, /*generic=*/false, kLeafPullGroups, nullptr,
+      BinaryExpressionExp(
+          ColumnValueExp("cnt_v"), BinaryOperation::kGreaterThan,
+          QueryExpressionExp(std::make_shared<SelectStatement>())));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+
+  const bool parallel = src->SupportsParallelPull();
+  const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+  src.reset();
+
+  EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+  EXPECT_FALSE(parallel);
+  EXPECT_EQ(max_lanes, std::optional<size_t>(1));
+}
+
+TEST(PipelineP3bTest, GroupAggLeafSourceKeepsRawCollectionStateSerial) {
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  const Schema in = LeafPullInputSchema();
+  // MODE keeps every input value and cannot merge partial states, so the
+  // leaves hold raw rows whose group state lanes would cap at B_op / lanes.
+  OocGroupAggSink sink(
+      in, std::vector<Expression>{ColumnValueExp("s"), ColumnValueExp("k")},
+      std::vector<Expression>{
+          AggregateExpressionExp(AggregationType::kMode, ColumnValueExp("v"))},
+      Schema("o",
+             {Column("s", ValueType::kVarChar), Column("k", ValueType::kInt64),
+              Column("mode_v", ValueType::kInt64)}));
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  DataChunk input(in);
+  for (int64_t i = 0; i < 3 * kLeafPullGroups; ++i) {
+    input.Append(
+        Row({Value("leaf-pull-key-" + std::to_string(i % 1500)),
+             Value(i % kLeafPullGroups / 1500), Value(i % 5), Value("w")}));
+    if (input.Size() >= 1000) {
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
+      input.Reset(in, 1024);
+    }
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+
+  const bool parallel = src->SupportsParallelPull();
+  const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+  const std::vector<std::string> rows = DrainLeafSourceSerial(*src, &ctx);
+  src.reset();
+
+  EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+  EXPECT_TRUE(parallel);
+  EXPECT_EQ(max_lanes, std::optional<size_t>(1));
+  EXPECT_EQ(rows.size(), 1500U * 4U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafSourceKeepsLimitsAndSingleLeavesSerial) {
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  const Schema in = LeafPullInputSchema();
+  const std::vector<Expression> aggs = {
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("v"))};
+  for (bool limited : {false, true}) {
+    SCOPED_TRACE(limited);
+    OocGroupAggSink sink(
+        in, std::vector<Expression>{ColumnValueExp("s"), ColumnValueExp("k")},
+        aggs, LeafPullOutputSchema(false));
+    if (limited) sink.SetOutputLimit(10);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk input(in);
+    const int64_t groups = limited ? 5000 : 1;
+    for (int64_t i = 0; i < 5000; ++i) {
+      input.Append(Row({Value("leaf-pull-key-" + std::to_string(i % groups)),
+                        Value(int64_t{1}), Value(i), Value("w")}));
+      if (input.Size() >= 1000) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
+        input.Reset(in, 1024);
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+
+    const bool parallel = src->SupportsParallelPull();
+    const std::optional<size_t> max_lanes = src->MaxParallelWorkers(&ctx);
+    const std::vector<std::string> rows = DrainLeafSourceSerial(*src, &ctx);
+    src.reset();
+
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    EXPECT_FALSE(parallel);
+    EXPECT_EQ(max_lanes, std::optional<size_t>(1));
+    EXPECT_EQ(rows.size(), limited ? 10U : 1U);
+    if (!limited) {
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_NE(rows[0].find("12497500"), std::string::npos) << rows[0];
+    }
+  }
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullRunsUnderPipelineRunner) {
+  constexpr int64_t kGroups = 40000;
+  const Schema in = LeafPullInputSchema();
+  const Schema agg_out = LeafPullOutputSchema(false);
+  std::vector<Row> rows;
+  std::set<std::string> keys;
+  for (int64_t i = 0; i < 3 * kGroups; ++i) {
+    const int64_t g = i % kGroups;
+    const Value s = g % 50 == 0
+                        ? Value()
+                        : Value("leaf-pull-key-" + std::to_string(g % 1500));
+    const Value k = g % 7 == 0 ? Value() : Value(g / 1500);
+    std::ostringstream key;
+    key << s << "|" << k;
+    keys.insert(key.str());
+    rows.push_back(Row({s, k, i % 11 == 0 ? Value() : Value(i), Value("w")}));
+  }
+  // Spilled leaves feed a parallel sort stage, so the runner opens the leaf
+  // source for parallel pull and multiplexes its lanes over the pool.
+  auto run = [&](size_t dop, std::vector<std::string>* out) {
+    const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+    const ScopedEnvVar threads("TINYLAMB_MAX_THREADS", dop == 1 ? "1" : "4");
+    auto agg_sink = std::make_shared<OocGroupAggSink>(
+        in, std::vector<Expression>{ColumnValueExp("s"), ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+            AggregateExpressionExp(AggregationType::kCount,
+                                   ColumnValueExp("v"))},
+        agg_out, "LeafPullAgg");
+    auto agg_src = std::make_shared<DeferredPipelineSource>("AggOut");
+    auto sort_sink = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{{.expression = ColumnValueExp("s"),
+                                           .ascending = true,
+                                           .nulls_first = true,
+                                           .column_slot = 0},
+                                          {.expression = ColumnValueExp("k"),
+                                           .ascending = true,
+                                           .nulls_first = true,
+                                           .column_slot = 1}},
+        agg_out);
+    auto sort_src = std::make_shared<DeferredPipelineSource>("SortOut");
+    PipelineGraph g;
+    g.output_schema = agg_out;
+    g.requested_dop = dop;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Agg",
+                      .source = std::make_shared<RowVectorSource>(rows),
+                      .operators = {},
+                      .sink = agg_sink,
+                      .output_binding = agg_src});
+    g.stages.push_back(PipelineStage{.id = 1,
+                                     .name = "Sort",
+                                     .source = agg_src,
+                                     .operators = {},
+                                     .sink = sort_sink,
+                                     .output_binding = sort_src});
+    g.stages.push_back(PipelineStage{.id = 2,
+                                     .name = "Root",
+                                     .source = sort_src,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 20));
+    PipelineRunner runner(nullptr, std::move(g), std::move(grant));
+    for (;;) {
+      TileView tile;
+      if (runner.NextTile(&tile) == 0) break;
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        out->push_back(tile.RowAt(r).ToString());
+      }
+    }
+    ASSERT_SUCCESS(runner.GetStatus());
+  };
+  std::vector<std::string> serial;
+  run(1, &serial);
+
+  std::vector<std::string> parallel;
+  run(4, &parallel);
+
+  EXPECT_EQ(serial.size(), keys.size());
+  EXPECT_EQ(parallel, serial);
 }
 
 }  // namespace
