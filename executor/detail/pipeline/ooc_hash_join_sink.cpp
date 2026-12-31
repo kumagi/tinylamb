@@ -8817,9 +8817,20 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
                                    : 1;
       bool charged_scratch = false;
       if (extract_workers > 1 && ctx != nullptr && !ctx->grant.Unlimited()) {
-        if (max_scratch != SIZE_MAX && ctx->grant.TryConsume(max_scratch)) {
-          charged_scratch = true;
-        } else {
+        if (max_scratch != SIZE_MAX) {
+          const size_t granted = ctx->grant.GrantedBytes();
+          const size_t used = ctx->grant.UsedBytes();
+          const size_t avail = granted > used ? (granted - used) : 0;
+          if (max_scratch > avail && jc.planned_budget_bytes == 0 &&
+              ctx->grant.AllowAutoGrow() && !ctx->grant.SpillRequested() &&
+              !ctx->HasWaveMemoryOverride() &&
+              !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+              ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
+            (void)ctx->grant.TryGrow(max_scratch - avail);
+          }
+          charged_scratch = ctx->grant.TryConsume(max_scratch);
+        }
+        if (!charged_scratch) {
           extract_workers = 1;
         }
       }

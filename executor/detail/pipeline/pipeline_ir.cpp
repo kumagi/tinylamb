@@ -1855,15 +1855,53 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
       return 1;
   const size_t min_dop_bytes = std::max<size_t>(
       size_t{64} << 10, output ? 0 : stage.sink->MinWorkerBudgetBytes());
+  const bool half_for_buffer = stage.source->RequiresBufferMemoryGrant();
   size_t budget = ctx->DopBudgetBytes();
-  const auto granted = ctx->grant.GrantedBytes();
-  if (granted) {
-    const size_t used = ctx->grant.UsedBytes();
+  size_t granted = ctx->grant.GrantedBytes();
+  if (granted > 0) {
+    size_t used = ctx->grant.UsedBytes();
+    size_t headroom = granted > used ? (granted - used) : 0;
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const bool can_grow =
+        !ctx->grant.Unlimited() && ctx->grant.AllowAutoGrow() &&
+        !ctx->grant.SpillRequested() && !ctx->HasWaveMemoryOverride() &&
+        !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+        ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0;
+    if (can_grow && limit <= max_sz / min_dop_bytes) {
+      size_t target_budget = limit * min_dop_bytes;
+      const bool target_ok = !half_for_buffer || target_budget <= max_sz / 2;
+      if (target_ok) {
+        if (half_for_buffer) target_budget *= 2;
+        if (std::min(budget, headroom) < target_budget) {
+          const size_t wave_stages = ctx->WaveStageCount();
+          const size_t mult = std::max<size_t>(
+              {size_t{1}, ctx->grant.GrowingConsumerCount(), wave_stages});
+          const size_t fixed = ctx->grant.FixedResidentBytes();
+          const size_t base_used =
+              wave_stages > 0 ? std::max(fixed, ctx->WaveStartUsedBytes())
+                              : fixed;
+          const bool headroom_ok = used <= max_sz - target_budget;
+          const bool op_ok = target_budget <= max_sz / mult &&
+                             base_used <= max_sz - (target_budget * mult);
+          if (headroom_ok && op_ok) {
+            const size_t needed_granted = std::max(
+                used + target_budget, base_used + (target_budget * mult));
+            if (needed_granted > granted &&
+                ctx->grant.TryGrow(needed_granted - granted)) {
+              granted = ctx->grant.GrantedBytes();
+              used = ctx->grant.UsedBytes();
+              headroom = granted > used ? (granted - used) : 0;
+              budget = ctx->DopBudgetBytes();
+            }
+          }
+        }
+      }
+    }
     // ComputeEffectiveDop interprets zero as unlimited.
-    if (used >= granted) return 1;
-    budget = std::min(budget, granted - used);
+    if (headroom == 0) return 1;
+    budget = std::min(budget, headroom);
   }
-  if (stage.source->RequiresBufferMemoryGrant()) budget /= 2;
+  if (half_for_buffer) budget /= 2;
   if (!budget && !ctx->grant.Unlimited()) return 1;
   size_t dop =
       QueryMemoryGrant::ComputeEffectiveDop(limit, budget, min_dop_bytes);

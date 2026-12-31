@@ -16142,5 +16142,352 @@ TEST(PipelineP3aTest, DirectSpanCapRespectsUsedBytesAndBitsetHtBound) {
   }
 }
 
+TEST(PipelineP3aTest, ComputeStageDopAutoGrowAndRespectsGuards) {
+  struct EmptyParallelSource final : PipelineSource {
+    explicit EmptyParallelSource(bool requires_buf = false)
+        : requires_buffer_grant(requires_buf) {}
+    bool SupportsParallelPull() const noexcept override { return true; }
+    bool RequiresBufferMemoryGrant() const noexcept override {
+      return requires_buffer_grant;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
+      return false;
+    }
+    StatusOr<bool> NextTileParallel(PipelineContext*, size_t, TileArena&,
+                                    TileView*, size_t) override {
+      return false;
+    }
+    std::string Describe() const override { return "EmptyParallelSource"; }
+    bool requires_buffer_grant{false};
+  };
+  struct PinSink final : PipelineSink {
+    explicit PinSink(size_t bytes) : pin_bytes(bytes) {}
+    Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
+    Status ConsumeTile(PipelineContext*, size_t, const TileView&) override {
+      return Status::kSuccess;
+    }
+    Status Combine(PipelineContext*) override { return Status::kSuccess; }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext* ctx) override {
+      if (pin_bytes > 0) {
+        if (!ctx->grant.TryConsume(pin_bytes)) {
+          return Status::kMemoryLimitExceeded;
+        }
+        held = pin_bytes;
+      }
+      return std::shared_ptr<PipelineSource>(
+          std::make_shared<RowVectorSource>(std::vector<Row>{}));
+    }
+    void Release(PipelineContext* ctx) noexcept {
+      if (held > 0) {
+        ctx->grant.ReleaseConsumed(std::exchange(held, 0));
+      }
+    }
+    std::string Describe() const override { return "PinSink"; }
+    size_t pin_bytes{0};
+    size_t held{0};
+  };
+  struct ObsSink final : PipelineSink {
+    ObsSink(std::shared_ptr<PinSink> pin_in, size_t min_worker)
+        : pin(std::move(pin_in)), min_worker_bytes(min_worker) {}
+    bool SupportsParallelConsume() const noexcept override { return true; }
+    size_t MinWorkerBudgetBytes() const noexcept override {
+      return min_worker_bytes;
+    }
+    Status Init(PipelineContext* ctx, size_t workers) override {
+      observed_dop = workers;
+      observed_granted = ctx->grant.GrantedBytes();
+      return Status::kSuccess;
+    }
+    Status ConsumeTile(PipelineContext*, size_t, const TileView&) override {
+      return Status::kSuccess;
+    }
+    Status Combine(PipelineContext*) override { return Status::kSuccess; }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext* ctx) override {
+      pin->Release(ctx);
+      used_after_release = ctx->grant.UsedBytes();
+      return std::shared_ptr<PipelineSource>(
+          std::make_shared<RowVectorSource>(std::vector<Row>{}));
+    }
+    std::string Describe() const override { return "ObsSink"; }
+    std::shared_ptr<PinSink> pin;
+    size_t min_worker_bytes{0};
+    size_t observed_dop{0};
+    size_t observed_granted{0};
+    size_t used_after_release{SIZE_MAX};
+  };
+
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  const pipeline_p3b_test::TestKnobsGuard no_override(0, false);
+  const ScopedEnvVar clear_qmem("TINYLAMB_QUERY_MEMORY_BYTES", "");
+
+  constexpr size_t kInitialGrant = size_t{2} << 20;
+  constexpr size_t kMinWorker = size_t{256} << 10;
+  constexpr size_t kSlack = size_t{64} << 10;
+  constexpr size_t kReqDop = 4;
+  constexpr size_t kTarget = kReqDop * kMinWorker;
+
+  struct Case {
+    const char* name;
+    size_t pin_bytes;
+    bool requires_buf;
+    bool auto_grow;
+    bool tight_cap;
+    bool always_spill;
+    size_t op_override;
+    size_t expect_dop;
+    size_t expect_granted;
+  };
+  const std::array<Case, 8> cases = {{
+      {"partial_headroom", kInitialGrant - kSlack, false, true, false, false, 0,
+       kReqDop, kInitialGrant + kTarget - kSlack},
+      {"zero_headroom", kInitialGrant, false, true, false, false, 0, kReqDop,
+       kInitialGrant + kTarget},
+      {"buffer_halved", size_t{1} << 20, true, true, false, false, 0, kReqDop,
+       (size_t{1} << 20) + (2 * kTarget)},
+      {"sufficient_headroom", size_t{1} << 20, false, true, false, false, 0,
+       kReqDop, kInitialGrant},
+      {"no_auto_grow", kInitialGrant - kSlack, false, false, false, false, 0, 1,
+       kInitialGrant},
+      {"tight_cap", kInitialGrant - kSlack, false, true, true, false, 0, 1,
+       kInitialGrant},
+      {"always_spill", kInitialGrant - kSlack, false, true, false, true, 0, 1,
+       kInitialGrant},
+      {"op_override", kInitialGrant - kSlack, false, true, false, false,
+       size_t{512} << 10, 1, kInitialGrant},
+  }};
+
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const std::string cap_str = std::to_string(kInitialGrant);
+    std::optional<ScopedEnvVar> cap_guard;
+    if (tc.tight_cap) {
+      cap_guard.emplace("TINYLAMB_QUERY_MEMORY_BYTES", cap_str.c_str());
+    }
+    std::optional<pipeline_p3b_test::TestKnobsGuard> knob_guard;
+    if (tc.always_spill || tc.op_override > 0) {
+      knob_guard.emplace(tc.op_override, tc.always_spill);
+    }
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(kInitialGrant, kInitialGrant, 50));
+    grant.EnableAutoGrow(tc.auto_grow);
+
+    auto pin_sink = std::make_shared<PinSink>(tc.pin_bytes);
+    auto obs_sink = std::make_shared<ObsSink>(pin_sink, kMinWorker);
+    auto binding = std::make_shared<DeferredPipelineSource>("ObsOut");
+    binding->SetUpstreamStageId(1);
+    const LambValue done_token{1, 1};
+    binding->RequireReady(LambValue::ReadyAfter(done_token));
+
+    PipelineGraph graph;
+    graph.requested_dop = kReqDop;
+    graph.output_schema = Schema("t", {Column("k", ValueType::kInt64)});
+    graph.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "PinStage",
+        .source = std::make_shared<EmptyParallelSource>(),
+        .operators = {},
+        .sink = pin_sink,
+        .output_binding = nullptr,
+        .ready_after = 0,
+    });
+    graph.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "ObsStage",
+        .source = std::make_shared<EmptyParallelSource>(tc.requires_buf),
+        .operators = {},
+        .sink = obs_sink,
+        .output_binding = binding,
+        .ready_after = 1,
+        .completion = done_token,
+    });
+    graph.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "RootStage",
+        .source = binding,
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    ASSERT_SUCCESS(graph.Verify());
+
+    PipelineExecutor exec(nullptr, std::move(graph), std::move(grant));
+    const std::vector<Row> rows = DrainExecutor(&exec);
+
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_TRUE(rows.empty());
+    EXPECT_EQ(obs_sink->observed_dop, tc.expect_dop);
+    EXPECT_EQ(obs_sink->observed_granted, tc.expect_granted);
+    EXPECT_EQ(pin_sink->held, 0U);
+    EXPECT_EQ(obs_sink->used_after_release, 0U);
+  }
+}
+
+TEST(PipelineP3aTest, PublishDynamicFiltersAutoGrowAndRespectsGuards) {
+  struct CapturingFilterSource final : PipelineSource {
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView* out,
+                            size_t) override {
+      out->Reset();
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+        ValueType) override {
+      singles[column] = group;
+      return true;
+    }
+    bool AttachCompositeRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group,
+        const std::vector<slot_t>&, const std::vector<ValueType>&,
+        const std::vector<bool>&) override {
+      composite = group;
+      return true;
+    }
+    std::string Describe() const override { return "CapturingFilterSource"; }
+    std::unordered_map<slot_t, std::shared_ptr<const RuntimeFilterGroup>>
+        singles;
+    std::shared_ptr<const RuntimeFilterGroup> composite;
+  };
+
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  const pipeline_p3b_test::TestKnobsGuard no_override(0, false);
+  const ScopedEnvVar clear_qmem("TINYLAMB_QUERY_MEMORY_BYTES", "");
+  const ScopedEnvVar no_dyn_bypass("TINYLAMB_DISABLE_RPT_DYNAMIC", "1");
+
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  constexpr size_t kGrant = size_t{16} << 20;
+  constexpr size_t kRows = 16384;
+  constexpr size_t kDop = 4;
+  constexpr size_t kScratchBytes = 2U * kRows * sizeof(int64_t);
+  const bool parallel_extract = ParallelWorkerCount(kDop) > 1;
+
+  enum class Mode {
+    kGrowOk,
+    kNoAutoGrow,
+    kTightCap,
+    kPlannedBudget,
+    kOpOverride,
+  };
+  std::string baseline_desc;
+  for (const Mode mode : {Mode::kGrowOk, Mode::kNoAutoGrow, Mode::kTightCap,
+                          Mode::kPlannedBudget, Mode::kOpOverride}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const std::string cap_str = std::to_string(kGrant);
+    std::optional<ScopedEnvVar> cap_guard;
+    if (mode == Mode::kTightCap) {
+      cap_guard.emplace("TINYLAMB_QUERY_MEMORY_BYTES", cap_str.c_str());
+    }
+    std::optional<pipeline_p3b_test::TestKnobsGuard> knob_guard;
+    if (mode == Mode::kOpOverride) {
+      knob_guard.emplace(size_t{4} << 20, false);
+    }
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(kGrant, kGrant, 50));
+    grant.EnableAutoGrow(mode != Mode::kNoAutoGrow);
+    PipelineContext ctx(nullptr, std::move(grant), kDop);
+
+    size_t before_grant = 0;
+    size_t after_grant = 0;
+    OocQueryMetrics metrics;
+    std::string desc;
+    {
+      auto target = std::make_shared<CapturingFilterSource>();
+      OocHashJoinSpec spec;
+      spec.left_schema = spec.right_schema = sc;
+      spec.left_cols = spec.right_cols = {0, 1};
+      spec.dynamic_filter = true;
+      spec.runtime_filter_bindings = {{0, 0, ValueType::kInt64, target},
+                                      {1, 1, ValueType::kInt64, target}};
+      auto join = std::make_shared<OocHashJoinContext>(spec);
+      if (mode == Mode::kPlannedBudget) {
+        join->planned_budget_bytes = kGrant;
+      }
+      auto build = std::make_shared<OocHashBuildSink>(join);
+      ASSERT_SUCCESS(build->Init(&ctx, kDop));
+
+      for (size_t w = 0; w < kDop; ++w) {
+        DataChunk ch(sc, 1024);
+        for (size_t i = w; i < kRows; i += kDop) {
+          const Value va = (i % 41 == 0)
+                               ? Value()
+                               : Value(static_cast<int64_t>((i * 13) % 300));
+          const Value vb = (i % 53 == 0)
+                               ? Value()
+                               : Value(static_cast<int64_t>((i * 7) % 100));
+          ch.Append(Row({va, vb}));
+          if (ch.Size() == 1024) {
+            ASSERT_SUCCESS(TestConsumeChunk(*build, &ctx, w, ch));
+            ch.Reset(sc, 1024);
+          }
+        }
+        if (ch.Size() > 0) {
+          ASSERT_SUCCESS(TestConsumeChunk(*build, &ctx, w, ch));
+        }
+      }
+      ASSERT_SUCCESS(build->Combine(&ctx));
+      if (join->resident_grant_cache != nullptr) {
+        join->resident_grant_cache->FlushUnusedCache();
+      }
+      const size_t avail = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+      const size_t idx_room =
+          PipelineJoinHashIndex::EstimateFixedBytes(
+              kRows, PipelineJoinHashIndex::KeyMode::kBytes) +
+          (size_t{64} << 10);
+      ASSERT_GT(avail, idx_room);
+      const size_t pinned = avail - idx_room;
+      ASSERT_TRUE(ctx.grant.TryConsume(pinned));
+      const ScopeExit unpin([&] { ctx.grant.ReleaseConsumed(pinned); });
+      before_grant = ctx.grant.GrantedBytes();
+
+      {
+        OocQueryScope scope(&metrics, &ctx.grant);
+        ASSERT_TRUE(build->Finalize(&ctx).HasValue());
+      }
+      after_grant = ctx.grant.GrantedBytes();
+
+      ASSERT_FALSE(join->spilled);
+      ASSERT_TRUE(target->singles.contains(0));
+      ASSERT_TRUE(target->singles.contains(1));
+      ASSERT_NE(target->composite, nullptr);
+      EXPECT_EQ(target->singles[0]->DistinctKeys(), 300U);
+      EXPECT_EQ(target->singles[1]->DistinctKeys(), 100U);
+      EXPECT_FALSE(target->singles[0]->Reject(0));
+      EXPECT_TRUE(target->singles[0]->Reject(300));
+      desc = join->dynamic_filter_description;
+    }
+
+    if (baseline_desc.empty()) {
+      baseline_desc = desc;
+    } else {
+      EXPECT_EQ(desc, baseline_desc);
+    }
+    const auto snap = metrics.Snapshot();
+    if (mode == Mode::kGrowOk) {
+      if (parallel_extract) {
+        EXPECT_GT(after_grant, before_grant);
+        EXPECT_EQ(snap.grant_denials, 0U);
+      }
+    } else {
+      EXPECT_EQ(after_grant, before_grant);
+      if (parallel_extract) {
+        EXPECT_GE(snap.grant_denials, 1U);
+        EXPECT_GE(snap.max_denied_bytes, kScratchBytes);
+      }
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
