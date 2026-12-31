@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "common/hash.hpp"
+#include "common/scope_exit.hpp"
 
 namespace tinylamb {
 namespace detail {
@@ -150,15 +151,18 @@ class FlatHashMap {
               size_type initial_capacity = 0, Hash hash = Hash(),
               KeyEqual equal = KeyEqual())
       : hash_(std::move(hash)), equal_(std::move(equal)) {
+    ScopeExit rollback([this]() noexcept { DestroyOccupied(); });
     reserve(std::max(initial_capacity, init.size()));
     for (const auto& item : init) {
       emplace(item.first, item.second);
     }
+    rollback.Release();
   }
   FlatHashMap(const FlatHashMap& o) : hash_(o.hash_), equal_(o.equal_) {
     if (o.size_ == 0) {
       return;
     }
+    ScopeExit rollback([this]() noexcept { DestroyOccupied(); });
     RehashTo(CapacityForCount(o.size_));
     for (size_type i = 0; i < o.capacity_; ++i) {
       if (IsOccupied(o.ctrl_[i])) {
@@ -167,6 +171,7 @@ class FlatHashMap {
       }
     }
     size_ = o.size_;
+    rollback.Release();
   }
   FlatHashMap(FlatHashMap&& o) noexcept
       : ctrl_(std::move(o.ctrl_)),
@@ -435,6 +440,12 @@ class FlatHashMap {
     std::fill_n(new_ctrl.get(), new_cap, kEmpty);
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     auto new_slots = std::make_unique<Slot[]>(new_cap);
+    size_type moved = 0;
+    ScopeExit rollback([&]() noexcept {
+      DestroyOccupiedIn(new_ctrl.get(), new_slots.get(), new_cap);
+      size_ -= moved;
+      tombstones_ += moved;
+    });
     const size_type new_mask = new_cap - 1;
     for (size_type i = 0; i < capacity_; ++i) {
       if (IsOccupied(ctrl_[i])) {
@@ -443,8 +454,11 @@ class FlatHashMap {
                     std::move(const_cast<Key&>(old_kv.first)),
                     std::move(old_kv.second));
         std::destroy_at(&old_kv);
+        ctrl_[i] = kTombstone;
+        ++moved;
       }
     }
+    rollback.Release();
     ctrl_ = std::move(new_ctrl);
     slots_ = std::move(new_slots);
     capacity_ = new_cap;
@@ -472,12 +486,12 @@ class FlatHashMap {
         first_tomb = idx;
       } else if (ctrl == kEmpty) {
         const size_type dst = first_tomb != kNpos ? first_tomb : idx;
-        if (ctrl_[dst] == kTombstone) {
-          --tombstones_;
-        }
         std::construct_at(&slots_[dst].kv, std::piecewise_construct,
                           std::forward_as_tuple(std::forward<K>(key)),
                           std::forward_as_tuple(std::forward<Args>(args)...));
+        if (ctrl_[dst] == kTombstone) {
+          --tombstones_;
+        }
         ctrl_[dst] = tag;
         ++size_;
         return {iterator(this, dst), true};
@@ -486,12 +500,17 @@ class FlatHashMap {
     }
   }
 
-  void DestroyOccupied() noexcept {
-    for (size_type i = 0; i < capacity_; ++i) {
-      if (IsOccupied(ctrl_[i])) {
-        std::destroy_at(&slots_[i].kv);
+  static void DestroyOccupiedIn(const uint8_t* ctrl, Slot* slots,
+                                size_type cap) noexcept {
+    for (size_type i = 0; i < cap; ++i) {
+      if (IsOccupied(ctrl[i])) {
+        std::destroy_at(&slots[i].kv);
       }
     }
+  }
+
+  void DestroyOccupied() noexcept {
+    DestroyOccupiedIn(ctrl_.get(), slots_.get(), capacity_);
   }
 
   std::unique_ptr<uint8_t[]> ctrl_;  // NOLINT(modernize-avoid-c-arrays)

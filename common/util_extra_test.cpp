@@ -11,9 +11,11 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "common/digest.hpp"
 #include "common/flat_hash_map.hpp"
@@ -402,6 +404,168 @@ TEST(FlatHashMapTest, CopyMoveUniquePtrAndDifferentialVsStd) {
   FlatHashMap<uint64_t, uint64_t> moved(std::move(copied));
   EXPECT_EQ(moved, dut);
   EXPECT_TRUE(copied.empty());  // NOLINT(bugprone-use-after-move)
+}
+
+TEST(FlatHashMapTest, RehashAndCopyExceptionsDoNotLeakOrDoubleFree) {
+  struct Tracker {
+    int next_id{1};
+    int throw_on_copy_at{0};
+    int throw_on_move_at{0};
+    int copies{0};
+    int moves{0};
+    int double_destroys{0};
+    std::unordered_set<int> live;
+
+    int Alloc() {
+      const int id = next_id++;
+      live.insert(id);
+      return id;
+    }
+    void Free(int id) noexcept {
+      if (id == 0) {
+        return;
+      }
+      if (live.erase(id) != 1U) {
+        ++double_destroys;
+      }
+    }
+  };
+  struct Tracked {
+    Tracker* tr{nullptr};
+    int val{0};
+    int id{0};
+    Tracked(Tracker* t, int v) : tr(t), val(v), id(t->Alloc()) {}
+    Tracked(const Tracked& o) : tr(o.tr), val(o.val) {
+      if (tr != nullptr && tr->throw_on_copy_at > 0 &&
+          ++tr->copies == tr->throw_on_copy_at) {
+        throw std::runtime_error("copy boom");
+      }
+      id = tr != nullptr ? tr->Alloc() : 0;
+    }
+    Tracked(Tracked&& o) noexcept(false) : tr(o.tr), val(o.val) {
+      if (tr != nullptr && tr->throw_on_move_at > 0 &&
+          ++tr->moves == tr->throw_on_move_at) {
+        throw std::runtime_error("move boom");
+      }
+      id = std::exchange(o.id, 0);
+      o.tr = nullptr;
+    }
+    Tracked& operator=(const Tracked&) = delete;
+    Tracked& operator=(Tracked&&) = delete;
+    ~Tracked() {
+      if (tr != nullptr) {
+        tr->Free(id);
+      }
+    }
+  };
+  struct ThrowHash {
+    int* calls{nullptr};
+    int throw_at{0};
+    uint64_t operator()(int k) const {
+      if (calls != nullptr && throw_at > 0 && ++(*calls) == throw_at) {
+        throw std::runtime_error("hash boom");
+      }
+      return SplitMix64Finalizer(static_cast<uint64_t>(k));
+    }
+  };
+
+  Tracker tr;
+  {
+    FlatHashMap<int, Tracked> map;
+    map.reserve(8);
+    for (int i = 1; i <= 8; ++i) {
+      map.emplace(i, Tracked(&tr, i * 10));
+    }
+    ASSERT_EQ(tr.live.size(), 8U);
+    tr.moves = 0;
+    tr.throw_on_move_at = 4;
+    EXPECT_THROW(map.reserve(64), std::runtime_error);
+    tr.throw_on_move_at = 0;
+    EXPECT_EQ(tr.double_destroys, 0);
+    EXPECT_EQ(tr.live.size(), map.size());
+    EXPECT_GT(map.size(), 0U);
+    for (const auto& [k, v] : map) {
+      const auto it = map.find(k);
+      ASSERT_NE(it, map.end());
+      EXPECT_EQ(it->second.val, v.val);
+    }
+  }
+  EXPECT_TRUE(tr.live.empty());
+  EXPECT_EQ(tr.double_destroys, 0);
+
+  {
+    int hash_calls = 0;
+    FlatHashMap<int, Tracked, ThrowHash> hmap(8, ThrowHash{&hash_calls, 10});
+    for (int i = 1; i <= 6; ++i) {
+      hmap.emplace(i, Tracked(&tr, i));
+    }
+    EXPECT_THROW(hmap.reserve(64), std::runtime_error);
+    EXPECT_EQ(tr.double_destroys, 0);
+    EXPECT_EQ(tr.live.size(), hmap.size());
+  }
+  EXPECT_TRUE(tr.live.empty());
+  EXPECT_EQ(tr.double_destroys, 0);
+
+  {
+    FlatHashMap<int, Tracked> src;
+    for (int i = 1; i <= 6; ++i) {
+      src.emplace(i, Tracked(&tr, i));
+    }
+    tr.copies = 0;
+    tr.throw_on_copy_at = 4;
+    EXPECT_THROW((FlatHashMap<int, Tracked>(src)), std::runtime_error);
+    tr.throw_on_copy_at = 0;
+    EXPECT_EQ(tr.live.size(), 6U);
+    EXPECT_EQ(tr.double_destroys, 0);
+  }
+  EXPECT_TRUE(tr.live.empty());
+  EXPECT_EQ(tr.double_destroys, 0);
+
+  {
+    tr.copies = 0;
+    tr.throw_on_copy_at = 3;
+    auto make_init = [&]() {
+      FlatHashMap<int, Tracked> m{{1, Tracked(&tr, 1)},
+                                  {2, Tracked(&tr, 2)},
+                                  {3, Tracked(&tr, 3)},
+                                  {4, Tracked(&tr, 4)}};
+      return m;
+    };
+    EXPECT_THROW((void)make_init(), std::runtime_error);
+    tr.throw_on_copy_at = 0;
+    EXPECT_TRUE(tr.live.empty());
+    EXPECT_EQ(tr.double_destroys, 0);
+  }
+
+  {
+    struct SameHash {
+      uint64_t operator()(int) const noexcept { return 42U; }
+    };
+    FlatHashMap<int, Tracked, SameHash> tmap;
+    for (int i = 0; i < 11; ++i) {
+      tmap.emplace(i, Tracked(&tr, i));
+    }
+    ASSERT_EQ(tmap.capacity(), 16U);
+    ASSERT_EQ(tmap.erase(0), 1U);
+    const Tracked prototype(&tr, 999);
+    tr.throw_on_copy_at = 1;
+    for (int i = 0; i < 4; ++i) {
+      tr.copies = 0;
+      EXPECT_THROW(tmap.emplace(100 + i, prototype), std::runtime_error);
+    }
+    tr.throw_on_copy_at = 0;
+    for (int i = 0; i < 20; ++i) {
+      tmap.emplace(200 + i, Tracked(&tr, 200 + i));
+    }
+    EXPECT_EQ(tmap.size(), 30U);
+    EXPECT_EQ(tmap.find(9999), tmap.end());
+    ASSERT_NE(tmap.find(219), tmap.end());
+    EXPECT_EQ(tmap.find(219)->second.val, 219);
+    EXPECT_EQ(tr.double_destroys, 0);
+    EXPECT_EQ(tr.live.size(), tmap.size() + 1U);
+  }
+  EXPECT_TRUE(tr.live.empty());
+  EXPECT_EQ(tr.double_destroys, 0);
 }
 
 namespace {
