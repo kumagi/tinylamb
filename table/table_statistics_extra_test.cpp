@@ -8423,4 +8423,70 @@ TEST(StatsV9CollectionTest, EstimateDistinctRowsUsesCompositeIndexPrefixNdv) {
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest,
+     EstimateDistinctRowsSaturatedSampleEscapesChao1SampleCeiling) {
+  const Schema sc("sat_ndv", {Column("a", ValueType::kInt64),
+                              Column("b", ValueType::kInt64)});
+  auto make_stats = [&](size_t rows, size_t ndv_a, size_t ndv_b,
+                        int64_t singletons, int64_t doubletons) {
+    TableStatistics ts(sc);
+    ts.Assign(rows,
+              {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, ndv_a, {},
+                                         {}, {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, ndv_b, {},
+                                         {}, {}, {}, 0.0)},
+              1, true);
+    std::vector<Row> sample;
+    sample.reserve(static_cast<size_t>(singletons + (2 * doubletons)));
+    for (int64_t i = 0; i < singletons; ++i) {
+      sample.emplace_back(std::vector<Value>{Value(i), Value(i)});
+    }
+    for (int64_t i = 0; i < doubletons; ++i) {
+      const int64_t key = 1'000'000 + i;
+      sample.emplace_back(std::vector<Value>{Value(key), Value(key)});
+      sample.emplace_back(std::vector<Value>{Value(key), Value(key)});
+    }
+    ts.SetRowSampleForTesting(std::move(sample));
+    return ts;
+  };
+  const double kPairs = 2048.0 * 2047.0 / 2.0;
+  const double kStoreRows = 28'800'000.0;
+
+  const double wide_key = make_stats(60'000'000, 15'000'000, 100'000, 2048, 0)
+                              .EstimateDistinctRows({0, 1});
+  const double store_f0 = make_stats(28'800'000, 102, 102'000, 2048, 0)
+                              .EstimateDistinctRows({0, 1});
+  const double store_f1 = make_stats(28'800'000, 102, 102'000, 2046, 1)
+                              .EstimateDistinctRows({0, 1});
+  const double store_f2 = make_stats(28'800'000, 102, 102'000, 2044, 2)
+                              .EstimateDistinctRows({0, 1});
+  const double unsaturated =
+      make_stats(1'000'000, 1000, 1000, 1638, 205).EstimateDistinctRows({0, 1});
+  const double no_singletons =
+      make_stats(1'000'000, 10, 200, 0, 1024).EstimateDistinctRows({0, 1});
+  const double pinned_bounds =
+      make_stats(60'000'000, 1, 50'000, 2048, 0).EstimateDistinctRows({0, 1});
+  const double tiny_population =
+      make_stats(2100, 100, 100, 2048, 0).EstimateDistinctRows({0, 1});
+
+  // No collisions in 2,048 rows cannot cap the tuple NDV at the ~2.1M Chao1
+  // sample ceiling, which would collapse it onto NDV(a) = 15M.
+  EXPECT_NEAR(wide_key, 60'000'000.0, 1.0);
+  EXPECT_NEAR(store_f0, 102.0 * 102'000.0, 1.0);
+  EXPECT_NEAR(store_f1, kStoreRows / (1.0 + ((kStoreRows - 1.0) / kPairs)),
+              1.0);
+  EXPECT_NEAR(store_f2,
+              kStoreRows / (1.0 + (2.0 * (kStoreRows - 1.0) / kPairs)), 1.0);
+  EXPECT_GT(store_f2, 2046.0 + (2044.0 * 2044.0 / 6.0));
+  EXPECT_GT(store_f0, store_f1);
+  EXPECT_GT(store_f1, store_f2);
+  // 80% singletons keeps the bias-corrected Chao1 estimate.
+  EXPECT_NEAR(unsaturated,
+              1843.0 + ((1.0 - (2048.0 / 1e6)) * 1638.0 * 1638.0 / 412.0),
+              1e-6);
+  EXPECT_DOUBLE_EQ(no_singletons, 1024.0);
+  EXPECT_DOUBLE_EQ(pinned_bounds, 50'000.0);
+  EXPECT_NEAR(tiny_population, 2100.0, 1e-6);
+}
+
 }  // namespace tinylamb
