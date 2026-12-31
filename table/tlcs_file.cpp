@@ -306,6 +306,21 @@ uint64_t ComputeMapOnlyCap(uint64_t budget_limit, uint64_t effective_col_max,
   return budget_limit == 0 ? mcap : std::max<uint64_t>(mcap, budget_limit / 2);
 }
 
+uint64_t ComputeEagerResidentCap(uint64_t effective_col_max, uint64_t col_used,
+                                 std::optional<uint64_t> env_limit) noexcept {
+  const uint64_t mmap_cap = std::min<uint64_t>(
+      effective_col_max / 2,
+      env_limit.value_or(TlcsFile::kDefaultResidentMmapLimitBytes));
+  if (env_limit.has_value()) {
+    return mmap_cap;
+  }
+  const uint64_t headroom =
+      effective_col_max > col_used ? effective_col_max - col_used : 0;
+  const uint64_t scaled =
+      std::max<uint64_t>(TlcsFile::kEagerResidentFileBytes, headroom / 4);
+  return std::min(mmap_cap, scaled);
+}
+
 template <typename T>
 void AppendLe(std::string& dst, T v) {
   if constexpr (sizeof(T) == 1) {
@@ -3642,12 +3657,11 @@ struct TlcsFile::Helper {
     const bool always_spill = Budget::Global().AlwaysSpillEnabled();
     const auto env_mmap = ParseU64Env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", false);
     const uint64_t col_max = EffectiveColPoolMax();
+    const uint64_t col_used = Budget::Global().ColumnarUsed();
     const uint64_t mmap_cap = std::min<uint64_t>(
         col_max / 2, env_mmap.value_or(kDefaultResidentMmapLimitBytes));
     const uint64_t res_cap =
-        env_mmap.has_value()
-            ? mmap_cap
-            : std::min<uint64_t>(mmap_cap, kEagerResidentFileBytes);
+        ComputeEagerResidentCap(col_max, col_used, env_mmap);
     const uint64_t map_cap =
         ComputeMapOnlyCap(Budget::Global().Limit(), col_max, env_mmap);
     if (expected_schema != nullptr && !always_spill && mmap_cap > 0 &&
@@ -3758,6 +3772,11 @@ uint64_t TlcsFile::ComputeMapOnlyCapForTest(
     uint64_t budget_limit, uint64_t effective_col_max,
     std::optional<uint64_t> env_limit) noexcept {
   return ComputeMapOnlyCap(budget_limit, effective_col_max, env_limit);
+}
+uint64_t TlcsFile::ComputeEagerResidentCapForTest(
+    uint64_t effective_col_max, uint64_t col_used,
+    std::optional<uint64_t> env_limit) noexcept {
+  return ComputeEagerResidentCap(effective_col_max, col_used, env_limit);
 }
 uint64_t TlcsFile::CachedEncodedBlocksForTest() const {
   std::scoped_lock lk(cache_mu_);
@@ -6277,40 +6296,22 @@ void BuildEncounterCodesFromFirstRow(LSTableColumnDictionary* dict) {
   }
 }
 
-bool ProveInt64BitsetUnique(uint64_t total_rows, int64_t min_int,
-                            int64_t max_int,
-                            std::span<const LSTableColumnBlock> blocks,
-                            std::span<const uint32_t> row_counts) {
-  if (total_rows == 0 || min_int > max_int) {
+bool ProveTlcsInt64BlocksUnique(uint64_t total_rows,
+                                std::span<const LSTableColumnBlock> blocks,
+                                std::span<const uint32_t> row_counts) noexcept {
+  if (total_rows == 0 || blocks.size() != row_counts.size()) {
     return false;
   }
-  const uint64_t span =
-      static_cast<uint64_t>(max_int) - static_cast<uint64_t>(min_int);
-  if (span > 33'554'432ULL || span + 1 < total_rows) {
-    return false;
-  }
-  std::vector<uint64_t> seen(static_cast<size_t>((span >> 6U) + 1U), 0ULL);
-  const auto base_u = static_cast<uint64_t>(min_int);
-  for (size_t bi = 0; bi < blocks.size(); ++bi) {
-    const uint32_t n = row_counts[bi];
-    const auto& block = blocks[bi];
-    if (block.int_cells.empty() &&
-        (block.dict || block.for_bytes.size() < size_t{n} * block.for_width))
-      return false;
-    for (uint32_t r = 0; r < n; ++r) {
-      const uint64_t off = static_cast<uint64_t>(block.IntAt(r)) - base_u;
-      if (off > span) {
-        return false;
-      }
-      const uint64_t mask = uint64_t{1} << (off & 63U);
-      uint64_t& w = seen[static_cast<size_t>(off >> 6U)];
-      if ((w & mask) != 0) {
-        return false;
-      }
-      w |= mask;
+  try {
+    std::vector<const LSTableColumnBlock*> ptrs;
+    ptrs.reserve(blocks.size());
+    for (const auto& block : blocks) {
+      ptrs.push_back(&block);
     }
+    return ProveInt64BlocksUnique(total_rows, ptrs, row_counts);
+  } catch (const std::bad_alloc&) {
+    return false;
   }
-  return true;
 }
 
 }  // namespace
@@ -6437,9 +6438,8 @@ TlcsFile::BuildColumnCacheEntries(
     }
     if (!entry->is_unique_nonnull && !entry->has_null &&
         col_types_[col] == ValueType::kInt64 && col_unsigned_[col] == 0) {
-      entry->is_unique_nonnull =
-          ProveInt64BitsetUnique(total_rows_, entry->min_int, entry->max_int,
-                                 entry->blocks, blk_row_counts);
+      entry->is_unique_nonnull = ProveTlcsInt64BlocksUnique(
+          total_rows_, entry->blocks, blk_row_counts);
     }
     entry->memory_charge = std::move(charge);
     out[i] = std::move(entry);
@@ -6759,20 +6759,21 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
     }
     if (store->column_is_unique_nonnull[c] == 0 &&
         store->column_has_null[c] == 0 && col_types_[c] == ValueType::kInt64 &&
-        col_unsigned_[c] == 0 && store->total_rows > 0 &&
-        store->column_min_int[c] <= store->column_max_int[c]) {
-      std::vector<LSTableColumnBlock> col_blocks;
-      std::vector<uint32_t> col_counts;
-      col_blocks.reserve(store->blocks.size());
-      col_counts.reserve(store->blocks.size());
-      for (const auto& blk : store->blocks) {
-        col_blocks.push_back(blk.columns[c]);
-        col_counts.push_back(blk.row_count);
-      }
-      if (ProveInt64BitsetUnique(store->total_rows, store->column_min_int[c],
-                                 store->column_max_int[c], col_blocks,
-                                 col_counts)) {
-        store->column_is_unique_nonnull[c] = 1U;
+        col_unsigned_[c] == 0 && store->total_rows > 0) {
+      try {
+        std::vector<const LSTableColumnBlock*> col_ptrs;
+        std::vector<uint32_t> col_counts;
+        col_ptrs.reserve(store->blocks.size());
+        col_counts.reserve(store->blocks.size());
+        for (const auto& blk : store->blocks) {
+          col_ptrs.push_back(&blk.columns[c]);
+          col_counts.push_back(blk.row_count);
+        }
+        if (ProveInt64BlocksUnique(store->total_rows, col_ptrs, col_counts)) {
+          store->column_is_unique_nonnull[c] = 1U;
+        }
+      } catch (const std::bad_alloc&) {
+        // Uniqueness proof is optional; leave flag unset on OOM.
       }
     }
   }

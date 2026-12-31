@@ -2,6 +2,7 @@
 #include "table/lstable_bridge.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <charconv>
@@ -610,53 +611,29 @@ void AllocateNarrowCodes(LSTableStore& store, slot_t column) {
 }
 
 bool ProveIntegerUniqueness(const LSTableStore& store, slot_t column) {
-  constexpr size_t kMaxRows = (size_t{128} << 20) / sizeof(int64_t);
-  if (store.total_rows == 0 || store.total_rows > kMaxRows) {
+  if (store.total_rows == 0 || store.blocks.empty()) {
     return false;
   }
-  ProcessMemoryCharge scratch_charge(MemoryPoolKind::kColumnar);
-  const auto total = static_cast<size_t>(store.total_rows);
-  const size_t sample = std::min<size_t>(4096, total);
-  size_t held_bytes = sample * sizeof(int64_t);
-  if (!scratch_charge.TryAdd(held_bytes)) {
+  ProcessMemoryCharge ptr_charge(MemoryPoolKind::kColumnar);
+  const size_t meta_bytes =
+      store.blocks.size() *
+      (sizeof(const LSTableColumnBlock*) + sizeof(uint32_t));
+  if (!ptr_charge.TryAdd(meta_bytes)) {
     return false;
   }
   try {
-    std::vector<int64_t> values;
-    auto check_prefix = [&](size_t limit) {
-      values.clear();
-      values.reserve(limit);
-      for (const auto& block : store.blocks) {
-        const auto& cells = block.columns[column].int_cells;
-        if (limit == total && cells.size() != block.row_count) {
-          return false;
-        }
-        const size_t take = std::min(limit - values.size(), cells.size());
-        values.insert(values.end(), cells.begin(),
-                      cells.begin() + static_cast<std::ptrdiff_t>(take));
-        if (values.size() == limit) {
-          break;
-        }
-      }
-      if (values.size() != limit) {
+    std::vector<const LSTableColumnBlock*> ptrs;
+    std::vector<uint32_t> counts;
+    ptrs.reserve(store.blocks.size());
+    counts.reserve(store.blocks.size());
+    for (const auto& block : store.blocks) {
+      if (!block.columns.Contains(column)) {
         return false;
       }
-      std::ranges::sort(values);
-      return std::adjacent_find(values.begin(), values.end()) == values.end();
-    };
-    if (!check_prefix(sample)) {
-      return false;
+      ptrs.push_back(&block.columns[column]);
+      counts.push_back(block.row_count);
     }
-    if (sample == total) {
-      return true;
-    }
-    const size_t full_bytes = total * sizeof(int64_t);
-    if (!scratch_charge.TryAdd(full_bytes)) {
-      return false;
-    }
-    values.clear();
-    scratch_charge.Release(held_bytes);
-    return check_prefix(total);
+    return ProveInt64BlocksUnique(store.total_rows, ptrs, counts);
   } catch (const std::bad_alloc&) {
     return false;
   }
@@ -3217,6 +3194,378 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
     }
   }
   return publish_view(layout, col_entries, false);
+}
+
+bool ProveInt64BlocksUnique(uint64_t total_rows,
+                            std::span<const LSTableColumnBlock* const> blocks,
+                            std::span<const uint32_t> row_counts,
+                            size_t max_scratch_bytes) noexcept {
+  if (total_rows == 0 || blocks.size() != row_counts.size() ||
+      !Transaction::CheckThreadStatementTimeout().ok()) {
+    return false;
+  }
+  try {
+    const size_t scratch_cap =
+        max_scratch_bytes > 0
+            ? max_scratch_bytes
+            : std::min<size_t>(
+                  size_t{64} << 20,
+                  std::max<size_t>(size_t{4} << 10, ColumnarPoolCap() / 8));
+    const size_t scratch_rows = scratch_cap / sizeof(int64_t);
+
+    uint64_t sum_rows = 0;
+    size_t nonempty_blocks = 0;
+    bool all_have_min_max = true;
+    int64_t global_min = std::numeric_limits<int64_t>::max();
+    int64_t global_max = std::numeric_limits<int64_t>::min();
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+      const uint32_t n = row_counts[bi];
+      if (n > total_rows - sum_rows) {
+        return false;
+      }
+      sum_rows += n;
+      if (n == 0) {
+        continue;
+      }
+      ++nonempty_blocks;
+      if (blocks[bi] == nullptr) {
+        return false;
+      }
+      const LSTableColumnBlock& b = *blocks[bi];
+      if (b.has_null || b.is_unsigned) {
+        return false;
+      }
+      if (!b.int_cells.empty()) {
+        if (b.int_cells.size() < n) {
+          return false;
+        }
+      } else {
+        const bool ok_for = b.for_width == 0 || b.for_width == 1 ||
+                            b.for_width == 2 || b.for_width == 4;
+        if (b.dict != nullptr || !ok_for ||
+            b.for_bytes.size() < size_t{n} * b.for_width) {
+          return false;
+        }
+        if (b.for_width == 0 && n > 1) {
+          return false;
+        }
+      }
+      if (b.has_min_max) {
+        if (b.min_int > b.max_int) {
+          return false;
+        }
+        const uint64_t bspan =
+            static_cast<uint64_t>(b.max_int) - static_cast<uint64_t>(b.min_int);
+        if (bspan < uint64_t{n - 1}) {
+          return false;
+        }
+        global_min = std::min(global_min, b.min_int);
+        global_max = std::max(global_max, b.max_int);
+      } else {
+        all_have_min_max = false;
+      }
+    }
+    if (sum_rows != total_rows) {
+      return false;
+    }
+    if (total_rows == 1) {
+      return true;
+    }
+    if (all_have_min_max) {
+      if (global_min > global_max) {
+        return false;
+      }
+      const uint64_t global_span =
+          static_cast<uint64_t>(global_max) - static_cast<uint64_t>(global_min);
+      if (global_span < total_rows - 1) {
+        return false;
+      }
+      // Tier 1: if block [min, max] ranges are pairwise disjoint, prove each
+      // block independently (O(1) memory for strictly ordered blocks, at most
+      // one block in scratch otherwise). Re-check every cell against its
+      // block's [min, max] so corrupt metadata cannot cause a false proof.
+      struct BlockRange {
+        int64_t min_int;
+        int64_t max_int;
+        size_t bi;
+        uint32_t rows;
+      };
+      ProcessMemoryCharge ranges_charge(MemoryPoolKind::kColumnar);
+      const size_t ranges_bytes = nonempty_blocks * sizeof(BlockRange);
+      if (ranges_charge.TryAdd(ranges_bytes)) {
+        std::vector<BlockRange> ranges;
+        ranges.reserve(nonempty_blocks);
+        for (size_t bi = 0; bi < blocks.size(); ++bi) {
+          if (row_counts[bi] > 0) {
+            const LSTableColumnBlock& b = *blocks[bi];
+            ranges.push_back({b.min_int, b.max_int, bi, row_counts[bi]});
+          }
+        }
+        std::sort(ranges.begin(), ranges.end(),
+                  [](const BlockRange& a, const BlockRange& b) {
+                    return a.min_int != b.min_int ? a.min_int < b.min_int
+                                                  : a.max_int < b.max_int;
+                  });
+        bool disjoint = true;
+        for (size_t i = 1; i < ranges.size(); ++i) {
+          if (ranges[i - 1].max_int >= ranges[i].min_int) {
+            disjoint = false;
+            break;
+          }
+        }
+        if (disjoint) {
+          ProcessMemoryCharge blk_charge(MemoryPoolKind::kColumnar);
+          std::vector<int64_t> blk_buf;
+          uint32_t max_unsorted_rows = 0;
+          bool all_blocks_checked = true;
+          for (size_t i = 0; i < ranges.size(); ++i) {
+            if ((i & 63U) == 0 &&
+                !Transaction::CheckThreadStatementTimeout().ok()) {
+              return false;
+            }
+            const BlockRange& r = ranges[i];
+            const LSTableColumnBlock& b = *blocks[r.bi];
+            int64_t prev = b.IntAt(0);
+            if (prev < r.min_int || prev > r.max_int) {
+              return false;
+            }
+            bool inc = true;
+            bool dec = true;
+            for (uint32_t j = 1; j < r.rows; ++j) {
+              const int64_t v = b.IntAt(j);
+              if (v < r.min_int || v > r.max_int || v == prev) {
+                return false;
+              }
+              inc = inc && (v > prev);
+              dec = dec && (v < prev);
+              prev = v;
+            }
+            if (inc || dec) {
+              continue;
+            }
+            if (r.rows > max_unsorted_rows) {
+              const size_t need = size_t{r.rows} * sizeof(int64_t);
+              if (need > scratch_cap) {
+                all_blocks_checked = false;
+                break;
+              }
+              const size_t delta = need - blk_charge.Bytes();
+              if (delta > 0 && !blk_charge.TryAdd(delta)) {
+                all_blocks_checked = false;
+                break;
+              }
+              std::vector<int64_t>().swap(blk_buf);
+              blk_buf.resize(r.rows);
+              max_unsorted_rows = r.rows;
+            } else {
+              blk_buf.resize(r.rows);
+            }
+            for (uint32_t j = 0; j < r.rows; ++j) {
+              blk_buf[j] = b.IntAt(j);
+            }
+            std::ranges::sort(blk_buf);
+            if (std::ranges::adjacent_find(blk_buf) != blk_buf.end()) {
+              return false;
+            }
+          }
+          if (all_blocks_checked) {
+            return true;
+          }
+        }
+      }
+    }
+
+    // Fast prefix duplicate rejection before allocating larger buffers.
+    const size_t sample = static_cast<size_t>(
+        std::min<uint64_t>(total_rows, std::min<size_t>(4096, scratch_rows)));
+    if (sample >= 2) {
+      ProcessMemoryCharge sample_charge(MemoryPoolKind::kColumnar);
+      if (sample_charge.TryAdd(sample * sizeof(int64_t))) {
+        std::vector<int64_t> vals;
+        vals.reserve(sample);
+        for (size_t bi = 0; bi < blocks.size() && vals.size() < sample; ++bi) {
+          const uint32_t n = row_counts[bi];
+          const LSTableColumnBlock* b = blocks[bi];
+          for (uint32_t j = 0; j < n && vals.size() < sample; ++j) {
+            vals.push_back(b->IntAt(j));
+          }
+        }
+        std::ranges::sort(vals);
+        if (std::ranges::adjacent_find(vals) != vals.end()) {
+          return false;
+        }
+        if (sample == total_rows) {
+          return true;
+        }
+      }
+    }
+
+    // Tier 2: dense global bitset (1 bit per distinct value in [min, max]).
+    if (all_have_min_max) {
+      const uint64_t global_span =
+          static_cast<uint64_t>(global_max) - static_cast<uint64_t>(global_min);
+      const uint64_t words_u64 = (global_span >> 6U) + 1ULL;
+      if (words_u64 <= scratch_cap / sizeof(uint64_t)) {
+        const auto words = static_cast<size_t>(words_u64);
+        ProcessMemoryCharge bit_charge(MemoryPoolKind::kColumnar);
+        if (bit_charge.TryAdd(words * sizeof(uint64_t))) {
+          std::vector<uint64_t> seen(words, 0ULL);
+          const auto base_u = static_cast<uint64_t>(global_min);
+          for (size_t bi = 0; bi < blocks.size(); ++bi) {
+            if ((bi & 63U) == 0 &&
+                !Transaction::CheckThreadStatementTimeout().ok()) {
+              return false;
+            }
+            const uint32_t n = row_counts[bi];
+            if (n == 0) {
+              continue;
+            }
+            const LSTableColumnBlock& b = *blocks[bi];
+            for (uint32_t j = 0; j < n; ++j) {
+              const int64_t v = b.IntAt(j);
+              if (v < global_min || v > global_max) {
+                return false;
+              }
+              const uint64_t off = static_cast<uint64_t>(v) - base_u;
+              const uint64_t mask = uint64_t{1} << (off & 63U);
+              uint64_t& w = seen[static_cast<size_t>(off >> 6U)];
+              if ((w & mask) != 0) {
+                return false;
+              }
+              w |= mask;
+            }
+          }
+          return true;
+        }
+      }
+    }
+
+    // Tier 3: single-shot sort when the entire column fits in scratch.
+    if (scratch_rows > 0 && total_rows <= scratch_rows) {
+      const auto total = static_cast<size_t>(total_rows);
+      ProcessMemoryCharge sort_charge(MemoryPoolKind::kColumnar);
+      if (sort_charge.TryAdd(total * sizeof(int64_t))) {
+        std::vector<int64_t> vals;
+        vals.reserve(total);
+        for (size_t bi = 0; bi < blocks.size(); ++bi) {
+          if ((bi & 63U) == 0 &&
+              !Transaction::CheckThreadStatementTimeout().ok()) {
+            return false;
+          }
+          const uint32_t n = row_counts[bi];
+          if (n == 0) {
+            continue;
+          }
+          const LSTableColumnBlock& b = *blocks[bi];
+          for (uint32_t j = 0; j < n; ++j) {
+            vals.push_back(b.IntAt(j));
+          }
+        }
+        std::ranges::sort(vals);
+        return std::ranges::adjacent_find(vals) == vals.end();
+      }
+      return false;
+    }
+
+    // Tier 4: bounded hash-radix partitioned sort for sparse overlapping
+    // columns larger than a single scratch buffer.
+    constexpr size_t kBuckets = 64;
+    if (scratch_rows == 0 ||
+        total_rows > uint64_t{kBuckets} * uint64_t{scratch_rows}) {
+      return false;
+    }
+    std::array<uint64_t, kBuckets> counts{};
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+      if ((bi & 63U) == 0 && !Transaction::CheckThreadStatementTimeout().ok()) {
+        return false;
+      }
+      const uint32_t n = row_counts[bi];
+      if (n == 0) {
+        continue;
+      }
+      const LSTableColumnBlock& b = *blocks[bi];
+      for (uint32_t j = 0; j < n; ++j) {
+        const size_t bucket = static_cast<size_t>(SplitMix64Finalizer(
+                                  static_cast<uint64_t>(b.IntAt(j)))) &
+                              (kBuckets - 1);
+        ++counts[bucket];
+      }
+    }
+    for (uint64_t c : counts) {
+      if (c > scratch_rows) {
+        return false;
+      }
+    }
+    struct Wave {
+      size_t lo;
+      size_t hi;
+    };
+    std::array<Wave, kBuckets> waves{};
+    size_t wave_count = 0;
+    size_t max_wave_rows = 0;
+    for (size_t b = 0; b < kBuckets;) {
+      const size_t lo = b;
+      size_t rows = 0;
+      while (b < kBuckets && counts[b] <= scratch_rows - rows) {
+        rows += static_cast<size_t>(counts[b++]);
+      }
+      if (rows > 0) {
+        waves[wave_count++] = {lo, b};
+        max_wave_rows = std::max(max_wave_rows, rows);
+      }
+    }
+    ProcessMemoryCharge wave_charge(MemoryPoolKind::kColumnar);
+    if (!wave_charge.TryAdd(max_wave_rows * sizeof(int64_t))) {
+      return false;
+    }
+    std::vector<int64_t> buf(max_wave_rows);
+    for (size_t wi = 0; wi < wave_count; ++wi) {
+      if (!Transaction::CheckThreadStatementTimeout().ok()) {
+        return false;
+      }
+      const size_t lo = waves[wi].lo;
+      const size_t hi = waves[wi].hi;
+      std::array<size_t, kBuckets> offs{};
+      std::array<size_t, kBuckets> write{};
+      size_t cursor = 0;
+      for (size_t b = lo; b < hi; ++b) {
+        offs[b] = cursor;
+        write[b] = cursor;
+        cursor += static_cast<size_t>(counts[b]);
+      }
+      for (size_t bi = 0; bi < blocks.size(); ++bi) {
+        if ((bi & 63U) == 0 &&
+            !Transaction::CheckThreadStatementTimeout().ok()) {
+          return false;
+        }
+        const uint32_t n = row_counts[bi];
+        if (n == 0) {
+          continue;
+        }
+        const LSTableColumnBlock& blk = *blocks[bi];
+        for (uint32_t j = 0; j < n; ++j) {
+          const int64_t v = blk.IntAt(j);
+          const size_t bucket = static_cast<size_t>(SplitMix64Finalizer(
+                                    static_cast<uint64_t>(v))) &
+                                (kBuckets - 1);
+          if (bucket >= lo && bucket < hi) {
+            buf[write[bucket]++] = v;
+          }
+        }
+      }
+      for (size_t b = lo; b < hi; ++b) {
+        auto begin = buf.begin() + static_cast<std::ptrdiff_t>(offs[b]);
+        auto end = buf.begin() + static_cast<std::ptrdiff_t>(write[b]);
+        std::sort(begin, end);
+        if (std::adjacent_find(begin, end) != end) {
+          return false;
+        }
+      }
+    }
+    return true;
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
 }
 
 }  // namespace tinylamb

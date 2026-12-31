@@ -83,9 +83,10 @@ enum class TlcsStatsCodec : uint8_t {
 
 // Persistent columnar file reader/directory (`<db>.tlcs.<first_pid>`).
 // Keeps metadata + bounded caches in memory with three mmap tiers (eager
-// resident <=64 MiB default, read-only mmap-only paged <=map_only_cap [up to
-// kDefaultMapOnlyMmapLimitBytes on 64-bit unless overridden by
-// TINYLAMB_TLCS_MMAP_LIMIT_BYTES], or Pread paged).
+// resident <=eager_cap [kEagerResidentFileBytes floor, scaled with kColumnar
+// headroom up to kDefaultResidentMmapLimitBytes], read-only mmap-only paged
+// <=map_only_cap [up to kDefaultMapOnlyMmapLimitBytes on 64-bit unless
+// overridden by TINYLAMB_TLCS_MMAP_LIMIT_BYTES], or Pread paged).
 class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
  public:
   static constexpr uint64_t kDefaultResidentMmapLimitBytes = uint64_t{1}
@@ -359,6 +360,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   GetColumnAccessTelemetryForTest() noexcept;
   [[nodiscard]] static uint64_t ComputeMapOnlyCapForTest(
       uint64_t budget_limit, uint64_t effective_col_max,
+      std::optional<uint64_t> env_limit) noexcept;
+  [[nodiscard]] static uint64_t ComputeEagerResidentCapForTest(
+      uint64_t effective_col_max, uint64_t col_used,
       std::optional<uint64_t> env_limit) noexcept;
   [[nodiscard]] size_t StreamCacheBytesForTest() const noexcept {
     return stream_cache_bytes_.load(std::memory_order_relaxed);

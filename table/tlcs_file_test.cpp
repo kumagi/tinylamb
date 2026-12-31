@@ -31,6 +31,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -69,6 +70,7 @@
 #include "table/table_statistics.hpp"
 #include "table/tlcs_compression.hpp"
 #include "table/tlcs_import.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
 #include "type/numeric.hpp"
@@ -10993,6 +10995,162 @@ TEST(TlcsFileTest, RssPressureReclaimSkipsHotMmapAfterColderFileRelievesRss) {
   EXPECT_EQ(budget.ColumnarUsed(), columnar_before);
 }
 #endif
+
+TEST(TlcsFileTest, EagerResidentCapScalesWithColumnarHeadroom) {
+  constexpr uint64_t kMiB = uint64_t{1} << 20;
+  constexpr uint64_t kGiB = uint64_t{1} << 30;
+
+  const uint64_t small_pool =
+      TlcsFile::ComputeEagerResidentCapForTest(64 * kMiB, 0, std::nullopt);
+  const uint64_t floor_pool =
+      TlcsFile::ComputeEagerResidentCapForTest(256 * kMiB, 0, std::nullopt);
+  const uint64_t med_pool =
+      TlcsFile::ComputeEagerResidentCapForTest(1 * kGiB, 0, std::nullopt);
+  const uint64_t large_pool =
+      TlcsFile::ComputeEagerResidentCapForTest(8 * kGiB, 0, std::nullopt);
+  const uint64_t throttled = TlcsFile::ComputeEagerResidentCapForTest(
+      8 * kGiB, (7 * kGiB) + (512 * kMiB), std::nullopt);
+  const uint64_t full_pool = TlcsFile::ComputeEagerResidentCapForTest(
+      8 * kGiB, 8 * kGiB, std::nullopt);
+  const uint64_t env_override =
+      TlcsFile::ComputeEagerResidentCapForTest(8 * kGiB, 0, 128 * kMiB);
+  const uint64_t env_zero =
+      TlcsFile::ComputeEagerResidentCapForTest(8 * kGiB, 0, uint64_t{0});
+
+  EXPECT_EQ(small_pool, 32 * kMiB);
+  EXPECT_EQ(floor_pool, TlcsFile::kEagerResidentFileBytes);
+  EXPECT_EQ(med_pool, 256 * kMiB);
+  EXPECT_EQ(large_pool, TlcsFile::kDefaultResidentMmapLimitBytes);
+  EXPECT_EQ(throttled, 128 * kMiB);
+  EXPECT_EQ(full_pool, TlcsFile::kEagerResidentFileBytes);
+  EXPECT_EQ(env_override, 128 * kMiB);
+  EXPECT_EQ(env_zero, 0U);
+}
+
+TEST(TlcsFileTest,
+     ProveInt64BlocksUniqueCoversDisjointBitsetRadixAndCorruptBounds) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  const size_t columnar_before = budget.ColumnarUsed();
+  auto make_block = [](std::span<const int64_t> vals, bool set_minmax = true) {
+    LSTableColumnBlock b;
+    b.type = ValueType::kInt64;
+    b.int_cells = vals;
+    if (set_minmax && !vals.empty()) {
+      const auto [mn, mx] = std::ranges::minmax_element(vals);
+      b.has_min_max = true;
+      b.min_int = *mn;
+      b.max_int = *mx;
+    }
+    return b;
+  };
+  std::vector<int64_t> hi_desc = {300, 250, 200, 150};
+  std::vector<int64_t> lo_unsorted = {10, 40, 20, 30};
+  std::vector<int64_t> dup_blk = {10, 40, 20, 40};
+  const LSTableColumnBlock b_hi = make_block(hi_desc);
+  const LSTableColumnBlock b_lo = make_block(lo_unsorted);
+  const LSTableColumnBlock b_dup = make_block(dup_blk);
+  const std::array<const LSTableColumnBlock*, 2> disjoint_ptrs{&b_hi, &b_lo};
+  const std::array<const LSTableColumnBlock*, 2> dup_ptrs{&b_hi, &b_dup};
+  const std::array<uint32_t, 2> counts_4_4{4, 4};
+  // Overlapping dense shuffled blocks (2000 rows = 16 KiB > 1 KiB scratch,
+  // bitset = 256 B <= 1 KiB scratch -> Tier 2 bitset).
+  constexpr uint32_t kDensePerBlk = 1000;
+  std::vector<int64_t> d0(kDensePerBlk);
+  std::vector<int64_t> d1(kDensePerBlk);
+  for (uint32_t i = 0; i < kDensePerBlk; ++i) {
+    d0[i] = static_cast<int64_t>(i * 2U);
+    d1[i] = static_cast<int64_t>((i * 2U) + 1U);
+  }
+  const LSTableColumnBlock bd0 = make_block(d0);
+  const LSTableColumnBlock bd1 = make_block(d1);
+  const std::array<const LSTableColumnBlock*, 2> dense_ptrs{&bd0, &bd1};
+  const std::array<uint32_t, 2> dense_counts{kDensePerBlk, kDensePerBlk};
+  // Overlapping sparse blocks (4000 rows = 32 KiB > 2 KiB scratch, span > 1B
+  // -> Tier 4 hash-radix).
+  constexpr uint32_t kSparsePerBlk = 2000;
+  std::vector<int64_t> s0(kSparsePerBlk);
+  std::vector<int64_t> s1(kSparsePerBlk);
+  for (uint32_t i = 0; i < kSparsePerBlk; ++i) {
+    s0[i] = static_cast<int64_t>(uint64_t{i} * 1'000'003ULL);
+    s1[i] = static_cast<int64_t>((uint64_t{i} * 1'000'003ULL) + 500'000ULL);
+  }
+  std::vector<int64_t> s1_dup = s1;
+  s1_dup[kSparsePerBlk - 1] = s0[17];
+  const LSTableColumnBlock bs0 = make_block(s0);
+  const LSTableColumnBlock bs1 = make_block(s1);
+  const LSTableColumnBlock bs1_dup = make_block(s1_dup);
+  const std::array<const LSTableColumnBlock*, 2> sparse_ptrs{&bs0, &bs1};
+  const std::array<const LSTableColumnBlock*, 2> sparse_dup_ptrs{&bs0,
+                                                                 &bs1_dup};
+  const std::array<uint32_t, 2> sparse_counts{kSparsePerBlk, kSparsePerBlk};
+  // Extreme span [INT64_MIN, INT64_MAX] without overflow.
+  std::vector<int64_t> extreme = {std::numeric_limits<int64_t>::min(),
+                                  std::numeric_limits<int64_t>::max()};
+  const LSTableColumnBlock b_ext = make_block(extreme);
+  const std::array<const LSTableColumnBlock*, 1> ext_ptrs{&b_ext};
+  const std::array<uint32_t, 1> ext_counts{2};
+  // Corrupt min/max metadata hiding a cross-block duplicate.
+  std::vector<int64_t> corrupt_vals = {10, 200};
+  LSTableColumnBlock b_corrupt = make_block(corrupt_vals, false);
+  b_corrupt.has_min_max = true;
+  b_corrupt.min_int = 10;
+  b_corrupt.max_int = 20;
+  const std::array<const LSTableColumnBlock*, 2> corrupt_ptrs{&b_hi,
+                                                              &b_corrupt};
+  const std::array<uint32_t, 2> corrupt_counts{4, 2};
+  // Constant FOR (for_width=0) with 2 rows is a duplicate; nullable/unsigned
+  // are rejected conservatively.
+  LSTableColumnBlock b_const;
+  b_const.type = ValueType::kInt64;
+  b_const.for_width = 0;
+  b_const.for_base = 7;
+  const std::array<const LSTableColumnBlock*, 1> const_ptrs{&b_const};
+  LSTableColumnBlock b_null = b_ext;
+  b_null.has_null = true;
+  const std::array<const LSTableColumnBlock*, 1> null_ptrs{&b_null};
+  LSTableColumnBlock b_uns = b_ext;
+  b_uns.is_unsigned = true;
+  const std::array<const LSTableColumnBlock*, 1> uns_ptrs{&b_uns};
+
+  const bool ok_disjoint =
+      ProveInt64BlocksUnique(8, disjoint_ptrs, counts_4_4, 4 * sizeof(int64_t));
+  const bool ok_dup =
+      ProveInt64BlocksUnique(8, dup_ptrs, counts_4_4, 4 * sizeof(int64_t));
+  const bool ok_dense =
+      ProveInt64BlocksUnique(2 * kDensePerBlk, dense_ptrs, dense_counts, 1024);
+  const bool ok_sparse = ProveInt64BlocksUnique(2 * kSparsePerBlk, sparse_ptrs,
+                                                sparse_counts, 2048);
+  const bool ok_sparse_dup = ProveInt64BlocksUnique(
+      2 * kSparsePerBlk, sparse_dup_ptrs, sparse_counts, 2048);
+  const bool ok_extreme = ProveInt64BlocksUnique(2, ext_ptrs, ext_counts, 0);
+  const bool ok_corrupt =
+      ProveInt64BlocksUnique(6, corrupt_ptrs, corrupt_counts, 64);
+  const bool ok_const = ProveInt64BlocksUnique(2, const_ptrs, ext_counts, 64);
+  const bool ok_null = ProveInt64BlocksUnique(2, null_ptrs, ext_counts, 64);
+  const bool ok_uns = ProveInt64BlocksUnique(2, uns_ptrs, ext_counts, 64);
+  std::atomic<bool> canceled{true};
+  bool ok_canceled = true;
+  {
+    const Transaction::ScopedThreadStatementDeadline deadline(0, &canceled);
+    ok_canceled = ProveInt64BlocksUnique(2, ext_ptrs, ext_counts, 64);
+  }
+
+  EXPECT_TRUE(ok_disjoint);
+  EXPECT_FALSE(ok_dup);
+  EXPECT_TRUE(ok_dense);
+  EXPECT_TRUE(ok_sparse);
+  EXPECT_FALSE(ok_sparse_dup);
+  EXPECT_TRUE(ok_extreme);
+  EXPECT_FALSE(ok_corrupt);
+  EXPECT_FALSE(ok_const);
+  EXPECT_FALSE(ok_null);
+  EXPECT_FALSE(ok_uns);
+  EXPECT_FALSE(ok_canceled);
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before);
+}
 
 }  // namespace
 }  // namespace tinylamb

@@ -864,6 +864,18 @@ void SetBeforeFullBuildHookForTest(std::function<void(uint64_t)> hook);
     const std::vector<std::shared_ptr<const LSTableColumnCacheEntry>>& columns,
     const std::vector<slot_t>* projection = nullptr);
 
+// Attempts to prove every non-null signed INT64/DATE value across `blocks` is
+// distinct without requiring `total_rows * 8` bytes at once (disjoint block
+// zone-map ranges, budgeted dense bitset, single-shot sort, then bounded
+// hash-radix partitioning). Conservative: returns false on duplicates,
+// unreadable/unsigned/nullable blocks, corrupt min/max, insufficient
+// `kColumnar` scratch budget, or statement timeout. `max_scratch_bytes == 0`
+// selects a default derived from the `kColumnar` pool (up to 64 MiB).
+[[nodiscard]] bool ProveInt64BlocksUnique(
+    uint64_t total_rows, std::span<const LSTableColumnBlock* const> blocks,
+    std::span<const uint32_t> row_counts,
+    size_t max_scratch_bytes = 0) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_LSTABLE_BRIDGE_HPP
