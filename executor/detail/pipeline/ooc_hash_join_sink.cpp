@@ -15075,6 +15075,15 @@ MergeAndFinalizeWorkerBlooms(
 StatusOr<RfGroupPtr> TryBuildDenseIntFilterParallel(
     PipelineContext* ctx, const std::vector<std::span<const int64_t>>& shards,
     int64_t lo, int64_t hi, size_t words, size_t dop, size_t scratch_budget) {
+  // Charge the bitmap (up to 16 MiB) for the build, while it coexists with
+  // the worker key vectors and the radix scratch. Declared before
+  // `dense_bits` so a failed build frees the bitmap before releasing the
+  // reservation; on success the bitmap moves into the published filter.
+  QueryMemoryGrant::LocalBatchCache dense_charge(
+      ctx != nullptr ? &ctx->grant : nullptr, /*refill_bytes=*/0);
+  if (ctx != nullptr && !dense_charge.Reserve(words * sizeof(uint64_t))) {
+    return RfGroupPtr{nullptr};
+  }
   std::vector<uint64_t> dense_bits;
   const Status bm_st =
       RunAllocSafe([&]() { dense_bits.assign(words, uint64_t{0}); });
