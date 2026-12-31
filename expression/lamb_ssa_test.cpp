@@ -5910,5 +5910,82 @@ TEST(LambSsaTest, BloomWordMaskParityAcrossWidths) {
   }
 }
 
+TEST(LambSsaTest, CompressStoreDoesNotTagEarlierUntaggedCompressStore) {
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  LambSsaBuilder b("cs_alias_fn", SsaType::I64(), "tl_cs_alias");
+  const uint8_t a_in = b.AddAliasDomain("in", /*readonly=*/true);
+  const uint8_t a_dst1 = b.AddAliasDomain("dst1", /*readonly=*/false);
+  const SsaValueId p_in = b.AddParam(SsaParam{.name = "in",
+                                              .type = SsaType::Ptr(a_in),
+                                              .noalias = true,
+                                              .readonly = true});
+  const SsaValueId p_dst0 = b.AddParam(SsaParam{.name = "dst0",
+                                                .type = SsaType::Ptr(),
+                                                .noalias = false,
+                                                .writeonly = false});
+  const SsaValueId p_dst1 = b.AddParam(SsaParam{.name = "dst1",
+                                                .type = SsaType::Ptr(a_dst1),
+                                                .noalias = true,
+                                                .writeonly = true});
+  const SsaValueId p_thr =
+      b.AddParam(SsaParam{.name = "thr", .type = SsaType::I64()});
+
+  const SsaValueId zero = b.ConstI64(0);
+  const SsaValueId v = b.LoadAt(p_in, zero, SsaType::I64(4));
+  const SsaValueId mask = b.ICmp(SsaCmpPred::kSGt, v, b.Splat(p_thr, 4));
+  const SsaValueId c0 =
+      b.CompressStore(p_dst0, zero, v, mask, /*exact_bounds=*/true);
+  const SsaValueId c1 =
+      b.CompressStore(p_dst1, zero, v, mask, /*exact_bounds=*/true);
+  const SsaValueId c2 =
+      b.CompressStore(p_dst1, c1, v, mask, /*exact_bounds=*/false);
+  b.Return(b.Add(c0, c2));
+
+  SsaIrDumpCapture dump;
+  auto mod = CompileLambSsaModule(
+      std::move(b).Finish(), jit_detail::JitCompileTier::kTierA, "cs_alias_ub");
+  ASSERT_TRUE(mod.Valid());
+
+  std::string pre_ll;
+  for (const auto& entry : std::filesystem::directory_iterator(dump.dir)) {
+    const auto name = entry.path().filename().string();
+    if (name.starts_with("cs_alias_ub") && name.ends_with(".pre.ll")) {
+      std::ifstream ifs(entry.path());
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      pre_ll = oss.str();
+      break;
+    }
+  }
+  ASSERT_FALSE(pre_ll.empty());
+  std::vector<std::string> cs_calls;
+  std::istringstream iss(pre_ll);
+  for (std::string line; std::getline(iss, line);) {
+    if (line.find("call void @llvm.masked.compressstore") !=
+        std::string::npos) {
+      cs_calls.push_back(std::move(line));
+    }
+  }
+  ASSERT_EQ(cs_calls.size(), 2U) << pre_ll;
+  EXPECT_EQ(cs_calls[0].find("!alias.scope"), std::string::npos) << cs_calls[0];
+  EXPECT_EQ(cs_calls[0].find("!noalias"), std::string::npos) << cs_calls[0];
+  EXPECT_NE(cs_calls[1].find("!alias.scope"), std::string::npos) << cs_calls[1];
+
+  using Fn = int64_t (*)(const int64_t*, int64_t*, int64_t*, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("cs_alias_fn"));
+  ASSERT_NE(fn, nullptr);
+  const std::array<int64_t, 4> in{1, 10, 3, 20};
+  std::array<int64_t, 4> dst0{0, 0, 0, 0};
+  std::array<int64_t, 8> dst1{0, 0, 0, 0, 0, 0, 0, 0};
+  EXPECT_EQ(fn(in.data(), dst0.data(), dst1.data(), 5), 6);
+  EXPECT_EQ(dst0[0], 10);
+  EXPECT_EQ(dst0[1], 20);
+  EXPECT_EQ(dst1[0], 10);
+  EXPECT_EQ(dst1[1], 20);
+  EXPECT_EQ(dst1[2], 10);
+  EXPECT_EQ(dst1[3], 20);
+}
+
 }  // namespace
 }  // namespace tinylamb

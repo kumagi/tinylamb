@@ -15,10 +15,15 @@ using namespace jit_detail;
 namespace jit_detail {
 Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
                        uint8_t w, bool msb_first, bool bounds_checked,
-                       bool fastlanes) {
+                       bool fastlanes, llvm::MDNode* scope,
+                       llvm::MDNode* noalias) {
   if (w == 0) {
     return u.I64(0);
   }
+  auto tag = [&](llvm::LoadInst* ld) -> llvm::LoadInst* {
+    TagAlias(ld, scope, noalias);
+    return ld;
+  };
   constexpr bool native_msb = std::endian::native == std::endian::big;
   if (fastlanes && w != 32 && w != 64) {
     // VLDB'25 FastLanes 1024-value transposed LE bit-packing:
@@ -33,7 +38,7 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
       Val* off64 = u.And(bp, u.I64(31));
       Val* off32 = Trunc(u, off64, u.i32);
       Val* byte_off = u.Or(u.Shl(word_idx, u.I64(7)), u.Shl(lane, u.I64(2)));
-      Val* w0 = u.Load(u.i32, IGep(u, u.i8, packed, byte_off), 1);
+      Val* w0 = tag(u.Load(u.i32, IGep(u, u.i8, packed, byte_off), 1));
       if constexpr (native_msb) {
         w0 = u.b.CreateCall(u.Intrinsic(Intr::bswap, {u.i32}), {w0});
       }
@@ -43,7 +48,7 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
       } else {
         Val* cross = u.Ult(u.I64(32U - w), off64);
         Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
-        Val* w1 = u.Load(u.i32, IGep(u, u.i8, packed, off1), 1);
+        Val* w1 = tag(u.Load(u.i32, IGep(u, u.i8, packed, off1), 1));
         if constexpr (native_msb) {
           w1 = u.b.CreateCall(u.Intrinsic(Intr::bswap, {u.i32}), {w1});
         }
@@ -57,13 +62,13 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
     Val* word_idx = u.LShr(bp, u.I64(6));
     Val* off = u.And(bp, u.I64(63));
     Val* byte_off = u.Or(u.Shl(word_idx, u.I64(7)), u.Shl(lane, u.I64(3)));
-    Val* w0 = u.Load(u.i64, IGep(u, u.i8, packed, byte_off), 1);
+    Val* w0 = tag(u.Load(u.i64, IGep(u, u.i8, packed, byte_off), 1));
     if constexpr (native_msb) {
       w0 = u.b.CreateCall(u.Intrinsic(Intr::bswap, {u.i64}), {w0});
     }
     Val* cross = u.Ult(u.I64(64U - w), off);
     Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
-    Val* w1 = u.Load(u.i64, IGep(u, u.i8, packed, off1), 1);
+    Val* w1 = tag(u.Load(u.i64, IGep(u, u.i8, packed, off1), 1));
     if constexpr (native_msb) {
       w1 = u.b.CreateCall(u.Intrinsic(Intr::bswap, {u.i64}), {w1});
     }
@@ -72,7 +77,7 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
   }
   if (IsByteAlignedWidth(w)) {
     Ty* ty = w == 8 ? u.i8 : (w == 16 ? u.i16 : (w == 32 ? u.i32 : u.i64));
-    Val* v = u.LoadAt(ty, packed, idx, 1);
+    Val* v = tag(u.LoadAt(ty, packed, idx, 1));
     if (w > 8 && msb_first != native_msb)
       v = u.b.CreateCall(u.Intrinsic(Intr::bswap, {ty}), {v});
     return w == 64 ? v : u.Z64(v);
@@ -82,13 +87,13 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
   Val* word = nullptr;
   Val* carry = nullptr;
   if (!bounds_checked) {
-    word = u.Load(u.i64, IGep(u, u.i8, packed, byte_pos), 1);
+    word = tag(u.Load(u.i64, IGep(u, u.i8, packed, byte_pos), 1));
     if (msb_first != native_msb) {
       word = u.b.CreateCall(u.Intrinsic(Intr::bswap, {u.i64}), {word});
     }
     if (BitUnpackSafeBytes(w) > 8U) {
-      Val* tail = u.Z64(u.LoadAt(u.i8, packed, u.Add(byte_pos, u.I64(8)), 1,
-                                 /*inbounds=*/true));
+      Val* tail = u.Z64(tag(u.LoadAt(u.i8, packed, u.Add(byte_pos, u.I64(8)), 1,
+                                     /*inbounds=*/true)));
       carry = msb_first ? u.Shl(tail, u.I64(56)) : tail;
     }
   } else {
@@ -97,7 +102,7 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
     // as i24 have a three-byte store size, so use byte addressing and align 1.
     const unsigned bytes = (w + 7U) / 8U;
     auto* addr = Gep(u, u.i8, packed, byte_pos);
-    word = u.Load(u.b.getIntNTy(bytes * 8), addr, 1);
+    word = tag(u.Load(u.b.getIntNTy(bytes * 8), addr, 1));
     if (bytes < 8) word = u.Z64(word);
     if (msb_first != native_msb) {
       word = u.b.CreateCall(u.Intrinsic(Intr::bswap, {u.i64}), {word});
@@ -111,8 +116,8 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
     // optional final byte needs clamping. When absent its bits shift out.
     if (w + 8U - std::gcd(8U, unsigned(w)) > bytes * 8) {
       auto* next = u.Add(byte_pos, u.I64(bytes));
-      auto* tail =
-          u.Z64(u.LoadAt(u.i8, packed, u.Sel(u.Ult(next, total), next, last)));
+      auto* tail = u.Z64(
+          tag(u.LoadAt(u.i8, packed, u.Sel(u.Ult(next, total), next, last))));
       if (bytes < 8) {
         word =
             u.Or(word, u.Shl(tail, u.I64((msb_first ? 7 - bytes : bytes) * 8)));
@@ -635,7 +640,8 @@ Val* EmitInRangeCmp(IrUnit& u, Val* x, Val* lo, Val* hi, uint8_t flags,
 // 2-lane branchless select+store (NEON / SSE2 `W=2`), or `cttz` fallback.
 void EmitCompressStore(IrUnit& u, LFn* fn, Val* vec, Val* dst_base, Val* cursor,
                        Val* mask, unsigned width, bool is_64,
-                       string_view target_features) {
+                       string_view target_features, llvm::MDNode* scope,
+                       llvm::MDNode* noalias) {
   const unsigned elem_bytes = is_64 ? 8U : 4U;
   Ty* elem_ty = is_64 ? u.i64 : u.i32;
   Val* dst_ptr = IGep(u, elem_ty, dst_base, cursor);
@@ -654,6 +660,7 @@ void EmitCompressStore(IrUnit& u, LFn* fn, Val* vec, Val* dst_base, Val* cursor,
         {vec, llvm::Constant::getNullValue(vec->getType()), mask});
     auto* st = u.b.CreateStore(comp, dst_ptr);
     st->setAlignment(llvm::Align(elem_bytes));
+    TagAlias(st, scope, noalias);
     return;
   }
 #else
@@ -665,9 +672,11 @@ void EmitCompressStore(IrUnit& u, LFn* fn, Val* vec, Val* dst_base, Val* cursor,
     Val* e1 = u.b.CreateExtractElement(vec, u.I32(1));
     auto* st0 = u.b.CreateStore(u.Sel(m0, e0, e1), dst_ptr);
     st0->setAlignment(llvm::Align(elem_bytes));
+    TagAlias(st0, scope, noalias);
     auto* st1 = u.b.CreateStore(
         e1, IGep(u, elem_ty, dst_base, u.Add(cursor, u.I64(1))));
     st1->setAlignment(llvm::Align(elem_bytes));
+    TagAlias(st1, scope, noalias);
     return;
   }
   Ty* mask_int_ty = u.b.getIntNTy(width);
@@ -682,7 +691,8 @@ void EmitCompressStore(IrUnit& u, LFn* fn, Val* vec, Val* dst_base, Val* cursor,
   if (has_feat("+avx2") &&
       ((!is_64 && (width == 4U || width == 8U)) || (is_64 && width == 4U))) {
     auto store_al = [&](Val* v, unsigned al) {
-      u.b.CreateAlignedStore(v, dst_ptr, llvm::Align(al));
+      auto* st = u.b.CreateAlignedStore(v, dst_ptr, llvm::Align(al));
+      TagAlias(st, scope, noalias);
     };
     if (!is_64 && width == 4U) {
       array<uint32_t, 16 * 4> lut{};
@@ -755,6 +765,7 @@ void EmitCompressStore(IrUnit& u, LFn* fn, Val* vec, Val* dst_base, Val* cursor,
   Val* ev = u.b.CreateExtractElement(vec, Trunc(u, bit, u.i32));
   auto* st = u.b.CreateStore(ev, IGep(u, elem_ty, dst_base, c_phi));
   st->setAlignment(llvm::Align(elem_bytes));
+  TagAlias(st, scope, noalias);
   m_phi->addIncoming(u.And(m_phi, u.Sub(m_phi, u.I64(1))), body);
   c_phi->addIncoming(u.b.CreateAdd(c_phi, u.I64(1), "", true, false), body);
   Br(u, hdr);
@@ -1285,14 +1296,17 @@ Val* EmitByteAlignedCodes(IrUnit& u, Val* base, Val* row, uint8_t bits,
 // One densely bit-packed code. The first ceil(bits / 8) bytes at its position
 // are always in bounds; the one extra byte it may spill into is read only then.
 Val* EmitBitPackedCode(IrUnit& u, Val* base, Val* row, uint8_t bits,
-                       bool msb_first) {
+                       bool msb_first, llvm::MDNode* scope,
+                       llvm::MDNode* noalias) {
   const unsigned n = (bits + 7U) / 8U;
   Ty* wide = n < 8U ? u.i64 : u.i128;
   Val* bit_pos = u.Mul(row, u.I64(bits));
   Val* at = u.LShr(bit_pos, u.I64(3));
   Val* bit_off = u.And(bit_pos, u.I64(7));
   auto byte_at = [&](Val* off, unsigned pos) -> Val* {
-    Val* b = ZExt(u, u.LoadAt(u.i8, base, off, 1, true), wide);
+    auto* ld = u.LoadAt(u.i8, base, off, 1, true);
+    TagAlias(ld, scope, noalias);
+    Val* b = ZExt(u, ld, wide);
     return u.Shl(b, CInt(wide, pos));
   };
   Val* spills = u.Ult(u.I64(uint64_t{n} * 8U), u.Add(bit_off, u.I64(bits)));

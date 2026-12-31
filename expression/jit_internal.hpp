@@ -1624,7 +1624,9 @@ inline Val* EmitIsNullBit(IrUnit& u, Val* bitmap, Val* physical,
 }
 
 inline Val* EmitLaneNullsIr(IrUnit& u, unsigned width, Val* bitmap, Val* row,
-                            bool maybe_absent = false, bool rotate = false) {
+                            bool maybe_absent = false, bool rotate = false,
+                            llvm::MDNode* scope = nullptr,
+                            llvm::MDNode* noalias = nullptr) {
   if (maybe_absent) {
     if (llvm::isa<llvm::ConstantPointerNull>(bitmap)) {
       return width == 1U ? static_cast<Val*>(BFalse(u))
@@ -1644,6 +1646,7 @@ inline Val* EmitLaneNullsIr(IrUnit& u, unsigned width, Val* bitmap, Val* row,
       Val* word_ptr = u.b.CreateGEP(u.i64, bitmap, u.LShr(row, u.I64(6)));
       Val* safe_ptr = u.Sel(u.b.CreateIsNull(bitmap), zero_gv, word_ptr);
       auto* word = u.Load(u.i64, safe_ptr, 8);
+      TagAlias(word, scope, noalias);
       Val* bit = rotate ? u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
                                          {word, word, row})
                         : u.LShr(word, u.And(row, u.I64(63)));
@@ -1653,17 +1656,23 @@ inline Val* EmitLaneNullsIr(IrUnit& u, unsigned width, Val* bitmap, Val* row,
         u.b.CreateIsNull(bitmap), "nulls.no",
         [&]() -> Val* { return u.b.CreateVectorSplat(width, BFalse(u)); },
         [&]() -> Val* {
-          return EmitLaneNullsIr(u, width, bitmap, row, false, rotate);
+          return EmitLaneNullsIr(u, width, bitmap, row, false, rotate, scope,
+                                 noalias);
         });
   }
   if (width == 1U)
-    return EmitIsNullBit(u, bitmap, row, nullptr, nullptr, false, rotate);
+    return EmitIsNullBit(u, bitmap, row, scope, noalias, false, rotate);
   Val* word = u.LShr(row, u.I64(6));
   Val* bit = u.And(row, u.I64(63));
-  Val* lo = u.LoadAt(u.i64, bitmap, word);
+  auto* lo = u.LoadAt(u.i64, bitmap, word);
+  TagAlias(lo, scope, noalias);
   Val* hi = u.IfElse(
       u.Sgt(bit, u.I64(64U - width)), "nulls.hi",
-      [&]() -> Val* { return u.LoadAt(u.i64, bitmap, u.Add(word, u.I64(1))); },
+      [&]() -> Val* {
+        auto* hi_ld = u.LoadAt(u.i64, bitmap, u.Add(word, u.I64(1)));
+        TagAlias(hi_ld, scope, noalias);
+        return hi_ld;
+      },
       [&]() -> Val* { return u.I64(0); });
   Val* bits = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}), {hi, lo, bit});
   return u.b.CreateBitCast(u.b.CreateTrunc(bits, u.b.getIntNTy(width)),
@@ -1939,7 +1948,9 @@ inline uint8_t BitUnpackSafeBytes(uint8_t w) noexcept {
 }
 Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
                        uint8_t w, bool msb_first = false,
-                       bool bounds_checked = true, bool fastlanes = false);
+                       bool bounds_checked = true, bool fastlanes = false,
+                       llvm::MDNode* scope = nullptr,
+                       llvm::MDNode* noalias = nullptr);
 Val* LaneC(const Val* like, uint64_t v);
 Ty* LaneTy(const Val* like, Ty* elem);
 Val* EmitSignedMulHi64Vec(IrUnit& u, Val* a, Val* b, unsigned width);
@@ -1948,7 +1959,8 @@ Val* EmitInRangeCmp(IrUnit& u, Val* x, Val* lo, Val* hi, uint8_t flags,
                     Val* one, bool is_unsigned = false);
 void EmitCompressStore(IrUnit& u, LFn* fn, Val* vec, Val* dst_base, Val* cursor,
                        Val* mask, unsigned width, bool is_64,
-                       string_view host_features);
+                       string_view host_features, llvm::MDNode* scope = nullptr,
+                       llvm::MDNode* noalias = nullptr);
 struct JitWordResult {
   uint64_t bits;
   uint64_t tag;
@@ -1976,7 +1988,8 @@ Val* EmitByteAlignedCodes(IrUnit& u, Val* base, Val* row, uint8_t bits,
                           llvm::MDNode* scope = nullptr,
                           llvm::MDNode* noalias = nullptr);
 Val* EmitBitPackedCode(IrUnit& u, Val* base, Val* row, uint8_t bits,
-                       bool msb_first);
+                       bool msb_first, llvm::MDNode* scope = nullptr,
+                       llvm::MDNode* noalias = nullptr);
 
 struct K5bWindowState {
   Val *l0{}, *l1{}, *l2{}, *seen{}, *nnz{}, *oow{};

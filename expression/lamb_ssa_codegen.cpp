@@ -432,11 +432,20 @@ class LambSsaEmitter {
     }
   }
 
-  void TagMemOp(llvm::Instruction* inst, uint8_t alias_id) const {
-    if (tier == JitCompileTier::kTierD || alias_id == 0U) return;
+  std::pair<llvm::MDNode*, llvm::MDNode*> LookupAlias(uint8_t alias_id) const {
+    if (tier == JitCompileTier::kTierD || alias_id == 0U) {
+      return {nullptr, nullptr};
+    }
     const auto it = alias_tags.find(alias_id);
-    if (it == alias_tags.end()) return;
-    jit_detail::TagAlias(inst, it->second.scope, it->second.noalias);
+    if (it == alias_tags.end()) {
+      return {nullptr, nullptr};
+    }
+    return {it->second.scope, it->second.noalias};
+  }
+
+  void TagMemOp(llvm::Instruction* inst, uint8_t alias_id) const {
+    const auto [scope, noalias] = LookupAlias(alias_id);
+    jit_detail::TagAlias(inst, scope, noalias);
   }
 
   bool IsImmutableReadonlyLoad(SsaValueId ptr_id, uint8_t flags) const {
@@ -704,39 +713,10 @@ class LambSsaEmitter {
             vals[id] = Trunc(u, bit, u.i1);
             break;
           }
-          llvm::Value* bits = EmitLaneNullsIr(u, inst.type.lanes, V(bm_id),
-                                              V(row_id), maybe_absent, rotate);
-          if (bm_alias != 0U && tier != JitCompileTier::kTierD) {
-            if (auto* bb = u.b.GetInsertBlock()) {
-              for (auto it = bb->rbegin(); it != bb->rend(); ++it) {
-                if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&*it)) {
-                  if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) ==
-                      nullptr) {
-                    TagMemOp(ld, bm_alias);
-                  }
-                  break;
-                }
-              }
-            }
-            if (maybe_absent) {
-              for (auto& fn_bb : *fn) {
-                for (auto& bi : fn_bb) {
-                  if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&bi)) {
-                    if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) ==
-                        nullptr) {
-                      const llvm::Value* base_p = ld->getPointerOperand();
-                      while (const auto* gep =
-                                 llvm::dyn_cast<llvm::GEPOperator>(base_p)) {
-                        base_p = gep->getPointerOperand();
-                      }
-                      if (base_p == V(bm_id)) TagMemOp(ld, bm_alias);
-                    }
-                  }
-                }
-              }
-            }
-          }
-          vals[id] = bits;
+          const auto [bm_scope, bm_noalias] = LookupAlias(bm_alias);
+          vals[id] =
+              EmitLaneNullsIr(u, inst.type.lanes, V(bm_id), V(row_id),
+                              maybe_absent, rotate, bm_scope, bm_noalias);
           break;
         }
         case SsaOp::kGather: {
@@ -802,6 +782,8 @@ class LambSsaEmitter {
           llvm::Value* cursor = V(cur_id);
           const SsaType vty = prog.insts[vec_id].type;
           const bool exact_bounds = (inst.flags & 1U) != 0U;
+          const uint8_t dst_alias = prog.insts[dst_id].type.alias_set;
+          const auto [dst_scope, dst_noalias] = LookupAlias(dst_alias);
           if (exact_bounds || vty.ElemBytes() == 2U) {
             llvm::Value* dst_ptr = u.b.CreateInBoundsGEP(
                 ToLlvmScalarType(u, vty.kind), V(dst_id), cursor);
@@ -809,36 +791,11 @@ class LambSsaEmitter {
                 V(vec_id), dst_ptr,
                 llvm::Align(std::max<uint32_t>(vty.ElemBytes(), 1U)),
                 V(mask_id));
-            TagMemOp(cs, prog.insts[dst_id].type.alias_set);
+            jit_detail::TagAlias(cs, dst_scope, dst_noalias);
           } else {
             EmitCompressStore(u, fn, V(vec_id), V(dst_id), cursor, V(mask_id),
-                              vty.lanes, vty.ElemBytes() == 8U, host_features);
-          }
-          // Tag newly emitted compressstore / store instructions (including
-          // across helper blocks created by AVX2/NEON compressstore lowering).
-          const uint8_t dst_alias = prog.insts[dst_id].type.alias_set;
-          if (dst_alias != 0U && tier != JitCompileTier::kTierD) {
-            for (auto& fn_bb : *fn) {
-              for (auto& bb_inst : fn_bb) {
-                if (bb_inst.getMetadata(llvm::LLVMContext::MD_alias_scope) !=
-                    nullptr) {
-                  continue;
-                }
-                if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&bb_inst)) {
-                  const llvm::Value* bp = st->getPointerOperand();
-                  while (const auto* gep =
-                             llvm::dyn_cast<llvm::GEPOperator>(bp)) {
-                    bp = gep->getPointerOperand();
-                  }
-                  if (bp == V(dst_id)) TagMemOp(st, dst_alias);
-                } else if (auto* cb =
-                               llvm::dyn_cast<llvm::CallBase>(&bb_inst)) {
-                  if (cb->getIntrinsicID() == Intr::masked_compressstore) {
-                    TagMemOp(cb, dst_alias);
-                  }
-                }
-              }
-            }
+                              vty.lanes, vty.ElemBytes() == 8U, host_features,
+                              dst_scope, dst_noalias);
           }
           // Compute updated cursor: cursor + popcnt(bitmask(mask)).
           llvm::Value* mv = V(mask_id);
@@ -1340,30 +1297,8 @@ class LambSsaEmitter {
             codes = EmitByteAlignedCodes(u, V(packed_id), V(row_id), bw, w,
                                          msb_first, fl_scope, fl_noalias);
           } else {
-            codes =
-                EmitBitPackedCode(u, V(packed_id), V(row_id), bw, msb_first);
-            if (fl_scope != nullptr) {
-              if (auto* bb = u.b.GetInsertBlock()) {
-                for (auto& bi : *bb) {
-                  if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&bi)) {
-                    if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) ==
-                        nullptr) {
-                      const llvm::Value* bp = ld->getPointerOperand();
-                      while (const auto* gep =
-                                 llvm::dyn_cast<llvm::GEPOperator>(bp)) {
-                        bp = gep->getPointerOperand();
-                      }
-                      if (bp == V(packed_id)) {
-                        ld->setMetadata(llvm::LLVMContext::MD_alias_scope,
-                                        fl_scope);
-                        ld->setMetadata(llvm::LLVMContext::MD_noalias,
-                                        fl_noalias);
-                      }
-                    }
-                  }
-                }
-              }
-            }
+            codes = EmitBitPackedCode(u, V(packed_id), V(row_id), bw, msb_first,
+                                      fl_scope, fl_noalias);
           }
           llvm::Value* ext = u.b.CreateZExtOrTrunc(codes, out_ty);
           llvm::Value* stride_v = V(stride_id);
@@ -1386,28 +1321,12 @@ class LambSsaEmitter {
           const bool msb = (inst.flags & 1U) != 0U;
           const bool bounds = (inst.flags & 2U) != 0U;
           const bool fastlanes = (inst.flags & 4U) != 0U;
+          const auto [codes_scope, codes_noalias] =
+              LookupAlias(prog.insts[codes_id].type.alias_set);
           vals[id] = EmitBitUnpackCode(
               u, V(codes_id), V(idx_id), bounds ? V(bytes_id) : nullptr,
               bounds ? V(last_id) : nullptr, static_cast<uint8_t>(inst.aux),
-              msb, bounds, fastlanes);
-          const uint8_t alias_id = prog.insts[codes_id].type.alias_set;
-          if (alias_id != 0U && tier != JitCompileTier::kTierD) {
-            for (auto& fn_bb : *fn) {
-              for (auto& bi : fn_bb) {
-                if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&bi)) {
-                  if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) ==
-                      nullptr) {
-                    const llvm::Value* bp = ld->getPointerOperand();
-                    while (const auto* gep =
-                               llvm::dyn_cast<llvm::GEPOperator>(bp)) {
-                      bp = gep->getPointerOperand();
-                    }
-                    if (bp == V(codes_id)) TagMemOp(ld, alias_id);
-                  }
-                }
-              }
-            }
-          }
+              msb, bounds, fastlanes, codes_scope, codes_noalias);
           break;
         }
         case SsaOp::kSimdByteLut16: {
