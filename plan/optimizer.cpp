@@ -8639,14 +8639,27 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
             if (!alias_map.contains(src)) {
               const Str dst = AllocateUniquePlanAlias(src + "$ci", &state->seq,
                                                       m, *live_rc, nullptr);
-              if (!m.CloneBaseRelationMeta(src, dst)) {
+              // RBO-renamed scans (e.g. Step 2.5's colliding shared-branch
+              // `__cte_sp_*` aliases) are only auxiliary Memo aliases of the
+              // context key kept in `expr.table`, with no RuleContext table
+              // or statistics; clone the base metadata from that key so the
+              // inlined copy is a complete base relation.
+              const bool src_has_ctx = live_rc->tables.contains(src) &&
+                                       live_rc->statistics.contains(src);
+              const Str& meta_src =
+                  !src_has_ctx && !n.expr.table.empty() &&
+                          live_rc->tables.contains(n.expr.table) &&
+                          live_rc->statistics.contains(n.expr.table)
+                      ? n.expr.table
+                      : src;
+              if (!m.CloneBaseRelationMeta(meta_src, dst)) {
                 return false;
               }
-              if (const auto t = live_rc->tables.find(src);
+              if (const auto t = live_rc->tables.find(meta_src);
                   t != live_rc->tables.end()) {
                 live_rc->tables.try_emplace(dst, t->second);
               }
-              if (const auto s = live_rc->statistics.find(src);
+              if (const auto s = live_rc->statistics.find(meta_src);
                   s != live_rc->statistics.end()) {
                 live_rc->statistics.try_emplace(dst, s->second);
               }
