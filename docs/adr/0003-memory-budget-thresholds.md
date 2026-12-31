@@ -99,11 +99,18 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
   `platform::ReleaseFreeHeapToOs()`（および 2 回目の `SampledRssBytes(true)`）は
   `freed > 0 || total_used` が低下したときのみ呼び、20 ms の purge クールダウンを温存する。
 - `TlcsFile::EvictDecodedCacheForReclaim` は `freed < target_bytes || from_rss_pressure` のとき、
-  `MemoryMap::AdviseDontNeed`（POSIX では `MADV_DONTNEED`、Windows は no-op）で
-  クリーンなファイルマップページを OS へ返す。ピン止め中の `resident_mmap_` は
-  `from_rss_pressure == true` のときのみ繰り返しの `AdviseDontNeed` のため保持して返却し、
-  `freed < target_bytes && resident_mmap_.use_count() == 1`
-  のときのみアンマップする。追跡量は減らないため `Size()` は `freed` に加算しない。
+  `resident_mmap_` を次のように扱う。追跡量は減らないため `Size()` は `freed` に加算しない。
+  - `from_rss_pressure == true`: ピン止めの有無に関係なく `MemoryMap::AdviseDontNeed`
+    （POSIX では `MADV_DONTNEED`、Windows は no-op）でクリーンなファイルマップページを OS へ返し、
+    マッピング自体は保持する（アンマップと同じだけ RSS が減る）。
+  - 追跡量だけの不足（`!from_rss_pressure`）: `freed < target_bytes && resident_mmap_.use_count() == 1`
+    のときのみアンマップし、ピン止め中のマッピングには `AdviseDontNeed` しない。
+    アンマップしたファイルは `ResolveMmap` がスキャンの読み取りコンテキストごとに最大 1 回、
+    `AlwaysSpill` でなく `UnderMemoryPressure()`（追跡量のソフト上限・RSS 警戒線）でもなく、
+    `ColumnarUsed() - ReclaimableColumnarBytesEstimate()`（回収で解放できないピン等）が
+    `kColumnar` 実効上限の 3/4 未満のときに
+    `EnsureResidentMmap` で再マップする。マップは `kColumnar` に課金しないため他テーブルを追い出さず、
+    圧迫中は再マップしないので同じ圧迫下でのマップ/アンマップの往復も起きない。
 
 エポックベースの JIT 再試行:
 

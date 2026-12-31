@@ -831,6 +831,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // combined std::scoped_lock — see table/AGENTS.md.
   mutable std::shared_mutex resident_mu_;
   mutable std::shared_ptr<const platform::MemoryMap> resident_mmap_;
+  // Set when tracked-budget reclaim dropped resident_mmap_; ResolveMmap
+  // re-maps it for a scan read context once pressure clears.
+  mutable std::atomic<bool> mmap_remap_pending_{false};
   mutable std::shared_ptr<LSTableStore> resident_store_;
   mutable size_t resident_store_bytes_{0};
   size_t meta_reserved_bytes_{0};

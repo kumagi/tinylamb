@@ -3124,14 +3124,29 @@ struct TlcsFile::Helper {
     return Status::kSuccess;
   }
 
-  static MmapPtr EnsureResidentMmap(const TlcsFile* f) {
+  // `ineligible_out`, when given, reports a decline that is permanent for this
+  // file under the current budget (empty file, or over the mmap caps), unlike
+  // pressure, AlwaysSpill, or a failed mmap call.
+  static MmapPtr EnsureResidentMmap(const TlcsFile* f,
+                                    bool* ineligible_out = nullptr) {
+    const auto ineligible = [&] {
+      if (ineligible_out != nullptr) {
+        *ineligible_out = true;
+      }
+      return nullptr;
+    };
+    if (ineligible_out != nullptr) {
+      *ineligible_out = false;
+    }
     if (auto cur = f->SnapshotResidentMmap();
         cur != nullptr && cur->IsValid()) {
       return cur;
     }
+    if (f->file_size_ == 0) {
+      return ineligible();
+    }
     const auto& budget = Budget::Global();
-    if (budget.AlwaysSpillEnabled() || budget.UnderMemoryPressure() ||
-        f->file_size_ == 0) {
+    if (budget.AlwaysSpillEnabled() || budget.UnderMemoryPressure()) {
       return nullptr;
     }
     const uint64_t col_max = EffectiveColPoolMax();
@@ -3141,7 +3156,7 @@ struct TlcsFile::Helper {
     const uint64_t map_cap =
         ComputeMapOnlyCap(budget.Limit(), col_max, env_mmap);
     if (mmap_cap == 0 || f->file_size_ > map_cap) {
-      return nullptr;
+      return ineligible();
     }
     auto mp = std::make_shared<platform::MemoryMap>();
     if (mp->OpenFd(f->fd_) != 0 || !mp->IsValid()) {
@@ -3154,8 +3169,46 @@ struct TlcsFile::Helper {
       return f->resident_mmap_;
     }
     f->resident_mmap_ = std::move(mp);
+    f->mmap_remap_pending_.store(false, std::memory_order_relaxed);
     f->TouchCacheRecency();
     return f->resident_mmap_;
+  }
+
+  // Re-maps a resident_mmap_ that tracked-budget reclaim dropped, at most once
+  // per scan read context. The mapping charges nothing to kColumnar, so it
+  // cannot evict another table; it waits until neither tracked usage nor RSS
+  // is over its soft line and kColumnar bytes reclaim cannot free (pins and
+  // other non-cache charges) are back under 3/4 of the pool, so a pass that is
+  // still short does not unmap it straight away. One reader claims the
+  // re-map; concurrent readers keep pread for their context. A file no longer
+  // eligible is not retried.
+  static MmapPtr RemapDroppedResidentMmap(const TlcsFile* f) noexcept {
+    const auto& budget = Budget::Global();
+    const size_t col_max = EffectiveColPoolMax();
+    const size_t used = budget.ColumnarUsed();
+    const size_t evictable = budget.ReclaimableColumnarBytesEstimate();
+    const size_t unevictable = used > evictable ? used - evictable : 0;
+    if (budget.AlwaysSpillEnabled() || budget.UnderMemoryPressure() ||
+        unevictable >= col_max - (col_max / 4)) {
+      return nullptr;
+    }
+    bool pending = true;
+    if (!f->mmap_remap_pending_.compare_exchange_strong(
+            pending, false, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      return nullptr;
+    }
+    MmapPtr mp;
+    bool ineligible = false;
+    try {
+      mp = EnsureResidentMmap(f, &ineligible);
+    } catch (const std::bad_alloc&) {
+      mp = nullptr;
+    }
+    if (mp == nullptr && !ineligible) {
+      f->mmap_remap_pending_.store(true, std::memory_order_release);
+    }
+    return mp;
   }
 
   static void ResolveSynopses(
@@ -3667,6 +3720,10 @@ const platform::MemoryMap* TlcsFile::ResolveMmap(
   if (ctx == nullptr || !ctx->mmap_checked) {
     *slot = SnapshotResidentMmap();
     if (ctx != nullptr) {
+      if (*slot == nullptr &&
+          mmap_remap_pending_.load(std::memory_order_relaxed)) {
+        *slot = Helper::RemapDroppedResidentMmap(this);
+      }
       ctx->mmap_checked = true;
     }
   }
@@ -3877,14 +3934,21 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     MmapPtr snap;
     {
       std::unique_lock lk(resident_mu_, std::try_to_lock);
-      if (lk.owns_lock() && resident_mmap_ != nullptr) {
-        // Only drop an unpinned mapping (preserves repeat AdviseDontNeed and
-        // avoids duplicate mmaps while readers hold a pin). Skip advising a
-        // pinned mapping when reclaim is purely tracked-budget pressure.
-        if (freed < target_bytes && resident_mmap_.use_count() == 1) {
-          old_mmap = std::move(resident_mmap_);
-        } else if (from_rss_pressure) {
+      if (!lk.owns_lock()) {
+        // Only an RSS pass had untracked pages to return here.
+        if (from_rss_pressure) {
+          NoteContendedReclaimSkip();
+        }
+      } else if (resident_mmap_ != nullptr) {
+        // RSS pressure advises the mapping, pinned or not, and keeps it:
+        // MADV_DONTNEED returns its pages as an unmap would. Only a
+        // tracked-budget pass still short drops an unpinned mapping (never
+        // advising a pinned one), and ResolveMmap re-maps it later.
+        if (from_rss_pressure) {
           snap = resident_mmap_;
+        } else if (resident_mmap_.use_count() == 1) {
+          old_mmap = std::move(resident_mmap_);
+          mmap_remap_pending_.store(true, std::memory_order_release);
         }
       }
     }

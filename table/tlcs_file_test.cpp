@@ -9191,5 +9191,153 @@ TEST(TlcsFileTest, PinWaitsOutPeerHoldingReclaimLatchInsteadOfFailing) {
   EXPECT_EQ(budget.ColumnarUsed(), columnar_before_open);
 }
 
+struct PinTestReadProbe {
+  Status status{Status::kSuccess};
+  uint64_t mismatches{1};
+  uint64_t pread_calls{0};
+  uint64_t mapped_bytes{0};
+};
+
+// Decodes one column of one block through a fresh scan read context (the
+// path that resolves, and may re-map, resident_mmap_) and reports how its
+// streams were read.
+PinTestReadProbe ProbePinTestRead(const TlcsFile& tlcs, uint32_t block_idx,
+                                  slot_t col) {
+  PinTestReadProbe probe;
+  OocQueryMetrics metrics;
+  {
+    const OocQueryScope scope(&metrics);
+    TlcsFile::MmapReadContext ctx;
+    TlcsFile::DecodedBlock blk;
+    const std::array<slot_t, 1> cols{col};
+    probe.status = tlcs.DecodeBlockColumnsWithOptions(
+        block_idx, cols, PinTestSchema(), &blk, true, nullptr, {}, false, {},
+        true, &ctx);
+    if (probe.status.ok()) {
+      probe.mismatches = CountPinTestMismatches(blk.Column(0), col, block_idx);
+    }
+  }
+  const OocTelemetrySnapshot snap = metrics.Snapshot();
+  probe.pread_calls = snap.tlcs_pread_calls;
+  probe.mapped_bytes = snap.tlcs_mapped_bytes;
+  return probe;
+}
+
+TEST(TlcsFileTest, DroppedResidentMmapRemapsOnceColumnarPressureClears) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const std::string prefix = "tlcs_remap_" + RandomString();
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(
+      WritePinTestTlcs(prefix, int64_t{2} * kPinTestBlockRows, &path));
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  ScopedEnvVar no_stream_cache("TINYLAMB_DISABLE_TLCS_STREAM_CACHE", "1");
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{16} << 20,
+                      /*check_rss_pressure=*/false);
+  const size_t columnar_before_open = budget.ColumnarUsed();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, PinTestSchema()));
+  ASSERT_TRUE(tlcs->HasResidentMmapForTest());
+  const PinTestReadProbe opened = ProbePinTestRead(*tlcs, 0, 0);
+  ASSERT_SUCCESS(opened.status);
+  ASSERT_GT(opened.mapped_bytes, 0U);
+  ASSERT_EQ(opened.pread_calls, 0U);
+
+  (void)tlcs->EvictDecodedCacheForTest(SIZE_MAX);
+  const bool mapped_after_drop = tlcs->HasResidentMmapForTest();
+  const size_t col_max =
+      std::min(budget.ColumnarPoolLimit(),
+               budget.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar));
+  ProcessMemoryCharge pinned_columnar(MemoryPoolKind::kColumnar);
+  ASSERT_TRUE(pinned_columnar.TryAdd(
+      col_max - (col_max / 8) - budget.ColumnarUsed(), false));
+  const PinTestReadProbe pinned_pool = ProbePinTestRead(*tlcs, 0, 1);
+  const bool mapped_under_pinned_pool = tlcs->HasResidentMmapForTest();
+  pinned_columnar.ReleaseAll();
+  budget.ReserveForced(MemoryPoolKind::kQuery, budget.SoftLimit());
+  const PinTestReadProbe soft_limit = ProbePinTestRead(*tlcs, 0, 2);
+  const bool mapped_over_soft_limit = tlcs->HasResidentMmapForTest();
+  budget.Release(MemoryPoolKind::kQuery, budget.SoftLimit());
+  ASSERT_TRUE(tlcs->BlockRowCount(1).HasValue());
+  const size_t columnar_unmapped = budget.ColumnarUsed();
+  const PinTestReadProbe cleared = ProbePinTestRead(*tlcs, 1, 3);
+  const bool mapped_after_clear = tlcs->HasResidentMmapForTest();
+  const size_t columnar_remapped = budget.ColumnarUsed();
+  const PinTestReadProbe later = ProbePinTestRead(*tlcs, 1, 2);
+  const bool mapped_later = tlcs->HasResidentMmapForTest();
+  tlcs.reset();
+
+  EXPECT_FALSE(mapped_after_drop);
+  EXPECT_SUCCESS(pinned_pool.status);
+  EXPECT_EQ(pinned_pool.mismatches, 0U);
+  EXPECT_GT(pinned_pool.pread_calls, 0U);
+  EXPECT_EQ(pinned_pool.mapped_bytes, 0U);
+  EXPECT_FALSE(mapped_under_pinned_pool);
+  EXPECT_SUCCESS(soft_limit.status);
+  EXPECT_EQ(soft_limit.mismatches, 0U);
+  EXPECT_GT(soft_limit.pread_calls, 0U);
+  EXPECT_FALSE(mapped_over_soft_limit);
+  EXPECT_SUCCESS(cleared.status);
+  EXPECT_EQ(cleared.mismatches, 0U);
+  EXPECT_EQ(cleared.pread_calls, 0U);
+  EXPECT_GT(cleared.mapped_bytes, 0U);
+  EXPECT_TRUE(mapped_after_clear);
+  EXPECT_EQ(columnar_remapped, columnar_unmapped);
+  EXPECT_SUCCESS(later.status);
+  EXPECT_EQ(later.mismatches, 0U);
+  EXPECT_EQ(later.pread_calls, 0U);
+  EXPECT_TRUE(mapped_later);
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before_open);
+}
+
+#ifdef __linux__
+TEST(TlcsFileTest, RssPressureAdvisesUnpinnedResidentMmapWithoutDroppingIt) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const std::string prefix = "tlcs_rss_keep_" + RandomString();
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(
+      WritePinTestTlcs(prefix, int64_t{2} * kPinTestBlockRows, &path));
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  ScopedEnvVar no_stream_cache("TINYLAMB_DISABLE_TLCS_STREAM_CACHE", "1");
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{16} << 20,
+                      /*check_rss_pressure=*/false);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, PinTestSchema()));
+  ASSERT_TRUE(tlcs->HasResidentMmapForTest());
+  ASSERT_SUCCESS(ProbePinTestRead(*tlcs, 0, 2).status);
+  const uint64_t rss = platform::CurrentProcessRssBytes();
+  ASSERT_GT(rss, uint64_t{16} << 20);
+  const size_t tight_limit =
+      (static_cast<size_t>(rss - (uint64_t{4} << 20)) / 7U) * 8U;
+  budget.ResetForTest(tight_limit, tight_limit / 4U, tight_limit / 2U,
+                      /*check_rss_pressure=*/true);
+  ASSERT_LT(budget.RssWarnLimit(), rss);
+  ASSERT_LT(budget.TotalUsed() + (size_t{64} << 10), budget.SoftLimit());
+  bool saw_rss_reclaim = false;
+
+  {
+    const ScopedReclaimHook observer(ReclaimStage::kColumnar, [&](size_t) {
+      saw_rss_reclaim =
+          saw_rss_reclaim ||
+          ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure;
+      return size_t{0};
+    });
+    if (budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar,
+                                     size_t{64} << 10)) {
+      budget.Release(MemoryPoolKind::kColumnar, size_t{64} << 10);
+    }
+  }
+
+  EXPECT_TRUE(saw_rss_reclaim);
+  EXPECT_TRUE(tlcs->HasResidentMmapForTest());
+  const PinTestReadProbe after = ProbePinTestRead(*tlcs, 1, 2);
+  EXPECT_SUCCESS(after.status);
+  EXPECT_EQ(after.mismatches, 0U);
+  EXPECT_GT(after.mapped_bytes, 0U);
+  EXPECT_EQ(after.pread_calls, 0U);
+}
+#endif
+
 }  // namespace
 }  // namespace tinylamb

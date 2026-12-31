@@ -391,10 +391,14 @@ and `lock-order` jobs.
   `ReclaimStage::kSpillableQuery` registered by `QueryMemoryGrant` in
   `common/query_grant.cpp`) and **must never block**:
   - `TlcsFile::EvictDecodedCacheForReclaim` acquires `resident_mu_` with
-    `std::try_to_lock`, snapshots `resident_mmap_` (moving it out only when
-    `freed < target_bytes && resident_mmap_.use_count() == 1`), and releases
-    `resident_mu_` **before** calling `MemoryMap::AdviseDontNeed` or
-    `old_mmap.reset()`.
+    `std::try_to_lock`, snapshots `resident_mmap_` (moving it out only on a
+    tracked-budget pass, `!from_rss_pressure && freed < target_bytes &&
+    resident_mmap_.use_count() == 1`; an RSS-pressure pass only advises it),
+    and releases `resident_mu_` **before** calling `MemoryMap::AdviseDontNeed`
+    or `old_mmap.reset()`. The re-map (`ResolveMmap` for a scan read context →
+    `EnsureResidentMmap`) runs outside any hook, takes `resident_mu_` alone
+    after the `mmap` call, and is never invoked with another `TlcsFile` lock
+    held.
   - `ProcessMemoryBudget::hooks_mu_` snapshots hooks before invoking callbacks
     outside the lock, and `QueryMemoryCoordinator::ReleaseSignal::mu`
     coordinates grant waits without holding page, version, or pipeline source
