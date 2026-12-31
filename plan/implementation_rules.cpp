@@ -12987,7 +12987,7 @@ Alts ImplAggregation(const RuleArgs& a) {
             map_ok = false;
             break;
           }
-          restore.emplace_back(want.name, ColumnValueExp(want));
+          restore.emplace_back("", ColumnValueExp(want));
         }
         if (map_ok) {
           double proj_cost = 0.0;
