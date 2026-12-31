@@ -5146,7 +5146,8 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
     next_tlcs_morsel_.store(0, std::memory_order_relaxed);
     const uint32_t total_blocks = morsel_tlcs_->BlockCount();
     if (active_workers_ > 1 && total_blocks > 0 &&
-        total_blocks < active_workers_ * 8) {
+        total_blocks < active_workers_ * 8 &&
+        morsel_tlcs_->TotalRows() > kDefaultVectorSize) {
       const size_t target = active_workers_ * 8;
       tlcs_slices_per_block_ = static_cast<uint32_t>(
           std::clamp<size_t>((target + total_blocks - 1) / total_blocks, 1, 8));
@@ -13085,7 +13086,57 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
   auto clear_tlcs_block = [&]() noexcept {
     w.tlcs_pins.clear();
     w.tlcs_forbp_pins.clear();
+    w.tlcs_block_idx = 0;
+    w.tlcs_row_count = 0;
+    w.tlcs_row_cursor = 0;
+    w.tlcs_row_end = 0;
     w.has_tlcs_block = false;
+  };
+  bool keep_pins = false;
+  const ScopeExit drop_pins_on_exit([&]() noexcept {
+    if (!keep_pins) {
+      clear_tlcs_block();
+    }
+  });
+  const uint32_t slice_count = std::max<uint32_t>(1U, tlcs_slices_per_block_);
+  const auto compute_slice_bounds =
+      [](uint32_t blk_rows, uint32_t cnt,
+         uint32_t slice_idx) noexcept -> std::pair<uint32_t, uint32_t> {
+    if (cnt <= 1U) {
+      return {0U, blk_rows};
+    }
+    const uint32_t vec_count =
+        (blk_rows + static_cast<uint32_t>(kDefaultVectorSize) - 1U) /
+        static_cast<uint32_t>(kDefaultVectorSize);
+    const uint32_t vecs_per_slice = (vec_count + cnt - 1U) / cnt;
+    const uint64_t s0 =
+        static_cast<uint64_t>(slice_idx) * vecs_per_slice * kDefaultVectorSize;
+    const uint64_t s1 = static_cast<uint64_t>(slice_idx + 1U) * vecs_per_slice *
+                        kDefaultVectorSize;
+    return {static_cast<uint32_t>(std::min<uint64_t>(blk_rows, s0)),
+            static_cast<uint32_t>(std::min<uint64_t>(blk_rows, s1))};
+  };
+  const auto skip_rest_of_block = [&](uint32_t blk,
+                                      size_t cur_morsel) noexcept {
+    if (slice_count <= 1U) {
+      return;
+    }
+    const size_t next_blk_morsel =
+        (static_cast<size_t>(blk) + 1U) * slice_count;
+    size_t expected = cur_morsel + 1U;
+    while (expected < next_blk_morsel &&
+           !next_tlcs_morsel_.compare_exchange_weak(
+               expected, next_blk_morsel, std::memory_order_relaxed)) {
+    }
+  };
+  const auto finish_slice_if_done = [&]() noexcept {
+    if (w.tlcs_row_cursor >= w.tlcs_row_end) {
+      if (slice_count > 1U && w.tlcs_row_end < w.tlcs_row_count) {
+        w.has_tlcs_block = false;
+      } else {
+        clear_tlcs_block();
+      }
+    }
   };
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
@@ -13111,8 +13162,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
     const bool use_parachute =
         parachute_active_ && ParachuteParentsStillVisible(txn);
     if (!w.has_tlcs_block) {
-      const uint32_t slices = std::max<uint32_t>(1U, tlcs_slices_per_block_);
-      const size_t total_morsels = static_cast<size_t>(total_blocks) * slices;
+      const size_t total_morsels =
+          static_cast<size_t>(total_blocks) * slice_count;
       const size_t morsel_idx =
           next_tlcs_morsel_.fetch_add(1, std::memory_order_relaxed);
       if (morsel_idx >= total_morsels) {
@@ -13120,186 +13171,196 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         w.eof = true;
         return false;
       }
-      const uint32_t si = static_cast<uint32_t>(morsel_idx / total_blocks);
-      const uint32_t bi = static_cast<uint32_t>(morsel_idx % total_blocks);
-      if (use_parachute && ParachuteRejectsBlock(bi)) {
-        if (si == 0) {
-          if (bi + 1 < parachute_block_row_offsets_.size()) {
-            parachute_rows_skipped_.fetch_add(
-                parachute_block_row_offsets_[bi + 1] -
-                    parachute_block_row_offsets_[bi],
-                std::memory_order_relaxed);
-          }
-          parachute_blocks_skipped_.fetch_add(1, std::memory_order_relaxed);
-        }
-        continue;
-      }
-      if (!composite_runtime_filters_.empty() &&
-          HasNonThrowingResiduals(row_filter_.get(), output_schema_)) {
-        const auto rej_it = std::ranges::find_if(
-            composite_runtime_filters_, [](const auto& cf) noexcept {
-              return cf.group != nullptr && cf.group->RejectsAll();
-            });
-        if (rej_it != composite_runtime_filters_.end()) {
-          if (si == 0) {
-            ASSIGN_OR_RETURN(uint32_t, blk_rows,
-                             morsel_tlcs_->BlockRowCount(bi, &w.tlcs_read_ctx));
-            rej_it->group->RecordRejected(blk_rows);
-          }
+      const uint32_t bi = static_cast<uint32_t>(morsel_idx / slice_count);
+      const uint32_t si = static_cast<uint32_t>(morsel_idx % slice_count);
+      const bool reuse_block = w.tlcs_started && w.tlcs_block_idx == bi &&
+                               w.tlcs_pins.size() == col_count &&
+                               w.tlcs_forbp_pins.size() == col_count;
+      if (reuse_block) {
+        const auto [slice_start, slice_end] =
+            compute_slice_bounds(w.tlcs_row_count, slice_count, si);
+        if (slice_start >= slice_end) {
+          skip_rest_of_block(bi, morsel_idx);
+          clear_tlcs_block();
           continue;
         }
-      }
-      if (!runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
-          !peek_compares_.empty() || !varchar_peek_compares_.empty()) {
-        const RuntimeFilterGroup* primary_rf = nullptr;
-        std::optional<slot_t> primary_rf_col;
-        std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 16>
-            extra_rfs{};
-        size_t extra_n = 0;
-        for (const auto& rf : runtime_filters_) {
-          if (rf.group == nullptr || rf.type == ValueType::kDouble) {
+        w.tlcs_row_cursor = slice_start;
+        w.tlcs_row_end = slice_end;
+        w.has_tlcs_block = true;
+      } else {
+        clear_tlcs_block();
+        if (use_parachute && ParachuteRejectsBlock(bi)) {
+          if (si == 0) {
+            if (bi + 1 < parachute_block_row_offsets_.size()) {
+              parachute_rows_skipped_.fetch_add(
+                  parachute_block_row_offsets_[bi + 1] -
+                      parachute_block_row_offsets_[bi],
+                  std::memory_order_relaxed);
+            }
+            parachute_blocks_skipped_.fetch_add(1, std::memory_order_relaxed);
+          }
+          skip_rest_of_block(bi, morsel_idx);
+          continue;
+        }
+        if (!composite_runtime_filters_.empty() &&
+            HasNonThrowingResiduals(row_filter_.get(), output_schema_)) {
+          const auto rej_it = std::ranges::find_if(
+              composite_runtime_filters_, [](const auto& cf) noexcept {
+                return cf.group != nullptr && cf.group->RejectsAll();
+              });
+          if (rej_it != composite_runtime_filters_.end()) {
+            if (si == 0) {
+              ASSIGN_OR_RETURN(
+                  uint32_t, blk_rows,
+                  morsel_tlcs_->BlockRowCount(bi, &w.tlcs_read_ctx));
+              rej_it->group->RecordRejected(blk_rows);
+            }
+            skip_rest_of_block(bi, morsel_idx);
             continue;
           }
-          if (primary_rf == nullptr) {
-            primary_rf = rf.group.get();
-            primary_rf_col = rf.table_col;
-          } else if (extra_n < extra_rfs.size()) {
-            extra_rfs[extra_n++] = {rf.table_col, rf.group.get()};
+        }
+        if (!runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+            !peek_compares_.empty() || !varchar_peek_compares_.empty()) {
+          const RuntimeFilterGroup* primary_rf = nullptr;
+          std::optional<slot_t> primary_rf_col;
+          std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 16>
+              extra_rfs{};
+          size_t extra_n = 0;
+          for (const auto& rf : runtime_filters_) {
+            if (rf.group == nullptr || rf.type == ValueType::kDouble) {
+              continue;
+            }
+            if (primary_rf == nullptr) {
+              primary_rf = rf.group.get();
+              primary_rf_col = rf.table_col;
+            } else if (extra_n < extra_rfs.size()) {
+              extra_rfs[extra_n++] = {rf.table_col, rf.group.get()};
+            }
+          }
+          for (const auto& vf : varchar_runtime_filters_) {
+            if (vf.group != nullptr && extra_n < extra_rfs.size()) {
+              extra_rfs[extra_n++] = {vf.table_col, vf.group.get()};
+            }
+          }
+          if (!morsel_tlcs_->BlockMatchesZoneMaps(
+                  bi, peek_compares_.empty() ? nullptr : &peek_compares_,
+                  primary_rf, primary_rf_col,
+                  varchar_peek_compares_.empty() ? nullptr
+                                                 : &varchar_peek_compares_,
+                  &table_->GetSchema(),
+                  std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>(
+                      extra_rfs.data(), extra_n))) {
+            skip_rest_of_block(bi, morsel_idx);
+            continue;
           }
         }
-        for (const auto& vf : varchar_runtime_filters_) {
-          if (vf.group != nullptr && extra_n < extra_rfs.size()) {
-            extra_rfs[extra_n++] = {vf.table_col, vf.group.get()};
+        if (slice_count > 1 && si > 0) {
+          ASSIGN_OR_RETURN(uint32_t, blk_rows,
+                           morsel_tlcs_->BlockRowCount(bi, &w.tlcs_read_ctx));
+          const auto [s_begin, s_end] =
+              compute_slice_bounds(blk_rows, slice_count, si);
+          if (s_begin >= s_end) {
+            skip_rest_of_block(bi, morsel_idx);
+            continue;
           }
         }
-        if (!morsel_tlcs_->BlockMatchesZoneMaps(
-                bi, peek_compares_.empty() ? nullptr : &peek_compares_,
-                primary_rf, primary_rf_col,
-                varchar_peek_compares_.empty() ? nullptr
-                                               : &varchar_peek_compares_,
-                &table_->GetSchema(),
-                std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>(
-                    extra_rfs.data(), extra_n))) {
-          continue;
-        }
-      }
-      if (slices > 1 && si > 0) {
-        ASSIGN_OR_RETURN(uint32_t, blk_rows,
-                         morsel_tlcs_->BlockRowCount(bi, &w.tlcs_read_ctx));
-        const uint32_t vec_count =
-            (blk_rows + static_cast<uint32_t>(kDefaultVectorSize) - 1U) /
-            static_cast<uint32_t>(kDefaultVectorSize);
-        const uint32_t vecs_per_slice = (vec_count + slices - 1U) / slices;
-        if (static_cast<uint64_t>(si) * vecs_per_slice * kDefaultVectorSize >=
-            blk_rows) {
-          continue;
-        }
-      }
-      std::vector<std::shared_ptr<TlcsFile::BufferPin>> block_pins;
-      std::vector<std::shared_ptr<TlcsFile::PinnedForBpBlock>> block_forbp_pins;
-      RETURN_IF_FAIL(RunAllocSafe(
-          [&]() {
-            block_pins.assign(col_count, nullptr);
-            block_forbp_pins.assign(col_count, nullptr);
-          },
-          "tlcs block pins alloc failed"));
-      // Columns without a FOR/BP pin are pinned together, so an unmapped
-      // block reads their streams through coalesced windows.
-      constexpr size_t kPinBatch = 16;
-      std::array<slot_t, kPinBatch> batch_cols{};
-      std::array<size_t, kPinBatch> batch_ocs{};
-      std::array<TlcsFile::BufferPin, kPinBatch> batch_pins{};
-      size_t batch_n = 0;
-      const auto flush_pins = [&]() -> Status {
-        if (batch_n == 0) {
-          return Status::kSuccess;
-        }
-        RETURN_IF_FAIL(morsel_tlcs_->PinBlockColumns(
-            bi, std::span<const slot_t>(batch_cols.data(), batch_n),
-            table_->GetSchema(),
-            std::span<TlcsFile::BufferPin>(batch_pins.data(), batch_n),
-            &w.tlcs_read_ctx));
-        for (size_t j = 0; j < batch_n; ++j) {
-          TlcsFile::BufferPin& pin = batch_pins[j];
-          if (!pin.IsPinned() || pin.Chunk() == nullptr) {
-            return Status::kCorrupt;
+        std::vector<std::shared_ptr<TlcsFile::BufferPin>> block_pins;
+        std::vector<std::shared_ptr<TlcsFile::PinnedForBpBlock>>
+            block_forbp_pins;
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              block_pins.assign(col_count, nullptr);
+              block_forbp_pins.assign(col_count, nullptr);
+            },
+            "tlcs block pins alloc failed"));
+        // Columns without a FOR/BP pin are pinned together, so an unmapped
+        // block reads their streams through coalesced windows.
+        constexpr size_t kPinBatch = 16;
+        std::array<slot_t, kPinBatch> batch_cols{};
+        std::array<size_t, kPinBatch> batch_ocs{};
+        std::array<TlcsFile::BufferPin, kPinBatch> batch_pins{};
+        size_t batch_n = 0;
+        const auto flush_pins = [&]() -> Status {
+          if (batch_n == 0) {
+            return Status::kSuccess;
           }
-          std::shared_ptr<TlcsFile::BufferPin> shared_pin;
-          RETURN_IF_FAIL(RunAllocSafe(
-              [&]() {
-                shared_pin =
-                    std::make_shared<TlcsFile::BufferPin>(std::move(pin));
-              },
-              "tlcs buffer pin alloc failed"));
-          block_pins[batch_ocs[j]] = std::move(shared_pin);
-        }
-        batch_n = 0;
-        return Status::kSuccess;
-      };
-      for (size_t oc = 0; oc < col_count; ++oc) {
-        const slot_t tc = TableColumnSlot(oc);
-        const Column& sc = output_schema_.GetColumn(oc);
-        const ValueType ct = sc.Type();
-        if ((ct == ValueType::kInt64 || ct == ValueType::kDate) &&
-            !sc.IsUnsigned() && !sc.IsBool()) {
-          ASSIGN_OR_RETURN(std::optional<TlcsFile::PinnedForBpBlock>, forbp_opt,
-                           morsel_tlcs_->TryPinBlockForBp(
-                               bi, tc, table_->GetSchema(), &w.tlcs_read_ctx));
-          if (forbp_opt.has_value() && forbp_opt->IsPinned()) {
-            std::shared_ptr<TlcsFile::PinnedForBpBlock> shared_forbp;
+          RETURN_IF_FAIL(morsel_tlcs_->PinBlockColumns(
+              bi, std::span<const slot_t>(batch_cols.data(), batch_n),
+              table_->GetSchema(),
+              std::span<TlcsFile::BufferPin>(batch_pins.data(), batch_n),
+              &w.tlcs_read_ctx));
+          for (size_t j = 0; j < batch_n; ++j) {
+            TlcsFile::BufferPin& pin = batch_pins[j];
+            if (!pin.IsPinned() || pin.Chunk() == nullptr) {
+              return Status::kCorrupt;
+            }
+            std::shared_ptr<TlcsFile::BufferPin> shared_pin;
             RETURN_IF_FAIL(RunAllocSafe(
                 [&]() {
-                  shared_forbp = std::make_shared<TlcsFile::PinnedForBpBlock>(
-                      std::move(*forbp_opt));
+                  shared_pin =
+                      std::make_shared<TlcsFile::BufferPin>(std::move(pin));
                 },
-                "tlcs forbp pin alloc failed"));
-            block_forbp_pins[oc] = std::move(shared_forbp);
-            continue;
+                "tlcs buffer pin alloc failed"));
+            block_pins[batch_ocs[j]] = std::move(shared_pin);
+          }
+          batch_n = 0;
+          return Status::kSuccess;
+        };
+        for (size_t oc = 0; oc < col_count; ++oc) {
+          const slot_t tc = TableColumnSlot(oc);
+          const Column& sc = output_schema_.GetColumn(oc);
+          const ValueType ct = sc.Type();
+          if ((ct == ValueType::kInt64 || ct == ValueType::kDate) &&
+              !sc.IsUnsigned() && !sc.IsBool()) {
+            ASSIGN_OR_RETURN(
+                std::optional<TlcsFile::PinnedForBpBlock>, forbp_opt,
+                morsel_tlcs_->TryPinBlockForBp(bi, tc, table_->GetSchema(),
+                                               &w.tlcs_read_ctx));
+            if (forbp_opt.has_value() && forbp_opt->IsPinned()) {
+              std::shared_ptr<TlcsFile::PinnedForBpBlock> shared_forbp;
+              RETURN_IF_FAIL(RunAllocSafe(
+                  [&]() {
+                    shared_forbp = std::make_shared<TlcsFile::PinnedForBpBlock>(
+                        std::move(*forbp_opt));
+                  },
+                  "tlcs forbp pin alloc failed"));
+              block_forbp_pins[oc] = std::move(shared_forbp);
+              continue;
+            }
+          }
+          batch_cols[batch_n] = tc;
+          batch_ocs[batch_n] = oc;
+          if (++batch_n == kPinBatch) {
+            RETURN_IF_FAIL(flush_pins());
           }
         }
-        batch_cols[batch_n] = tc;
-        batch_ocs[batch_n] = oc;
-        if (++batch_n == kPinBatch) {
-          RETURN_IF_FAIL(flush_pins());
+        RETURN_IF_FAIL(flush_pins());
+        uint32_t block_rows = 0;
+        for (size_t oc = 0; oc < col_count; ++oc) {
+          const uint32_t rc = block_forbp_pins[oc] != nullptr
+                                  ? block_forbp_pins[oc]->RowCount()
+                                  : block_pins[oc]->Chunk()->row_count;
+          if (oc == 0) {
+            block_rows = rc;
+          } else if (rc != block_rows) {
+            return Status::kCorrupt;
+          }
         }
-      }
-      RETURN_IF_FAIL(flush_pins());
-      uint32_t block_rows = 0;
-      for (size_t oc = 0; oc < col_count; ++oc) {
-        const uint32_t rc = block_forbp_pins[oc] != nullptr
-                                ? block_forbp_pins[oc]->RowCount()
-                                : block_pins[oc]->Chunk()->row_count;
-        if (oc == 0) {
-          block_rows = rc;
-        } else if (rc != block_rows) {
-          return Status::kCorrupt;
+        const auto [slice_start, slice_end] =
+            compute_slice_bounds(block_rows, slice_count, si);
+        if (slice_start >= slice_end) {
+          skip_rest_of_block(bi, morsel_idx);
+          continue;
         }
+        w.tlcs_pins = std::move(block_pins);
+        w.tlcs_forbp_pins = std::move(block_forbp_pins);
+        w.tlcs_block_idx = bi;
+        w.tlcs_row_cursor = slice_start;
+        w.tlcs_row_count = block_rows;
+        w.tlcs_row_end = slice_end;
+        w.has_tlcs_block = true;
+        w.tlcs_started = true;
       }
-      uint32_t slice_start = 0;
-      uint32_t slice_end = block_rows;
-      if (slices > 1) {
-        const uint32_t vec_count =
-            (block_rows + static_cast<uint32_t>(kDefaultVectorSize) - 1U) /
-            static_cast<uint32_t>(kDefaultVectorSize);
-        const uint32_t vecs_per_slice = (vec_count + slices - 1U) / slices;
-        const uint64_t s0 =
-            static_cast<uint64_t>(si) * vecs_per_slice * kDefaultVectorSize;
-        const uint64_t s1 = static_cast<uint64_t>(si + 1U) * vecs_per_slice *
-                            kDefaultVectorSize;
-        slice_start = static_cast<uint32_t>(std::min<uint64_t>(block_rows, s0));
-        slice_end = static_cast<uint32_t>(std::min<uint64_t>(block_rows, s1));
-      }
-      if (slice_start >= slice_end) {
-        continue;
-      }
-      w.tlcs_pins = std::move(block_pins);
-      w.tlcs_forbp_pins = std::move(block_forbp_pins);
-      w.tlcs_block_idx = bi;
-      w.tlcs_row_cursor = slice_start;
-      w.tlcs_row_count = block_rows;
-      w.tlcs_row_end = slice_end;
-      w.has_tlcs_block = true;
-      w.tlcs_started = true;
     }
 
     const uint32_t r0 = w.tlcs_row_cursor;
@@ -13353,9 +13414,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             std::memory_order_relaxed);
         if (w.parachute_sel.empty()) {
           w.tlcs_row_cursor = r0 + take;
-          if (w.tlcs_row_cursor >= w.tlcs_row_end) {
-            clear_tlcs_block();
-          }
+          finish_slice_if_done();
           continue;
         }
         has_parachute_sel = true;
@@ -13715,9 +13774,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       if (w.filter_sel.empty()) {
         out->Reset();
         w.tlcs_row_cursor = r0 + take;
-        if (w.tlcs_row_cursor >= w.tlcs_row_end) {
-          clear_tlcs_block();
-        }
+        finish_slice_if_done();
         continue;
       }
       const uint32_t sel_n = static_cast<uint32_t>(w.filter_sel.size());
@@ -13771,9 +13828,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
     }
     rewind_arena.Release();
     w.tlcs_row_cursor = r0 + take;
-    if (w.tlcs_row_cursor >= w.tlcs_row_end) {
-      clear_tlcs_block();
-    }
+    finish_slice_if_done();
+    keep_pins = true;
     return true;
   }
 }
