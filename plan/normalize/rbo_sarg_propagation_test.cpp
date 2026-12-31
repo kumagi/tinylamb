@@ -4576,6 +4576,8 @@ TEST(RboSargPropagationTest, EquiFilterPropagatesAcrossOuterAndInnerGroupBy) {
   const auto [l_c1, l_c2, l_p] = run_cte_join(
       LO::kOuterJoin, 0, true, AggregationType::kAvg, /*cte_may_throw=*/false,
       /*run_cte_pass=*/true, true, false, false, false);
+  // SUM(INT64) can overflow in a group the LEFT JOIN leaves unmatched, so the
+  // filter must not reach c2 (nor, through Step 4, the producer).
   const auto [ls_c1, ls_c2, ls_p] = run_cte_join(
       LO::kOuterJoin, 0, true, AggregationType::kSum, /*cte_may_throw=*/true,
       /*run_cte_pass=*/true, true, false, false, false);
@@ -4592,8 +4594,12 @@ TEST(RboSargPropagationTest, EquiFilterPropagatesAcrossOuterAndInnerGroupBy) {
   const auto [f_c1, f_c2, f_p] =
       run_cte_join(LO::kOuterJoin, 2, true, AggregationType::kAvg, false, false,
                    true, false, false, false);
-  // INNER JOIN propagates across GROUP BY (SUM).
+  // INNER JOIN propagates across GROUP BY (AVG never raises) but not across
+  // SUM(INT64), whose pruned unmatched groups could overflow.
   const auto [i_c1, i_c2, i_p] =
+      run_cte_join(LO::kJoin, 0, true, AggregationType::kAvg, false, true, true,
+                   false, false, false);
+  const auto [is_c1, is_c2, is_p] =
       run_cte_join(LO::kJoin, 0, true, AggregationType::kSum, true, true, true,
                    false, false, false);
   // Keyless aggregate (non-grouping key) refuses propagation.
@@ -4614,7 +4620,10 @@ TEST(RboSargPropagationTest, EquiFilterPropagatesAcrossOuterAndInnerGroupBy) {
 
   EXPECT_TRUE(lo_c2);
   EXPECT_TRUE(l_p);
-  EXPECT_TRUE(ls_p);
+  EXPECT_FALSE(ls_c2);
+  EXPECT_FALSE(ls_p);
+  EXPECT_FALSE(is_c2);
+  EXPECT_FALSE(is_p);
   EXPECT_FALSE(r_no_c2);
   EXPECT_FALSE(l_rev_c1);
   EXPECT_FALSE(f_c2);

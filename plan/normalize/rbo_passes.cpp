@@ -6852,6 +6852,11 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
           break;
         }
         const LogicalNode& agg_in = *(*rhs_target)->kids[0];
+        // The propagated filter drops whole groups the join would only have
+        // left unmatched, so every aggregate must be total. AVG over
+        // INT64/UINT64/DOUBLE accumulates in Int128 / ExactF64Sum and never
+        // raises; SUM raises on INT64/UINT64 overflow and on a DOUBLE total
+        // that overflows to +-Inf (FinalizeInt64Sum / TryFinishTotal).
         const bool targets_ok = rg::all_of(re.target_list, [&](const NE& t) {
           if (AggTargetSafeToDrop(m, agg_in, t)) {
             return true;
@@ -6862,8 +6867,8 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
           const auto& a = t.expression->AsAggregateExpression();
           if (!rd::SimpleAgg(a) ||
               a.GetNullHandling() != NullHandling::kDefault ||
-              !rd::OneOf(a.GetType(), AT::kSum, AT::kAvg) || !a.Child() ||
-              !rd::IsCol(a.Child()) || CteExprHasHardThrow(m, a.Child())) {
+              a.GetType() != AT::kAvg || !a.Child() || !rd::IsCol(a.Child()) ||
+              CteExprHasHardThrow(m, a.Child())) {
             return false;
           }
           const Column* cm = rd::LookupMemoCol(m, rd::ColOf(a.Child()));
