@@ -6833,9 +6833,13 @@ struct OocGroupAggSink::CompactState {
   static constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
   static constexpr uint64_t kMinDenseSpan = 256;
   static constexpr uint64_t kMaxDenseSpan = 16384;
+  static constexpr uint64_t kHardMaxDenseSpan = uint64_t{1} << 20;
   static constexpr uint64_t kMaxDenseSpan2 = 65536;
-  static_assert(PipelineGroupTable::FitsGroupIds(kMaxDenseSpan, 1));  // NULL
-  static_assert(PipelineGroupTable::FitsGroupIds(kMaxDenseSpan2, 1));
+  static constexpr uint64_t kHardMaxDenseSpan2 = uint64_t{1} << 20;
+  static constexpr size_t kDenseBudgetDivisor = 8;
+  static_assert(PipelineGroupTable::FitsGroupIds(kHardMaxDenseSpan,
+                                                 1));  // NULL
+  static_assert(PipelineGroupTable::FitsGroupIds(kHardMaxDenseSpan2, 1));
   static constexpr size_t kDenseSlotBytes = sizeof(uint32_t);
   struct BucketEntry {
     uint32_t gid{kEmptyBucket};
@@ -8197,28 +8201,68 @@ struct OocGroupAggSink::CompactState {
     std::fill(agg_expected_types.begin(), agg_expected_types.end(), VT::kNull);
   }
 
-  [[nodiscard]] static size_t ChooseDenseSpan(size_t budget_bytes,
-                                              size_t used_bytes, bool shared,
-                                              size_t shared_total,
-                                              size_t shared_limit) noexcept {
-    size_t span = kMaxDenseSpan;
-    while (span >= kMinDenseSpan) {
-      const size_t bytes = span * kDenseSlotBytes;
-      const bool local_ok =
-          budget_bytes == 0 || !WillAddExceed(used_bytes, bytes, budget_bytes);
-      const bool shared_ok = !shared || shared_limit == 0 ||
-                             !WillAddExceed(shared_total, bytes, shared_limit);
-      if (local_ok && shared_ok) {
-        return span;
-      }
-      span >>= 1;
+  [[nodiscard]] static size_t ComputeDenseBudgetCap(
+      size_t budget_bytes, size_t used_bytes, bool shared, size_t shared_total,
+      size_t shared_limit, size_t worker_count, uint64_t default_cap,
+      uint64_t hard_cap) noexcept {
+    if (budget_bytes == 0 && (!shared || shared_limit == 0)) {
+      return static_cast<size_t>(default_cap);
     }
-    return 0;
+    uint64_t cap = hard_cap;
+    if (budget_bytes > 0) {
+      if (used_bytes >= budget_bytes) {
+        return 0;
+      }
+      const size_t avail = budget_bytes - used_bytes;
+      const uint64_t ratio_slots =
+          static_cast<uint64_t>(budget_bytes / kDenseBudgetDivisor) /
+          kDenseSlotBytes;
+      const uint64_t avail_slots =
+          static_cast<uint64_t>(avail) / kDenseSlotBytes;
+      cap = std::min(cap, std::min(ratio_slots, avail_slots));
+    }
+    if (shared && shared_limit > 0) {
+      if (shared_total >= shared_limit) {
+        return 0;
+      }
+      const size_t s_avail = shared_limit - shared_total;
+      const size_t workers = std::max<size_t>(1, worker_count);
+      const uint64_t s_ratio_slots =
+          static_cast<uint64_t>((shared_limit / kDenseBudgetDivisor) /
+                                workers) /
+          kDenseSlotBytes;
+      const uint64_t s_avail_slots =
+          static_cast<uint64_t>(s_avail) / kDenseSlotBytes;
+      cap = std::min(cap, std::min(s_ratio_slots, s_avail_slots));
+    }
+    return static_cast<size_t>(cap);
+  }
+
+  [[nodiscard]] static size_t ChooseDenseSpan(
+      size_t budget_bytes, size_t used_bytes, bool shared, size_t shared_total,
+      size_t shared_limit, size_t worker_count = 1,
+      uint64_t max_span = kMaxDenseSpan) noexcept {
+    const size_t cap =
+        ComputeDenseBudgetCap(budget_bytes, used_bytes, shared, shared_total,
+                              shared_limit, worker_count, kMaxDenseSpan,
+                              std::min<uint64_t>(max_span, kHardMaxDenseSpan));
+    if (cap < kMinDenseSpan) {
+      return 0;
+    }
+    return std::bit_floor(cap);
+  }
+
+  [[nodiscard]] static size_t ChooseDenseSpan2Cap(
+      size_t budget_bytes, size_t used_bytes, bool shared, size_t shared_total,
+      size_t shared_limit, size_t worker_count = 1) noexcept {
+    return ComputeDenseBudgetCap(budget_bytes, used_bytes, shared, shared_total,
+                                 shared_limit, worker_count, kMaxDenseSpan2,
+                                 kHardMaxDenseSpan2);
   }
 
   bool TryActivateDense(int64_t first_valid_key, size_t span = kMaxDenseSpan) {
     if (ng != 1 || num_groups != 0 || dense_active || !buckets.empty() ||
-        span < kMinDenseSpan || span > kMaxDenseSpan) {
+        span < kMinDenseSpan || span > kHardMaxDenseSpan) {
       return false;
     }
     if (first_valid_key >= 0 && std::cmp_less(first_valid_key, span)) {
@@ -8243,13 +8287,13 @@ struct OocGroupAggSink::CompactState {
   }
 
   // Plan bounded 2-key dense axes with one trailing NULL coordinate per axis
-  // so `(s0 + 1) * (s1 + 1) <= min(max_slots, kMaxDenseSpan2)`.
+  // so `(s0 + 1) * (s1 + 1) <= min(max_slots, kHardMaxDenseSpan2)`.
   [[nodiscard]] static bool PlanDense2(int64_t lo0, int64_t hi0, int64_t lo1,
                                        int64_t hi1, size_t max_slots,
                                        int64_t* base0_out, size_t* span0_out,
                                        int64_t* base1_out,
                                        size_t* span1_out) noexcept {
-    const size_t cap = std::min<size_t>(max_slots, kMaxDenseSpan2);
+    const size_t cap = std::min<size_t>(max_slots, kHardMaxDenseSpan2);
     if (cap < 4 || lo0 > hi0 || lo1 > hi1) {
       return false;
     }
@@ -8305,8 +8349,9 @@ struct OocGroupAggSink::CompactState {
   bool TryActivateDense2(int64_t base0, size_t span0, int64_t base1,
                          size_t span1) {
     if (ng != 2 || num_groups != 0 || dense_active || !buckets.empty() ||
-        span0 == 0 || span1 == 0 || span0 >= kMaxDenseSpan2 ||
-        span1 >= kMaxDenseSpan2 || (span0 + 1) > kMaxDenseSpan2 / (span1 + 1)) {
+        span0 == 0 || span1 == 0 || span0 >= kHardMaxDenseSpan2 ||
+        span1 >= kHardMaxDenseSpan2 ||
+        (span0 + 1) > kHardMaxDenseSpan2 / (span1 + 1)) {
       return false;
     }
     const size_t stride1 = span1 + 1;
@@ -21004,30 +21049,90 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       chunk_key_types[0] != VT::kDouble && compact_->Empty() &&
       compact_->buckets.empty() && !partition_.Partitioned() && !always_spill &&
       !key_all_null[0] && active_rows > 0) {
-    std::optional<int64_t> first_valid_key;
+    bool found0 = false;
+    int64_t lo0 = 0;
+    int64_t hi0 = 0;
+    const int64_t* kp0 = key_ptrs[0];
+    const bool hn0 = key_has_nulls[0];
     for (size_t idx = 0; idx < active_rows; ++idx) {
       const size_t phys_r = rows[idx];
-      if (!(key_has_nulls[0] && key_is_null(0, phys_r))) {
-        first_valid_key = key_ptrs[0][phys_r];
-        break;
+      if (!hn0 || !key_is_null(0, phys_r)) {
+        const int64_t v = kp0[phys_r];
+        if (!found0) {
+          lo0 = hi0 = v;
+          found0 = true;
+        } else {
+          if (v < lo0) lo0 = v;
+          if (v > hi0) hi0 = v;
+        }
       }
     }
-    if (first_valid_key.has_value()) {
-      size_t span = CompactState::ChooseDenseSpan(
+    if (found0) {
+      const size_t cap = CompactState::ChooseDenseSpan(
           budget_bytes_, mem_bytes_, partition_.Shared(),
-          partition_.TotalWith(mem_bytes_), partition_.Limit());
-      while (span >= CompactState::kMinDenseSpan) {
-        const size_t dense_bytes = span * CompactState::kDenseSlotBytes;
-        if (!grant_cache_.has_value() || grant_cache_->Reserve(dense_bytes)) {
-          if (compact_->TryActivateDense(*first_valid_key, span)) {
-            ChargeMemBytes(dense_bytes);
-            ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
-          } else if (grant_cache_.has_value()) {
-            grant_cache_->Release(dense_bytes);
+          partition_.TotalWith(mem_bytes_), partition_.Limit(), worker_count_,
+          CompactState::kHardMaxDenseSpan);
+      const uint64_t diff =
+          static_cast<uint64_t>(hi0) - static_cast<uint64_t>(lo0);
+      const uint64_t max_sparse_span =
+          active_rows > UINT64_MAX / 16ULL
+              ? UINT64_MAX
+              : std::max<uint64_t>(active_rows * 16ULL,
+                                   CompactState::kMinDenseSpan);
+      if (cap >= CompactState::kMinDenseSpan && diff < cap &&
+          (diff + 1ULL) <= max_sparse_span) {
+        const uint64_t obs = diff + 1ULL;
+        int64_t anchor = lo0;
+        uint64_t want = obs;
+        if (group_key_slots_[0].has_value() &&
+            chunk_key_types[0] == VT::kInt64) {
+          const ZoneMap* zm = input.ZoneMapAt(*group_key_slots_[0]);
+          if (zm != nullptr && zm->Minimum().has_value() &&
+              zm->Maximum().has_value() && zm->Minimum()->type == VT::kInt64 &&
+              zm->Maximum()->type == VT::kInt64 &&
+              !zm->Minimum()->IsUnsigned() && !zm->Maximum()->IsUnsigned()) {
+            const int64_t zlo = std::min(lo0, zm->Minimum()->AsInt64());
+            const int64_t zhi = std::max(hi0, zm->Maximum()->AsInt64());
+            const uint64_t zdiff =
+                static_cast<uint64_t>(zhi) - static_cast<uint64_t>(zlo);
+            if (zdiff < cap && (zdiff + 1ULL) <= max_sparse_span) {
+              anchor = zlo;
+              want = zdiff + 1ULL;
+            }
           }
-          break;
         }
-        span >>= 1;
+        size_t span = 0;
+        if (want <= CompactState::kMaxDenseSpan) {
+          span = std::min<size_t>(cap, CompactState::kMaxDenseSpan);
+        } else {
+          span = static_cast<size_t>(std::min<uint64_t>(
+              cap, std::bit_ceil(static_cast<size_t>(want))));
+        }
+        while (span >= CompactState::kMinDenseSpan && span >= obs) {
+          const int64_t use_anchor = span < want ? lo0 : anchor;
+          const size_t dense_bytes = span * CompactState::kDenseSlotBytes;
+          if (!grant_cache_.has_value() || grant_cache_->Reserve(dense_bytes)) {
+            bool activated = false;
+            const Status alloc_st = RunAllocSafeWithRollback(
+                [&]() -> Status {
+                  activated = compact_->TryActivateDense(use_anchor, span);
+                  return Status::kSuccess;
+                },
+                [&]() noexcept {
+                  if (grant_cache_.has_value()) {
+                    grant_cache_->Release(dense_bytes);
+                  }
+                });
+            if (alloc_st.ok() && activated) {
+              ChargeMemBytes(dense_bytes);
+              ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+            } else if (alloc_st.ok() && grant_cache_.has_value()) {
+              grant_cache_->Release(dense_bytes);
+            }
+            break;
+          }
+          span >>= 1;
+        }
       }
     }
   } else if (ng == 2 && !in_fused_map_drain_ && !compact_->dense_active &&
@@ -21077,20 +21182,15 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
     }
     if (found0 && found1) {
-      size_t max_slots = CompactState::kMaxDenseSpan2;
-      auto fits_budget = [&](size_t slots) noexcept -> bool {
-        const size_t bytes = slots * CompactState::kDenseSlotBytes;
-        const bool local_ok = budget_bytes_ == 0 ||
-                              !WillAddExceed(mem_bytes_, bytes, budget_bytes_);
-        const bool shared_ok = !partition_.Shared() ||
-                               partition_.Limit() == 0 ||
-                               !WillAddExceed(partition_.TotalWith(mem_bytes_),
-                                              bytes, partition_.Limit());
-        return local_ok && shared_ok;
-      };
-      while (max_slots >= 4 && !fits_budget(max_slots)) {
-        max_slots >>= 1;
-      }
+      const size_t budget_cap = CompactState::ChooseDenseSpan2Cap(
+          budget_bytes_, mem_bytes_, partition_.Shared(),
+          partition_.TotalWith(mem_bytes_), partition_.Limit(), worker_count_);
+      const size_t sparse_cap =
+          active_rows > SIZE_MAX / 64U
+              ? SIZE_MAX
+              : std::max<size_t>(CompactState::kMinDenseSpan,
+                                 active_rows * 64U);
+      const size_t max_slots = std::min(budget_cap, sparse_cap);
       int64_t zlo0 = lo0;
       int64_t zhi0 = hi0;
       int64_t zlo1 = lo1;

@@ -274,6 +274,7 @@ class OocDistinctSink final : public PipelineSink {
     DistinctFlatIndex index;
     std::vector<Row> unique_rows;
     FlatHashMap<int64_t, uint8_t> int_seen;
+    size_t int_seen_bytes{0};
     ValueType int_seen_type{ValueType::kNull};
     bool int_null_seen{false};
     bool int_seen_disabled{false};
@@ -1084,6 +1085,25 @@ class PipelineJoinHashIndex {
   static constexpr size_t kMinDirectBuildRows = 64;
   static constexpr uint64_t kMaxDirectArraySpan = uint64_t{1} << 20;
   static constexpr uint64_t kMaxDirectBitsetSpan = uint64_t{1} << 20;
+  static constexpr uint64_t kHardMaxDirectArraySpan = uint64_t{1} << 24;
+  static constexpr uint64_t kHardMaxDirectBitsetSpan = uint64_t{1} << 27;
+  // Shared (single-copy) direct-index span caps derived from operator budget.
+  // Returns the legacy default when budget_bytes == 0 (unbounded/test callers).
+  [[nodiscard]] static constexpr uint64_t DirectArraySpanCap(
+      size_t budget_bytes) noexcept {
+    if (budget_bytes == 0) return kMaxDirectArraySpan;
+    const uint64_t slots =
+        static_cast<uint64_t>(budget_bytes / 4U) / sizeof(uint32_t);
+    return std::min<uint64_t>(kHardMaxDirectArraySpan, slots);
+  }
+  [[nodiscard]] static constexpr uint64_t DirectBitsetSpanCap(
+      size_t budget_bytes) noexcept {
+    if (budget_bytes == 0) return kMaxDirectBitsetSpan;
+    const uint64_t words =
+        static_cast<uint64_t>(budget_bytes / 4U) / sizeof(uint64_t);
+    constexpr uint64_t kMaxWords = kHardMaxDirectBitsetSpan / 64U;
+    return std::min<uint64_t>(words, kMaxWords) * 64U;
+  }
   enum class KeyMode : uint8_t { kInt64, kBytes };
   enum class DirectMode : uint8_t { kNone = 0, kArray, kBitset };
   struct Int64Slots {

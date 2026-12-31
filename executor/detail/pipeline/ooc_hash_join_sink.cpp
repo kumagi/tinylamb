@@ -9859,18 +9859,23 @@ Status PipelineJoinHashIndex::BuildIntegers(
     }
     const uint64_t span_minus_1 =
         static_cast<uint64_t>(max_k) - static_cast<uint64_t>(min_k);
+    const size_t op_budget = ctx != nullptr ? ctx->OperatorBudgetBytes() : 0;
+    const uint64_t bitset_cap = DirectBitsetSpanCap(op_budget);
+    const uint64_t array_cap = DirectArraySpanCap(op_budget);
     const bool can_bitset =
-        existence_only && span_minus_1 < kMaxDirectBitsetSpan &&
+        existence_only && span_minus_1 < bitset_cap &&
         non_null_count <= UINT64_MAX / 16 &&
         (span_minus_1 + 1) <= std::max<uint64_t>(non_null_count * 16, 1024);
     const size_t ht_slots = JoinSlotCount(n);
-    const size_t ht_slot_bytes =
-        ht_slots == SIZE_MAX ? SIZE_MAX : ht_slots * sizeof(FlatAoS16Slot);
+    const size_t max_array_slots_from_ht =
+        (ht_slots == SIZE_MAX || ht_slots > SIZE_MAX / sizeof(FlatAoS16Slot))
+            ? (SIZE_MAX / sizeof(uint32_t))
+            : ((ht_slots * sizeof(FlatAoS16Slot)) / sizeof(uint32_t));
     const bool can_array =
-        !can_bitset && span_minus_1 < kMaxDirectArraySpan &&
+        !can_bitset && span_minus_1 < array_cap &&
         non_null_count <= UINT64_MAX / 4 &&
         (span_minus_1 + 1) <= std::max<uint64_t>(non_null_count * 4, 256) &&
-        (span_minus_1 + 1) * sizeof(uint32_t) <= ht_slot_bytes;
+        (span_minus_1 + 1) <= max_array_slots_from_ht;
     if (can_bitset || can_array) {
       mode_ = KeyMode::kInt64;
       mask_ = 0;

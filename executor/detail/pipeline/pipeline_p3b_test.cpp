@@ -2061,7 +2061,7 @@ TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
     SCOPED_TRACE(static_cast<int>(mode));
     const bool limited = mode == Mode::kLimitedTopK;
     TestKnobsGuard knobs(limited                     ? 640ULL << 10
-                         : mode == Mode::kDenyBudget ? 512ULL << 10
+                         : mode == Mode::kDenyBudget ? 416ULL << 10
                                                      : grant_bytes);
     QueryMemoryCoordinator coord(nullptr);
     ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
@@ -2102,7 +2102,9 @@ TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
       ctx.grant.ReleaseConsumed(held);
 
       EXPECT_EQ(metrics.Snapshot().op_peak_bytes > resident,
-                mode == Mode::kAdmit || limited);
+                mode == Mode::kAdmit || limited)
+          << "resident=" << resident
+          << " op_peak=" << metrics.Snapshot().op_peak_bytes;
       EXPECT_LT(ctx.grant.UsedBytes(), resident);
       ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
       DataChunk output;
@@ -11413,6 +11415,275 @@ TEST(PipelineP3bTest, DistinctAndSetOpRehashGrowthUsesExactOverflowAdd) {
   EXPECT_LE(setop_granted, budget.SoftLimit());
   EXPECT_NE(setop_granted & (setop_granted - 1), 0U);
   EXPECT_EQ(setop_spilled, 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggDenseSpanBudgetRatioSparseAndTiny) {
+  auto drain_rows = [](OocGroupAggSink& sink, PipelineContext& ctx) {
+    EXPECT_SUCCESS(sink.Combine(&ctx));
+    auto src_or = sink.Finalize(&ctx);
+    EXPECT_TRUE(src_or.HasValue());
+    std::vector<Row> rows;
+    if (!src_or.HasValue()) return rows;
+    EXPECT_SUCCESS(src_or.Value()->Open(&ctx));
+    DataChunk out;
+    while (true) {
+      auto more_or = TestNextChunk(*src_or.Value(), &ctx, &out, 1024);
+      EXPECT_TRUE(more_or.HasValue());
+      if (!more_or.HasValue() || !more_or.Value()) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        rows.push_back(out.RowAt(r));
+      }
+    }
+    return rows;
+  };
+
+  const Schema in1(
+      "t1", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out1(
+      "o1", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64),
+             Column("s", ValueType::kInt64)});
+  const AggregateExpression cnt_agg(AggregationType::kCount,
+                                    ConstantValueExp(Value(int64_t{1})));
+  const AggregateExpression sum_agg(AggregationType::kSum, ColumnValueExp("v"));
+
+  auto run_1key = [&](size_t op_budget, const std::vector<int64_t>& keys,
+                      std::vector<Row>* out_rows,
+                      OocTelemetrySnapshot* stats_out) {
+    QueryMemoryCoordinator coord;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(op_budget));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics);
+    auto sink = std::make_shared<OocGroupAggSink>(
+        in1, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<const AggregateExpression*>{&cnt_agg, &sum_agg}, out1);
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    for (size_t base = 0; base < keys.size(); base += 1024) {
+      const size_t end = std::min(keys.size(), base + 1024);
+      DataChunk chunk(in1, end - base);
+      for (size_t i = base; i < end; ++i) {
+        chunk.Append(Row({Value(keys[i]), Value(int64_t{3})}));
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+    }
+
+    *out_rows = drain_rows(*sink, ctx);
+    sink.reset();
+    *stats_out = metrics.Snapshot();
+
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  };
+
+  std::vector<int64_t> dense_1k;
+  dense_1k.reserve(24000);
+  for (int64_t i = 0; i < 24000; ++i) {
+    dense_1k.push_back(i);
+  }
+  std::vector<Row> r1_big, r1_tiny, r1_sparse;
+  OocTelemetrySnapshot s1_big{}, s1_tiny{}, s1_sparse{};
+  run_1key(size_t{32} << 20, dense_1k, &r1_big, &s1_big);
+  run_1key(size_t{32} << 10, dense_1k, &r1_tiny, &s1_tiny);
+  run_1key(size_t{32} << 20, {0, 1'000'000}, &r1_sparse, &s1_sparse);
+
+  EXPECT_EQ(r1_big.size(), 24000U);
+  EXPECT_EQ(s1_big.spill_bytes, 0U);
+  EXPECT_EQ(r1_tiny.size(), 24000U);
+  EXPECT_GT(s1_tiny.spill_bytes, 0U);
+  EXPECT_EQ(r1_sparse.size(), 2U);
+  EXPECT_LT(s1_sparse.op_peak_bytes, size_t{512} << 10);
+
+  const Schema in2(
+      "t2", {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+             Column("v", ValueType::kInt64)});
+  const Schema out2(
+      "o2", {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+             Column("s", ValueType::kInt64)});
+  auto run_2key = [&](size_t op_budget,
+                      const std::vector<std::pair<int64_t, int64_t>>& keys,
+                      std::vector<Row>* out_rows,
+                      OocTelemetrySnapshot* stats_out) {
+    QueryMemoryCoordinator coord;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(op_budget));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics);
+    auto sink = std::make_shared<OocGroupAggSink>(
+        in2,
+        std::vector<Expression>{ColumnValueExp("k0"), ColumnValueExp("k1")},
+        std::vector<const AggregateExpression*>{&sum_agg}, out2);
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    for (size_t base = 0; base < keys.size(); base += 1024) {
+      const size_t end = std::min(keys.size(), base + 1024);
+      DataChunk chunk(in2, end - base);
+      for (size_t i = base; i < end; ++i) {
+        chunk.Append(Row(
+            {Value(keys[i].first), Value(keys[i].second), Value(int64_t{2})}));
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+    }
+
+    *out_rows = drain_rows(*sink, ctx);
+    sink.reset();
+    *stats_out = metrics.Snapshot();
+
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  };
+
+  std::vector<std::pair<int64_t, int64_t>> dense_2k;
+  dense_2k.reserve(2000);
+  for (int64_t i = 0; i < 2000; ++i) {
+    dense_2k.emplace_back(i % 200, (i * 7) % 500);
+  }
+  std::vector<Row> r2_big, r2_tiny, r2_sparse;
+  OocTelemetrySnapshot s2_big{}, s2_tiny{}, s2_sparse{};
+  run_2key(size_t{32} << 20, dense_2k, &r2_big, &s2_big);
+  run_2key(size_t{32} << 10, dense_2k, &r2_tiny, &s2_tiny);
+  run_2key(size_t{32} << 20, {{0, 0}, {500000, 1}}, &r2_sparse, &s2_sparse);
+
+  EXPECT_EQ(r2_big.size(), 1000U);
+  EXPECT_EQ(s2_big.spill_bytes, 0U);
+  EXPECT_EQ(r2_tiny.size(), 1000U);
+  EXPECT_GT(s2_tiny.spill_bytes, 0U);
+  EXPECT_EQ(r2_sparse.size(), 2U);
+  EXPECT_LT(s2_sparse.op_peak_bytes, size_t{512} << 10);
+}
+
+TEST(PipelineP3bTest, DistinctIntSeenBudgetCapAndZeroLeak) {
+  const Schema sc("d", {Column("k", ValueType::kInt64)});
+  auto run_distinct = [&](size_t op_budget, size_t workers, bool preserve_order,
+                          size_t n_distinct, size_t reps, bool expect_spill) {
+    QueryMemoryCoordinator coord;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(op_budget));
+    PipelineContext ctx(nullptr, std::move(grant), workers);
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics);
+    auto sink = std::make_shared<OocDistinctSink>(
+        sc, std::vector<slot_t>{0}, "NativeDistinct", std::vector<Expression>{},
+        preserve_order);
+    if (!preserve_order) {
+      sink->SetEarlyStopLimit(n_distinct + 10);
+    }
+    ASSERT_SUCCESS(sink->Init(&ctx, workers));
+    DataChunk chunk(sc, 1024);
+    size_t tile_idx = 0;
+    for (size_t rep = 0; rep < reps; ++rep) {
+      for (size_t i = 0; i < n_distinct; ++i) {
+        chunk.Append(Row({Value(static_cast<int64_t>(i))}));
+        if (chunk.Size() == 1024) {
+          ASSERT_SUCCESS(
+              TestConsumeChunk(*sink, &ctx, tile_idx++ % workers, chunk));
+          chunk = DataChunk(sc, 1024);
+        }
+      }
+    }
+    if (chunk.Size() > 0) {
+      ASSERT_SUCCESS(
+          TestConsumeChunk(*sink, &ctx, tile_idx++ % workers, chunk));
+    }
+
+    const size_t used_before_combine = ctx.grant.UsedBytes();
+    ASSERT_SUCCESS(sink->Combine(&ctx));
+    const size_t used_after_combine = ctx.grant.UsedBytes();
+    if (!expect_spill) {
+      EXPECT_LT(used_after_combine, used_before_combine);
+    }
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    size_t got = 0;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 1024));
+      if (!more) break;
+      got += out.Size();
+    }
+    src.reset();
+    sink.reset();
+
+    EXPECT_EQ(got, n_distinct);
+    EXPECT_EQ(metrics.Snapshot().spill_bytes > 0U, expect_spill);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  };
+
+  run_distinct(size_t{32} << 20, 1, /*preserve_order=*/true, 4096, 3, false);
+  run_distinct(size_t{32} << 10, 1, /*preserve_order=*/true, 4096, 3, true);
+  run_distinct(size_t{32} << 20, 2, /*preserve_order=*/false, 4096, 3, false);
+  run_distinct(size_t{64} << 10, 2, /*preserve_order=*/false, 4096, 3, true);
+}
+
+TEST(PipelineP3bTest, WindowRankingTopKDensePartBudgetAndZeroLeak) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_win_dense_" + RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+  const Schema in_sc(
+      "w", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_sc(
+      "wo", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+             Column("rn", ValueType::kInt64)});
+  auto wf = std::make_shared<WindowFunctionCallExpression>();
+  wf->function = "ROW_NUMBER";
+  wf->partition_by = {ColumnValueExp("p")};
+  wf->order_by = {{.expression = ColumnValueExp("v"), .ascending = true}};
+  const std::vector<NamedExpression> outputs{{"rn", wf}};
+
+  auto run_win = [&](size_t op_budget, const std::vector<int64_t>& parts,
+                     size_t per_part, bool expect_spill) {
+    QueryMemoryCoordinator coord;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(op_budget));
+    PipelineContext ctx(&reader, std::move(grant), 1);
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics);
+    auto sink = std::make_shared<OocWindowSink>(
+        in_sc, out_sc, outputs, /*preserve_input_order=*/false,
+        /*spill_capable_plan=*/true, op_budget);
+    ASSERT_TRUE(sink->TryEnableRankingLimit(0, 2));
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    DataChunk chunk(in_sc, 1024);
+    for (const int64_t p : parts) {
+      for (size_t j = 0; j < per_part; ++j) {
+        chunk.Append(Row({Value(p), Value(static_cast<int64_t>(j))}));
+        if (chunk.Size() == 1024) {
+          ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+          chunk = DataChunk(in_sc, 1024);
+        }
+      }
+    }
+    if (chunk.Size() > 0) {
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
+    }
+
+    ASSERT_SUCCESS(sink->Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    size_t got_top2 = 0;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 1024));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        if (out.RowAt(r)[2].AsInt64() <= 2) {
+          ++got_top2;
+        }
+      }
+    }
+    src.reset();
+    sink.reset();
+
+    EXPECT_EQ(got_top2, parts.size() * 2);
+    EXPECT_EQ(metrics.Snapshot().spill_bytes > 0U, expect_spill);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  };
+
+  std::vector<int64_t> many_parts(5000);
+  std::iota(many_parts.begin(), many_parts.end(), 0);
+  run_win(size_t{32} << 20, many_parts, 3, false);
+  run_win(size_t{32} << 10, many_parts, 3, true);
+  run_win(size_t{32} << 20, {0, 100000, -100000, 1}, 3, false);
 }
 
 }  // namespace

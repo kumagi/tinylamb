@@ -15944,5 +15944,99 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3aTest, DirectSpanCapScalesWithBudgetAndRejectsSparse) {
+  using Index = PipelineJoinHashIndex;
+
+  EXPECT_EQ(Index::DirectArraySpanCap(0), Index::kMaxDirectArraySpan);
+  EXPECT_EQ(Index::DirectBitsetSpanCap(0), Index::kMaxDirectBitsetSpan);
+  EXPECT_EQ(Index::DirectArraySpanCap(15), 0U);
+  EXPECT_EQ(Index::DirectBitsetSpanCap(31), 0U);
+  EXPECT_EQ(Index::DirectArraySpanCap(size_t{4} << 20), uint64_t{1} << 18);
+  EXPECT_EQ(Index::DirectBitsetSpanCap(size_t{4} << 20), uint64_t{1} << 23);
+  EXPECT_EQ(Index::DirectArraySpanCap(size_t{64} << 20), uint64_t{1} << 22);
+  EXPECT_EQ(Index::DirectArraySpanCap(SIZE_MAX),
+            Index::kHardMaxDirectArraySpan);
+  EXPECT_EQ(Index::DirectBitsetSpanCap(SIZE_MAX),
+            Index::kHardMaxDirectBitsetSpan);
+
+  constexpr uint32_t kDenseRows = 1'100'000U;
+  std::vector<int64_t> dense_keys(kDenseRows);
+  for (uint32_t i = 0; i < kDenseRows; ++i) {
+    dense_keys[i] = static_cast<int64_t>(i) + 1;
+  }
+  TileColumnView dense_col;
+  dense_col.logical_type = ValueType::kInt64;
+  dense_col.phys_type = {.kind = PhysTypeKind::kI64};
+  dense_col.encoding = TileEncoding::kFlat;
+  dense_col.phys_rows = kDenseRows;
+  dense_col.data = dense_keys.data();
+  TileView dense_tile;
+  dense_tile.SetColumns(kDenseRows, {dense_col});
+
+  QueryMemoryCoordinator coord;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    Index idx;
+
+    ASSERT_SUCCESS(idx.BuildInt64Parallel(dense_tile, 0, 1, nullptr, &ctx));
+
+    EXPECT_EQ(idx.ViewDirectInt64().mode, Index::DirectMode::kArray);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{4} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    Index idx;
+
+    ASSERT_SUCCESS(idx.BuildInt64Parallel(dense_tile, 0, 1, nullptr, &ctx));
+
+    EXPECT_EQ(idx.ViewDirectInt64().mode, Index::DirectMode::kNone);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{4} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    Index idx;
+
+    ASSERT_SUCCESS(idx.BuildInt64Parallel(dense_tile, 0, 1, nullptr, &ctx,
+                                          /*existence_only=*/true));
+
+    EXPECT_EQ(idx.ViewDirectInt64().mode, Index::DirectMode::kBitset);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  {
+    std::vector<int64_t> sparse_keys(64);
+    for (size_t i = 0; i < sparse_keys.size(); ++i) {
+      sparse_keys[i] = static_cast<int64_t>(i) * 100'000;
+    }
+    sparse_keys[0] = std::numeric_limits<int64_t>::min();
+    sparse_keys[1] = std::numeric_limits<int64_t>::max();
+    TileColumnView sparse_col = dense_col;
+    sparse_col.phys_rows = static_cast<uint32_t>(sparse_keys.size());
+    sparse_col.data = sparse_keys.data();
+    TileView sparse_tile;
+    sparse_tile.SetColumns(static_cast<uint32_t>(sparse_keys.size()),
+                           {sparse_col});
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{256} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    Index idx;
+
+    ASSERT_SUCCESS(idx.BuildInt64Parallel(sparse_tile, 0, 1, nullptr, &ctx,
+                                          /*existence_only=*/true));
+
+    EXPECT_EQ(idx.ViewDirectInt64().mode, Index::DirectMode::kNone);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

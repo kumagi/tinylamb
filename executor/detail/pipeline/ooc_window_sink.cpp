@@ -6827,6 +6827,7 @@ Status DrainTopKStateToSorter(
                        ctx, input_schema, base_cols, group, budget_bytes,
                        ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
   if (*topk_state != nullptr) {
+    (*topk_state)->ReleaseDensePart(buffered_bytes, grant_cache);
     RETURN_IF_FAIL(local_sorter->MergeKeyOrders((*topk_state)->order_specs,
                                                 group.partition_by.size()));
     RETURN_IF_FAIL((*topk_state)->DrainToSorter(ctx, local_sorter.get()));
@@ -6935,12 +6936,29 @@ Status PackRowSliceToPinnedTile(const Schema& output_schema,
 }  // namespace
 
 struct OocWindowSink::RankingTopKState {
-  static constexpr uint64_t kDensePartSpan = 4096;
+  static constexpr uint64_t kMinDensePartSpan = 256;
+  static constexpr uint64_t kDefaultDensePartSpan = 4096;
+  static constexpr uint64_t kHardMaxDensePartSpan = 32768;
   // Dense mode starts with at most the NULL heap and assigns one ID per
   // in-range key. Only this bounded directory may narrow a heap position.
   using DenseId = uint16_t;
   static constexpr DenseId kEmptyPart = std::numeric_limits<DenseId>::max();
-  static_assert(kDensePartSpan < kEmptyPart);
+  static_assert(kHardMaxDensePartSpan < kEmptyPart);
+
+  [[nodiscard]] static constexpr size_t ChooseDensePartSpan(
+      size_t in_mem_budget) noexcept {
+    if (in_mem_budget == 0) {
+      return static_cast<size_t>(kDefaultDensePartSpan);
+    }
+    const uint64_t max_slots =
+        static_cast<uint64_t>(in_mem_budget / 8U) / sizeof(DenseId);
+    if (max_slots < kMinDensePartSpan) {
+      return 0;
+    }
+    const uint64_t capped =
+        std::min<uint64_t>(max_slots, kHardMaxDensePartSpan);
+    return static_cast<size_t>(std::bit_floor(capped));
+  }
 
   enum class FastKey0Kind : uint8_t {
     kNone = 0,
@@ -7847,6 +7865,8 @@ struct OocWindowSink::RankingTopKState {
   PartHeap global_heap;
   bool dense_part_active{false};
   int64_t dense_part_base{0};
+  size_t dense_part_span{0};
+  size_t dense_part_bytes{0};
   std::vector<DenseId> dense_part_gids;
   FlatHashMap<int64_t, size_t> flat_int_part_map;
   StringArena varchar_part_arena;
@@ -8261,29 +8281,83 @@ struct OocWindowSink::RankingTopKState {
     return true;
   }
 
-  PartHeap* LookupOrCreateIntPart(int64_t kv, bool allow_dense) {
+  void ReleaseDensePart(size_t* buffered_bytes = nullptr,
+                        std::optional<QueryMemoryGrant::LocalBatchCache>*
+                            cache = nullptr) noexcept {
+    std::vector<DenseId>().swap(dense_part_gids);
+    dense_part_active = false;
+    dense_part_base = 0;
+    dense_part_span = 0;
+    const size_t rel = std::exchange(dense_part_bytes, 0);
+    if (rel > 0) {
+      if (buffered_bytes != nullptr) {
+        *buffered_bytes = *buffered_bytes > rel ? (*buffered_bytes - rel) : 0;
+      }
+      if (cache != nullptr && cache->has_value()) {
+        (*cache)->Release(std::min(rel, (*cache)->HeldBytes()));
+      }
+    }
+  }
+
+  PartHeap* LookupOrCreateIntPart(
+      int64_t kv, bool allow_dense, size_t in_mem_budget = 0,
+      size_t* buffered_bytes = nullptr,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache = nullptr) {
     if (allow_dense && !dense_part_active && part_heaps.size() <= 1 &&
         flat_int_part_map.empty()) {
-      if (kv >= 0 && std::cmp_less(kv, kDensePartSpan)) {
-        dense_part_base = 0;
-      } else {
-        constexpr auto kQuarter = static_cast<int64_t>(kDensePartSpan / 4);
-        dense_part_base = (kv >= std::numeric_limits<int64_t>::min() + kQuarter)
-                              ? (kv - kQuarter)
-                              : kv;
+      const size_t span = ChooseDensePartSpan(in_mem_budget);
+      const size_t bytes = span * sizeof(DenseId);
+      const bool budget_ok =
+          span >= kMinDensePartSpan &&
+          (buffered_bytes == nullptr || in_mem_budget == 0 ||
+           !WillAddExceed(*buffered_bytes, bytes, in_mem_budget));
+      const bool reserved =
+          budget_ok &&
+          (cache == nullptr || !cache->has_value() || (*cache)->Reserve(bytes));
+      if (reserved) {
+        const Status st = RunAllocSafeWithRollback(
+            [&]() -> Status {
+              dense_part_gids.assign(span, kEmptyPart);
+              return Status::kSuccess;
+            },
+            [&]() noexcept {
+              std::vector<DenseId>().swap(dense_part_gids);
+              if (cache != nullptr && cache->has_value()) {
+                (*cache)->Release(std::min(bytes, (*cache)->HeldBytes()));
+              }
+            });
+        if (st.ok()) {
+          if (kv >= 0 && std::cmp_less(kv, span)) {
+            dense_part_base = 0;
+          } else {
+            const auto kQuarter = static_cast<int64_t>(span / 4);
+            dense_part_base =
+                (kv >= std::numeric_limits<int64_t>::min() + kQuarter)
+                    ? (kv - kQuarter)
+                    : kv;
+          }
+          dense_part_span = span;
+          dense_part_bytes = bytes;
+          dense_part_active = true;
+          if (buffered_bytes != nullptr) {
+            *buffered_bytes += bytes;
+          }
+        }
       }
-      dense_part_gids.assign(kDensePartSpan, kEmptyPart);
-      dense_part_active = true;
     }
     if (dense_part_active) {
       if (kv >= dense_part_base) {
         const uint64_t off =
             static_cast<uint64_t>(kv) - static_cast<uint64_t>(dense_part_base);
-        if (off < kDensePartSpan) {
+        if (off < dense_part_span) {
           auto& slot = dense_part_gids[static_cast<size_t>(off)];
-          if (slot == kEmptyPart)
+          if (slot != kEmptyPart) {
+            return &part_heaps[slot];
+          }
+          if (part_heaps.size() < kEmptyPart) {
             slot = static_cast<DenseId>(AllocatePartHeap());
-          return &part_heaps[slot];
+            return &part_heaps[slot];
+          }
         }
       }
       flat_int_part_map.reserve(part_heaps.size() + 1);
@@ -8293,9 +8367,7 @@ struct OocWindowSink::RankingTopKState {
               dense_part_base + static_cast<int64_t>(i), dense_part_gids[i]);
         }
       }
-      std::vector<DenseId>().swap(dense_part_gids);
-      dense_part_active = false;
-      dense_part_base = 0;
+      ReleaseDensePart(buffered_bytes, cache);
     }
     auto [it, inserted] = flat_int_part_map.try_emplace(kv, part_heaps.size());
     if (inserted) AllocatePartHeap();
@@ -8329,7 +8401,10 @@ struct OocWindowSink::RankingTopKState {
     single_varchar_part = false;
   }
 
-  PartHeap* ResolvePartForRow(const Row& row, bool allow_dense_part) {
+  PartHeap* ResolvePartForRow(
+      const Row& row, bool allow_dense_part, size_t in_mem_budget = 0,
+      size_t* buffered_bytes = nullptr,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache = nullptr) {
     if (unpartitioned) {
       return &global_heap;
     }
@@ -8345,9 +8420,10 @@ struct OocWindowSink::RankingTopKState {
           int_part_type = pv.type;
           int_part_unsigned = false;
         }
-        return LookupOrCreateIntPart(pv.value.int_value, allow_dense_part);
+        return LookupOrCreateIntPart(pv.value.int_value, allow_dense_part,
+                                     in_mem_budget, buffered_bytes, cache);
       }
-      DemoteSingleIntToGeneric();
+      DemoteSingleIntToGeneric(buffered_bytes, cache);
     } else if (single_varchar_part) {
       const Value& pv = KeyAt(row, group->partition_slots[0]);
       if (pv.IsNull()) {
@@ -8365,8 +8441,10 @@ struct OocWindowSink::RankingTopKState {
     return LookupOrCreateGenericPart();
   }
 
-  PartHeap* ResolvePartForStore(const ColumnStore& src, uint32_t slot,
-                                bool allow_dense_part) {
+  PartHeap* ResolvePartForStore(
+      const ColumnStore& src, uint32_t slot, bool allow_dense_part,
+      size_t in_mem_budget = 0, size_t* buffered_bytes = nullptr,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache = nullptr) {
     if (unpartitioned) {
       return &global_heap;
     }
@@ -8384,10 +8462,11 @@ struct OocWindowSink::RankingTopKState {
             int_part_type = cb.type;
             int_part_unsigned = false;
           }
-          return LookupOrCreateIntPart(cb.i64[slot], allow_dense_part);
+          return LookupOrCreateIntPart(cb.i64[slot], allow_dense_part,
+                                       in_mem_budget, buffered_bytes, cache);
         }
       }
-      DemoteSingleIntToGeneric();
+      DemoteSingleIntToGeneric(buffered_bytes, cache);
     } else if (single_varchar_part) {
       const slot_t pslot = group->partition_slots[0];
       if (pslot < src.cols.size()) {
@@ -8408,7 +8487,9 @@ struct OocWindowSink::RankingTopKState {
     return LookupOrCreateGenericPart();
   }
 
-  void DemoteSingleIntToGeneric() {
+  void DemoteSingleIntToGeneric(
+      size_t* buffered_bytes = nullptr,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache = nullptr) {
     if (!single_int_part) {
       return;
     }
@@ -8424,9 +8505,7 @@ struct OocWindowSink::RankingTopKState {
           generic_part_map.emplace(Row({box_part(kv)}), dense_part_gids[i]);
         }
       }
-      std::vector<DenseId>().swap(dense_part_gids);
-      dense_part_active = false;
-      dense_part_base = 0;
+      ReleaseDensePart(buffered_bytes, cache);
     }
     for (const auto& [key, id] : flat_int_part_map) {
       generic_part_map.emplace(Row({box_part(key)}), id);
@@ -9947,7 +10026,7 @@ Status OocWindowSink::ConsumeRankingTopKState(
   if (st->single_int_part) {
     const slot_t pslot = grp.partition_slots[0];
     if (pslot >= input.ColumnCount()) {
-      st->DemoteSingleIntToGeneric();
+      st->DemoteSingleIntToGeneric(buffered_bytes, grant_cache);
     } else {
       const TileColumnView& col = input.Col(pslot);
       const ValueType vt = col.logical_type;
@@ -9977,7 +10056,7 @@ Status OocWindowSink::ConsumeRankingTopKState(
           fast_part_flat_i64 = col.As<int64_t>();
         }
       } else {
-        st->DemoteSingleIntToGeneric();
+        st->DemoteSingleIntToGeneric(buffered_bytes, grant_cache);
       }
     }
   } else if (st->single_varchar_part) {
@@ -10101,7 +10180,7 @@ Status OocWindowSink::ConsumeRankingTopKState(
   };
 
   const bool allow_dense_part =
-      (in_mem_budget == 0 || in_mem_budget >= (size_t{64} << 10));
+      RankingTopKState::ChooseDensePartSpan(in_mem_budget) > 0;
 
   for (uint32_t r = 0; r < n; ++r) {
     if ((r & 4095U) == 0) {
@@ -10125,7 +10204,8 @@ Status OocWindowSink::ConsumeRankingTopKState(
             fast_part_flat_i64 != nullptr
                 ? fast_part_flat_i64[phys_r]
                 : tile_detail::ReadIntPhysical(*fast_part_col, phys_r);
-        ph = st->LookupOrCreateIntPart(pv, allow_dense_part);
+        ph = st->LookupOrCreateIntPart(pv, allow_dense_part, in_mem_budget,
+                                       buffered_bytes, grant_cache);
       }
     } else if (st->single_varchar_part && fast_part_col != nullptr) {
       const bool is_null =
@@ -10230,7 +10310,9 @@ Status OocWindowSink::ConsumeRankingTopKState(
     Row full_row = input.RowAt(r);
     RETURN_IF_FAIL(AppendWindowKeys(ctx->txn, input_schema, full_row,
                                     st->base_cols, seq, grp));
-    if (!ph) ph = st->ResolvePartForRow(full_row, allow_dense_part);
+    if (!ph)
+      ph = st->ResolvePartForRow(full_row, allow_dense_part, in_mem_budget,
+                                 buffered_bytes, grant_cache);
     for (size_t t = 0; t < st->order_specs.size(); ++t) {
       RETURN_IF_FAIL(
           st->order_specs[t].Observe(KeyAt(full_row, grp.order_slots[t])));
@@ -10398,6 +10480,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
                 });
     }
     RETURN_IF_FAIL(flush_emitted());
+    topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
     topk_state_.reset();
     ranking_topk_active_ = false;
     buffered_bytes_ = 0;
@@ -10519,6 +10602,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     in_mem_rows_.clear();
     in_mem_rows_.reserve(generic_rows.size());
     for (auto& sr : generic_rows) in_mem_rows_.push_back(std::move(sr.row));
+    topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
     topk_state_.reset();
     ranking_topk_active_ = false;
     return Finalize(ctx);
@@ -10539,6 +10623,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
       RETURN_IF_FAIL(emit_direct_row(std::move(sr.row)));
     }
   }
+  topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
   topk_state_.reset();
   ranking_topk_active_ = false;
   buffered_bytes_ = 0;
@@ -14472,7 +14557,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
     st->order_specs = std::move(merged_order_specs);
     const SpecGroup& grp = *st->group;
     const bool allow_dense_part =
-        (in_mem_budget_ == 0 || in_mem_budget_ >= (size_t{64} << 10));
+        RankingTopKState::ChooseDensePartSpan(in_mem_budget_) > 0;
 
     for (size_t wi = 0; wi < topk_workers_.size(); ++wi) {
       auto& w = topk_workers_[wi];
@@ -14543,7 +14628,8 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
           RankingTopKState::Entry& cand = src_ph.rows[ei];
           if (st->use_columnar && src_st->use_columnar) {
             RankingTopKState::PartHeap* dst_ph = st->ResolvePartForStore(
-                src_st->store, cand.col_slot, allow_dense_part);
+                src_st->store, cand.col_slot, allow_dense_part, in_mem_budget_,
+                &buffered_bytes_, &grant_cache_);
             if (const RankingTopKState::Entry* bound = st->RejectBound(*dst_ph);
                 bound != nullptr) {
               bool keep = st->with_ties;
@@ -14597,8 +14683,9 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
                              sizeof(RankingTopKState::Entry) - sizeof(Row);
             st->StampFastKey0(&cand);
           }
-          RankingTopKState::PartHeap* dst_ph =
-              st->ResolvePartForRow(cand.full_row, allow_dense_part);
+          RankingTopKState::PartHeap* dst_ph = st->ResolvePartForRow(
+              cand.full_row, allow_dense_part, in_mem_budget_, &buffered_bytes_,
+              &grant_cache_);
 
           if (!st->TryPushCandidate(dst_ph, &cand, &buffered_bytes_,
                                     in_mem_budget_, &grant_cache_)) {

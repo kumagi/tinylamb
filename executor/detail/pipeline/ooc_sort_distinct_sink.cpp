@@ -35,7 +35,19 @@ using SlotVec = std::vector<slot_t>;
 constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
 constexpr size_t kMaxSlot = std::numeric_limits<slot_t>::max();
 constexpr size_t kMinWorkerBudget = size_t{16} << 10;
+constexpr size_t kDefaultMaxIntSeenEntries = 65536;
+constexpr size_t kHardMaxIntSeenEntries = size_t{1} << 20;
+constexpr size_t kIntSeenBudgetBytesPerEntry = 256;
 constexpr uint64_t kHashSeed = 0x9e3779b97f4a7c15ULL;
+
+[[nodiscard]] constexpr size_t ComputeIntSeenCap(
+    size_t worker_budget_bytes) noexcept {
+  if (worker_budget_bytes == 0) {
+    return kDefaultMaxIntSeenEntries;
+  }
+  return std::min<size_t>(kHardMaxIntSeenEntries,
+                          worker_budget_bytes / kIntSeenBudgetBytesPerEntry);
+}
 
 bool AlwaysSpill() noexcept {
   return ProcessMemoryBudget::Global().AlwaysSpillEnabled();
@@ -119,6 +131,104 @@ struct SharedOpBudgetLease {
     *local_credit = 0;
   }
 };
+
+void ReleaseIntSeen(FlatHashMap<int64_t, uint8_t>& int_seen,
+                    size_t& int_seen_bytes, bool& int_null_seen,
+                    size_t& mem_bytes, OptCache& cache,
+                    const SharedOpBudgetLease* op_lease = nullptr) noexcept {
+  int_seen = FlatHashMap<int64_t, uint8_t>{};
+  const size_t rel = std::exchange(int_seen_bytes, 0);
+  if (rel > 0) {
+    mem_bytes = mem_bytes > rel ? (mem_bytes - rel) : 0;
+    if (cache.has_value()) {
+      cache->Release(std::min(rel, cache->HeldBytes()));
+    }
+    if (op_lease != nullptr) {
+      op_lease->Release(rel);
+    }
+  }
+  int_null_seen = false;
+}
+
+void TryCacheIntSeen(FlatHashMap<int64_t, uint8_t>& int_seen,
+                     size_t& int_seen_bytes, int64_t key, size_t int_seen_cap,
+                     size_t worker_budget_bytes, size_t& mem_bytes,
+                     OptCache& cache,
+                     const SharedOpBudgetLease* op_lease) noexcept {
+  if (int_seen.size() >= int_seen_cap) {
+    return;
+  }
+  const size_t cap = int_seen.capacity();
+  const bool will_grow = cap == 0 || (int_seen.size() + 1) * 4 > cap * 3;
+  size_t add_bytes = 0;
+  if (will_grow) {
+    // Matches FlatHashMap invariants (kMinCapacity=16, 3/4 load, no
+    // tombstones) so actual_add <= add_bytes.
+    constexpr size_t kMinCap = 16;
+    constexpr size_t kSlotBytes = 1 + sizeof(std::pair<const int64_t, uint8_t>);
+    const size_t slot_bytes =
+        cap > 0 ? (int_seen.MemoryBytes() / cap) : kSlotBytes;
+    const size_t next_cap = cap == 0 ? kMinCap : cap * 2;
+    if (slot_bytes == 0 || next_cap > SIZE_MAX / slot_bytes) {
+      return;
+    }
+    const size_t next_bytes = next_cap * slot_bytes;
+    add_bytes = next_bytes > int_seen_bytes ? (next_bytes - int_seen_bytes) : 0;
+    if (add_bytes > 0) {
+      if (WillAddExceed(mem_bytes, add_bytes, worker_budget_bytes)) {
+        return;
+      }
+      if (op_lease != nullptr && !op_lease->Reserve(add_bytes)) {
+        return;
+      }
+      if (cache.has_value() && !cache->Reserve(add_bytes)) {
+        if (op_lease != nullptr) {
+          op_lease->Release(add_bytes);
+        }
+        return;
+      }
+    }
+  }
+  const size_t before_bytes = int_seen.MemoryBytes();
+  const Status st = RunAllocSafe([&] {
+    int_seen.emplace(key, uint8_t{1});
+    return Status::kSuccess;
+  });
+  const size_t after_bytes = int_seen.MemoryBytes();
+  if (!st.ok()) {
+    if (add_bytes > 0) {
+      if (cache.has_value()) {
+        cache->Release(std::min(add_bytes, cache->HeldBytes()));
+      }
+      if (op_lease != nullptr) {
+        op_lease->Release(add_bytes);
+      }
+    }
+    return;
+  }
+  if (after_bytes != before_bytes) {
+    const size_t actual_add =
+        after_bytes > int_seen_bytes ? (after_bytes - int_seen_bytes) : 0;
+    if (add_bytes > actual_add) {
+      const size_t refund = add_bytes - actual_add;
+      if (cache.has_value()) {
+        cache->Release(std::min(refund, cache->HeldBytes()));
+      }
+      if (op_lease != nullptr) {
+        op_lease->Release(refund);
+      }
+    }
+    int_seen_bytes = after_bytes;
+    mem_bytes += actual_add;
+  } else if (add_bytes > 0) {
+    if (cache.has_value()) {
+      cache->Release(std::min(add_bytes, cache->HeldBytes()));
+    }
+    if (op_lease != nullptr) {
+      op_lease->Release(add_bytes);
+    }
+  }
+}
 
 void ClearDistinctMem(FlatIndex& idx, std::vector<Row>& rows, size_t& mem,
                       OptCache& cache, bool reset = false,
@@ -2854,6 +2964,11 @@ OocDistinctSink::~OocDistinctSink() {
     w.partitioner.reset();
     SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
                               budget_bytes_, w.op_refill_bytes};
+    ReleaseIntSeen(w.int_seen, w.int_seen_bytes, w.int_null_seen, w.mem_bytes,
+                   w.grant_cache, &lease);
+    if (w.grant_cache.has_value()) {
+      w.grant_cache->FlushUnusedCache();
+    }
     ClearDistinctMem(w.index, w.unique_rows, w.mem_bytes, w.grant_cache, false,
                      &lease);
   }
@@ -3077,6 +3192,17 @@ Status OocDistinctSink::Combine(PipelineContext* ctx) {
     }
     RETURN_IF_FAIL(DrainDemotedGroupAgg(ctx));
   }
+  const size_t cur_budget = budget_bytes_.load(std::memory_order_acquire);
+  for (WorkerState& w : workers_) {
+    ObserveOocPeakMemory(w.mem_bytes, &w.last_reported_peak_bytes);
+    SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
+                              cur_budget, w.op_refill_bytes};
+    ReleaseIntSeen(w.int_seen, w.int_seen_bytes, w.int_null_seen, w.mem_bytes,
+                   w.grant_cache, &lease);
+    if (w.grant_cache.has_value()) {
+      w.grant_cache->FlushUnusedCache();
+    }
+  }
   std::vector<size_t> spilled;
   for (size_t wi = 0; wi < workers_.size(); ++wi) {
     if (workers_[wi].spilled && workers_[wi].partitioner != nullptr) {
@@ -3134,10 +3260,10 @@ Status OocDistinctSink::TransitionWorkerToSpill(PipelineContext* ctx,
   SharedOpBudgetLease lease{&shared_mem_bytes_, &w->op_credit_bytes,
                             budget_bytes_.load(std::memory_order_acquire),
                             w->op_refill_bytes};
+  ReleaseIntSeen(w->int_seen, w->int_seen_bytes, w->int_null_seen, w->mem_bytes,
+                 w->grant_cache, &lease);
   ClearDistinctMem(w->index, w->unique_rows, w->mem_bytes, w->grant_cache,
                    false, &lease);
-  w->int_seen = FlatHashMap<int64_t, uint8_t>{};
-  w->int_null_seen = false;
   w->int_seen_disabled = true;
   w->spilled = true;
   return Status::kSuccess;
@@ -3173,11 +3299,21 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   }
   const DistinctKeySpec spec{
       .schema = input_schema_, .cols = key_cols_, .exprs = distinct_on_exprs_};
-  constexpr size_t kMaxIntSeenEntries = 65536;
-  const size_t int_seen_cap =
-      w.budget_bytes > 0
-          ? std::min<size_t>(kMaxIntSeenEntries, w.budget_bytes / 128)
-          : kMaxIntSeenEntries;
+  auto publish_budget_max = [&](size_t next) noexcept {
+    size_t cur = budget_bytes_.load(std::memory_order_relaxed);
+    while (next > cur && !budget_bytes_.compare_exchange_weak(
+                             cur, next, std::memory_order_release,
+                             std::memory_order_relaxed)) {
+    }
+  };
+  size_t cur_op = ctx != nullptr
+                      ? ctx->OperatorBudgetBytes()
+                      : budget_bytes_.load(std::memory_order_acquire);
+  publish_budget_max(cur_op);
+  if (ctx != nullptr && !ctx->grant.Unlimited() &&
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
+    w.budget_bytes = PipelineContext::WorkerBudgetBytes(cur_op, worker_count_);
+  }
   bool use_int_prefilter = false;
   const TileColumnView* int_col = nullptr;
   const int64_t* flat_int_keys = nullptr;
@@ -3207,29 +3343,20 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
             flat_int_keys = cv.As<int64_t>();
           }
         } else {
-          w.int_seen.clear();
+          SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
+                                    cur_op, w.op_refill_bytes};
+          ReleaseIntSeen(w.int_seen, w.int_seen_bytes, w.int_null_seen,
+                         w.mem_bytes, w.grant_cache, &lease);
           w.int_seen_disabled = true;
         }
       } else if (vt != ValueType::kNull || cv.is_heterogeneous) {
-        w.int_seen.clear();
+        SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
+                                  cur_op, w.op_refill_bytes};
+        ReleaseIntSeen(w.int_seen, w.int_seen_bytes, w.int_null_seen,
+                       w.mem_bytes, w.grant_cache, &lease);
         w.int_seen_disabled = true;
       }
     }
-  }
-  auto publish_budget_max = [&](size_t next) noexcept {
-    size_t cur = budget_bytes_.load(std::memory_order_relaxed);
-    while (next > cur && !budget_bytes_.compare_exchange_weak(
-                             cur, next, std::memory_order_release,
-                             std::memory_order_relaxed)) {
-    }
-  };
-  size_t cur_op = ctx != nullptr
-                      ? ctx->OperatorBudgetBytes()
-                      : budget_bytes_.load(std::memory_order_acquire);
-  publish_budget_max(cur_op);
-  if (ctx != nullptr && !ctx->grant.Unlimited() &&
-      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
-    w.budget_bytes = PipelineContext::WorkerBudgetBytes(cur_op, worker_count_);
   }
   for (uint32_t r = 0; r < input.Size(); ++r) {
     bool row_is_int_null = false;
@@ -3293,8 +3420,15 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
           if (use_int_prefilter) {
             if (row_is_int_null) {
               w.int_null_seen = true;
-            } else if (w.int_seen.size() < int_seen_cap) {
-              w.int_seen.emplace(row_int_key, uint8_t{1});
+            } else {
+              const size_t updated_cap = ComputeIntSeenCap(w.budget_bytes);
+              SharedOpBudgetLease cache_lease{&shared_mem_bytes_,
+                                              &w.op_credit_bytes, cur_op,
+                                              w.op_refill_bytes};
+              TryCacheIntSeen(w.int_seen, w.int_seen_bytes, row_int_key,
+                              updated_cap, w.budget_bytes, w.mem_bytes,
+                              w.grant_cache, &cache_lease);
+              ObserveOocPeakMemory(w.mem_bytes, &w.last_reported_peak_bytes);
             }
           }
           if (early_stop_limit_.has_value() &&
