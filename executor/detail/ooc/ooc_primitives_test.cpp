@@ -8185,4 +8185,35 @@ TEST(RecursivePartitionerTest,
   EXPECT_EQ(store.Stats().live_segments, 0U);
 }
 
+TEST(ChunkCodecTest, ZstdScratchReuseRoundTripsGrowingAndShrinkingFrames) {
+  // Frames straddle the 128..256 KiB retained-scratch band in both
+  // directions so the thread-local buffer is grown, reused, and shrunk.
+  constexpr std::array<size_t, 8> kRowCounts = {256,  768, 1024, 1280,
+                                                1536, 768, 1280, 1536};
+  std::vector<DataChunk> chunks;
+  std::vector<std::string> encoded(kRowCounts.size());
+  chunks.reserve(kRowCounts.size());
+  for (const size_t rows : kRowCounts) {
+    chunks.push_back(MakeCompressibleMixedChunk(rows));
+  }
+
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    ASSERT_SUCCESS(EncodeDataChunk(chunks[i], &encoded[i]));
+  }
+  std::vector<DataChunk> decoded(chunks.size());
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    std::string_view sv(encoded[i]);
+    ASSERT_SUCCESS(DecodeDataChunk(&sv, &decoded[i]));
+    EXPECT_TRUE(sv.empty());
+  }
+
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    ASSERT_EQ(decoded[i].Size(), chunks[i].Size()) << "frame=" << i;
+    for (size_t r = 0; r < chunks[i].Size(); ++r) {
+      ASSERT_TRUE(RowsBitEqual(decoded[i].RowAt(r), chunks[i].RowAt(r)))
+          << "frame=" << i << " row=" << r;
+    }
+  }
+}
+
 }  // namespace tinylamb

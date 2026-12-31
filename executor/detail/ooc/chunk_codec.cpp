@@ -220,7 +220,18 @@ struct ZstdScratchBuffer {
         const size_t grown =
             std::min(kMaxRetainedZstdScratchBytes,
                      std::max<size_t>(needed, tl_buf.size() * 2U));
-        tl_buf.resize(grown);
+        if (grown > tl_buf.capacity()) {
+          // Growing in place lets the library double capacity past the
+          // retention cap, so the destructor would free the buffer and every
+          // later 128..256 KiB frame would reallocate it. Reserve the exact
+          // target in a fresh string instead.
+          std::string fresh;
+          fresh.reserve(grown);
+          fresh.resize(grown);
+          tl_buf.swap(fresh);
+        } else {
+          tl_buf.resize(grown);
+        }
       }
       tl_busy = true;
       tls_in_use = &tl_busy;
