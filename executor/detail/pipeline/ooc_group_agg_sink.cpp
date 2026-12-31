@@ -12025,20 +12025,35 @@ struct OocGroupAggSink::CompactState {
                             size_t* out_group_count, bool sort_all = false,
                             size_t offset = 0,
                             SharedLeadFence* shared_fence = nullptr,
-                            uint64_t* pruned_out = nullptr) const {
+                            uint64_t* pruned_out = nullptr,
+                            std::span<const uint32_t> gids = {}) const {
+    const size_t n_in = gids.empty() ? num_groups : gids.size();
+    auto gid_at = [&](size_t idx) noexcept -> uint32_t {
+      return gids.empty() ? static_cast<uint32_t>(idx) : gids[idx];
+    };
     if (topk.keys.empty()) {
-      return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
-                            out_group_count);
+      return gids.empty()
+                 ? FinishToChunks(ctx, aggs, output_schema, std::nullopt,
+                                  out_chunks, out_group_count)
+                 : FinishGidsToChunks(ctx, gids, aggs, output_schema,
+                                      out_chunks, out_group_count);
     }
     for (const TopKHintKey& tk : topk.keys) {
       if (tk.agg_output_slot >= ng + na) {
-        return FinishToChunks(ctx, aggs, output_schema, std::nullopt,
-                              out_chunks, out_group_count);
+        return gids.empty()
+                   ? FinishToChunks(ctx, aggs, output_schema, std::nullopt,
+                                    out_chunks, out_group_count)
+                   : FinishGidsToChunks(ctx, gids, aggs, output_schema,
+                                        out_chunks, out_group_count);
       }
     }
     const size_t k = topk.keep_count;
-    if (k == 0 || offset >= num_groups || offset >= k) {
-      RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
+    if (k == 0 || offset >= n_in || offset >= k) {
+      if (gids.empty()) {
+        RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
+      } else {
+        RETURN_IF_FAIL(CheckGidsSumOverflows(ctx, gids, aggs));
+      }
       *out_group_count = 0;
       return Status::kSuccess;
     }
@@ -12103,17 +12118,18 @@ struct OocGroupAggSink::CompactState {
                                  output_schema, &gb) &&
              CompareLeadKeyBound(gb, snap, shared_fence->KeySpec()) > 0;
     };
-    if (num_groups <= k && !sort_all && offset == 0 && !snap.valid) {
-      if (use_fence && num_groups == k && num_groups > 0) {
+    if (n_in <= k && !sort_all && offset == 0 && !snap.valid) {
+      if (use_fence && n_in == k && n_in > 0) {
         auto heap_cmp = [this, &topk, &aggs](uint32_t lhs, uint32_t rhs) {
           const int c = CompareGroupSlots(lhs, rhs, topk, aggs);
           return c != 0 ? (c < 0) : (lhs < rhs);
         };
-        if (num_sum_fields > 0 && may_overflow(0)) [[unlikely]] {
-          RETURN_IF_FAIL(verify_group_overflow(0));
+        uint32_t worst = gid_at(0);
+        if (num_sum_fields > 0 && may_overflow(worst)) [[unlikely]] {
+          RETURN_IF_FAIL(verify_group_overflow(worst));
         }
-        uint32_t worst = 0;
-        for (uint32_t g = 1; g < static_cast<uint32_t>(num_groups); ++g) {
+        for (size_t idx = 1; idx < n_in; ++idx) {
+          const uint32_t g = gid_at(idx);
           if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
             RETURN_IF_FAIL(verify_group_overflow(g));
           }
@@ -12125,8 +12141,11 @@ struct OocGroupAggSink::CompactState {
           shared_fence->Tighten(wb);
         }
       }
-      return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
-                            out_group_count);
+      return gids.empty()
+                 ? FinishToChunks(ctx, aggs, output_schema, std::nullopt,
+                                  out_chunks, out_group_count)
+                 : FinishGidsToChunks(ctx, gids, aggs, output_schema,
+                                      out_chunks, out_group_count);
     }
 
     auto heap_cmp = [this, &topk, &aggs](uint32_t lhs, uint32_t rhs) {
@@ -12136,9 +12155,10 @@ struct OocGroupAggSink::CompactState {
     std::vector<uint32_t> heap;
     uint64_t pruned = 0;
     if (snap.valid) {
-      heap.reserve(std::min(num_groups, k));
-      for (uint32_t g = 0; g < static_cast<uint32_t>(num_groups); ++g) {
-        if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+      heap.reserve(std::min(n_in, k));
+      for (size_t idx = 0; idx < n_in; ++idx) {
+        if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+        const uint32_t g = gid_at(idx);
         if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
           RETURN_IF_FAIL(verify_group_overflow(g));
         }
@@ -12168,14 +12188,15 @@ struct OocGroupAggSink::CompactState {
       } else if (sort_all || offset > 0) {
         std::sort(heap.begin(), heap.end(), heap_cmp);
       }
-    } else if (num_groups <= k) {
-      heap.resize(num_groups);
-      for (uint32_t g = 0; g < static_cast<uint32_t>(num_groups); ++g) {
-        if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+    } else if (n_in <= k) {
+      heap.resize(n_in);
+      for (size_t idx = 0; idx < n_in; ++idx) {
+        if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+        const uint32_t g = gid_at(idx);
         if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
           RETURN_IF_FAIL(verify_group_overflow(g));
         }
-        heap[g] = g;
+        heap[idx] = g;
       }
       std::sort(heap.begin(), heap.end(), heap_cmp);
       if (use_fence && heap.size() == k) {
@@ -12187,19 +12208,20 @@ struct OocGroupAggSink::CompactState {
       }
     } else {
       heap.reserve(k);
-      for (uint32_t g = 0; g < static_cast<uint32_t>(k); ++g) {
-        if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+      for (size_t idx = 0; idx < k; ++idx) {
+        if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+        const uint32_t g = gid_at(idx);
         if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
           RETURN_IF_FAIL(verify_group_overflow(g));
         }
         heap.push_back(g);
       }
       std::make_heap(heap.begin(), heap.end(), heap_cmp);
-      for (auto g = static_cast<uint32_t>(k);
-           g < static_cast<uint32_t>(num_groups); ++g) {
-        if ((g & 4095U) == 0) {
+      for (size_t idx = k; idx < n_in; ++idx) {
+        if ((idx & 4095U) == 0) {
           RETURN_IF_FAIL(CheckOocCancel(ctx));
         }
+        const uint32_t g = gid_at(idx);
         if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
           RETURN_IF_FAIL(verify_group_overflow(g));
         }
@@ -25889,12 +25911,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             // Pruning happens only after all contributions for a key have
             // merged. A valid hint bounds the output of each partition.
             const size_t groups =
-                use_topk_hint ? std::min(total_partial_groups,
-                                         num_parts * topk_hint_->keep_count)
-                              : total_partial_groups;
-            output = CompactState::ChunkOutputBytes(
-                output_schema_, groups,
-                use_topk_hint ? num_parts : num_parts + num_active);
+                use_topk_hint
+                    ? std::min(total_partial_groups, (num_parts + num_active) *
+                                                         topk_hint_->keep_count)
+                    : total_partial_groups;
+            output = CompactState::ChunkOutputBytes(output_schema_, groups,
+                                                    num_parts + num_active);
           } else {
             output =
                 (sizeof(Row) + columns * sizeof(Value)) * total_partial_groups;
@@ -26300,29 +26322,43 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           // keys. A hash bit seen in just one partial group proves that
           // group has no peer. Collisions only send extra groups through
           // the ordinary radix merge, which still compares full keys.
-          if (!used_disjoint && emit_compact_chunks && !use_topk_hint) {
+          if (!used_disjoint && emit_compact_chunks &&
+              (!use_topk_hint || !having_predicate_)) {
             const size_t words = std::bit_floor(total_partial_groups) / 8;
             const size_t mask = words * 64 - 1;
             const size_t bytes = words * 2 * sizeof(uint64_t);
-            if (reserve(bytes)) {
+            if (words > 0 && reserve(bytes)) {
               const ScopeExit release_masks(
                   [&]() noexcept { scratch.Release(bytes); });
-              std::vector<uint64_t> seen(words), repeated(words);
-              for (size_t wi : active_indices) {
-                const auto& hashes = workers_[wi]->compact_->key_hashes;
-                for (size_t g = 0; g < hashes.size(); ++g) {
-                  if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-                  const size_t b = hashes[g] & mask;
-                  const auto bit = uint64_t{1} << (b & 63U);
-                  repeated[b >> 6] |= seen[b >> 6] & bit;
-                  seen[b >> 6] |= bit;
-                }
+              auto seen = std::make_unique<std::atomic<uint64_t>[]>(words);
+              auto repeated = std::make_unique<std::atomic<uint64_t>[]>(words);
+              for (size_t w = 0; w < words; ++w) {
+                seen[w].store(0, std::memory_order_relaxed);
+                repeated[w].store(0, std::memory_order_relaxed);
               }
+              RETURN_IF_FAIL(
+                  RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                    const auto& hashes =
+                        workers_[active_indices[ai]]->compact_->key_hashes;
+                    for (size_t g = 0; g < hashes.size(); ++g) {
+                      if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                      const size_t b = hashes[g] & mask;
+                      const size_t wi = b >> 6;
+                      const auto bit = uint64_t{1} << (b & 63U);
+                      const uint64_t prev =
+                          seen[wi].fetch_or(bit, std::memory_order_relaxed);
+                      if ((prev & bit) != 0ULL) {
+                        repeated[wi].fetch_or(bit, std::memory_order_relaxed);
+                      }
+                    }
+                    return Status::kSuccess;
+                  }));
               size_t singles = 0;
               for (size_t w = 0; w < words; ++w) {
                 if ((w & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-                singles +=
-                    static_cast<size_t>(std::popcount(seen[w] & ~repeated[w]));
+                const uint64_t s = seen[w].load(std::memory_order_relaxed);
+                const uint64_t r = repeated[w].load(std::memory_order_relaxed);
+                singles += static_cast<size_t>(std::popcount(s & ~r));
               }
               // Avoid fragmenting output for mostly shared keys.
               if (singles >= total_partial_groups / 4) {
@@ -26332,7 +26368,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                       const auto& wc = *workers_[active_indices[ai]]->compact_;
                       return scatter(ai, wc, [&](size_t g) {
                         const size_t b = wc.key_hashes[g] & mask;
-                        return (repeated[b >> 6] &
+                        return (repeated[b >> 6].load(
+                                    std::memory_order_relaxed) &
                                 (uint64_t{1} << (b & 63U))) == 0;
                       });
                     }));
@@ -27077,40 +27114,102 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           };
           std::vector<std::vector<TileView>> disjoint_out_chunks;
           std::vector<size_t> disjoint_group_counts;
+          std::optional<CompactState::SharedLeadFence> lead_fence;
+          if (emit_compact_chunks && use_topk_hint &&
+              !topk_hint_->keys.empty() &&
+              CompactState::SupportsLeadKeyFence(topk_hint_->keys.front(),
+                                                 group_keys_.size(),
+                                                 aggregates_, output_schema_)) {
+            lead_fence.emplace(topk_hint_->keys.front());
+          }
+          bool disjoint_satisfied_limit = false;
           if (used_disjoint) {
             disjoint_out_chunks.resize(num_active);
             disjoint_group_counts.resize(num_active);
-            RETURN_IF_FAIL(
-                RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
-                  const auto& wc = *workers_[active_indices[ai]]->compact_;
-                  const std::span<const uint32_t> unique_gids =
-                      buckets[ai].gids ? buckets[ai].Slice(num_parts)
-                                       : std::span<const uint32_t>{};
-                  if (buckets[ai].gids && unique_gids.empty()) {
+            const bool can_early_limit =
+                emit_compact_chunks && !use_topk_hint && !having_predicate_ &&
+                output_limit_.has_value() && *output_limit_ > 0 &&
+                std::ranges::none_of(aggregates_, [](const auto* agg) noexcept {
+                  return agg != nullptr && (agg->GetType() == AT::kSum ||
+                                            agg->GetType() == AT::kAvg);
+                });
+            if (can_early_limit) {
+              size_t remaining = *output_limit_;
+              for (size_t ai = 0; ai < num_active && remaining > 0; ++ai) {
+                const auto& wc = *workers_[active_indices[ai]]->compact_;
+                const std::span<const uint32_t> unique_gids =
+                    buckets[ai].gids ? buckets[ai].Slice(num_parts)
+                                     : std::span<const uint32_t>{};
+                const size_t avail =
+                    buckets[ai].gids ? unique_gids.size() : wc.Size();
+                if (avail == 0) continue;
+                const size_t take = std::min(avail, remaining);
+                if (!buckets[ai].gids) {
+                  std::vector<uint32_t> prefix(take);
+                  for (size_t i = 0; i < take; ++i) {
+                    prefix[i] = static_cast<uint32_t>(i);
+                  }
+                  RETURN_IF_FAIL(wc.FinishGidsToChunks(
+                      ctx, prefix, aggregates_, output_schema_,
+                      &disjoint_out_chunks[ai], &disjoint_group_counts[ai]));
+                } else {
+                  RETURN_IF_FAIL(wc.FinishGidsToChunks(
+                      ctx, unique_gids.subspan(0, take), aggregates_,
+                      output_schema_, &disjoint_out_chunks[ai],
+                      &disjoint_group_counts[ai]));
+                }
+                remaining -= take;
+              }
+              if (remaining == 0) {
+                disjoint_satisfied_limit = true;
+              }
+            } else {
+              RETURN_IF_FAIL(
+                  RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                    const auto& wc = *workers_[active_indices[ai]]->compact_;
+                    const std::span<const uint32_t> unique_gids =
+                        buckets[ai].gids ? buckets[ai].Slice(num_parts)
+                                         : std::span<const uint32_t>{};
+                    if (buckets[ai].gids && unique_gids.empty()) {
+                      return Status::kSuccess;
+                    }
+                    if (!having_bounds.empty()) {
+                      return finish_with_having_bounds(
+                          wc, unique_gids, &disjoint_out_chunks[ai],
+                          &disjoint_group_counts[ai]);
+                    }
+                    if (use_topk_hint) {
+                      uint64_t local_pruned = 0;
+                      RETURN_IF_FAIL(wc.FinishTopKToChunks(
+                          ctx, aggregates_, output_schema_, *topk_hint_,
+                          &disjoint_out_chunks[ai], &disjoint_group_counts[ai],
+                          /*sort_all=*/false, /*offset=*/0,
+                          lead_fence ? &*lead_fence : nullptr, &local_pruned,
+                          unique_gids));
+                      if (local_pruned > 0) {
+                        r16_pruned.fetch_add(local_pruned,
+                                             std::memory_order_relaxed);
+                      }
+                    } else if (!buckets[ai].gids) {
+                      RETURN_IF_FAIL(wc.FinishToChunks(
+                          ctx, aggregates_, output_schema_, std::nullopt,
+                          &disjoint_out_chunks[ai],
+                          &disjoint_group_counts[ai]));
+                    } else {
+                      RETURN_IF_FAIL(wc.FinishGidsToChunks(
+                          ctx, unique_gids, aggregates_, output_schema_,
+                          &disjoint_out_chunks[ai],
+                          &disjoint_group_counts[ai]));
+                    }
+                    if (having_predicate_) {
+                      return FilterChunksByHaving(
+                          ctx, having_predicate_, having_conjuncts_,
+                          output_schema_, std::nullopt,
+                          &disjoint_out_chunks[ai], &disjoint_group_counts[ai]);
+                    }
                     return Status::kSuccess;
-                  }
-                  if (!having_bounds.empty()) {
-                    return finish_with_having_bounds(
-                        wc, unique_gids, &disjoint_out_chunks[ai],
-                        &disjoint_group_counts[ai]);
-                  }
-                  if (!buckets[ai].gids) {
-                    RETURN_IF_FAIL(wc.FinishToChunks(
-                        ctx, aggregates_, output_schema_, std::nullopt,
-                        &disjoint_out_chunks[ai], &disjoint_group_counts[ai]));
-                  } else {
-                    RETURN_IF_FAIL(wc.FinishGidsToChunks(
-                        ctx, unique_gids, aggregates_, output_schema_,
-                        &disjoint_out_chunks[ai], &disjoint_group_counts[ai]));
-                  }
-                  if (having_predicate_) {
-                    return FilterChunksByHaving(
-                        ctx, having_predicate_, having_conjuncts_,
-                        output_schema_, std::nullopt, &disjoint_out_chunks[ai],
-                        &disjoint_group_counts[ai]);
-                  }
-                  return Status::kSuccess;
-                }));
+                  }));
+            }
           }
           auto run_compact_merge = [&](auto&& finish_part) -> Status {
             const ScopeExit release([&]() noexcept {
@@ -27118,6 +27217,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               release_all_workers();
               scratch.Release(scratch.HeldBytes() - output_reservation);
             });
+            if (disjoint_satisfied_limit) {
+              return Status::kSuccess;
+            }
             if (std::none_of(buckets.begin(), buckets.end(),
                              [&](const auto& worker) {
                                return worker.offsets[num_parts] != 0;
@@ -27139,7 +27241,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 return Status::kSuccess;
               }
               // No cross-worker duplicates are possible in this slice.
-              if (sum_len == max_len && emit_compact_chunks && !use_topk_hint)
+              if (sum_len == max_len && emit_compact_chunks)
                 return finish_part(p,
                                    *workers_[active_indices[max_ai]]->compact_,
                                    buckets[max_ai].Slice(p));
@@ -27202,13 +27304,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             std::vector<std::vector<TileView>> part_out_chunks(num_parts);
             std::vector<size_t> part_group_counts(num_parts, 0);
             std::atomic<uint64_t> l16_candidate_groups{0};
-            std::optional<CompactState::SharedLeadFence> lead_fence;
-            if (use_topk_hint && !topk_hint_->keys.empty() &&
-                CompactState::SupportsLeadKeyFence(
-                    topk_hint_->keys.front(), group_keys_.size(), aggregates_,
-                    output_schema_)) {
-              lead_fence.emplace(topk_hint_->keys.front());
-            }
             RETURN_IF_FAIL(run_compact_merge(
                 [&](size_t p, const CompactState& lc,
                     std::span<const uint32_t> gids) -> Status {
@@ -27219,21 +27314,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                     return finish_with_having_bounds(
                         lc, gids, &part_out_chunks[p], &part_group_counts[p]);
                   }
-                  if (!gids.empty()) {
-                    RETURN_IF_FAIL(lc.FinishGidsToChunks(
-                        ctx, gids, aggregates_, output_schema_,
-                        &part_out_chunks[p], &part_group_counts[p]));
-                  } else if (use_topk_hint) {
+                  if (use_topk_hint) {
                     uint64_t local_pruned = 0;
                     RETURN_IF_FAIL(lc.FinishTopKToChunks(
                         ctx, aggregates_, output_schema_, *topk_hint_,
                         &part_out_chunks[p], &part_group_counts[p],
                         /*sort_all=*/false, /*offset=*/0,
-                        lead_fence ? &*lead_fence : nullptr, &local_pruned));
+                        lead_fence ? &*lead_fence : nullptr, &local_pruned,
+                        gids));
                     if (local_pruned > 0) {
                       r16_pruned.fetch_add(local_pruned,
                                            std::memory_order_relaxed);
                     }
+                  } else if (!gids.empty()) {
+                    RETURN_IF_FAIL(lc.FinishGidsToChunks(
+                        ctx, gids, aggregates_, output_schema_,
+                        &part_out_chunks[p], &part_group_counts[p]));
                   } else {
                     RETURN_IF_FAIL(lc.FinishToChunks(
                         ctx, aggregates_, output_schema_, std::nullopt,
