@@ -13238,6 +13238,114 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
   Transaction& txn = ctx->txn->txn_;
   const size_t col_count = output_schema_.ColumnCount();
   const uint32_t total_blocks = morsel_tlcs_->BlockCount();
+  std::vector<uint8_t> is_filter_col;
+  bool lazy_payload = false;
+  if (row_filter_ != nullptr && !HasRuntimeFilters() &&
+      HasOnlySimplePredicates(*row_filter_) && col_count >= 4) {
+    is_filter_col.assign(col_count, 0U);
+    auto mark_clause = [&](const auto& clause) {
+      for (const auto& p : clause.simple) {
+        if (p.column < col_count) is_filter_col[p.column] = 1U;
+        if (p.column_payload && p.right_column < col_count) {
+          is_filter_col[p.right_column] = 1U;
+        }
+      }
+      for (const auto& m : clause.prebuilt_membership) {
+        if (m.column < col_count) is_filter_col[m.column] = 1U;
+        if (m.packed_pair_col2.has_value() && *m.packed_pair_col2 < col_count) {
+          is_filter_col[*m.packed_pair_col2] = 1U;
+        }
+      }
+      for (const slot_t nc : clause.not_null_columns) {
+        if (nc < col_count) is_filter_col[nc] = 1U;
+      }
+    };
+    mark_clause(*row_filter_);
+    for (const auto& br : row_filter_->disjunctive_branches) {
+      mark_clause(br);
+    }
+    size_t filter_col_count = 0;
+    for (const uint8_t f : is_filter_col) {
+      filter_col_count += f;
+    }
+    lazy_payload = filter_col_count > 0 && filter_col_count * 2 <= col_count;
+  }
+  auto pin_block_cols =
+      [&](uint32_t bi, bool want_filter_val, bool check_row_count,
+          uint32_t expected_rows,
+          std::vector<std::shared_ptr<TlcsFile::BufferPin>>& pins_vec,
+          std::vector<std::shared_ptr<TlcsFile::PinnedForBpBlock>>& forbp_vec)
+      -> Status {
+    constexpr size_t kPinBatch = 16;
+    std::array<slot_t, kPinBatch> batch_cols{};
+    std::array<size_t, kPinBatch> batch_ocs{};
+    std::array<TlcsFile::BufferPin, kPinBatch> batch_pins{};
+    size_t batch_n = 0;
+    const auto flush_pins = [&]() -> Status {
+      if (batch_n == 0) {
+        return Status::kSuccess;
+      }
+      RETURN_IF_FAIL(morsel_tlcs_->PinBlockColumns(
+          bi, std::span<const slot_t>(batch_cols.data(), batch_n),
+          table_->GetSchema(),
+          std::span<TlcsFile::BufferPin>(batch_pins.data(), batch_n),
+          &w.tlcs_read_ctx));
+      for (size_t j = 0; j < batch_n; ++j) {
+        TlcsFile::BufferPin& pin = batch_pins[j];
+        if (!pin.IsPinned() || pin.Chunk() == nullptr ||
+            (check_row_count && pin.Chunk()->row_count != expected_rows)) {
+          return Status::kCorrupt;
+        }
+        std::shared_ptr<TlcsFile::BufferPin> shared_pin;
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              shared_pin =
+                  std::make_shared<TlcsFile::BufferPin>(std::move(pin));
+            },
+            "tlcs buffer pin alloc failed"));
+        pins_vec[batch_ocs[j]] = std::move(shared_pin);
+      }
+      batch_n = 0;
+      return Status::kSuccess;
+    };
+    for (size_t oc = 0; oc < col_count; ++oc) {
+      if (lazy_payload && (is_filter_col[oc] != 0U) != want_filter_val) {
+        continue;
+      }
+      if (pins_vec[oc] != nullptr || forbp_vec[oc] != nullptr) {
+        continue;
+      }
+      const slot_t tc = TableColumnSlot(oc);
+      const Column& sc = output_schema_.GetColumn(oc);
+      const ValueType ct = sc.Type();
+      if ((ct == ValueType::kInt64 || ct == ValueType::kDate) &&
+          !sc.IsUnsigned() && !sc.IsBool()) {
+        ASSIGN_OR_RETURN(std::optional<TlcsFile::PinnedForBpBlock>, forbp_opt,
+                         morsel_tlcs_->TryPinBlockForBp(
+                             bi, tc, table_->GetSchema(), &w.tlcs_read_ctx));
+        if (forbp_opt.has_value() && forbp_opt->IsPinned()) {
+          if (check_row_count && forbp_opt->RowCount() != expected_rows) {
+            return Status::kCorrupt;
+          }
+          std::shared_ptr<TlcsFile::PinnedForBpBlock> shared_forbp;
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() {
+                shared_forbp = std::make_shared<TlcsFile::PinnedForBpBlock>(
+                    std::move(*forbp_opt));
+              },
+              "tlcs forbp pin alloc failed"));
+          forbp_vec[oc] = std::move(shared_forbp);
+          continue;
+        }
+      }
+      batch_cols[batch_n] = tc;
+      batch_ocs[batch_n] = oc;
+      if (++batch_n == kPinBatch) {
+        RETURN_IF_FAIL(flush_pins());
+      }
+    }
+    return flush_pins();
+  };
   auto clear_tlcs_block = [&]() noexcept {
     w.tlcs_pins.clear();
     w.tlcs_forbp_pins.clear();
@@ -13360,76 +13468,32 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
           },
           "tlcs block pins alloc failed"));
       // Columns without a FOR/BP pin are pinned together, so an unmapped
-      // block reads their streams through coalesced windows.
-      constexpr size_t kPinBatch = 16;
-      std::array<slot_t, kPinBatch> batch_cols{};
-      std::array<size_t, kPinBatch> batch_ocs{};
-      std::array<TlcsFile::BufferPin, kPinBatch> batch_pins{};
-      size_t batch_n = 0;
-      const auto flush_pins = [&]() -> Status {
-        if (batch_n == 0) {
-          return Status::kSuccess;
-        }
-        RETURN_IF_FAIL(morsel_tlcs_->PinBlockColumns(
-            bi, std::span<const slot_t>(batch_cols.data(), batch_n),
-            table_->GetSchema(),
-            std::span<TlcsFile::BufferPin>(batch_pins.data(), batch_n),
-            &w.tlcs_read_ctx));
-        for (size_t j = 0; j < batch_n; ++j) {
-          TlcsFile::BufferPin& pin = batch_pins[j];
-          if (!pin.IsPinned() || pin.Chunk() == nullptr) {
-            return Status::kCorrupt;
-          }
-          std::shared_ptr<TlcsFile::BufferPin> shared_pin;
-          RETURN_IF_FAIL(RunAllocSafe(
-              [&]() {
-                shared_pin =
-                    std::make_shared<TlcsFile::BufferPin>(std::move(pin));
-              },
-              "tlcs buffer pin alloc failed"));
-          block_pins[batch_ocs[j]] = std::move(shared_pin);
-        }
-        batch_n = 0;
-        return Status::kSuccess;
-      };
-      for (size_t oc = 0; oc < col_count; ++oc) {
-        const slot_t tc = TableColumnSlot(oc);
-        const Column& sc = output_schema_.GetColumn(oc);
-        const ValueType ct = sc.Type();
-        if ((ct == ValueType::kInt64 || ct == ValueType::kDate) &&
-            !sc.IsUnsigned() && !sc.IsBool()) {
-          ASSIGN_OR_RETURN(std::optional<TlcsFile::PinnedForBpBlock>, forbp_opt,
-                           morsel_tlcs_->TryPinBlockForBp(
-                               bi, tc, table_->GetSchema(), &w.tlcs_read_ctx));
-          if (forbp_opt.has_value() && forbp_opt->IsPinned()) {
-            std::shared_ptr<TlcsFile::PinnedForBpBlock> shared_forbp;
-            RETURN_IF_FAIL(RunAllocSafe(
-                [&]() {
-                  shared_forbp = std::make_shared<TlcsFile::PinnedForBpBlock>(
-                      std::move(*forbp_opt));
-                },
-                "tlcs forbp pin alloc failed"));
-            block_forbp_pins[oc] = std::move(shared_forbp);
-            continue;
-          }
-        }
-        batch_cols[batch_n] = tc;
-        batch_ocs[batch_n] = oc;
-        if (++batch_n == kPinBatch) {
-          RETURN_IF_FAIL(flush_pins());
-        }
-      }
-      RETURN_IF_FAIL(flush_pins());
+      // block reads their streams through coalesced windows. When lazy_payload
+      // is active, only filter columns are pinned up front; payload columns are
+      // pinned lazily on the first tile in this slice that survives filtering.
+      RETURN_IF_FAIL(pin_block_cols(bi, /*want_filter_val=*/true,
+                                    /*check_row_count=*/false, 0U, block_pins,
+                                    block_forbp_pins));
       uint32_t block_rows = 0;
+      bool have_block_rows = false;
       for (size_t oc = 0; oc < col_count; ++oc) {
+        if (block_forbp_pins[oc] == nullptr && block_pins[oc] == nullptr) {
+          continue;
+        }
         const uint32_t rc = block_forbp_pins[oc] != nullptr
                                 ? block_forbp_pins[oc]->RowCount()
                                 : block_pins[oc]->Chunk()->row_count;
-        if (oc == 0) {
+        if (!have_block_rows) {
           block_rows = rc;
+          have_block_rows = true;
         } else if (rc != block_rows) {
           return Status::kCorrupt;
         }
+      }
+      if (!have_block_rows) {
+        ASSIGN_OR_RETURN(uint32_t, blk_rows,
+                         morsel_tlcs_->BlockRowCount(bi, &w.tlcs_read_ctx));
+        block_rows = blk_rows;
       }
       uint32_t slice_start = 0;
       uint32_t slice_end = block_rows;
@@ -13525,7 +13589,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
     bool any_zm = false;
     RETURN_IF_FAIL(RunAllocSafe(
         [&]() {
-          out_cols.reserve(col_count);
+          out_cols.resize(col_count);
           zms.assign(col_count, nullptr);
         },
         "tlcs tile cols alloc failed"));
@@ -13541,7 +13605,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       any_zm = true;
       return Status::kSuccess;
     };
-    for (size_t oc = 0; oc < col_count; ++oc) {
+    auto build_tile_col = [&](size_t oc) -> Status {
       const Column& sc = output_schema_.GetColumn(oc);
       const ValueType col_type = sc.Type();
       const PhysType phys_type = PhysType::FromLogical(col_type, false);
@@ -13625,8 +13689,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             }
           }
         }
-        out_cols.push_back(cv);
-        continue;
+        out_cols[oc] = cv;
+        return Status::kSuccess;
       }
       const TlcsFile::DecodedColumnChunk& chunk = *w.tlcs_pins[oc]->Chunk();
       if (chunk.type == ValueType::kNull) {
@@ -13637,8 +13701,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         null_cv.is_bool = (col_type == ValueType::kInt64) && sc.IsBool();
         RETURN_IF_FAIL(ensure_zm(oc));
         (*zm_holder)[oc].AddNulls(take);
-        out_cols.push_back(null_cv);
-        continue;
+        out_cols[oc] = null_cv;
+        return Status::kSuccess;
       }
       if (chunk.type != col_type ||
           (chunk.has_null && chunk.nulls.size() < r0 + take)) {
@@ -13830,7 +13894,83 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
           }
         }
       }
-      out_cols.push_back(cv);
+      out_cols[oc] = cv;
+      return Status::kSuccess;
+    };
+    bool lazy_filtered = false;
+    if (lazy_payload && !has_parachute_sel) {
+      for (size_t oc = 0; oc < col_count; ++oc) {
+        if (is_filter_col[oc] != 0U) {
+          RETURN_IF_FAIL(build_tile_col(oc));
+        }
+      }
+      TileView filter_view;
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            std::vector<TileColumnView> fcols = out_cols;
+            for (size_t oc = 0; oc < col_count; ++oc) {
+              if (is_filter_col[oc] == 0U) {
+                fcols[oc].phys_rows = take;
+                fcols[oc].null_count = take;
+                fcols[oc].encoding = TileEncoding::kConst;
+                fcols[oc].const_is_null = true;
+              }
+            }
+            filter_view.SetColumns(take, std::move(fcols));
+          },
+          "tlcs lazy filter view alloc failed"));
+      lazy_filtered =
+          TryFilterTypedTileSimple(filter_view, *row_filter_, &w.filter_sel,
+                                   &w.dict_code_ok_cache, ctx, &w.pred_order);
+      if (lazy_filtered && w.filter_sel.empty()) {
+        w.tlcs_row_cursor = r0 + take;
+        if (w.tlcs_row_cursor >= w.tlcs_row_end) {
+          clear_tlcs_block();
+        }
+        continue;
+      }
+      // At least one row survived (or fallback filter needed): lazily pin and
+      // build non-filter payload columns for this tile.
+      RETURN_IF_FAIL(pin_block_cols(w.tlcs_block_idx, /*want_filter_val=*/false,
+                                    /*check_row_count=*/true, w.tlcs_row_count,
+                                    w.tlcs_pins, w.tlcs_forbp_pins));
+      for (size_t oc = 0; oc < col_count; ++oc) {
+        if (is_filter_col[oc] != 0U) continue;
+        if (w.tlcs_forbp_pins[oc] != nullptr) {
+          auto slice = w.tlcs_forbp_pins[oc]->SliceAt(r0);
+          if (slice.has_value() && slice->available_rows >= take) {
+            forbp_slices[oc] = slice;
+          } else if (w.tlcs_pins[oc] == nullptr) {
+            const slot_t tc = TableColumnSlot(oc);
+            ASSIGN_OR_RETURN(TlcsFile::BufferPin, pin,
+                             morsel_tlcs_->PinBlockColumn(w.tlcs_block_idx, tc,
+                                                          table_->GetSchema(),
+                                                          &w.tlcs_read_ctx));
+            if (!pin.IsPinned() || pin.Chunk() == nullptr ||
+                pin.Chunk()->row_count != w.tlcs_row_count) {
+              return Status::kCorrupt;
+            }
+            RETURN_IF_FAIL(RunAllocSafe(
+                [&]() {
+                  w.tlcs_pins[oc] =
+                      std::make_shared<TlcsFile::BufferPin>(std::move(pin));
+                },
+                "tlcs lazy fallback pin alloc failed"));
+          }
+        }
+        RETURN_IF_FAIL(build_tile_col(oc));
+      }
+    } else {
+      if (lazy_payload) {
+        RETURN_IF_FAIL(pin_block_cols(w.tlcs_block_idx,
+                                      /*want_filter_val=*/false,
+                                      /*check_row_count=*/true,
+                                      w.tlcs_row_count, w.tlcs_pins,
+                                      w.tlcs_forbp_pins));
+      }
+      for (size_t oc = 0; oc < col_count; ++oc) {
+        RETURN_IF_FAIL(build_tile_col(oc));
+      }
     }
     const bool need_filter = row_filter_ != nullptr || HasRuntimeFilters();
     uint32_t* para_sel_buf = nullptr;
@@ -13863,18 +14003,20 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       return out_st;
     }
     if (need_filter) {
-      const Status filter_st = FilterTileRows(ctx, *out, &w);
-      if (!filter_st.ok()) {
-        out->Reset();
-        return filter_st;
-      }
-      if (w.filter_sel.empty()) {
-        out->Reset();
-        w.tlcs_row_cursor = r0 + take;
-        if (w.tlcs_row_cursor >= w.tlcs_row_end) {
-          clear_tlcs_block();
+      if (!lazy_filtered) {
+        const Status filter_st = FilterTileRows(ctx, *out, &w);
+        if (!filter_st.ok()) {
+          out->Reset();
+          return filter_st;
         }
-        continue;
+        if (w.filter_sel.empty()) {
+          out->Reset();
+          w.tlcs_row_cursor = r0 + take;
+          if (w.tlcs_row_cursor >= w.tlcs_row_end) {
+            clear_tlcs_block();
+          }
+          continue;
+        }
       }
       const uint32_t sel_n = static_cast<uint32_t>(w.filter_sel.size());
       uint32_t* final_sel = nullptr;
