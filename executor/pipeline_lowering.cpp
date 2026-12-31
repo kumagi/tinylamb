@@ -261,14 +261,20 @@ struct RptLoweringTracker {
     return static_cast<slot_t>(pos - layout.begin());
   }
   void AddTarget(OocTransferFilterBuildSink& sink, const HighTransfer& edge,
-                 const SrcPtr& src) const {
+                 const SrcPtr& src, PipelineStage* writer_stage) const {
     vector<slot_t> slots;
     for (slot_t key : edge.dst_key_slots) {
       const auto slot = TargetSlot(src, key);
       if (!slot) return;
       slots.push_back(*slot);
     }
+    const bool valid_target = src != nullptr &&
+                              slots.size() == edge.src_key_slots.size() &&
+                              slots.size() == edge.key_types.size();
     sink.AddTarget(src, std::move(slots));
+    if (writer_stage != nullptr && valid_target) {
+      writer_stage->transfer_filter_targets.push_back(src);
+    }
   }
   void RecordLeafSource(uint64_t leaf, const SrcPtr& src,
                         size_t cur_stage_count) {
@@ -6750,8 +6756,12 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
   }
   LoweredStream output;
   RptLoweringTracker tracker;
-  vector<std::pair<shared_ptr<OocTransferFilterBuildSink>, const HighTransfer*>>
-      standalone_sinks;
+  struct StandaloneTransferSink {
+    shared_ptr<OocTransferFilterBuildSink> sink;
+    const HighTransfer* edge{nullptr};
+    size_t stage_id{0};
+  };
+  vector<StandaloneTransferSink> standalone_sinks;
   for (const HighTransfer& edge : query.transfers) {
     if (!edge.input) continue;
     tracker.recording_transfer_scan = true;
@@ -6779,10 +6789,9 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
         if (const auto it = tracker.transfer_leaf_sources.find(edge.source);
             it != tracker.transfer_leaf_sources.end() &&
             rg::find(it->second, xfer.source) != it->second.end()) {
-          for (const auto& [prev_sink, prev_edge] : standalone_sinks) {
-            (void)prev_sink;
-            if (prev_edge->target != edge.source) continue;
-            for (const slot_t dst_key : prev_edge->dst_key_slots) {
+          for (const auto& prev : standalone_sinks) {
+            if (prev.edge->target != edge.source) continue;
+            for (const slot_t dst_key : prev.edge->dst_key_slots) {
               if (const auto slot = tracker.TargetSlot(xfer.source, dst_key)) {
                 if (*slot < xfer_width) key_layout.push_back(*slot);
               }
@@ -6816,10 +6825,12 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
     }
     if (const auto it = tracker.transfer_leaf_sources.find(edge.source);
         it != tracker.transfer_leaf_sources.end()) {
-      for (const auto& [prev_sink, prev_edge] : standalone_sinks) {
-        if (prev_edge->target == edge.source) {
+      for (const auto& prev : standalone_sinks) {
+        if (prev.edge->target == edge.source) {
+          PipelineStage* prev_stage =
+              graph->state_plan ? nullptr : &graph->stages[prev.stage_id];
           for (const auto& src : it->second) {
-            tracker.AddTarget(*prev_sink, *prev_edge, src);
+            tracker.AddTarget(*prev.sink, *prev.edge, src, prev_stage);
           }
         }
       }
@@ -6827,8 +6838,9 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
     if (unpruned_facts != nullptr && !graph->state_plan &&
         xfer.source != nullptr && *edge.input < high.Instructions().size()) {
       const bool targeted_by_prior_transfer = rg::any_of(
-          standalone_sinks,
-          [&](const auto& pair) { return pair.second->target == edge.source; });
+          standalone_sinks, [&](const StandaloneTransferSink& entry) {
+            return entry.edge->target == edge.source;
+          });
       const LambOp& xfer_ins = high.Instructions()[*edge.input];
       const bool is_peek_scan = xfer_ins.op == HighOp::kScan &&
                                 xfer_ins.Scan() &&
@@ -6939,9 +6951,11 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
                           : "RptTransferBuild",
         std::move(key_est_ndv), src_est_rows,
         /*allow_dynamic_bypass=*/!edge.full_reducer);
-    PushStage(graph, "", std::move(xfer.source), std::move(xfer.operators),
-              sink);
-    standalone_sinks.emplace_back(std::move(sink), &edge);
+    const size_t sid = PushStage(graph, "", std::move(xfer.source),
+                                 std::move(xfer.operators), sink);
+    graph->stages[sid].has_explicit_transfer_targets =
+        (graph->state_plan == nullptr);
+    standalone_sinks.push_back({std::move(sink), &edge, sid});
   }
   vector<PendingPartitionChainStage> chain_stages;
   vector<PendingTopKHint> topk_hints;
@@ -6961,11 +6975,13 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
   if (graph->runtime_facts) {
     graph->runtime_facts->FinishLowering();
   }
-  for (const auto& [sink, edge] : standalone_sinks) {
-    if (const auto it = tracker.main_leaf_sources.find(edge->target);
+  for (const auto& entry : standalone_sinks) {
+    if (const auto it = tracker.main_leaf_sources.find(entry.edge->target);
         it != tracker.main_leaf_sources.end()) {
+      PipelineStage* writer_stage =
+          graph->state_plan ? nullptr : &graph->stages[entry.stage_id];
       for (const auto& target : it->second) {
-        tracker.AddTarget(*sink, *edge, target);
+        tracker.AddTarget(*entry.sink, *entry.edge, target, writer_stage);
       }
     }
   }
@@ -6980,10 +6996,9 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
       // `target`, `rpt_sources_of[target]` holds all source leaves whose
       // semijoin filter can prune `target` (directly or via transfer chains).
       std::unordered_map<uint64_t, std::unordered_set<uint64_t>> rpt_sources_of;
-      for (const auto& [sink, edge] : standalone_sinks) {
-        (void)sink;
-        if (edge->source != 0 && edge->target != 0) {
-          rpt_sources_of[edge->target].insert(edge->source);
+      for (const auto& entry : standalone_sinks) {
+        if (entry.edge->source != 0 && entry.edge->target != 0) {
+          rpt_sources_of[entry.edge->target].insert(entry.edge->source);
         }
       }
       bool changed = true;

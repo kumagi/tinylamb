@@ -24374,5 +24374,347 @@ TEST(HighProgramTest, StageInputGuardsFusedFilterUsesPreFilterFacts) {
   EXPECT_EQ(safe_st->stage_program.regions.size(), 1U);
 }
 
+TEST(HighProgramTest, ScopedTransferFilterGateExcludesOnlyParticipatingStages) {
+  struct CountingResettableSource final : PipelineSource {
+    CountingResettableSource(std::vector<Row> data, std::string name)
+        : rows(std::move(data)), label(std::move(name)) {}
+    bool CanReset() const noexcept override { return true; }
+    Status Open(PipelineContext*) override {
+      pos = 0;
+      ++open_count;
+      return Status::kSuccess;
+    }
+    Status Reset(PipelineContext*) override {
+      pos = 0;
+      return Status::kSuccess;
+    }
+    bool AttachRuntimeFilter(const std::shared_ptr<const RuntimeFilterGroup>& g,
+                             slot_t, ValueType) override {
+      if (g != nullptr && !g->empty()) {
+        ++rf_attached;
+        return true;
+      }
+      return false;
+    }
+    bool HasRuntimeFilterDependency() const noexcept override {
+      return rf_attached > 0;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                            size_t max_rows) override {
+      if (pos >= rows.size()) return false;
+      DataChunk chunk;
+      const size_t end = std::min(rows.size(), pos + max_rows);
+      for (; pos < end; ++pos) chunk.Append(rows[pos]);
+      RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, out));
+      return true;
+    }
+    std::string Describe() const override { return label; }
+    std::vector<Row> rows;
+    std::string label;
+    size_t pos{0};
+    size_t open_count{0};
+    size_t rf_attached{0};
+  };
+
+  auto drain = [](PipelineExecutor* exec) {
+    std::vector<Row> out;
+    DataChunk ch;
+    while (exec->NextBatch(&ch) > 0) {
+      for (size_t i = 0; i < ch.Size(); ++i) out.push_back(ch.RowAt(i));
+    }
+    return out;
+  };
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const std::vector<Row> xfer_rows{Row({Value(int64_t{1}), Value(int64_t{1})}),
+                                   Row({Value(int64_t{3}), Value(int64_t{3})})};
+  const std::vector<Row> data_rows{
+      Row({Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(int64_t{2}), Value(int64_t{20})}),
+      Row({Value(), Value(int64_t{30})}),
+      Row({Value(int64_t{3}), Value(int64_t{40})}),
+  };
+  const auto sort_keys = []() {
+    return std::vector<OocSortSink::KeySpec>{{.expression = ColumnValueExp("k"),
+                                              .ascending = true,
+                                              .column_slot = slot_t{0}},
+                                             {.expression = ColumnValueExp("v"),
+                                              .ascending = true,
+                                              .column_slot = slot_t{1}}};
+  };
+
+  enum class FanoutMode { kDisjoint, kTargetedCte, kOpaque };
+  for (const FanoutMode mode :
+       {FanoutMode::kDisjoint, FanoutMode::kTargetedCte, FanoutMode::kOpaque}) {
+    auto xfer_sink = std::make_shared<OocTransferFilterBuildSink>(
+        std::vector<slot_t>{0}, std::vector<ValueType>{ValueType::kInt64},
+        "RptTest", std::vector<size_t>{2}, 2, /*allow_dynamic_bypass=*/false);
+    auto cte_src = std::make_shared<CountingResettableSource>(data_rows, "Cte");
+    auto other_src =
+        std::make_shared<CountingResettableSource>(data_rows, "Other");
+    auto tgt_src = (mode == FanoutMode::kTargetedCte) ? cte_src : other_src;
+    xfer_sink->AddTarget(tgt_src, {0});
+    auto cte_state = std::make_shared<OocSharedCteState>(sc);
+    auto out_a = std::make_shared<DeferredPipelineSource>("OutA");
+    auto out_b = std::make_shared<DeferredPipelineSource>("OutB");
+    auto out_c = std::make_shared<DeferredPipelineSource>("OutC");
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.requested_dop = 1;
+    g.output_schema = sc;
+    g.estimated_grant_bytes = size_t{8} << 20;
+    g.min_grant_bytes = size_t{256} << 10;
+    PipelineStage xfer_stage{
+        .id = 0,
+        .name = "Xfer",
+        .source = std::make_shared<RowVectorSource>(xfer_rows),
+        .operators = {},
+        .sink = xfer_sink,
+        .output_binding = nullptr,
+        .has_explicit_transfer_targets = (mode != FanoutMode::kOpaque),
+    };
+    if (mode != FanoutMode::kOpaque) {
+      xfer_stage.transfer_filter_targets.push_back(tgt_src);
+    }
+    g.stages.push_back(std::move(xfer_stage));
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "CteProd",
+        .source = cte_src,
+        .operators = {},
+        .sink = std::make_shared<OocSharedCteSink>(cte_state),
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "SortA",
+        .source = std::make_shared<OocSharedCteSource>(cte_state),
+        .operators = {},
+        .sink = std::make_shared<OocSortSink>(sort_keys(), sc),
+        .output_binding = out_a,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 3,
+        .name = "SortB",
+        .source = std::make_shared<OocSharedCteSource>(cte_state),
+        .operators = {},
+        .sink = std::make_shared<OocSortSink>(sort_keys(), sc),
+        .output_binding = out_b,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 4,
+        .name = "SortOther",
+        .source = other_src,
+        .operators = {},
+        .sink = std::make_shared<OocSortSink>(sort_keys(), sc),
+        .output_binding = out_c,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 5,
+        .name = "Root",
+        .source = std::make_shared<OocConcatSource>(
+            std::vector<OocSetOpInputStream>{
+                {.source = out_a,
+                 .operators = {},
+                 .schema = sc,
+                 .provably_null_cols = {}},
+                {.source = out_b,
+                 .operators = {},
+                 .schema = sc,
+                 .provably_null_cols = {}},
+            },
+            sc),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> rows = drain(&exec);
+    const std::string explain = exec.ExplainPipeline();
+
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(rows.size(), 8U);
+    EXPECT_EQ(tgt_src->rf_attached, 1U);
+    EXPECT_EQ(explain.find("SharedCteMaterialize") == std::string::npos,
+              mode == FanoutMode::kDisjoint)
+        << explain;
+    EXPECT_EQ(exec.Metrics().multi_consumer_fanout_groups,
+              mode == FanoutMode::kOpaque ? 0U : 1U);
+    EXPECT_EQ(exec.Metrics().multi_consumer_fanout_branches,
+              mode == FanoutMode::kOpaque ? 0U : 2U);
+  }
+
+  {
+    pipeline_p3b_test::TestKnobsGuard force_spill(0, /*always_spill=*/true);
+    enum class ChainMode { kDisjoint, kTargetedProbe, kOpaque };
+    for (const ChainMode mode :
+         {ChainMode::kDisjoint, ChainMode::kTargetedProbe,
+          ChainMode::kOpaque}) {
+      auto xfer_sink = std::make_shared<OocTransferFilterBuildSink>(
+          std::vector<slot_t>{0}, std::vector<ValueType>{ValueType::kInt64},
+          "RptTest", std::vector<size_t>{2}, 2, /*allow_dynamic_bypass=*/false);
+      auto probe_leaf =
+          std::make_shared<CountingResettableSource>(data_rows, "ProbeLeaf");
+      auto unrelated =
+          std::make_shared<CountingResettableSource>(data_rows, "Unrelated");
+      auto tgt_src =
+          (mode == ChainMode::kTargetedProbe) ? probe_leaf : unrelated;
+      xfer_sink->AddTarget(tgt_src, {0});
+      const Schema ls("l", {Column("lk", ValueType::kInt64),
+                            Column("lv", ValueType::kInt64)});
+      const Schema rs("r", {Column("rk", ValueType::kInt64),
+                            Column("rv", ValueType::kInt64)});
+      const Schema js = ls + rs;
+      const Schema out_sc("g", {Column("lk", ValueType::kInt64),
+                                Column("cnt", ValueType::kInt64)});
+      OocHashJoinSpec jspec;
+      jspec.left_schema = ls;
+      jspec.right_schema = rs;
+      jspec.left_cols = {0};
+      jspec.right_cols = {0};
+      jspec.kind = JoinKind::kInner;
+      auto jctx = std::make_shared<OocHashJoinContext>(std::move(jspec));
+      auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+          jctx, probe_leaf, std::vector<std::shared_ptr<PipelineOperator>>{});
+      auto agg_sink = std::make_shared<OocGroupAggSink>(
+          js, std::vector<Expression>{ColumnValueExp("lk")},
+          std::vector<Expression>{AggregateExpressionExp(
+              AggregationType::kCount, ConstantValueExp(Value(int64_t{1})))},
+          out_sc);
+      auto agg_out = std::make_shared<DeferredPipelineSource>("AggOut");
+      auto other_out = std::make_shared<DeferredPipelineSource>("OtherOut");
+      PipelineGraph g;
+      g.capture_explain = true;
+      g.requested_dop = 1;
+      g.output_schema = out_sc;
+      g.estimated_grant_bytes = size_t{8} << 20;
+      g.min_grant_bytes = size_t{256} << 10;
+      PipelineStage xfer_stage{
+          .id = 0,
+          .name = "Xfer",
+          .source = std::make_shared<RowVectorSource>(xfer_rows),
+          .operators = {},
+          .sink = xfer_sink,
+          .output_binding = nullptr,
+          .has_explicit_transfer_targets = (mode != ChainMode::kOpaque),
+      };
+      if (mode != ChainMode::kOpaque) {
+        xfer_stage.transfer_filter_targets.push_back(tgt_src);
+      }
+      g.stages.push_back(std::move(xfer_stage));
+      g.stages.push_back(PipelineStage{
+          .id = 1,
+          .name = "HashBuild",
+          .source = std::make_shared<RowVectorSource>(data_rows),
+          .operators = {},
+          .sink = std::make_shared<OocHashBuildSink>(jctx),
+          .output_binding = nullptr,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 2,
+          .name = "ProbeAgg",
+          .source = probe_src,
+          .operators = {},
+          .sink = agg_sink,
+          .output_binding = agg_out,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 3,
+          .name = "Other",
+          .source = unrelated,
+          .operators = {},
+          .sink = std::make_shared<OocSortSink>(sort_keys(), sc),
+          .output_binding = other_out,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 4,
+          .name = "Root",
+          .source = agg_out,
+          .operators = {},
+          .sink = nullptr,
+          .output_binding = nullptr,
+      });
+
+      PipelineExecutor exec(nullptr, std::move(g));
+      const std::vector<Row> rows = drain(&exec);
+
+      ASSERT_SUCCESS(exec.GetStatus());
+      EXPECT_EQ(rows.size(), 3U);
+      EXPECT_EQ(tgt_src->rf_attached, 1U);
+      EXPECT_EQ(exec.Metrics().partition_chains_wired,
+                mode == ChainMode::kDisjoint ? 1U : 0U);
+    }
+  }
+
+  enum class HubMode { kDisjoint, kTargetedShared, kOpaque };
+  for (const HubMode mode :
+       {HubMode::kDisjoint, HubMode::kTargetedShared, HubMode::kOpaque}) {
+    auto xfer_sink = std::make_shared<OocTransferFilterBuildSink>(
+        std::vector<slot_t>{0}, std::vector<ValueType>{ValueType::kInt64},
+        "RptTest", std::vector<size_t>{2}, 2, /*allow_dynamic_bypass=*/false);
+    auto shared_src =
+        std::make_shared<CountingResettableSource>(data_rows, "Shared");
+    auto other_src =
+        std::make_shared<CountingResettableSource>(data_rows, "Other");
+    auto tgt_src = (mode == HubMode::kTargetedShared) ? shared_src : other_src;
+    xfer_sink->AddTarget(tgt_src, {0});
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.requested_dop = 1;
+    g.output_schema = sc;
+    g.estimated_grant_bytes = size_t{8} << 20;
+    g.min_grant_bytes = size_t{256} << 10;
+    PipelineStage xfer_stage{
+        .id = 0,
+        .name = "Xfer",
+        .source = std::make_shared<RowVectorSource>(xfer_rows),
+        .operators = {},
+        .sink = xfer_sink,
+        .output_binding = nullptr,
+        .has_explicit_transfer_targets = (mode != HubMode::kOpaque),
+    };
+    if (mode != HubMode::kOpaque) {
+      xfer_stage.transfer_filter_targets.push_back(tgt_src);
+    }
+    g.stages.push_back(std::move(xfer_stage));
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "SortShared",
+        .source = shared_src,
+        .operators = {},
+        .sink = std::make_shared<OocSortSink>(sort_keys(), sc),
+        .output_binding = std::make_shared<DeferredPipelineSource>("SortedOut"),
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "SortOther",
+        .source = other_src,
+        .operators = {},
+        .sink = std::make_shared<OocSortSink>(sort_keys(), sc),
+        .output_binding = std::make_shared<DeferredPipelineSource>("OtherOut"),
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 3,
+        .name = "RootShared",
+        .source = shared_src,
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> rows = drain(&exec);
+    const std::string explain = exec.ExplainPipeline();
+
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(rows.size(), 4U);
+    EXPECT_EQ(tgt_src->rf_attached, 1U);
+    EXPECT_EQ(explain.find("SharedSnapshotScan") != std::string::npos,
+              mode == HubMode::kDisjoint)
+        << explain;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

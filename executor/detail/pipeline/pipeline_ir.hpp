@@ -1226,6 +1226,13 @@ struct PipelineStage {
     LambValue ready;
   };
   std::vector<Publication> publications{};
+  // When this stage carries an OocTransferFilterBuildSink and all of its
+  // targets are listed in `transfer_filter_targets` (non-state-plan graph),
+  // cross-stage wiring (L2 fanout, L12 co-partitioning, R8d shared scan)
+  // excludes only those participating sources/stages. False fails closed to
+  // skipping all three passes query-wide (e.g. hand-built opaque graphs).
+  bool has_explicit_transfer_targets{false};
+  std::vector<std::weak_ptr<const PipelineSource>> transfer_filter_targets{};
 };
 
 // Per-execution storage. Dependencies, scheduling metadata and compiled
@@ -1543,10 +1550,12 @@ class PipelineRunner final {
   [[nodiscard]] Status Initialize();
   void WireMultiConsumerFanout(
       std::span<const uint8_t> chain_active,
-      const std::unordered_set<const PipelineSource*>& rf_targets);
+      const std::unordered_set<const PipelineSource*>& rf_targets,
+      const std::unordered_set<size_t>& excluded_stages);
   [[nodiscard]] Status AutoWirePartitionChains(
       std::span<const uint8_t> chain_active,
-      std::shared_ptr<PipelineSource>* root_chain_source);
+      std::shared_ptr<PipelineSource>* root_chain_source,
+      const std::unordered_set<size_t>& excluded_stages);
   [[nodiscard]] Status ExecuteBlockingStages(
       std::span<PipelineStageState> group);
   [[nodiscard]] Status EvaluateL1aWaveBoundary(

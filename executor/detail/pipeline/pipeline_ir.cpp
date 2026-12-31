@@ -5722,12 +5722,33 @@ Status PipelineRunner::Initialize() {
   // filter from dropping rows needed by another stage), parallel-pull sources,
   // non-resettable sources, or self-managing sources.
   {
-    bool has_transfer_filter_sink = false;
+    bool has_opaque_transfer_filter_sink = false;
     std::unordered_set<const PipelineSource*> rf_targets;
-    for (const auto& st : stages_) {
+    std::unordered_set<const PipelineSource*> transfer_targets;
+    std::unordered_set<size_t> transfer_stages;
+    for (size_t i = 0; i < stages_.size(); ++i) {
+      const auto& st = stages_[i];
       if (dynamic_cast<const OocTransferFilterBuildSink*>(st.sink.get()) !=
           nullptr) {
-        has_transfer_filter_sink = true;
+        transfer_stages.insert(i);
+        if (st.source != nullptr) {
+          // Guard against wrapping a hand-built source shared with a transfer
+          // sink; lowered transfer stages always allocate distinct scans.
+          rf_targets.insert(st.source.get());
+        }
+        if (frame_ != nullptr || st.layout == nullptr ||
+            !st.layout->has_explicit_transfer_targets) {
+          has_opaque_transfer_filter_sink = true;
+        } else {
+          for (const auto& weak_tgt : st.layout->transfer_filter_targets) {
+            if (auto tgt = weak_tgt.lock()) {
+              rf_targets.insert(tgt.get());
+              transfer_targets.insert(tgt.get());
+            } else {
+              has_opaque_transfer_filter_sink = true;
+            }
+          }
+        }
       }
       if (const auto* hb = dynamic_cast<const OocHashBuildSink*>(st.sink.get());
           hb != nullptr && hb->State() != nullptr) {
@@ -5745,6 +5766,34 @@ Status PipelineRunner::Initialize() {
         }
       }
     }
+    if (!has_opaque_transfer_filter_sink && !transfer_targets.empty()) {
+      auto source_uses_transfer = [&](auto&& self, const PipelineSource* src,
+                                      size_t depth) -> bool {
+        if (src == nullptr) return false;
+        if (transfer_targets.contains(src)) return true;
+        if (depth >= 64) return true;  // Fail closed on unexpectedly deep DAG.
+        if (const auto* probe =
+                dynamic_cast<const OocAdaptiveHashProbeSource*>(src)) {
+          return self(self, probe->ProbeSourcePtr().get(), depth + 1);
+        }
+        if (const auto* concat = dynamic_cast<const OocConcatSource*>(src)) {
+          return std::ranges::any_of(concat->Inputs(), [&](const auto& in) {
+            return self(self, in.source.get(), depth + 1);
+          });
+        }
+        if (const auto* def =
+                dynamic_cast<const DeferredPipelineSource*>(src)) {
+          return self(self, def->Bound().get(), depth + 1);
+        }
+        return false;
+      };
+      for (size_t i = 0; i < stages_.size(); ++i) {
+        if (source_uses_transfer(source_uses_transfer, stages_[i].source.get(),
+                                 0)) {
+          transfer_stages.insert(i);
+        }
+      }
+    }
     // Pre-size explain capture buffers before A5 fan-out wiring absorbs
     // consumer stages so RenderStageTree preserves every branch's full explain.
     if (graph_.capture_explain && stages_.size() > 1) {
@@ -5757,19 +5806,19 @@ Status PipelineRunner::Initialize() {
     }
     // A5 (L2): Co-execute multi-consumer blocking branches sharing a CTE,
     // materialized source, or base table scan in a single fan-out pass.
-    if (!has_transfer_filter_sink) {
-      WireMultiConsumerFanout(chain_active, rf_targets);
+    if (!has_opaque_transfer_filter_sink) {
+      WireMultiConsumerFanout(chain_active, rf_targets, transfer_stages);
     }
     // A4 (L12): Auto-wire co-partitioned HashJoin -> GroupAgg/Distinct and
     // consecutive same-HashSpec blocking chains under memory pressure.
-    if (!has_transfer_filter_sink) {
-      RETURN_IF_FAIL(
-          AutoWirePartitionChains(chain_active, &auto_root_chain_source));
+    if (!has_opaque_transfer_filter_sink) {
+      RETURN_IF_FAIL(AutoWirePartitionChains(
+          chain_active, &auto_root_chain_source, transfer_stages));
     }
-    if (!has_transfer_filter_sink) {
+    if (!has_opaque_transfer_filter_sink) {
       std::map<PipelineSource*, std::vector<size_t>> shared_sources;
       for (size_t i = 0; i < stages_.size(); ++i) {
-        if (stages_[i].completed) continue;
+        if (stages_[i].completed || transfer_stages.contains(i)) continue;
         auto* src = stages_[i].source.get();
         if (src == nullptr || rf_targets.contains(src) ||
             IsInActivePartitionChain(graph_.partition_chains, chain_active,
@@ -6007,7 +6056,8 @@ PipelineExecutionMetrics PipelineRunner::SnapshotMetrics() const {
 
 void PipelineRunner::WireMultiConsumerFanout(
     std::span<const uint8_t> chain_active,
-    const std::unordered_set<const PipelineSource*>& rf_targets) {
+    const std::unordered_set<const PipelineSource*>& rf_targets,
+    const std::unordered_set<size_t>& excluded_stages) {
   if (stages_.size() < 3 || !ctx_) return;
   const size_t blocking_end = stages_.size() - 1;  // exclude root stage
   auto capture_absorbed_explain = [&](size_t idx) {
@@ -6057,7 +6107,7 @@ void PipelineRunner::WireMultiConsumerFanout(
   }
 
   auto is_consumer_eligible = [&](size_t idx) -> bool {
-    if (idx >= blocking_end) return false;
+    if (idx >= blocking_end || excluded_stages.contains(idx)) return false;
     const auto& st = stages_[idx];
     if (st.inherited || st.completed || st.sink == nullptr ||
         (st.output_binding && st.output_binding->OnDemand() &&
@@ -6111,12 +6161,15 @@ void PipelineRunner::WireMultiConsumerFanout(
         }
       }
     }
-    // Never hoist a consumer across an intermediate unmaterialized CTE that a
-    // scalar/correlated subquery inside the consumer's operators could read.
+    // Never hoist a consumer across an intermediate unmaterialized CTE (which a
+    // scalar/correlated subquery inside the consumer's operators could read) or
+    // across an uncompleted transfer-filter build stage.
     for (size_t s = target_idx + 1; s < consumer_idx; ++s) {
       if (!stages_[s].completed && !stages_[s].inherited &&
-          dynamic_cast<const OocSharedCteSink*>(stages_[s].sink.get()) !=
-              nullptr) {
+          (dynamic_cast<const OocSharedCteSink*>(stages_[s].sink.get()) !=
+               nullptr ||
+           dynamic_cast<const OocTransferFilterBuildSink*>(
+               stages_[s].sink.get()) != nullptr)) {
         return false;
       }
     }
@@ -6129,6 +6182,7 @@ void PipelineRunner::WireMultiConsumerFanout(
   for (size_t p = 0; p < blocking_end; ++p) {
     auto& prod = stages_[p];
     if (prod.inherited || prod.completed || prod.source == nullptr ||
+        excluded_stages.contains(p) ||
         (prod.output_binding && prod.output_binding->OnDemand()) ||
         IsInActivePartitionChain(graph_.partition_chains, chain_active, p) ||
         rf_targets.contains(prod.source.get())) {
@@ -6422,7 +6476,8 @@ void PipelineRunner::WireMultiConsumerFanout(
 
 Status PipelineRunner::AutoWirePartitionChains(
     std::span<const uint8_t> chain_active,
-    std::shared_ptr<PipelineSource>* root_chain_source) {
+    std::shared_ptr<PipelineSource>* root_chain_source,
+    const std::unordered_set<size_t>& excluded_stages) {
   // Operates only on per-activation `stages_` (already instantiated and
   // parameter-bound by `Activate` when `frame_` is set), skips `inherited`
   // stages, and never mutates the shared `PipelineGraph`.
@@ -6614,7 +6669,8 @@ Status PipelineRunner::AutoWirePartitionChains(
       const OocHashJoinContext& jc_i = *cand[i]->State();
       if (!is_safe_join_ctx(jc_i, multi)) return std::nullopt;
       const auto b_opt = find_unique_build_stage(jc_i, p);
-      if (!b_opt.has_value() || !build_set.insert(*b_opt).second) {
+      if (!b_opt.has_value() || excluded_stages.contains(*b_opt) ||
+          !build_set.insert(*b_opt).second) {
         return std::nullopt;
       }
       const PipelineSource* b_src = stages_[*b_opt].source.get();
@@ -6633,6 +6689,13 @@ Status PipelineRunner::AutoWirePartitionChains(
     // drop them when spill is forced/requested so resident runs keep scan RF
     // pushdown.
     for (size_t b_i : build_stages) {
+      for (size_t s = b_i + 1; s < p; ++s) {
+        if (!stages_[s].completed && !stages_[s].inherited &&
+            dynamic_cast<const OocTransferFilterBuildSink*>(
+                stages_[s].sink.get()) != nullptr) {
+          return std::nullopt;
+        }
+      }
       for (size_t r = 0; r < stages_.size(); ++r) {
         if (r == p || stages_[r].layout == nullptr) continue;
         if (forced_spill && build_set.contains(r)) continue;
@@ -6835,6 +6898,7 @@ Status PipelineRunner::AutoWirePartitionChains(
   // keys are compatible (K_0 ⊆ K_i and K_0 ⊆ K_down).
   for (size_t p = 0; p < stages_.size(); ++p) {
     if (stages_[p].completed || stages_[p].inherited ||
+        excluded_stages.contains(p) ||
         IsInActivePartitionChain(graph_.partition_chains, chain_active, p)) {
       continue;
     }
@@ -6936,6 +7000,7 @@ Status PipelineRunner::AutoWirePartitionChains(
   for (size_t s = 0; s + 1 < stages_.size(); ++s) {
     if (stages_[s].completed || stages_[s].inherited ||
         stages_[s + 1].completed || stages_[s + 1].inherited ||
+        excluded_stages.contains(s) || excluded_stages.contains(s + 1) ||
         stages_[s].sink == nullptr || stages_[s + 1].sink == nullptr ||
         stages_[s].source == nullptr || stages_[s].output_binding == nullptr ||
         stages_[s].output_binding->OnDemand() ||
