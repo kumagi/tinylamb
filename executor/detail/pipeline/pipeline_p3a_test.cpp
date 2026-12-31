@@ -2580,17 +2580,93 @@ TEST(PipelineP3aTest, GrantUsesPhysicalStatesAndBoundsLocalGroups) {
 
   EXPECT_LT(shared, estimate("y", 500, 1000, 2));
   EXPECT_GT(shared, estimate("x", 500, 1000, 1));
-  EXPECT_EQ(shared, estimate("x", 5000, 1000, 2));
+  // A worker never holds more groups than its 500 input rows.
+  EXPECT_LT(shared, estimate("x", 5000, 1000, 2));
+  EXPECT_LT(estimate("x", 5000, 1000, 2),
+            estimate("x", size_t{1} << 40, 1000, 2));
+  EXPECT_EQ(estimate("x", size_t{1} << 40, 1000, 2),
+            estimate("x", size_t{1} << 41, 1000, 2));
   EXPECT_EQ(estimate("x", SIZE_MAX, SIZE_MAX, 2), SIZE_MAX);
 
   // Above the 4096-group parallel radix merge threshold, multi-worker
   // PreferredGrantBytes reserves headroom for output chunks and a full
-  // min(workers, num_parts) merge wave (MA-9).
-  const size_t one_w = estimate("x", 8000, 16000, 1);
-  const size_t two_w = estimate("x", 8000, 16000, 2);
-  const size_t four_w = estimate("x", 8000, 32000, 4);
+  // min(workers, num_parts) merge wave (MA-9). Every worker sees all 8000
+  // keys of its 80000 rows here.
+  const size_t one_w = estimate("x", 8000, 160000, 1);
+  const size_t two_w = estimate("x", 8000, 160000, 2);
+  const size_t four_w = estimate("x", 8000, 320000, 4);
   EXPECT_GT(two_w, 2 * one_w);
   EXPECT_GT(four_w, 2 * two_w);
+}
+
+TEST(PipelineP3aTest, ExpectedWorkerGroupsModelsKeyRepeats) {
+  constexpr size_t kTenM = 10'000'000;
+  const size_t low_dup = OocGroupAggSink::ExpectedWorkerGroups(kTenM, kTenM, 8);
+  const size_t high_dup = OocGroupAggSink::ExpectedWorkerGroups(1000, kTenM, 8);
+  const size_t matched =
+      OocGroupAggSink::ExpectedWorkerGroups(1'250'000, kTenM, 8);
+  const size_t unknown_rows = OocGroupAggSink::ExpectedWorkerGroups(4096, 0, 8);
+  const size_t no_domain = OocGroupAggSink::ExpectedWorkerGroups(0, kTenM, 8);
+  const size_t one_key = OocGroupAggSink::ExpectedWorkerGroups(1, kTenM, 8);
+  const size_t one_row = OocGroupAggSink::ExpectedWorkerGroups(kTenM, 1, 8);
+  const size_t huge =
+      OocGroupAggSink::ExpectedWorkerGroups(SIZE_MAX, SIZE_MAX, 8);
+  const size_t huge_domain =
+      OocGroupAggSink::ExpectedWorkerGroups(SIZE_MAX, 1000, 2);
+
+  // D >> R_w: about one group per row, so all 8 workers together hold ~R
+  // (1 - e^-0.125 = 94% of R), not 8 * D.
+  EXPECT_LE(8 * low_dup, kTenM);
+  EXPECT_GE(8 * low_dup, kTenM * 93 / 100);
+  // R_w >> D: every worker holds the whole domain (8 * D in total).
+  EXPECT_EQ(high_dup, 1000U);
+  // R_w == D: a uniform draw repeats keys, 1 - 1/e = 63% of min(D, R_w).
+  EXPECT_GE(matched, 1'250'000U * 63 / 100);
+  EXPECT_LE(matched, 1'250'000U * 64 / 100);
+  EXPECT_EQ(unknown_rows, 4096U);
+  EXPECT_EQ(no_domain, 0U);
+  EXPECT_EQ(one_key, 1U);
+  EXPECT_EQ(one_row, 1U);
+  EXPECT_GT(huge, 0U);
+  EXPECT_LE(huge, SIZE_MAX / 8 + 1);
+  EXPECT_EQ(huge_domain, 500U);
+}
+
+TEST(PipelineP3aTest, GrantModelsWorkerKeyRepeats) {
+  const Schema in(
+      "v", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema out(
+      "o", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  auto estimate = [&](size_t groups, size_t rows, size_t workers) {
+    OocGroupAggSink sink(in, std::vector<Expression>{ColumnValueExp("k")},
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kSum, ColumnValueExp("x"))},
+                         out);
+    sink.SetGroupEstimate(groups, rows);
+    return sink.PreferredGrantBytes(workers);
+  };
+
+  const size_t matched = estimate(1'250'000, 10'000'000, 8);
+  const size_t saturated = estimate(1'250'000, size_t{1} << 40, 8);
+  const size_t low_dup = estimate(10'000'000, 10'000'000, 8);
+  const size_t all_distinct = estimate(size_t{1} << 40, 10'000'000, 8);
+  const size_t high_dup = estimate(1000, 10'000'000, 8);
+  const size_t high_dup_one = estimate(1000, 10'000'000, 1);
+
+  // Workers whose 1.25M rows draw from 1.25M keys hold ~63% of them, so the
+  // request sits well below the every-worker-holds-the-domain bound.
+  EXPECT_LT(matched, saturated * 4 / 5);
+  // 10M rows over 10M keys hold fewer groups than 10M all-distinct rows,
+  // never 8 tables of 10M groups.
+  EXPECT_LT(low_dup, all_distinct);
+  EXPECT_GT(low_dup, all_distinct * 3 / 4);
+  // A tiny domain stays one full table per worker.
+  EXPECT_GT(high_dup, 4 * high_dup_one);
+  EXPECT_LT(high_dup, saturated);
+  EXPECT_EQ(estimate(0, 10'000'000, 8), 0U);
+  // SetGroupEstimate ignores an estimate without input rows.
+  EXPECT_EQ(estimate(4096, 0, 8), 0U);
+  EXPECT_EQ(estimate(SIZE_MAX, SIZE_MAX, 8), SIZE_MAX);
 }
 
 TEST(PipelineP3aTest, SpillMergesSharedAndDemotedPartialLayouts) {

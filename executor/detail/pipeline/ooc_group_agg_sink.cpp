@@ -15490,11 +15490,27 @@ size_t OocGroupAggSink::RadixPartCountForTest(size_t workers,
                                RadixPartGroups(topk_keep > 0, topk_keep));
 }
 
+size_t OocGroupAggSink::ExpectedWorkerGroups(size_t domain, size_t input_rows,
+                                             size_t workers) noexcept {
+  if (input_rows == 0 || workers == 0) return domain;
+  const size_t rows = 1 + (input_rows - 1) / workers;
+  const size_t bound = std::min(domain, rows);
+  if (bound <= 1) return bound;
+  // log1p/expm1 keep 1 - (1 - 1/D)^R_w accurate for a huge domain.
+  const double d = static_cast<double>(domain);
+  const double expected =
+      -d * std::expm1(static_cast<double>(rows) * std::log1p(-1.0 / d));
+  if (!(expected < static_cast<double>(bound))) return bound;
+  return std::max<size_t>(1, static_cast<size_t>(std::ceil(expected)));
+}
+
 size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
   if (!group_domain_ || !workers || !compact_layout_) return 0;
-  // Every worker may see every key, but never more groups than input rows.
+  // A worker holds the distinct keys of its share of the input: all of a
+  // small domain, about its row count for a huge one, and fewer than either
+  // when the two are close (a uniform draw repeats keys).
   const size_t local =
-      std::min(group_domain_, 1 + (input_rows_estimate_ - 1) / workers);
+      ExpectedWorkerGroups(group_domain_, input_rows_estimate_, workers);
   const auto& updates = compact_layout_->updates;
   std::vector<ValueType> types(aggregates_.size(), VT::kNull);
   for (const auto a : updates) {

@@ -483,6 +483,13 @@ class OocGroupAggSink final : public PipelineSink {
                      std::span<const size_t> input_slots = {},
                      std::span<const LambProjectionStage::Item> keys = {});
   void SetGroupEstimate(size_t domain, size_t rows);
+  // Expected distinct groups in one worker's ceil(input_rows / workers)
+  // share of the input when keys are drawn uniformly from `domain`
+  // (Cardenas: D * (1 - (1 - 1/D)^R_w), never above min(D, R_w)). Unknown
+  // (zero) input rows keep the whole domain per worker.
+  [[nodiscard]] static size_t ExpectedWorkerGroups(size_t domain,
+                                                   size_t input_rows,
+                                                   size_t workers) noexcept;
   [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
   // True when a single aggregate holds O(1) state per worker (no DISTINCT,
