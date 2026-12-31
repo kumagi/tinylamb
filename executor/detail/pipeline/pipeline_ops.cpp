@@ -872,10 +872,21 @@ struct FastSimpleLike {
     }
     for (size_t i = 0; i < middle_count; ++i) {
       const std::string_view seg = middle[i];
+#if defined(__GLIBC__)
+      const void* hit =
+          seg.empty() ? s.data()
+                      : ::memmem(s.data(), s.size(), seg.data(), seg.size());
+      if (hit == nullptr) {
+        return false;
+      }
+      const size_t found =
+          static_cast<size_t>(static_cast<const char*>(hit) - s.data());
+#else
       const size_t found = s.find(seg);
       if (found == std::string_view::npos) {
         return false;
       }
+#endif
       s.remove_prefix(found + seg.size());
     }
     return true;
@@ -13107,27 +13118,46 @@ Status BuildValidatedPinnedVarcharSlices(
   }
   ASSIGN_OR_RETURN(StringSlice*, slices,
                    arena.AllocTypedPadded<StringSlice>(take, false));
-  for (uint32_t i = 0; i < take; ++i) {
-    if (null_bm != nullptr && tile_detail::TestNullBit(null_bm, i)) {
-      slices[i] = StringSlice{};
-      continue;
-    }
-    const size_t row_idx = static_cast<size_t>(r0) + i;
-    const uint32_t begin = row_idx == 0 ? 0U : chunk.varchar_ends[row_idx - 1];
-    const uint32_t end = chunk.varchar_ends[row_idx];
-    if (end < begin || end > chunk.varchar_bytes.size()) {
+  const uint32_t* const ends = chunk.varchar_ends.data();
+  const char* const base =
+      reinterpret_cast<const char*>(chunk.varchar_bytes.data());
+  const size_t bytes_size = chunk.varchar_bytes.size();
+  if (null_bm == nullptr) {
+    uint32_t prev = r0 == 0 ? 0U : ends[r0 - 1];
+    if (prev > bytes_size) {
       return Status::kCorrupt;
     }
-    const std::string_view sv(
-        reinterpret_cast<const char*>(chunk.varchar_bytes.data()) + begin,
-        end - begin);
-    if (sv.size() > UINT32_MAX) {
-      return Status(StatusCode::kTooBigData);
+    for (uint32_t i = 0; i < take; ++i) {
+      const uint32_t end = ends[static_cast<size_t>(r0) + i];
+      if (end < prev || end > bytes_size) [[unlikely]] {
+        return Status::kCorrupt;
+      }
+      const uint32_t len = end - prev;
+      if (len <= StringSlice::kInlineLimit) {
+        slices[i] = StringSlice::MakeInline(std::string_view(base + prev, len));
+      } else {
+        slices[i] = StringSlice::MakePointer(base + prev, len);
+      }
+      prev = end;
     }
-    slices[i] = sv.size() <= StringSlice::kInlineLimit
-                    ? StringSlice::MakeInline(sv)
-                    : StringSlice::MakePointer(
-                          sv.data(), static_cast<uint32_t>(sv.size()));
+  } else {
+    for (uint32_t i = 0; i < take; ++i) {
+      if (tile_detail::TestNullBit(null_bm, i)) {
+        slices[i] = StringSlice{};
+        continue;
+      }
+      const size_t row_idx = static_cast<size_t>(r0) + i;
+      const uint32_t begin = row_idx == 0 ? 0U : ends[row_idx - 1];
+      const uint32_t end = ends[row_idx];
+      if (end < begin || end > bytes_size) [[unlikely]] {
+        return Status::kCorrupt;
+      }
+      const uint32_t len = end - begin;
+      slices[i] =
+          len <= StringSlice::kInlineLimit
+              ? StringSlice::MakeInline(std::string_view(base + begin, len))
+              : StringSlice::MakePointer(base + begin, len);
+    }
   }
   *slices_out = slices;
   return Status::kSuccess;

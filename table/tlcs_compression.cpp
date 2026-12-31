@@ -355,6 +355,9 @@ bool DecodeVarCharFrontDictImpl(U8Span enc, const uint8_t* nulls, uint32_t n,
   }
   dends.assign(static_cast<size_t>(ds) + 1U, 0U);
   dbytes.clear();
+  if (!len_only) {
+    dbytes.reserve(std::min<size_t>(enc.size() * 2U, kMaxFrontDictBytes));
+  }
   size_t dtot = 0;
   for (uint32_t i = 0, plen = 0, lcp = 0, sfx = 0; i < ds; ++i) {
     if (!ReadVarU32(enc, &pos, &lcp) || !ReadVarU32(enc, &pos, &sfx) ||
@@ -365,44 +368,119 @@ bool DecodeVarCharFrontDictImpl(U8Span enc, const uint8_t* nulls, uint32_t n,
     }
     plen = lcp + sfx;
     if (!len_only && plen > 0) {
-      dbytes.resize(dtot + plen);
-      std::copy_n(dbytes.data() + (lcp ? dends[i - 1] : 0U), lcp,
-                  dbytes.data() + dtot);
-      std::copy_n(enc.data() + pos, sfx, dbytes.data() + dtot + lcp);
+      const size_t need = dtot + plen;
+      if (need > dbytes.size()) {
+        dbytes.resize(std::min<size_t>(
+            kMaxFrontDictBytes, std::max(need, dbytes.size() * 2U + 64U)));
+      }
+      if (lcp > 0) {
+        std::memcpy(dbytes.data() + dtot, dbytes.data() + dends[i - 1], lcp);
+      }
+      if (sfx > 0) {
+        std::memcpy(dbytes.data() + dtot + lcp, enc.data() + pos, sfx);
+      }
     }
     pos += sfx;
     dends[i + 1U] = static_cast<uint32_t>(dtot += plen);
+  }
+  if (!len_only) {
+    dbytes.resize(dtot);
   }
   if (enc.size() - pos != (static_cast<size_t>(n) * bw + 7ULL) / 8ULL) {
     return false;
   }
   ends_out->resize(n);
   bytes_out->clear();
-  if (!len_only) {
-    bytes_out->reserve(dtot);
-  }
   BitReader reader(enc, pos);
   const uint64_t mask = bw > 0 ? ((uint64_t{1} << bw) - 1ULL) : 0ULL;
+  if (len_only) {
+    uint64_t tot = 0;
+    for (uint32_t r = 0; r < n; (*ends_out)[r++] = static_cast<uint32_t>(tot)) {
+      const uint32_t id =
+          bw > 0 ? static_cast<uint32_t>(reader.ReadFast56(bw, mask)) : 0U;
+      const bool non_null = (nulls == nullptr || nulls[r] == 0);
+      if (non_null && id >= ds) {
+        return false;
+      }
+      tot += non_null ? (dends[id + 1U] - dends[id]) : 0U;
+      if (tot > kMaxFrontDictBytes) {
+        return false;
+      }
+    }
+    return true;
+  }
+  thread_local std::vector<uint32_t> row_ids;
+  const std::unique_ptr<std::vector<uint32_t>, TlsTrim> g3(&row_ids);
+  row_ids.resize(n);
+  uint32_t* const ids_ptr = row_ids.data();
+  uint32_t* const ends_ptr = ends_out->data();
+  const uint32_t* const dends_ptr = dends.data();
   uint64_t tot = 0;
-  for (uint32_t r = 0, si = 0; r < n;
-       (*ends_out)[r++] = static_cast<uint32_t>(tot)) {
+  if (!has_sel && nulls == nullptr) {
+    for (uint32_t r = 0; r < n; ++r) {
+      const uint32_t id =
+          bw > 0 ? static_cast<uint32_t>(reader.ReadFast56(bw, mask)) : 0U;
+      if (id >= ds) [[unlikely]] {
+        return false;
+      }
+      ids_ptr[r] = id;
+      tot += dends_ptr[id + 1U] - dends_ptr[id];
+      if (tot > kMaxFrontDictBytes) [[unlikely]] {
+        return false;
+      }
+      ends_ptr[r] = static_cast<uint32_t>(tot);
+    }
+    bytes_out->resize(static_cast<size_t>(tot));
+    auto* dst = bytes_out->data();
+    const uint8_t* const dsrc = dbytes.data();
+    size_t off = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+      const uint32_t id = ids_ptr[r];
+      const uint32_t db = dends_ptr[id];
+      const uint32_t l = dends_ptr[id + 1U] - db;
+      if (l > 0) {
+        std::memcpy(dst + off, dsrc + db, l);
+        off += l;
+      }
+    }
+    return true;
+  }
+  constexpr uint32_t kSkipId = UINT32_MAX;
+  for (uint32_t r = 0, si = 0; r < n; ++r) {
     const uint32_t id =
         bw > 0 ? static_cast<uint32_t>(reader.ReadFast56(bw, mask)) : 0U;
     const bool non_null = (nulls == nullptr || nulls[r] == 0);
+    if (non_null && id >= ds) [[unlikely]] {
+      return false;
+    }
     const bool hit = has_sel && si < sel.size() && sel[si] == r;
     if (hit) {
       ++si;
     }
     const bool take = non_null && (!has_sel || hit);
-    const uint32_t l = take ? dends[id + 1U] - dends[id] : 0U;
-    tot += l;
-    if ((non_null && id >= ds) || tot > kMaxFrontDictBytes) {
-      bytes_out->clear();
-      return false;
+    if (take) {
+      ids_ptr[r] = id;
+      tot += dends_ptr[id + 1U] - dends_ptr[id];
+      if (tot > kMaxFrontDictBytes) [[unlikely]] {
+        return false;
+      }
+    } else {
+      ids_ptr[r] = kSkipId;
     }
-    if (!len_only && l > 0) {
-      bytes_out->insert(bytes_out->end(), dbytes.data() + dends[id],
-                        dbytes.data() + dends[id + 1U]);
+    ends_ptr[r] = static_cast<uint32_t>(tot);
+  }
+  bytes_out->resize(static_cast<size_t>(tot));
+  auto* dst = bytes_out->data();
+  const uint8_t* const dsrc = dbytes.data();
+  size_t off = 0;
+  for (uint32_t r = 0; r < n; ++r) {
+    const uint32_t id = ids_ptr[r];
+    if (id == kSkipId) continue;
+    const uint32_t db = dends_ptr[id];
+    const uint32_t l = dends_ptr[id + 1U] - db;
+    if (l > 0) {
+      std::memcpy(dst + off, dsrc + db, l);
+      off += l;
     }
   }
   return true;
