@@ -182,6 +182,25 @@ TEST(QueryGrantTest, LocalBatchCacheKeepsReservationsRepresentable) {
   EXPECT_EQ(grant.UsedBytes(), 0U);
 }
 
+TEST(QueryGrantTest, LocalBatchCacheAbsorbMovesHeldBytesWithoutGrantTraffic) {
+  QueryMemoryGrant grant;
+  QueryMemoryGrant::LocalBatchCache dst(&grant, 4096);
+  QueryMemoryGrant::LocalBatchCache src(&grant, 4096);
+  ASSERT_TRUE(dst.Reserve(1000));
+  ASSERT_TRUE(src.Reserve(3000));
+  const size_t used_before = grant.UsedBytes();
+  const size_t src_cached = src.CachedBytes();
+
+  dst.Absorb(std::move(src));
+
+  EXPECT_EQ(dst.HeldBytes(), 4000U);
+  EXPECT_EQ(src.HeldBytes(), 0U);  // NOLINT(bugprone-use-after-move)
+  EXPECT_EQ(src.CachedBytes(), 0U);
+  EXPECT_EQ(grant.UsedBytes(), used_before - src_cached);
+  dst.ReleaseAll();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
 TEST(QueryGrantTest, DynamicSharingLocalBatchCacheAndEffectiveDop) {
   ProcessMemoryBudget& b = ProcessMemoryBudget::Global();
   b.ResetForTest(/*limit_bytes=*/10000000, /*storage_limit_bytes=*/0,

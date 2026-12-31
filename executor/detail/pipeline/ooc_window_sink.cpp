@@ -5207,6 +5207,26 @@ Status AppendTileRangeToSorter(PipelineContext* ctx, const Schema& input_schema,
   return Status::kSuccess;
 }
 
+Status AppendTuplesToSorter(
+    PipelineContext* ctx, const Schema& input_schema, size_t base_cols,
+    const OocWindowSink::SpecGroup& grp, const ooc::TupleDataCollection& tuples,
+    uint64_t* next_seq, uint64_t seq_step, ExternalSorter* sorter,
+    std::atomic<bool>& runtime_spilled, bool* worker_spilled = nullptr) {
+  TileArena block_arena = MakePipelineWireArena();
+  TileView tile;
+  for (size_t b = 0; b < tuples.BlockCount(); ++b) {
+    tile.Reset();
+    block_arena.Reset();
+    RETURN_IF_FAIL(tuples.ScatterBlockToTile(b, block_arena, &tile));
+    RETURN_IF_FAIL(AppendTileRangeToSorter(ctx, input_schema, base_cols, grp,
+                                           tile, 0, next_seq, seq_step, sorter,
+                                           runtime_spilled, worker_spilled));
+  }
+  tile.Reset();
+  block_arena.ReleaseAll();
+  return Status::kSuccess;
+}
+
 // PARTITION BY only brings peers together, so unlike ORDER BY it accepts mixed
 // collations and folds each value by its own tag. Computed keys are stored in
 // canonical form and compare by bytes; a plain column is compared in place,
@@ -8215,6 +8235,17 @@ struct OocWindowSink::RankingTopKWorker {
   std::unique_ptr<ExternalSorter> stage0_sorter;
 };
 
+// Buffers released before the grant cache that charges them.
+struct OocWindowSink::WindowConsumeWorker {
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
+  std::optional<ooc::TupleDataCollection> tuples;
+  std::unique_ptr<ExternalSorter> sorter;
+  size_t buffered_bytes{0};
+  uint64_t input_rows{0};
+  uint64_t next_seq{0};
+  bool spilled{false};
+};
+
 OocWindowSink::OocWindowSink(Schema input_schema, Schema output_schema,
                              std::vector<NamedExpression> outputs,
                              bool preserve_input_order, bool spill_capable_plan,
@@ -8621,7 +8652,10 @@ Status OocWindowSink::BuildGroups() {
 }
 
 bool OocWindowSink::SupportsParallelConsume() const noexcept {
-  if (!ranking_limit_.has_value() || preserve_input_order_) {
+  if (!ranking_limit_.has_value()) {
+    return SupportsParallelPartitionConsume();
+  }
+  if (preserve_input_order_) {
     return false;
   }
   for (const NamedExpression& item : outputs_) {
@@ -8644,18 +8678,270 @@ bool OocWindowSink::SupportsParallelConsume() const noexcept {
   return true;
 }
 
+bool OocWindowSink::SupportsParallelPartitionConsume() const noexcept {
+  // Workers only append raw input tuples; window values are computed after
+  // Combine. Arrival order across workers is arbitrary, so a consumer that
+  // relies on input order, or input clustered by partition, stays serial.
+  // A worker that leaves the tuple path evaluates computed PARTITION BY /
+  // ORDER BY keys on its own thread, so those must be pure (no subquery
+  // needs the caller's evaluation context).
+  if (preserve_input_order_ || input_partition_ordered_ ||
+      ranking_limit_.has_value() || outputs_.empty() ||
+      !ooc::TupleRowLayout::CanRepresent(input_schema_)) {
+    return false;
+  }
+  try {
+    const auto pure_key = [](const Expression& expr) {
+      return expr != nullptr && SummarizeEffects(expr).IsPure();
+    };
+    for (const NamedExpression& item : outputs_) {
+      if (item.expression == nullptr ||
+          item.expression->Type() != TypeTag::kWindowFunctionExp ||
+          relational_detail::ContainsQuery(item.expression)) {
+        return false;
+      }
+      const auto& call = item.expression->AsWindowFunctionCallExpression();
+      if (call.partition_by.empty() ||
+          !std::ranges::all_of(call.partition_by, pure_key) ||
+          !std::ranges::all_of(call.order_by, [&](const WindowOrderTerm& t) {
+            return pure_key(t.expression);
+          })) {
+        return false;
+      }
+    }
+  } catch (...) {
+    return false;
+  }
+  return true;
+}
+
+size_t OocWindowSink::LiveBudgetBytes(
+    const PipelineContext& ctx) const noexcept {
+  size_t b = ctx.OperatorBudgetBytes();
+  if (plan_memory_budget_bytes_ > 0) {
+    b = b > 0 ? std::min(b, plan_memory_budget_bytes_)
+              : plan_memory_budget_bytes_;
+  }
+  return b;
+}
+
+bool OocWindowSink::TryReserveWindowBytes(
+    PipelineContext* ctx, size_t current, size_t add,
+    QueryMemoryGrant::LocalBatchCache* cache) const {
+  const auto in_mem_budget = [&]() noexcept -> size_t {
+    const size_t b = LiveBudgetBytes(*ctx);
+    return b > 0 ? std::max<size_t>(b, kMinWindowMemBudget) : 0;
+  };
+  if (WillAddExceed(current, add, in_mem_budget()) &&
+      (plan_memory_budget_bytes_ == 0 ||
+       ctx->OperatorBudgetBytes() < plan_memory_budget_bytes_)) {
+    const size_t sat_need = current > std::numeric_limits<size_t>::max() - add
+                                ? std::numeric_limits<size_t>::max()
+                                : current + add;
+    const size_t target_op = plan_memory_budget_bytes_ > 0
+                                 ? std::min(sat_need, plan_memory_budget_bytes_)
+                                 : sat_need;
+    (void)ctx->TryGrowOperatorBudget(target_op, 0);
+  }
+  if (WillAddExceed(current, add, in_mem_budget())) {
+    return false;
+  }
+  if (cache == nullptr || cache->Reserve(add)) {
+    return true;
+  }
+  if (!ctx->TryGrowOperatorBudget(0, add)) {
+    return false;
+  }
+  return !WillAddExceed(current, add, in_mem_budget()) && cache->Reserve(add);
+}
+
+Status OocWindowSink::ConsumeParallelWindowTile(PipelineContext* ctx,
+                                                size_t worker_id,
+                                                const TileView& input,
+                                                bool always_spill) {
+  if (worker_id >= window_workers_.size() ||
+      window_workers_[worker_id] == nullptr) {
+    return StatusError(SC::kInvalidArgument, "window worker_id out of range");
+  }
+  WindowConsumeWorker* w = window_workers_[worker_id].get();
+  w->input_rows += input.Size();
+  // The shared total is charged before the budget check so concurrent
+  // workers never overshoot the sink's budget together.
+  auto reserve = [&](size_t bytes) -> bool {
+    const size_t prev =
+        parallel_buffered_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    if (TryReserveWindowBytes(ctx, prev, bytes, &*w->grant_cache)) {
+      return true;
+    }
+    parallel_buffered_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    return false;
+  };
+  if (w->sorter == nullptr && w->tuples.has_value()) {
+    const size_t est = input.Size() * w->tuples->Layout().RowWidth();
+    if (!always_spill && reserve(est)) {
+      const size_t before_bytes = w->tuples->MemoryBytes();
+      if (w->tuples->AppendTile(input)) {
+        const size_t after_bytes = w->tuples->MemoryBytes();
+        const size_t actual =
+            after_bytes >= before_bytes ? after_bytes - before_bytes : 0;
+        if (actual > est && !reserve(actual - est)) {
+          w->buffered_bytes += est;
+          return TransitionWindowWorkerToOoc(ctx, w);
+        }
+        if (est > actual) {
+          w->grant_cache->Release(est - actual);
+          parallel_buffered_bytes_.fetch_sub(est - actual,
+                                             std::memory_order_relaxed);
+        }
+        w->buffered_bytes += actual;
+        return Status::kSuccess;
+      }
+      w->grant_cache->Release(est);
+      parallel_buffered_bytes_.fetch_sub(est, std::memory_order_relaxed);
+    }
+    RETURN_IF_FAIL(TransitionWindowWorkerToOoc(ctx, w));
+  }
+  return AppendTileRangeToSorter(
+      ctx, input_schema_, input_schema_.ColumnCount() + outputs_.size(),
+      groups_[0], input, 0, &w->next_seq, worker_count_, w->sorter.get(),
+      *runtime_spilled_, &w->spilled);
+}
+
+Status OocWindowSink::TransitionWindowWorkerToOoc(PipelineContext* ctx,
+                                                  WindowConsumeWorker* w) {
+  if (w->sorter != nullptr) {
+    return Status::kSuccess;
+  }
+  const size_t live = LiveBudgetBytes(*ctx);
+  const size_t worker_budget =
+      std::max<size_t>(kMinWindowMemBudget, live / worker_count_);
+  const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
+  ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sorter,
+                   MakeWindowGroupSorter(
+                       ctx, input_schema_, base_cols, groups_[0], worker_budget,
+                       ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
+  if (w->tuples.has_value()) {
+    RETURN_IF_FAIL(AppendTuplesToSorter(
+        ctx, input_schema_, base_cols, groups_[0], *w->tuples, &w->next_seq,
+        worker_count_, sorter.get(), *runtime_spilled_, &w->spilled));
+    w->tuples.reset();
+  }
+  parallel_buffered_bytes_.fetch_sub(w->buffered_bytes,
+                                     std::memory_order_relaxed);
+  w->buffered_bytes = 0;
+  w->grant_cache->ReleaseAll();
+  w->sorter = std::move(sorter);
+  return Status::kSuccess;
+}
+
+Status OocWindowSink::CombineWindowWorkers(PipelineContext* ctx) {
+  std::vector<std::unique_ptr<WindowConsumeWorker>> workers =
+      std::move(window_workers_);
+  window_workers_.clear();
+  parallel_window_mode_ = false;
+  parallel_buffered_bytes_.store(0, std::memory_order_relaxed);
+  bool any_ooc = false;
+  for (const auto& w : workers) {
+    input_rows_ += w->input_rows;
+    any_ooc = any_ooc || w->sorter != nullptr;
+  }
+  budget_bytes_ = LiveBudgetBytes(*ctx);
+  in_mem_budget_ = budget_bytes_ > 0
+                       ? std::max<size_t>(budget_bytes_, kMinWindowMemBudget)
+                       : 0;
+  if (!any_ooc) {
+    // Zero-copy: the worker blocks and their grant charges move over.
+    for (auto& w : workers) {
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() { in_mem_tuples_->AdoptFrom(std::move(*w->tuples)); },
+          "window worker tuple merge allocation failed",
+          SC::kMemoryLimitExceeded));
+      buffered_bytes_ += w->buffered_bytes;
+      grant_cache_->Absorb(std::move(*w->grant_cache));
+      w.reset();
+    }
+    return Status::kSuccess;
+  }
+
+  // A worker left the tuple path: every worker feeds one keyed-row sorter so
+  // Finalize runs the regular OOC chain.
+  const bool always_spill =
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      ctx->grant.SpillRequested();
+  const SpecGroup& grp = groups_[0];
+  const size_t p_count = grp.partition_by.size();
+  const size_t o_count = grp.order_by.size();
+  std::vector<SortKeyOrder> merged_order_specs;
+  merged_order_specs.reserve(o_count);
+  for (const WindowOrderTerm& t : grp.order_by) {
+    merged_order_specs.emplace_back(t.ascending, t.nulls_first,
+                                    CollationOfExpression(t.expression));
+  }
+  for (const auto& w : workers) {
+    if (w->sorter == nullptr) {
+      continue;
+    }
+    const std::span<const SortKeyOrder> sk = w->sorter->KeyOrders();
+    if (sk.size() < p_count + o_count) {
+      return StatusError(SC::kCorrupt,
+                         "window sorter key count smaller than group");
+    }
+    for (size_t t = 0; t < o_count; ++t) {
+      RETURN_IF_FAIL(merged_order_specs[t].Merge(sk[p_count + t]));
+    }
+  }
+  const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
+  ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, merged,
+                   MakeWindowGroupSorter(ctx, input_schema_, base_cols, grp,
+                                         budget_bytes_, always_spill));
+  RETURN_IF_FAIL(merged->MergeKeyOrders(merged_order_specs, p_count));
+  for (auto& w : workers) {
+    if (w->sorter != nullptr) {
+      RETURN_IF_FAIL(w->sorter->Finish());
+      if (w->sorter->Spilled()) {
+        runtime_spilled_->store(true, std::memory_order_relaxed);
+      }
+      Row r;
+      size_t iter = 0;
+      while (true) {
+        if ((iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+        }
+        ASSIGN_OR_RETURN(bool, got, w->sorter->NextRow(&r));
+        if (!got) {
+          break;
+        }
+        RETURN_IF_FAIL(merged->AddRow(std::move(r)));
+      }
+      w->sorter.reset();
+    }
+    if (w->tuples.has_value()) {
+      RETURN_IF_FAIL(AppendTuplesToSorter(
+          ctx, input_schema_, base_cols, grp, *w->tuples, &w->next_seq,
+          worker_count_, merged.get(), *runtime_spilled_));
+    }
+    w.reset();
+  }
+  if (merged->Spilled()) {
+    runtime_spilled_->store(true, std::memory_order_relaxed);
+  }
+  in_mem_tuples_.reset();
+  buffered_bytes_ = 0;
+  stage0_sorter_ = std::move(merged);
+  ooc_mode_ = true;
+  return Status::kSuccess;
+}
+
 Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
   worker_count_ = std::max<size_t>(1, worker_count);
   topk_workers_.clear();
   parallel_topk_mode_ = false;
+  window_workers_.clear();
+  parallel_window_mode_ = false;
+  parallel_buffered_bytes_.store(0, std::memory_order_relaxed);
   combined_ = false;
   consumer_guard_.emplace(&ctx->grant);
-  budget_bytes_ = ctx->OperatorBudgetBytes();
-  if (plan_memory_budget_bytes_ > 0) {
-    budget_bytes_ = budget_bytes_ > 0
-                        ? std::min(budget_bytes_, plan_memory_budget_bytes_)
-                        : plan_memory_budget_bytes_;
-  }
+  budget_bytes_ = LiveBudgetBytes(*ctx);
   in_mem_budget_ = budget_bytes_ > 0
                        ? std::max<size_t>(budget_bytes_, kMinWindowMemBudget)
                        : 0;
@@ -8759,6 +9045,21 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
     ooc::TupleRowLayout layout;
     if (layout.Initialize(input_schema_)) {
       in_mem_tuples_.emplace(std::move(layout));
+    }
+  }
+  if (worker_count_ > 1 && in_mem_tuples_.has_value() &&
+      SupportsParallelPartitionConsume()) {
+    // Each worker appends to its own tuple buffer; Combine adopts the blocks.
+    parallel_window_mode_ = true;
+    const size_t per_worker_refill = ComputeOocGrantRefillBytes(
+        budget_bytes_ / worker_count_, size_t{16} << 10);
+    window_workers_.resize(worker_count_);
+    for (size_t wi = 0; wi < worker_count_; ++wi) {
+      auto w = std::make_unique<WindowConsumeWorker>();
+      w->grant_cache.emplace(&ctx->grant, per_worker_refill);
+      w->tuples.emplace(in_mem_tuples_->Layout());
+      w->next_seq = wi;
+      window_workers_[wi] = std::move(w);
     }
   }
   stage0_sorter_.reset();
@@ -13375,6 +13676,20 @@ Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {
 }
 
 Status OocWindowSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
+  if (parallel_window_mode_ && worker_id < window_workers_.size()) {
+    WindowConsumeWorker* w = window_workers_[worker_id].get();
+    if (w != nullptr) {
+      if (w->sorter == nullptr && w->tuples.has_value() &&
+          !w->tuples->Empty()) {
+        RETURN_IF_FAIL(TransitionWindowWorkerToOoc(ctx, w));
+      }
+      if (w->sorter != nullptr) {
+        RETURN_IF_FAIL(w->sorter->ForceSpillCurrentRun());
+      }
+      w->grant_cache->FlushUnusedCache();
+    }
+    return Status::kSuccess;
+  }
   if (parallel_topk_mode_ && worker_id < topk_workers_.size()) {
     RankingTopKWorker* w = topk_workers_[worker_id].get();
     if (w != nullptr) {
@@ -13396,6 +13711,12 @@ Status OocWindowSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
 }
 
 Status OocWindowSink::OnSpillRequested(PipelineContext* ctx) {
+  if (parallel_window_mode_) {
+    for (size_t wi = 0; wi < window_workers_.size(); ++wi) {
+      RETURN_IF_FAIL(OnSpillRequested(ctx, wi));
+    }
+    return Status::kSuccess;
+  }
   if (parallel_topk_mode_) {
     for (size_t wi = 0; wi < topk_workers_.size(); ++wi) {
       RETURN_IF_FAIL(OnSpillRequested(ctx, wi));
@@ -13436,6 +13757,9 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   combined_ = true;
+  if (parallel_window_mode_) {
+    return CombineWindowWorkers(ctx);
+  }
   if (!parallel_topk_mode_ || topk_workers_.empty()) {
     return Status::kSuccess;
   }
@@ -13769,6 +14093,9 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         groups_[0], input, 0, &w->next_seq, w->seq_step, w->stage0_sorter.get(),
         *runtime_spilled_, &w->spilled);
   }
+  if (parallel_window_mode_) {
+    return ConsumeParallelWindowTile(ctx, worker_id, input, always_spill);
+  }
 
   input_rows_ += input.Size();
 
@@ -13776,16 +14103,8 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     return ConsumeRankingTopK(ctx, input, always_spill);
   }
 
-  auto live_budget = [&]() noexcept -> size_t {
-    size_t b = ctx->OperatorBudgetBytes();
-    if (plan_memory_budget_bytes_ > 0) {
-      b = b > 0 ? std::min(b, plan_memory_budget_bytes_)
-                : plan_memory_budget_bytes_;
-    }
-    return b;
-  };
   auto refresh_budget = [&]() noexcept {
-    budget_bytes_ = live_budget();
+    budget_bytes_ = LiveBudgetBytes(*ctx);
     in_mem_budget_ = budget_bytes_ > 0
                          ? std::max<size_t>(budget_bytes_, kMinWindowMemBudget)
                          : 0;
@@ -13795,35 +14114,12 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     if (always_spill) {
       return false;
     }
+    const bool fits = TryReserveWindowBytes(
+        ctx, current, add,
+        check_grant_cache && grant_cache_.has_value() ? &*grant_cache_
+                                                      : nullptr);
     refresh_budget();
-    const size_t sat_need = current > std::numeric_limits<size_t>::max() - add
-                                ? std::numeric_limits<size_t>::max()
-                                : current + add;
-    if (WillAddExceed(current, add, in_mem_budget_) &&
-        (plan_memory_budget_bytes_ == 0 ||
-         ctx->OperatorBudgetBytes() < plan_memory_budget_bytes_)) {
-      const size_t target_op =
-          plan_memory_budget_bytes_ > 0
-              ? std::min(sat_need, plan_memory_budget_bytes_)
-              : sat_need;
-      (void)ctx->TryGrowOperatorBudget(target_op, 0);
-      refresh_budget();
-    }
-    if (WillAddExceed(current, add, in_mem_budget_)) {
-      return false;
-    }
-    if (!check_grant_cache || !grant_cache_.has_value()) {
-      return true;
-    }
-    if (grant_cache_->Reserve(add)) {
-      return true;
-    }
-    if (!ctx->TryGrowOperatorBudget(0, add)) {
-      return false;
-    }
-    refresh_budget();
-    return !WillAddExceed(current, add, in_mem_budget_) &&
-           grant_cache_->Reserve(add);
+    return fits;
   };
 
   if (partition_stream_mode_) {
@@ -14007,7 +14303,7 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
 
 StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
     PipelineContext* ctx) {
-  if (parallel_topk_mode_ && !combined_) {
+  if ((parallel_topk_mode_ || parallel_window_mode_) && !combined_) {
     RETURN_IF_FAIL(Combine(ctx));
   }
   if (partition_stream_mode_) {
@@ -14303,6 +14599,12 @@ bool OocWindowSink::Spilled() const noexcept {
   for (const auto& w : topk_workers_) {
     if (w != nullptr && (w->spilled || (w->stage0_sorter != nullptr &&
                                         w->stage0_sorter->Spilled()))) {
+      return true;
+    }
+  }
+  for (const auto& w : window_workers_) {
+    if (w != nullptr &&
+        (w->spilled || (w->sorter != nullptr && w->sorter->Spilled()))) {
       return true;
     }
   }

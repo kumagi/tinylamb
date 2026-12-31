@@ -2,6 +2,7 @@
 #include "common/query_grant.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <limits>
 #include <string>
@@ -445,6 +446,22 @@ void QueryMemoryGrant::LocalBatchCache::ReleaseAll() {
   ReleaseIfAlive(
       grant_, alive_,
       std::exchange(held_bytes_, 0) + std::exchange(cached_bytes_, 0));
+}
+
+void QueryMemoryGrant::LocalBatchCache::Absorb(
+    LocalBatchCache&& other) noexcept {
+  if (this == &other) {
+    return;
+  }
+  other.FlushUnusedCache();
+  assert(grant_ == other.grant_);
+  if (grant_ != other.grant_ ||
+      other.held_bytes_ >
+          std::numeric_limits<size_t>::max() - held_bytes_ - cached_bytes_) {
+    other.ReleaseAll();
+    return;
+  }
+  held_bytes_ += std::exchange(other.held_bytes_, 0);
 }
 
 QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,

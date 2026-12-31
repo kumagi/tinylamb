@@ -2578,7 +2578,23 @@ class OocWindowSink final : public PipelineSink {
  private:
   struct RankingTopKState;
   struct RankingTopKWorker;
+  struct WindowConsumeWorker;
   Status BuildGroups();
+  // Live operator budget, capped by the plan budget.
+  [[nodiscard]] size_t LiveBudgetBytes(
+      const PipelineContext& ctx) const noexcept;
+  // Whether `add` more buffered bytes (on top of `current`) fit the live
+  // in-memory budget, growing the operator budget when allowed, and reserving
+  // `add` from `cache` when given. Safe to call from consume workers.
+  [[nodiscard]] bool TryReserveWindowBytes(
+      PipelineContext* ctx, size_t current, size_t add,
+      QueryMemoryGrant::LocalBatchCache* cache) const;
+  [[nodiscard]] bool SupportsParallelPartitionConsume() const noexcept;
+  Status ConsumeParallelWindowTile(PipelineContext* ctx, size_t worker_id,
+                                   const TileView& input, bool always_spill);
+  Status TransitionWindowWorkerToOoc(PipelineContext* ctx,
+                                     WindowConsumeWorker* w);
+  Status CombineWindowWorkers(PipelineContext* ctx);
   Status AppendKeyedRow(PipelineContext* ctx, Row&& base_row, uint64_t seq,
                         const SpecGroup& group, ExternalSorter* sorter) const;
   Status StartSorterFromBufferedRows(
@@ -2644,6 +2660,11 @@ class OocWindowSink final : public PipelineSink {
   std::unique_ptr<RankingTopKState> topk_state_;
   std::vector<std::unique_ptr<RankingTopKWorker>> topk_workers_;
   bool parallel_topk_mode_{false};
+  // Per-worker tuple buffers of a parallel general PARTITION BY window;
+  // `parallel_buffered_bytes_` is their total, updated once per tile.
+  std::vector<std::unique_ptr<WindowConsumeWorker>> window_workers_;
+  bool parallel_window_mode_{false};
+  std::atomic<size_t> parallel_buffered_bytes_{0};
   bool combined_{false};
   size_t worker_count_{1};
   std::shared_ptr<std::atomic<bool>> runtime_spilled_{

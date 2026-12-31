@@ -86,6 +86,9 @@ class QueryMemoryGrant {
     void Release(size_t bytes);
     void FlushUnusedCache();
     void ReleaseAll();
+    // Takes over `other`'s held bytes without grant traffic (its unused cache
+    // goes back to the grant). Both caches must draw on the same grant.
+    void Absorb(LocalBatchCache&& other) noexcept;
     [[nodiscard]] size_t CachedBytes() const noexcept { return cached_bytes_; }
     [[nodiscard]] size_t HeldBytes() const noexcept { return held_bytes_; }
 
