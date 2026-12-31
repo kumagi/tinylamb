@@ -9697,6 +9697,11 @@ Status OocWindowSink::PartitionBufferedTuples(PipelineContext* ctx,
   for (const Status& st : statuses) {
     RETURN_IF_FAIL(st);
   }
+  // Staged tiles of later partitioners share ctx->grant, so write them all
+  // out before the first Finalize needs split headroom.
+  for (auto& partitioner : partitioners) {
+    RETURN_IF_FAIL(partitioner->FlushStagedTiles());
+  }
   for (auto& partitioner : partitioners) {
     PartitionLeafSet part_leaves(&ctx->spill_store);
     RETURN_IF_FAIL(partitioner->Finalize(&part_leaves));
@@ -9811,6 +9816,13 @@ Status OocWindowSink::CombineWindowWorkers(PipelineContext* ctx) {
   in_mem_budget_ = budget_bytes_ > 0
                        ? std::max<size_t>(budget_bytes_, kMinWindowMemBudget)
                        : 0;
+  // Worker partitioners are finalized one at a time below; staged tiles of the
+  // others would otherwise hold ctx->grant while each one splits.
+  for (const auto& w : workers) {
+    if (w->partitioner != nullptr) {
+      RETURN_IF_FAIL(w->partitioner->FlushStagedTiles());
+    }
+  }
   if (!any_ooc && !any_partitions) {
     // Zero-copy: the worker blocks and their grant charges move over.
     for (auto& w : workers) {
@@ -9828,13 +9840,22 @@ Status OocWindowSink::CombineWindowWorkers(PipelineContext* ctx) {
     // Some worker spilled partitions: the rest join them on the same root
     // bits, and Finalize streams the partitions through tuple child sinks.
     PartitionLeafSet all(&ctx->spill_store);
-    std::unique_ptr<RecursivePartitioner> rest;
+    // Finalize the spilled workers before building `rest`, so no split runs
+    // while `rest` holds staged or in-memory tiles on ctx->grant.
     for (auto& w : workers) {
       if (w->partitioner != nullptr) {
         PartitionLeafSet leaves(&ctx->spill_store);
         RETURN_IF_FAIL(w->partitioner->Finalize(&leaves));
         RETURN_IF_FAIL(all.AdoptFrom(std::move(leaves)));
-      } else if (w->tuples.has_value() && !w->tuples->Empty()) {
+        w.reset();
+      }
+    }
+    std::unique_ptr<RecursivePartitioner> rest;
+    for (auto& w : workers) {
+      if (w == nullptr) {
+        continue;
+      }
+      if (w->tuples.has_value() && !w->tuples->Empty()) {
         if (rest == nullptr) {
           rest = MakeTuplePartitioner(ctx, budget_bytes_);
         }
