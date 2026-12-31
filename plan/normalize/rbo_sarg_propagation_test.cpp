@@ -5584,5 +5584,73 @@ TEST(RboSargPropagationTest, CteUnionAllCollapseKeepsCollatedAndCoercedRows) {
   }
 }
 
+TEST(RboSargPropagationTest, EquiFilterPropagationChecksCrossedDemandGuards) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  const auto col = [](const char* r, const char* c) {
+    return ColumnValueExp(ColumnName(r, c));
+  };
+  const auto run = [&](bool unsafe_guard) {
+    cascades::Memo memo;
+    memo.SetTableSchemas(
+        {{"l", Schema("l", {Column(ColumnName("l", "k"), ValueType::kInt64)})},
+         {"r",
+          Schema("r", {Column(ColumnName("r", "k"), ValueType::kInt64),
+                       Column(ColumnName("r", "x"), ValueType::kInt64)})}});
+    NodePtr l = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "l"}, {}, {"l"});
+    l->scan_filter = BinaryExpressionExp(
+        col("l", "k"), BO::kEquals, ConstantValueExp(Value(int64_t{4242})));
+    NodePtr r = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "r"}, {}, {"r"});
+    // Rows of `r` reach the guard only while it is demanded; `1 / r.x` may
+    // divide by zero on a row the propagated filter would drop.
+    const Expression guard =
+        unsafe_guard
+            ? BinaryExpressionExp(
+                  BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                      BO::kDivide, col("r", "x")),
+                  BO::kGreaterThan, ConstantValueExp(Value(int64_t{0})))
+            : BinaryExpressionExp(col("r", "x"), BO::kGreaterThan,
+                                  ConstantValueExp(Value(int64_t{0})));
+    NodePtr distinct = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kDistinct, .demand_guard = guard}, std::move(r));
+    NodePtr agg = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression("k", col("r", "k"))},
+           .grouping_sets = {col("r", "k")}},
+        std::move(distinct));
+    std::vector<NodePtr> jkids;
+    jkids.push_back(std::move(l));
+    jkids.push_back(std::move(agg));
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate =
+               BinaryExpressionExp(col("l", "k"), BO::kEquals, col("r", "k")),
+           .join_type = 0},
+        std::move(jkids), {"l", "r"});
+    normalize::LogicalTree tree{.root = std::move(join), .context_memo = &memo};
+
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const normalize::LogicalNode* n =
+        tree.root->kids.size() == 2 ? tree.root->kids[1].get() : nullptr;
+    while (n != nullptr && n->expr.operation != LO::kScan && !n->kids.empty()) {
+      n = n->kids[0].get();
+    }
+    return n != nullptr && n->scan_filter != nullptr &&
+           n->scan_filter->ToString().find("4242") != std::string::npos;
+  };
+
+  const bool safe_pushed = run(/*unsafe_guard=*/false);
+  const bool unsafe_pushed = run(/*unsafe_guard=*/true);
+
+  EXPECT_TRUE(safe_pushed);
+  EXPECT_FALSE(unsafe_pushed);
+}
+
 }  // namespace
 }  // namespace tinylamb

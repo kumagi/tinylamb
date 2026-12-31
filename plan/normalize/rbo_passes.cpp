@@ -6795,6 +6795,16 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
                    LO::kDistinct, LO::kProjection, LO::kSelection) &&
          (*rhs_target)->kids.size() == 1 && !(*rhs_target)->sample_barrier) {
     const LE& re = (*rhs_target)->expr;
+    // path_safe below only starts at the destination subtree, so check the
+    // guard and filter of every crossed unary operator here.
+    if (require_safe_dst_ops &&
+        ((re.demand_guard && *re.demand_guard &&
+          !rd::SafePlannerExpression(m, *re.demand_guard)) ||
+         ((*rhs_target)->scan_filter &&
+          !rd::SafePlannerExpression(m, (*rhs_target)->scan_filter)))) {
+      rhs_walk_ok = false;
+      break;
+    }
     if (re.operation == LO::kSelection) {
       if (require_safe_dst_ops && rd::HasPred(re) &&
           !rd::SafePlannerExpression(m, *re.predicate)) {
@@ -6922,26 +6932,41 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
       }
       const auto& gkeys =
           re.grouping_sets.empty() ? re.partition_by : re.grouping_sets;
-      const bool in_gkeys = rg::any_of(gkeys, [&](const Expr& g) {
+      // An unqualified name may match grouping keys of several relations;
+      // propagate only through a single (possibly repeated) key.
+      std::optional<Col> g_hit;
+      bool g_ambiguous = false;
+      for (const Expr& g : gkeys) {
         if (!rd::IsCol(g)) {
-          return false;
+          continue;
         }
         const Col& gc = rd::ColOf(g);
-        if (!IdentifierEquals(gc.name, cur_rcol.name)) {
-          return false;
+        if (!IdentifierEquals(gc.name, cur_rcol.name) ||
+            !(cur_rcol.schema.empty() || gc.schema.empty() ||
+              IdentifierEquals(gc.schema, cur_rcol.schema))) {
+          continue;
         }
-        if (cur_rcol.schema.empty() || gc.schema.empty() ||
-            IdentifierEquals(gc.schema, cur_rcol.schema)) {
-          if (!gc.schema.empty()) {
-            cur_rcol = gc;
+        if (g_hit.has_value() && !IdentifierEquals(g_hit->schema, gc.schema)) {
+          // A qualified `cur_rcol` only matches keys of its own relation or
+          // bare keys, so prefer the qualified spelling; an unqualified one
+          // cannot tell `k` from `b.k`.
+          if (cur_rcol.schema.empty()) {
+            g_ambiguous = true;
+            break;
           }
-          return true;
+          if (g_hit->schema.empty()) {
+            g_hit = gc;
+          }
+          continue;
         }
-        return false;
-      });
-      if (!in_gkeys) {
+        g_hit = gc;
+      }
+      if (!g_hit.has_value() || g_ambiguous) {
         rhs_walk_ok = false;
         break;
+      }
+      if (!g_hit->schema.empty()) {
+        cur_rcol = *g_hit;
       }
       crossed_agg = true;
     }
