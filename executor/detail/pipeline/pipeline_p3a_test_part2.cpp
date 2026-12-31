@@ -14492,5 +14492,250 @@ TEST(PipelineP3aTest, TlcsPinFastPathSubBlockMorselsAreBlockMajorAndReusePins) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3aTest, TlcsPinFastPathLateMaterializesWidePayloadColumns) {
+  const std::string db_name = "tlcs_pin_scan04_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    TlcsFile::SetColumnAccessTelemetryEnabledForTest(false);
+    if (db != nullptr) {
+      db->DeleteAll();
+    }
+  });
+  const Schema schema(
+      "tp_s04",
+      {Column("id", ValueType::kInt64), Column("grp", ValueType::kInt64),
+       Column("wide", ValueType::kVarChar), Column("amt", ValueType::kDouble)});
+  constexpr int64_t kRows = 1024;
+  std::vector<Row> all_rows;
+  all_rows.reserve(static_cast<size_t>(kRows));
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      Value wide;
+      if (i % 37 != 0) {
+        std::string s(128, '\0');
+        uint64_t state = static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ULL + 1U;
+        for (char& ch : s) {
+          state ^= state >> 12U;
+          state ^= state << 25U;
+          state ^= state >> 27U;
+          const uint64_t v = state * 0x2545f4914f6cdd1dULL;
+          ch = static_cast<char>('!' + ((v >> 32U) % 90U));
+        }
+        wide = Value(std::move(s));
+      }
+      Row row({Value(i), Value(i % 10), std::move(wide),
+               Value(static_cast<double>(i) * 1.5)});
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, row).GetStatus());
+      all_rows.push_back(std::move(row));
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "tp_s04"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  db.reset();
+
+  const ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "tp_s04"));
+  const auto tlcs = tbl.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_TRUE(tlcs->IsPaged());
+  ASSERT_EQ(tlcs->BlockCount(), 1U);
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+
+  const Expression empty_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{500}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("grp"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{9}))));
+  auto empty_compiled =
+      relational_detail::CompileScanFilter({empty_pred}, schema, nullptr);
+  auto empty_programs =
+      relational_detail::CompileWorkerFilter(empty_compiled, schema);
+  ParallelTableScanSource empty_scan(&tbl, schema);
+  empty_scan.SetCapturePositions(false);
+  empty_scan.SetRowFilter({empty_pred}, std::move(empty_compiled),
+                          std::move(empty_programs));
+  (void)tlcs->EvictDecodedCacheForTest(SIZE_MAX);
+  TlcsFile::SetColumnAccessTelemetryEnabledForTest(true);
+  TlcsFile::ResetColumnAccessTelemetryForTest();
+  ASSERT_SUCCESS(empty_scan.Open(&ctx));
+  std::ostringstream empty_exp;
+  empty_scan.DumpExplain(empty_exp, 0);
+  size_t empty_rows = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          empty_scan.NextTile(&ctx, arena, &tile, 1024));
+    if (!more) {
+      break;
+    }
+    empty_rows += tile.Size();
+  }
+  const TlcsFile::ColumnAccessTelemetry empty_tel =
+      TlcsFile::GetColumnAccessTelemetryForTest();
+  ASSERT_SUCCESS(empty_scan.Reset(&ctx));
+
+  EXPECT_NE(empty_exp.str().find("tlcs_pin=true"), std::string::npos)
+      << empty_exp.str();
+  EXPECT_EQ(empty_rows, 0U);
+  EXPECT_EQ(empty_tel.by_col[2].TotalAccesses(), 0U);
+  EXPECT_EQ(empty_tel.by_col[3].TotalAccesses(), 0U);
+
+  const Expression sparse_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{37}))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{500}))));
+  auto sparse_compiled =
+      relational_detail::CompileScanFilter({sparse_pred}, schema, nullptr);
+  auto sparse_programs =
+      relational_detail::CompileWorkerFilter(sparse_compiled, schema);
+  ParallelTableScanSource sparse_scan(&tbl, schema);
+  sparse_scan.SetCapturePositions(false);
+  sparse_scan.SetRowFilter({sparse_pred}, std::move(sparse_compiled),
+                           std::move(sparse_programs));
+  (void)tlcs->EvictDecodedCacheForTest(SIZE_MAX);
+  TlcsFile::ResetColumnAccessTelemetryForTest();
+  ASSERT_SUCCESS(sparse_scan.Open(&ctx));
+  std::vector<Row> sparse_got;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          sparse_scan.NextTile(&ctx, arena, &tile, 1024));
+    if (!more) {
+      break;
+    }
+    EXPECT_TRUE(tile.Valid());
+    EXPECT_TRUE(tile.Col(2).repr.slice_zero_padded);
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      sparse_got.push_back(tile.RowAt(r));
+    }
+  }
+  const TlcsFile::ColumnAccessTelemetry sparse_tel =
+      TlcsFile::GetColumnAccessTelemetryForTest();
+  ASSERT_SUCCESS(sparse_scan.Reset(&ctx));
+
+  ASSERT_EQ(sparse_got.size(), 2U);
+  EXPECT_EQ(sparse_got[0], all_rows[37]);
+  EXPECT_EQ(sparse_got[1], all_rows[500]);
+  EXPECT_EQ(sparse_tel.by_col[2].block_decode_calls, 0U);
+  EXPECT_EQ(sparse_tel.by_col[2].point_decode_calls, 1U);
+  EXPECT_EQ(sparse_tel.by_col[2].point_decoded_rows, 2U);
+
+  const Expression full_pred = BinaryExpressionExp(
+      ColumnValueExp("grp"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{0})));
+  auto full_compiled =
+      relational_detail::CompileScanFilter({full_pred}, schema, nullptr);
+  auto full_programs =
+      relational_detail::CompileWorkerFilter(full_compiled, schema);
+  ParallelTableScanSource full_scan(&tbl, schema);
+  full_scan.SetCapturePositions(false);
+  full_scan.SetRowFilter({full_pred}, std::move(full_compiled),
+                         std::move(full_programs));
+  ASSERT_SUCCESS(full_scan.Open(&ctx));
+  std::vector<Row> full_got;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          full_scan.NextTile(&ctx, arena, &tile, 256));
+    if (!more) {
+      break;
+    }
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      full_got.push_back(tile.RowAt(r));
+    }
+  }
+  ASSERT_SUCCESS(full_scan.Reset(&ctx));
+
+  EXPECT_EQ(full_got, all_rows);
+
+  auto partial_compiled =
+      relational_detail::CompileScanFilter({full_pred}, schema, nullptr);
+  auto partial_programs =
+      relational_detail::CompileWorkerFilter(partial_compiled, schema);
+  ParallelTableScanSource dead_col_scan(&tbl, schema);
+  dead_col_scan.SetCapturePositions(false);
+  dead_col_scan.SetRowFilter({full_pred}, std::move(partial_compiled),
+                             std::move(partial_programs));
+  ASSERT_TRUE(dead_col_scan.BindOutputColumns({0, 3}, 4));
+  (void)tlcs->EvictDecodedCacheForTest(SIZE_MAX);
+  TlcsFile::ResetColumnAccessTelemetryForTest();
+  ASSERT_SUCCESS(dead_col_scan.Open(&ctx));
+  size_t dead_count = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          dead_col_scan.NextTile(&ctx, arena, &tile, 256));
+    if (!more) {
+      break;
+    }
+    ASSERT_EQ(tile.ColumnCount(), 2U);
+    dead_count += tile.Size();
+  }
+  const TlcsFile::ColumnAccessTelemetry dead_tel =
+      TlcsFile::GetColumnAccessTelemetryForTest();
+  ASSERT_SUCCESS(dead_col_scan.Reset(&ctx));
+
+  EXPECT_EQ(dead_count, static_cast<size_t>(kRows));
+  EXPECT_EQ(dead_tel.by_col[2].TotalAccesses(), 0U);
+
+  const Expression mid_pred =
+      BinaryExpressionExp(ColumnValueExp("grp"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{3})));
+  auto mid_compiled =
+      relational_detail::CompileScanFilter({mid_pred}, schema, nullptr);
+  auto mid_programs =
+      relational_detail::CompileWorkerFilter(mid_compiled, schema);
+  ParallelTableScanSource mid_scan(&tbl, schema);
+  mid_scan.SetCapturePositions(false);
+  mid_scan.SetRowFilter({mid_pred}, std::move(mid_compiled),
+                        std::move(mid_programs));
+  std::vector<Row> mid_want;
+  for (int64_t i = 0; i < kRows; ++i) {
+    if (i % 10 == 3) {
+      mid_want.push_back(all_rows[static_cast<size_t>(i)]);
+    }
+  }
+  ASSERT_SUCCESS(mid_scan.Open(&ctx));
+  std::vector<Row> mid_got;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          mid_scan.NextTile(&ctx, arena, &tile, 128));
+    if (!more) {
+      break;
+    }
+    EXPECT_TRUE(tile.Valid());
+    const ZoneMap* zm_amt = tile.ZoneMapAt(3);
+    ASSERT_NE(zm_amt, nullptr);
+    EXPECT_EQ(zm_amt->ValueCount() + zm_amt->NullCount(),
+              tile.Col(3).phys_rows);
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      mid_got.push_back(tile.RowAt(r));
+    }
+  }
+  tile.Reset();
+  ASSERT_SUCCESS(mid_scan.Reset(&ctx));
+
+  EXPECT_EQ(mid_got, mid_want);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
