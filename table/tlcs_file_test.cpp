@@ -33,6 +33,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -9682,6 +9683,86 @@ TEST(TlcsFileTest, PinFailsFastWhenReclaimableHintsCannotBeEvicted) {
   EXPECT_LE(passes, 2U);
   EXPECT_EQ(relieved_mismatches, 0U);
   EXPECT_EQ(budget.ColumnarUsed(), columnar_before_open);
+}
+
+TEST(TlcsFileTest, GetDirGroupSingleflightRecoversFromException) {
+  TlcsBudgetResetGuard budget_guard;
+  const std::string prefix = "tlcs_sf_dir_" + RandomString();
+  const Schema schema("sf_dir_tbl", {Column("id", ValueType::kInt64),
+                                     Column("tag", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const ScopeExit cleanup_db([&] {
+    if (db != nullptr) {
+      db->DeleteAll();
+    }
+  });
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value("row")})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "sf_dir_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(tlcs_path, schema));
+  ASSERT_TRUE(tlcs->IsPagedDirectoryForTest());
+  std::atomic<bool> leader_entered{false};
+  std::atomic<bool> follower_started{false};
+  std::atomic<bool> injected{false};
+  tlcs->SetBeforeDirGroupLoadHookForTest([&](uint32_t g) {
+    if (g != 0U || injected.exchange(true)) {
+      return;
+    }
+    leader_entered.store(true, std::memory_order_release);
+    while (!follower_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    throw std::bad_alloc();
+  });
+  const ScopeExit clear_hook([&] {
+    if (tlcs != nullptr) {
+      tlcs->SetBeforeDirGroupLoadHookForTest({});
+    }
+  });
+  bool leader_threw = false;
+  uint32_t follower_idx = 0;
+
+  std::thread leader([&] {
+    try {
+      (void)tlcs->FindBlockIndex(first_pid);
+    } catch (const std::bad_alloc&) {
+      leader_threw = true;
+    }
+  });
+  std::thread follower([&] {
+    while (!leader_entered.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    follower_started.store(true, std::memory_order_release);
+    follower_idx = tlcs->FindBlockIndex(first_pid);
+  });
+  leader.join();
+  follower.join();
+  tlcs->SetBeforeDirGroupLoadHookForTest({});
+  const uint32_t retry_idx = tlcs->FindBlockIndex(first_pid);
+  tlcs.reset();
+
+  EXPECT_TRUE(leader_threw);
+  EXPECT_EQ(follower_idx, LSTableStore::kInvalidBlockIndex);
+  EXPECT_EQ(retry_idx, 0U);
 }
 
 }  // namespace

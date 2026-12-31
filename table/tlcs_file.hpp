@@ -368,6 +368,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] std::unique_lock<std::mutex> HoldReclaimBridgeForTest() const {
     return std::unique_lock<std::mutex>(cache_reclaim_bridge_->mu);
   }
+  void SetBeforeDirGroupLoadHookForTest(
+      std::function<void(uint32_t)> hook) const;
   [[nodiscard]] bool HasResidentMmapForTest() const noexcept {
     std::shared_lock lk(resident_mu_);
     return resident_mmap_ != nullptr && resident_mmap_->IsValid();
@@ -729,7 +731,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     std::mutex mu;
     std::condition_variable cv;
     bool done{false};
-    StatusOr<std::shared_ptr<const DirGroup>> result{Status::kSuccess};
+    StatusOr<std::shared_ptr<const DirGroup>> result{Status::kRuntimeError};
   };
 
   struct CachedBlock {
@@ -874,6 +876,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   mutable std::mutex dir_inflight_mu_;
   mutable std::unordered_map<uint32_t, std::shared_ptr<InflightDirLoad>>
       dir_inflight_;
+  mutable std::atomic<bool> has_before_dir_group_load_hook_for_test_{false};
+  mutable std::function<void(uint32_t)> before_dir_group_load_hook_for_test_;
 
   mutable std::mutex cache_mu_;
   mutable std::list<uint32_t> cache_lru_;

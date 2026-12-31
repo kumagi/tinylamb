@@ -4025,6 +4025,19 @@ StatusOr<DirGrpPtr> TlcsFile::LoadDirGroupFromFd(uint32_t g) const {
   return dg;
 }
 
+void TlcsFile::SetBeforeDirGroupLoadHookForTest(
+    std::function<void(uint32_t)> hook) const {
+  std::function<void(uint32_t)> old;
+  {
+    std::scoped_lock lk(dir_inflight_mu_);
+    old = std::move(before_dir_group_load_hook_for_test_);
+    before_dir_group_load_hook_for_test_ = std::move(hook);
+    has_before_dir_group_load_hook_for_test_.store(
+        static_cast<bool>(before_dir_group_load_hook_for_test_),
+        std::memory_order_release);
+  }
+}
+
 StatusOr<DirGrpPtr> TlcsFile::GetDirGroup(uint32_t g) const {
   if (g >= dir_groups_.size()) {
     return BadArg("tlcs dir group out of range");
@@ -4057,28 +4070,54 @@ StatusOr<DirGrpPtr> TlcsFile::GetDirGroup(uint32_t g) const {
   bool leader = false;
   {
     std::scoped_lock lk(dir_inflight_mu_);
-    auto& slot = dir_inflight_[g];
-    if (!slot) {
-      slot = std::make_shared<InflightDirLoad>();
+    if (auto it = dir_inflight_.find(g); it != dir_inflight_.end()) {
+      inflight = it->second;
+    } else {
+      auto created = std::make_shared<InflightDirLoad>();
+      dir_inflight_.emplace(g, created);
+      inflight = std::move(created);
       leader = true;
     }
-    inflight = slot;
   }
   if (!leader) {
     std::unique_lock lk(inflight->mu);
     inflight->cv.wait(lk, [&] { return inflight->done; });
     return inflight->result;
   }
-  auto res = LoadDirGroupFromFd(g);
+  StatusOr<DirGrpPtr> res{Status::kRuntimeError};
   {
-    std::scoped_lock lk(inflight->mu);
-    inflight->result = res;
-    inflight->done = true;
-  }
-  inflight->cv.notify_all();
-  {
-    std::scoped_lock lk(dir_inflight_mu_);
-    dir_inflight_.erase(g);
+    const UnwindGuard finish_load([&] {
+      {
+        std::scoped_lock lk(dir_inflight_mu_);
+        if (auto it = dir_inflight_.find(g);
+            it != dir_inflight_.end() && it->second == inflight) {
+          dir_inflight_.erase(it);
+        }
+      }
+      {
+        std::scoped_lock lk(inflight->mu);
+        inflight->result = res;
+        inflight->done = true;
+      }
+      inflight->cv.notify_all();
+    });
+    try {
+      if (has_before_dir_group_load_hook_for_test_.load(
+              std::memory_order_acquire)) {
+        std::function<void(uint32_t)> hook;
+        {
+          std::scoped_lock lk(dir_inflight_mu_);
+          hook = before_dir_group_load_hook_for_test_;
+        }
+        if (hook) {
+          hook(g);
+        }
+      }
+      res = LoadDirGroupFromFd(g);
+    } catch (const std::bad_alloc&) {
+      res = Status::kMemoryLimitExceeded;
+      throw;
+    }
   }
   if (!res.HasValue()) {
     return res;
