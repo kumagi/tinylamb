@@ -13410,6 +13410,279 @@ Alts ImplAggregation(const RuleArgs& a) {
         }
       }
     }
+    if (!tp_ok && !gkeys.empty()) {
+      bool mixed_ok = true;
+      bool has_non_count_distinct = false;
+      bool has_plain_agg = false;
+      std::optional<CN> m_distinct_col;
+      std::vector<std::string> partial_elem_types(targets.size());
+      for (size_t ti = 0; ti < targets.size(); ++ti) {
+        const NE& t = targets[ti];
+        if (!t.expression || t.expression->Type() != TT::kAggregateExp) {
+          mixed_ok = false;
+          break;
+        }
+        const auto& ag = t.expression->AsAggregateExpression();
+        const AggregationType at = ag.GetType();
+        if (ag.NeedsGroupContext() || ag.HasWhereFilter() ||
+            ag.HasInnerGroupBy() ||
+            ag.GetPartialMode() != PartialAggMode::kNone ||
+            ag.GetNullHandling() != NullHandling::kDefault) {
+          mixed_ok = false;
+          break;
+        }
+        if (ag.Distinct()) {
+          if ((at != AggregationType::kCount && at != AggregationType::kSum &&
+               at != AggregationType::kAvg) ||
+              !ag.Child() || !IsCol(ag.Child())) {
+            mixed_ok = false;
+            break;
+          }
+          if (at != AggregationType::kCount) {
+            has_non_count_distinct = true;
+          }
+          const CN& xc = AsCol(ag.Child());
+          if (!m_distinct_col.has_value()) {
+            m_distinct_col = xc;
+          } else if (!IdentifierEquals(m_distinct_col->schema, xc.schema) ||
+                     !IdentifierEquals(m_distinct_col->name, xc.name)) {
+            mixed_ok = false;
+            break;
+          }
+        } else {
+          has_plain_agg = true;
+          if (at == AggregationType::kCount) {
+            continue;
+          }
+          if (at == AggregationType::kMin || at == AggregationType::kMax ||
+              at == AggregationType::kAnyValue) {
+            if (!ag.Child()) {
+              mixed_ok = false;
+              break;
+            }
+            continue;
+          }
+          if (at == AggregationType::kSum || at == AggregationType::kAvg) {
+            if (!ag.Child()) {
+              mixed_ok = false;
+              break;
+            }
+            if (IsCol(ag.Child())) {
+              const int off = ColOff(ag.Child(), csc);
+              if (off < 0 || !std::cmp_less(off, csc.ColumnCount())) {
+                mixed_ok = false;
+                break;
+              }
+              const Column& col = csc.GetColumn(static_cast<size_t>(off));
+              if (col.Type() == ValueType::kInt64) {
+                partial_elem_types[ti] = col.IsUnsigned() ? "UINT64" : "INT64";
+              } else if (col.Type() == ValueType::kDouble) {
+                partial_elem_types[ti] = "FLOAT64";
+              } else if (col.Type() == ValueType::kNumeric) {
+                partial_elem_types[ti] = "NUMERIC";
+              } else {
+                mixed_ok = false;
+                break;
+              }
+            } else if (ag.Child()->Type() == TT::kCastExp) {
+              const ValueType ct =
+                  ag.Child()->AsCastExpression().TargetValueType();
+              if (ct == ValueType::kInt64) {
+                partial_elem_types[ti] = "INT64";
+              } else if (ct == ValueType::kDouble) {
+                partial_elem_types[ti] = "FLOAT64";
+              } else if (ct == ValueType::kNumeric) {
+                partial_elem_types[ti] = "NUMERIC";
+              } else {
+                mixed_ok = false;
+                break;
+              }
+            } else {
+              mixed_ok = false;
+              break;
+            }
+            continue;
+          }
+          mixed_ok = false;
+          break;
+        }
+      }
+      if (mixed_ok && m_distinct_col.has_value() && has_plain_agg) {
+        const int x_off = ColOff(ColumnValueExp(*m_distinct_col), csc);
+        if (x_off < 0 || !std::cmp_less(x_off, csc.ColumnCount())) {
+          mixed_ok = false;
+        } else {
+          const Column& xcol = csc.GetColumn(static_cast<size_t>(x_off));
+          const Collation xcoll =
+              CollationOfExpression(ColumnValueExp(*m_distinct_col), csc);
+          if ((xcoll != Collation::kNone && xcoll != Collation::kBinary) ||
+              (has_non_count_distinct && xcol.Type() == ValueType::kDouble)) {
+            mixed_ok = false;
+          }
+        }
+      } else {
+        mixed_ok = false;
+      }
+      if (mixed_ok) {
+        for (const Expr& k : gkeys) {
+          if (k == nullptr || HasExplicitCollation(k.get()) ||
+              ContainsVolatileCall(k) || (pl.having != nullptr && !IsCol(k))) {
+            mixed_ok = false;
+            break;
+          }
+          const Collation kcoll =
+              ResolveCollation(CollationOfExpression(k, csc),
+                               ImplicitSchemaCollation(k.get(), csc));
+          if (kcoll != Collation::kNone && kcoll != Collation::kBinary) {
+            mixed_ok = false;
+            break;
+          }
+        }
+      }
+      if (mixed_ok) {
+        const auto same_col = [](const CN& a_col, const CN& b_col) {
+          return IdentifierEquals(a_col.schema, b_col.schema) &&
+                 IdentifierEquals(a_col.name, b_col.name);
+        };
+        AggregatePayload pl1;
+        pl1.group_keys.reserve(gkeys.size() + 1);
+        AggregatePayload pl2 = pl;
+        pl2.group_keys.clear();
+        pl2.group_keys.reserve(gkeys.size());
+        std::vector<CN> emitted_cols;
+        emitted_cols.reserve(gkeys.size() + 1);
+        for (size_t i = 0; i < gkeys.size(); ++i) {
+          const Expr& k = gkeys[i];
+          if (IsCol(k)) {
+            const CN& gc = AsCol(k);
+            bool seen = false;
+            for (const CN& ec : emitted_cols) {
+              if (same_col(ec, gc)) {
+                seen = true;
+                break;
+              }
+            }
+            if (!seen) {
+              pl1.group_keys.emplace_back(gc.name, ColumnValueExp(gc));
+              emitted_cols.push_back(gc);
+            }
+            pl2.group_keys.emplace_back(gc.name, ColumnValueExp(gc));
+          } else {
+            const std::string kname = "__md_gk_" + std::to_string(i);
+            pl1.group_keys.emplace_back(kname, k);
+            emitted_cols.emplace_back("", kname);
+            pl2.group_keys.emplace_back(kname, ColumnValueExp(CN("", kname)));
+          }
+        }
+        const CN& xc = *m_distinct_col;
+        bool x_in_gkeys = false;
+        for (const CN& ec : emitted_cols) {
+          if (same_col(ec, xc)) {
+            x_in_gkeys = true;
+            break;
+          }
+        }
+        const std::string x_s1_name = "__md_dist_key";
+        const CN x_s2_col = x_in_gkeys ? xc : CN("", x_s1_name);
+        if (!x_in_gkeys) {
+          pl1.group_keys.emplace_back(x_s1_name, ColumnValueExp(xc));
+        }
+        pl1.aggregates.reserve(targets.size());
+        pl2.aggregates.clear();
+        pl2.aggregates.reserve(targets.size());
+        size_t s2_count_aggs = 0;
+        for (size_t ti = 0; ti < targets.size(); ++ti) {
+          const NE& t = targets[ti];
+          const auto& ag = t.expression->AsAggregateExpression();
+          const AggregationType at = ag.GetType();
+          if (ag.Distinct()) {
+            if (at == AggregationType::kCount) {
+              ++s2_count_aggs;
+            }
+            pl2.aggregates.emplace_back(
+                t.name, AggregateExpressionExp(at, ColumnValueExp(x_s2_col),
+                                               /*distinct=*/false));
+          } else {
+            const std::string pname = "__md_agg_" + std::to_string(ti);
+            if (at == AggregationType::kCount) {
+              pl1.aggregates.emplace_back(
+                  pname, AggregateExpressionExp(at, ag.Child(),
+                                                /*distinct=*/false));
+              pl2.aggregates.emplace_back(
+                  t.name, AggregateExpressionExp(AggregationType::kSum,
+                                                 ColumnValueExp(CN("", pname)),
+                                                 /*distinct=*/false));
+            } else if (at == AggregationType::kSum ||
+                       at == AggregationType::kAvg) {
+              auto p_expr = std::make_shared<AggregateExpression>(
+                  at, ag.Child(), /*distinct=*/false);
+              p_expr->SetPartialMode(PartialAggMode::kPartial);
+              p_expr->SetArrayElementSqlType(partial_elem_types[ti]);
+              pl1.aggregates.emplace_back(pname, std::move(p_expr));
+
+              auto f_expr = std::make_shared<AggregateExpression>(
+                  at, ColumnValueExp(CN("", pname)), /*distinct=*/false);
+              f_expr->SetPartialMode(PartialAggMode::kFinal);
+              f_expr->SetArrayElementSqlType(partial_elem_types[ti]);
+              pl2.aggregates.emplace_back(t.name, std::move(f_expr));
+            } else {
+              pl1.aggregates.emplace_back(
+                  pname, AggregateExpressionExp(at, ag.Child(),
+                                                /*distinct=*/false));
+              pl2.aggregates.emplace_back(
+                  t.name,
+                  AggregateExpressionExp(at, ColumnValueExp(CN("", pname)),
+                                         /*distinct=*/false));
+            }
+          }
+        }
+        pl1.memory = MakeAggMem(in->GetSchema(), a.ctx);
+        Plan s1_agg = make_shared<HashAggregatePlan>(in, pl1);
+        const Schema& s1_sc = s1_agg->GetSchema();
+        bool schema_ok = s1_sc.Offset(x_s2_col) >= 0;
+        for (const NE& gk : pl2.group_keys) {
+          if (!IsCol(gk.expression) || s1_sc.Offset(AsCol(gk.expression)) < 0) {
+            schema_ok = false;
+            break;
+          }
+        }
+        if (schema_ok) {
+          pl2.memory = MakeAggMem(s1_sc, a.ctx);
+          Exprs gx_keys = gkeys;
+          if (!x_in_gkeys) {
+            gx_keys.push_back(ColumnValueExp(xc));
+          }
+          const double raw_d = EstimateDistinctRows(ch.plan, gx_keys);
+          const double d_rows =
+              (std::isfinite(rows) && rows > 0.0 && std::isfinite(raw_d))
+                  ? std::clamp(raw_d, std::min(1.0, rows), rows)
+                  : 0.0;
+          const double s1_spill = SpillStreamCost(d_rows, pl1.memory);
+          constexpr double kTwoPhaseMixedDistinctOverhead = 32.0;
+          const double s1_cpu =
+              kTwoPhaseMixedDistinctOverhead + (rows * agg_dfac);
+          const size_t s2_dop =
+              EffectivePlannerDop(a.ctx, d_rows, d_rows >= 1024.0);
+          const double s2_dfac =
+              s2_dop <= 1 ? 1.0
+                          : (1.0 / cost_model::ParallelSpeedup(s2_dop, 0.85));
+          const double s2_carg = ToD(s2_count_aggs) * d_rows * 0.1;
+          const double s2_spill = SpillStreamCost(orows, pl2.memory);
+          const double s2_cpu = (d_rows * s2_dfac) + s2_carg;
+          const double tp_cpu = s1_cpu + s2_cpu;
+          const double tp_spill = s1_spill + s2_spill;
+          const double tp_cost = tp_cpu + tp_spill;
+          Alt tp_alt =
+              MkAlt(make_shared<HashAggregatePlan>(std::move(s1_agg), pl2),
+                    tp_cost, emit_rows);
+          tp_alt.cost_breakdown = {.startup = tp_cost,
+                                   .total = tp_cost,
+                                   .cpu = tp_cpu,
+                                   .spill_io = tp_spill};
+          alts.push_back(std::move(tp_alt));
+        }
+      }
+    }
   }
   return alts;
 }
