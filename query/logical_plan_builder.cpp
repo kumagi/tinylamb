@@ -5040,7 +5040,17 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                 *out_slot = &node;
                 ++(*count);
               }
-              return node->kids.empty();
+              // Any other operator is opaque. It is not on the path to the
+              // target unless it covers it, so it may sit beside the target
+              // under the inner joins (e.g. the scalar aggregate an earlier
+              // deferred conjunct attached to this same relation, which lets
+              // `x BETWEEN (SELECT ...) AND (SELECT ...)` bind both bounds
+              // before the larger inputs are joined).
+              return node->kids.empty() ||
+                     std::ranges::none_of(
+                         node->relations, [&](const std::string& r) {
+                           return AsciiToLower(r) == target_rel;
+                         });
             };
             auto refresh_rels =
                 [&](auto&& self, normalize::LogicalNode& node,

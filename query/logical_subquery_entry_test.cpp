@@ -1776,6 +1776,71 @@ TEST_F(LogicalSubqueryEntryTest, UnnestLowersDirectlyViaKUnnest) {
   EXPECT_EQ(Rows(struct_field_unnest), "1.5");
 }
 
+// `d.seq BETWEEN (SELECT ...) AND (SELECT ...)` defers both uncorrelated
+// scalar subqueries into 1-row aggregates. Each bound must bind at `dim`, the
+// one relation it filters, so neither range check waits above the join with
+// the larger `fact`; the deferred cardinality / error checks stay on top.
+TEST_F(LogicalSubqueryEntryTest,
+       ScalarSubqueryRangeBoundsBothBindAtTheirTable) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  std::string dim = "INSERT INTO dim VALUES ";
+  for (int i = 0; i < 200; ++i) {
+    dim += (i ? ", (" : "(") + std::to_string(i) + ", " +
+           std::to_string(i / 10) + ")";
+  }
+  std::string fact = "INSERT INTO fact VALUES ";
+  for (int i = 0; i < 4000; ++i) {
+    fact += (i ? ", (" : "(") + std::to_string(i % 200) + ", " +
+            std::to_string(i) + ")";
+  }
+  for (const std::string& sql : std::vector<std::string>{
+           "CREATE TABLE dim (dk INT64 PRIMARY KEY, seq INT64);", dim,
+           "CREATE TABLE fact (fk INT64, amt INT64);", fact,
+           "CREATE TABLE cal (seq INT64, flag INT64);",
+           "INSERT INTO cal VALUES (5, 1), (5, 1), (9, 2), (NULL, 3), (7, 4), "
+           "(8, 4);",
+           "ANALYZE;"}) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+  auto ranged = [](int lo_flag, int hi_flag) {
+    return "SELECT COUNT(*), SUM(f.amt) FROM fact f, dim d "
+           "WHERE f.fk = d.dk AND d.seq BETWEEN "
+           "(SELECT DISTINCT seq + 1 FROM cal WHERE flag = " +
+           std::to_string(lo_flag) +
+           ") AND (SELECT DISTINCT seq + 3 FROM cal WHERE flag = " +
+           std::to_string(hi_flag) + ")";
+  };
+  const std::string literal =
+      "SELECT COUNT(*), SUM(f.amt) FROM fact f, dim d "
+      "WHERE f.fk = d.dk AND d.seq BETWEEN 6 AND 8";
+  auto first_join = [](const std::string& explain) {
+    const size_t join = explain.find("Join", explain.find("Plan nodes:"));
+    if (join == std::string::npos) {
+      return std::string();
+    }
+    const size_t begin = explain.rfind('\n', join) + 1;
+    return explain.substr(begin, explain.find('\n', join) - begin);
+  };
+
+  const std::string explain = ExplainAnalyze(ranged(1, 1));
+  const std::string rows = Rows(ranged(1, 1));
+
+  EXPECT_EQ(rows, Rows(literal));
+  EXPECT_EQ(rows, "600|1184700");
+  EXPECT_EQ(first_join(explain).find("BatchNestedLoopJoin"), std::string::npos)
+      << explain;
+  EXPECT_EQ(Rows(ranged(3, 1)), "0|NULL");
+  EXPECT_EQ(Rows(ranged(1, 99)), "0|NULL");
+  EXPECT_EQ(Rows(ranged(2, 1)), "0|NULL");
+  EXPECT_EQ(Rows(ranged(4, 1)), "ERROR");
+  EXPECT_EQ(Rows(ranged(1, 4)), "ERROR");
+}
+
 }  // namespace
 
 }  // namespace tinylamb
