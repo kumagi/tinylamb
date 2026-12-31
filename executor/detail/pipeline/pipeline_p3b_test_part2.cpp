@@ -37019,5 +37019,654 @@ TEST(PipelineP3bTest, GroupAggLeafParallelPullRunsUnderPipelineRunner) {
   EXPECT_EQ(parallel, serial);
 }
 
+std::string CanonicalSetOpRow(const Row& row, bool fold_ascii_ci = false) {
+  std::string out;
+  for (size_t c = 0; c < row.Count(); ++c) {
+    if (c > 0) out.push_back('|');
+    const Value& v = row[c];
+    if (v.IsNull()) {
+      out += "<NULL>";
+    } else if (v.type == ValueType::kDouble) {
+      const double d = v.AsDouble();
+      if (std::isnan(d)) {
+        out += "NaN";
+      } else {
+        out += std::to_string(d == 0.0 ? 0.0 : d);
+      }
+    } else if (v.type == ValueType::kVarChar) {
+      const std::string_view sv = v.AsStringView();
+      for (const char ch : sv) {
+        out.push_back(fold_ascii_ci ? static_cast<char>(std::tolower(
+                                          static_cast<unsigned char>(ch)))
+                                    : ch);
+      }
+    } else {
+      out += v.AsString();
+    }
+  }
+  return out;
+}
+
+Status FeedSetOpBranch(OocSetOpInputSink& sink, PipelineContext* ctx,
+                       const Schema& schema, const std::vector<Row>& rows,
+                       size_t workers, bool request_spill = false) {
+  RETURN_IF_FAIL(sink.Init(ctx, workers));
+  if (workers <= 1) {
+    for (size_t off = 0; off < rows.size(); off += 128) {
+      DataChunk chunk;
+      chunk.Reset(schema, 128);
+      for (size_t i = off; i < std::min(rows.size(), off + 128); ++i) {
+        chunk.Append(rows[i], RowPosition());
+      }
+      RETURN_IF_FAIL(TestConsumeChunk(sink, ctx, 0, chunk));
+      if (request_spill && (off & 512U) == 0U) {
+        RETURN_IF_FAIL(sink.OnSpillRequested(ctx));
+      }
+    }
+  } else {
+    std::vector<Status> statuses(workers, Status::kSuccess);
+    RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+      for (size_t tile_idx = w; tile_idx * 64 < rows.size();
+           tile_idx += workers) {
+        const size_t off = tile_idx * 64;
+        const size_t end = std::min(rows.size(), off + 64);
+        DataChunk chunk;
+        chunk.Reset(schema, end - off);
+        for (size_t i = off; i < end; ++i) {
+          chunk.Append(rows[i], RowPosition());
+        }
+        const Status st = TestConsumeChunk(sink, ctx, w, chunk);
+        if (!st.ok()) {
+          statuses[w] = st;
+          return;
+        }
+        if (request_spill && (tile_idx & 3U) == 0U) {
+          const Status sst = sink.OnSpillRequested(ctx, w);
+          if (!sst.ok()) {
+            statuses[w] = sst;
+            return;
+          }
+        }
+      }
+    }));
+    for (const Status& st : statuses) RETURN_IF_FAIL(st);
+  }
+  return sink.Combine(ctx);
+}
+
+std::vector<std::string> DrainSetOpCanonical(PipelineSource& src,
+                                             PipelineContext* ctx, size_t lanes,
+                                             bool fold_ascii_ci,
+                                             bool call_release,
+                                             bool already_open = false) {
+  std::vector<std::string> out;
+  if (lanes <= 1 || !src.SupportsParallelPull()) {
+    EXPECT_SUCCESS(src.Open(ctx));
+    TileArena arena = MakePipelineWireArena();
+    for (;;) {
+      TileView tile;
+      StatusOr<bool> got = src.NextTile(ctx, arena, &tile, 192);
+      EXPECT_TRUE(got.HasValue()) << got.GetStatus();
+      if (!got.HasValue() || !got.Value()) break;
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        out.push_back(CanonicalSetOpRow(tile.RowAt(r), fold_ascii_ci));
+      }
+      arena.Reset();
+    }
+    std::ranges::sort(out);
+    return out;
+  }
+  if (!already_open) EXPECT_SUCCESS(src.OpenParallel(ctx, lanes));
+  std::vector<std::vector<std::string>> per_lane(lanes);
+  std::vector<Status> statuses(lanes, Status::kSuccess);
+  EXPECT_SUCCESS(RunParallelTasks(lanes, [&](size_t w) {
+    TileArena arena = MakePipelineWireArena();
+    for (;;) {
+      TileView tile;
+      StatusOr<bool> got = src.NextTileParallel(ctx, w, arena, &tile, 192);
+      if (!got.HasValue()) {
+        statuses[w] = got.GetStatus();
+        break;
+      }
+      if (!got.Value()) break;
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        per_lane[w].push_back(CanonicalSetOpRow(tile.RowAt(r), fold_ascii_ci));
+      }
+      arena.Reset();
+    }
+    if (call_release) src.ReleaseParallelWorker(w);
+  }));
+  for (size_t w = 0; w < lanes; ++w) {
+    EXPECT_SUCCESS(statuses[w]) << "lane=" << w;
+    out.insert(out.end(), per_lane[w].begin(), per_lane[w].end());
+  }
+  std::ranges::sort(out);
+  return out;
+}
+
+TEST(PipelineP3bTest,
+     SetOpCoordinatorParallelConsumeAndPullMatchesSerialAcrossKinds) {
+  const Schema schema(
+      "s", {Column("k", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<Row> left;
+  std::vector<Row> right;
+  std::vector<Row> third;
+  for (int64_t i = 0; i < 600; ++i) {
+    left.push_back(Row({Value(i), Value(static_cast<double>(i % 17))}));
+    left.push_back(Row({Value(i), Value(static_cast<double>(i % 17))}));
+    if (i % 2 == 0) {
+      right.push_back(Row({Value(i), Value(static_cast<double>(i % 17))}));
+    }
+    if (i % 3 == 0) {
+      left.push_back(Row({Value(i), Value(static_cast<double>(i % 17))}));
+      third.push_back(Row({Value(i), Value(static_cast<double>(i % 17))}));
+    }
+  }
+  for (int64_t i = 600; i < 900; ++i) {
+    right.push_back(Row({Value(i), Value(static_cast<double>(i % 13))}));
+  }
+  for (const Row& r :
+       {Row({Value(int64_t{-1}), Value(0.0)}),
+        Row({Value(int64_t{-1}), Value(-0.0)}),
+        Row({Value(int64_t{-1}), Value(0.0)}), Row({Value(), Value(qnan)}),
+        Row({Value(), Value(qnan)}), Row({Value(), Value()})}) {
+    left.push_back(r);
+  }
+  for (const Row& r : {Row({Value(int64_t{-1}), Value(-0.0)}),
+                       Row({Value(int64_t{-1}), Value(0.0)}),
+                       Row({Value(), Value(qnan)}), Row({Value(), Value()})}) {
+    right.push_back(r);
+    third.push_back(r);
+  }
+
+  auto run = [&](SetOperationKind op,
+                 const std::vector<const std::vector<Row>*>& branches,
+                 size_t workers, bool call_release,
+                 bool expect_parallel_pull) -> std::vector<std::string> {
+    QueryMemoryCoordinator qmc(nullptr);
+    auto grant_or = qmc.AcquireGrant(size_t{64} << 20);
+    EXPECT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+    PipelineContext ctx(nullptr, grant_or.MoveValue(), workers);
+    auto coord = std::make_shared<OocSetOpCoordinator>(
+        op, schema, std::vector<Schema>(branches.size(), schema));
+    std::shared_ptr<PipelineSource> out_src;
+    for (size_t b = 0; b < branches.size(); ++b) {
+      const bool is_final = b + 1 == branches.size();
+      OocSetOpInputSink sink(coord, b, is_final, nullptr);
+      EXPECT_SUCCESS(
+          FeedSetOpBranch(sink, &ctx, schema, *branches[b], workers));
+      auto fin = sink.Finalize(&ctx);
+      EXPECT_TRUE(fin.HasValue()) << fin.GetStatus();
+      if (is_final) out_src = fin.MoveValue();
+    }
+    if (expect_parallel_pull) {
+      EXPECT_TRUE(out_src->SupportsParallelPull());
+    }
+    std::vector<std::string> rows = DrainSetOpCanonical(
+        *out_src, &ctx, workers, /*fold_ascii_ci=*/false, call_release);
+    out_src.reset();
+    coord.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+    return rows;
+  };
+
+  for (const SetOperationKind op :
+       {SetOperationKind::kUnion, SetOperationKind::kIntersect,
+        SetOperationKind::kIntersectAll, SetOperationKind::kExcept,
+        SetOperationKind::kExceptAll}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    const std::vector<std::string> serial =
+        run(op, {&left, &right}, 1, true, false);
+    const std::vector<std::string> par_rel =
+        run(op, {&left, &right}, 6, true, true);
+    const std::vector<std::string> par_self =
+        run(op, {&left, &right}, 6, false, true);
+
+    EXPECT_FALSE(serial.empty());
+    EXPECT_EQ(par_rel, serial);
+    EXPECT_EQ(par_self, serial);
+  }
+
+  for (const SetOperationKind op :
+       {SetOperationKind::kUnion, SetOperationKind::kIntersect,
+        SetOperationKind::kIntersectAll}) {
+    const std::vector<std::string> serial =
+        run(op, {&left, &right, &third}, 1, true, false);
+    const std::vector<std::string> par =
+        run(op, {&left, &right, &third}, 4, false, true);
+
+    EXPECT_FALSE(serial.empty());
+    EXPECT_EQ(par, serial);
+  }
+
+  const std::vector<Row> empty_branch;
+  EXPECT_TRUE(run(SetOperationKind::kUnion, {&empty_branch, &empty_branch}, 4,
+                  false, false)
+                  .empty());
+}
+
+TEST(PipelineP3bTest,
+     SetOpCoordinatorParallelUnequalStageDopAndRuntimeDemotion) {
+  const Schema int_schema("i", {Column("k", ValueType::kInt64)});
+  std::vector<Row> left;
+  std::vector<Row> right;
+  for (int64_t i = 0; i < 400; ++i) {
+    left.push_back(Row({Value(i)}));
+    if (i % 2 == 0) right.push_back(Row({Value(i)}));
+  }
+  for (int64_t i = 400; i < 800; ++i) {
+    right.push_back(Row({Value(i)}));
+  }
+
+  auto run_pair = [&](size_t w0, size_t w1, size_t permitted,
+                      bool spill_second) -> std::vector<std::string> {
+    QueryMemoryCoordinator qmc(nullptr);
+    auto grant_or = qmc.AcquireGrant(size_t{64} << 20);
+    EXPECT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+    PipelineContext ctx(nullptr, grant_or.MoveValue(), permitted);
+    auto coord = std::make_shared<OocSetOpCoordinator>(
+        SetOperationKind::kIntersectAll, int_schema,
+        std::vector<Schema>{int_schema, int_schema});
+    OocSetOpInputSink s0(coord, 0, false, nullptr);
+    OocSetOpInputSink s1(coord, 1, true, nullptr);
+    EXPECT_SUCCESS(FeedSetOpBranch(s0, &ctx, int_schema, left, w0));
+    EXPECT_SUCCESS(s0.Finalize(&ctx).GetStatus());
+    EXPECT_SUCCESS(
+        FeedSetOpBranch(s1, &ctx, int_schema, right, w1, spill_second));
+    auto out_or = s1.Finalize(&ctx);
+    EXPECT_TRUE(out_or.HasValue()) << out_or.GetStatus();
+    auto out = DrainSetOpCanonical(*out_or.Value(), &ctx, std::max(w0, w1),
+                                   false, false);
+    out_or.Value().reset();
+    coord.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+    return out;
+  };
+
+  const std::vector<std::string> expected = run_pair(1, 1, 1, false);
+  const std::vector<std::string> presized = run_pair(1, 4, 4, false);
+  const std::vector<std::string> striped = run_pair(2, 6, 1, false);
+  const std::vector<std::string> narrowed_spill = run_pair(6, 2, 6, true);
+
+  EXPECT_EQ(expected.size(), 200U);
+  EXPECT_EQ(presized, expected);
+  EXPECT_EQ(striped, expected);
+  EXPECT_EQ(narrowed_spill, expected);
+
+  const Schema str_schema("s", {Column("v", ValueType::kVarChar)});
+  const uint8_t ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  std::vector<Row> s_left;
+  std::vector<Row> s_right;
+  for (int i = 0; i < 256; ++i) {
+    s_left.push_back(Row({Value("Key_" + std::to_string(i))}));
+    if (i == 130 || i == 192) {
+      s_right.push_back(
+          Row({Value("key_" + std::to_string(i)).WithCollation(ci)}));
+    } else if (i % 2 == 0) {
+      s_right.push_back(Row({Value("Key_" + std::to_string(i))}));
+    } else {
+      s_right.push_back(Row({Value("only_r_" + std::to_string(i))}));
+    }
+  }
+
+  QueryMemoryCoordinator qmc(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, sgrant,
+                        qmc.AcquireGrant(size_t{32} << 20));
+  PipelineContext sctx(nullptr, std::move(sgrant), 1);
+  auto scoord = std::make_shared<OocSetOpCoordinator>(
+      SetOperationKind::kIntersect, str_schema,
+      std::vector<Schema>{str_schema, str_schema});
+  OocSetOpInputSink sl(scoord, 0, false, nullptr);
+  OocSetOpInputSink sr(scoord, 1, true, nullptr);
+  ASSERT_SUCCESS(FeedSetOpBranch(sl, &sctx, str_schema, s_left, 1));
+  ASSERT_SUCCESS(sl.Finalize(&sctx).GetStatus());
+  ASSERT_SUCCESS(FeedSetOpBranch(sr, &sctx, str_schema, s_right, 1));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, ssrc,
+                        sr.Finalize(&sctx));
+  const std::vector<std::string> serial_ci =
+      DrainSetOpCanonical(*ssrc, &sctx, 1, /*fold_ascii_ci=*/true, true);
+  ssrc.reset();
+  scoord.reset();
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, pgrant,
+                        qmc.AcquireGrant(size_t{32} << 20));
+  PipelineContext pctx(nullptr, std::move(pgrant), 4);
+  auto pcoord = std::make_shared<OocSetOpCoordinator>(
+      SetOperationKind::kIntersect, str_schema,
+      std::vector<Schema>{str_schema, str_schema});
+  OocSetOpInputSink pl(pcoord, 0, false, nullptr);
+  OocSetOpInputSink pr(pcoord, 1, true, nullptr);
+  ASSERT_SUCCESS(FeedSetOpBranch(pl, &pctx, str_schema, s_left, 4));
+  ASSERT_SUCCESS(pl.Finalize(&pctx).GetStatus());
+  ASSERT_SUCCESS(FeedSetOpBranch(pr, &pctx, str_schema, s_right, 4));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, psrc,
+                        pr.Finalize(&pctx));
+  const std::vector<std::string> par_ci =
+      DrainSetOpCanonical(*psrc, &pctx, 4, /*fold_ascii_ci=*/true, false);
+  psrc.reset();
+  pcoord.reset();
+
+  EXPECT_EQ(serial_ci.size(), 128U);
+  EXPECT_EQ(par_ci, serial_ci);
+  EXPECT_EQ(sctx.grant.UsedBytes(), 0U);
+  EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+  EXPECT_EQ(pctx.grant.ActiveConsumerCount(), 0U);
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, og,
+                          qmc.AcquireGrant(size_t{64} << 20));
+    PipelineContext octx(nullptr, std::move(og), 4);
+    auto ocoord = std::make_shared<OocSetOpCoordinator>(
+        SetOperationKind::kIntersectAll, int_schema,
+        std::vector<Schema>{int_schema, int_schema});
+    OocSetOpInputSink s0(ocoord, 0, false, nullptr);
+    OocSetOpInputSink s1(ocoord, 1, true, nullptr);
+    ASSERT_SUCCESS(s0.Init(&octx, 4));
+    std::vector<Status> tstat(6, Status::kSuccess);
+    ASSERT_SUCCESS(RunParallelTasks(6, [&](size_t t) {
+      if (t < 4) {
+        for (size_t tile_idx = t; tile_idx * 32 < left.size(); tile_idx += 4) {
+          const size_t off = tile_idx * 32;
+          const size_t end = std::min(left.size(), off + 32);
+          DataChunk chunk;
+          chunk.Reset(int_schema, end - off);
+          for (size_t i = off; i < end; ++i) {
+            chunk.Append(left[i], RowPosition());
+          }
+          const Status st = TestConsumeChunk(s0, &octx, t, chunk);
+          if (!st.ok()) {
+            tstat[t] = st;
+            return;
+          }
+        }
+      } else if (t == 4) {
+        Status st = s1.Init(&octx, 6);
+        for (size_t tile_idx = 0; st.ok() && tile_idx * 32 < right.size();
+             ++tile_idx) {
+          const size_t off = tile_idx * 32;
+          const size_t end = std::min(right.size(), off + 32);
+          DataChunk chunk;
+          chunk.Reset(int_schema, end - off);
+          for (size_t i = off; i < end; ++i) {
+            chunk.Append(right[i], RowPosition());
+          }
+          st = TestConsumeChunk(s1, &octx, tile_idx % 6, chunk);
+        }
+        tstat[t] = st;
+      } else {
+        DataChunk extra;
+        extra.Reset(int_schema, 1);
+        extra.Append(Row({Value(int64_t{9999})}), RowPosition());
+        Status st = ConsumeSetOpChunk(*ocoord, &octx, 0, extra);
+        if (st.ok()) st = ocoord->OnSpillRequested(&octx);
+        tstat[t] = st;
+      }
+    }));
+    for (size_t t = 0; t < tstat.size(); ++t) {
+      ASSERT_SUCCESS(tstat[t]) << "task=" << t;
+    }
+    ASSERT_SUCCESS(s0.Combine(&octx));
+    ASSERT_SUCCESS(s0.Finalize(&octx).GetStatus());
+    ASSERT_SUCCESS(s1.Combine(&octx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, osrc,
+                          s1.Finalize(&octx));
+    const std::vector<std::string> overlap_out =
+        DrainSetOpCanonical(*osrc, &octx, 4, false, false);
+    osrc.reset();
+    ocoord.reset();
+
+    EXPECT_EQ(overlap_out, expected);
+    EXPECT_EQ(octx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(octx.grant.ActiveConsumerCount(), 0U);
+  }
+
+  {
+    const TestKnobsGuard knobs(size_t{4} << 20, /*always_spill=*/false);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, ng,
+                          qmc.AcquireGrant(size_t{64} << 20));
+    PipelineContext nctx(nullptr, std::move(ng), 6);
+    auto ncoord = std::make_shared<OocSetOpCoordinator>(
+        SetOperationKind::kIntersectAll, int_schema,
+        std::vector<Schema>{int_schema, int_schema});
+    OocSetOpInputSink s0(ncoord, 0, false, nullptr);
+    OocSetOpInputSink s1(ncoord, 1, true, nullptr);
+    ASSERT_SUCCESS(s0.Init(&nctx, 6));
+    for (size_t w = 2; w < 6; ++w) {
+      DataChunk chunk;
+      chunk.Reset(int_schema, 16);
+      for (int64_t i = 0; i < 16; ++i) {
+        chunk.Append(Row({Value(static_cast<int64_t>(w * 100) + i)}),
+                     RowPosition());
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(s0, &nctx, w, chunk));
+    }
+    ASSERT_SUCCESS(s0.Combine(&nctx));
+    ASSERT_SUCCESS(s0.Finalize(&nctx).GetStatus());
+    ASSERT_EQ(nctx.spill_store.Stats().bytes_written, 0U);
+    ASSERT_SUCCESS(s1.Init(&nctx, 2));
+    {
+      const TestKnobsGuard spill_now(size_t{4} << 20, /*always_spill=*/true);
+      ASSERT_SUCCESS(s1.OnSpillRequested(&nctx, 1));
+    }
+    ASSERT_SUCCESS(s1.Combine(&nctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, nsrc,
+                          s1.Finalize(&nctx));
+    const uint64_t spilled_total = nctx.spill_store.Stats().bytes_written;
+    const std::vector<std::string> nout =
+        DrainSetOpCanonical(*nsrc, &nctx, 1, false, true);
+    nsrc.reset();
+    ncoord.reset();
+
+    EXPECT_GT(spilled_total, 0U);
+    EXPECT_TRUE(nout.empty());
+    EXPECT_EQ(nctx.spill_store.Stats().current_active_bytes, 0U);
+    EXPECT_EQ(nctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(nctx.grant.ActiveConsumerCount(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest, SetOpCoordinatorParallelSpillNativePullAndRetryableOom) {
+  const Schema schema("sp", {Column("k", ValueType::kInt64),
+                             Column("pad", ValueType::kVarChar)});
+  const std::string pad(256, 'p');
+  std::vector<Row> left;
+  std::vector<Row> right;
+  for (int64_t i = 0; i < 1200; ++i) {
+    left.push_back(Row({Value(i), Value(std::string(pad))}));
+    left.push_back(Row({Value(i), Value(std::string(pad))}));
+    if (i % 2 == 0) right.push_back(Row({Value(i), Value(std::string(pad))}));
+  }
+
+  {
+    const TestKnobsGuard knobs(size_t{256} << 10, /*always_spill=*/true);
+    QueryMemoryCoordinator qmc(nullptr);
+    for (const SetOperationKind op :
+         {SetOperationKind::kUnion, SetOperationKind::kIntersectAll,
+          SetOperationKind::kExceptAll}) {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, sg,
+                            qmc.AcquireGrant(size_t{32} << 20));
+      PipelineContext sctx(nullptr, std::move(sg), 1);
+      auto sc = std::make_shared<OocSetOpCoordinator>(
+          op, schema, std::vector<Schema>{schema, schema});
+      OocSetOpInputSink s0(sc, 0, false, nullptr);
+      OocSetOpInputSink s1(sc, 1, true, nullptr);
+      ASSERT_SUCCESS(FeedSetOpBranch(s0, &sctx, schema, left, 1));
+      ASSERT_SUCCESS(s0.Finalize(&sctx).GetStatus());
+      ASSERT_SUCCESS(FeedSetOpBranch(s1, &sctx, schema, right, 1));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, ssrc,
+                            s1.Finalize(&sctx));
+      const std::vector<std::string> serial =
+          DrainSetOpCanonical(*ssrc, &sctx, 1, false, true);
+      ssrc.reset();
+      sc.reset();
+
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, pg,
+                            qmc.AcquireGrant(size_t{32} << 20));
+      PipelineContext pctx(nullptr, std::move(pg), 4);
+      auto pc = std::make_shared<OocSetOpCoordinator>(
+          op, schema, std::vector<Schema>{schema, schema});
+      OocSetOpInputSink p0(pc, 0, false, nullptr);
+      OocSetOpInputSink p1(pc, 1, true, nullptr);
+      ASSERT_SUCCESS(
+          FeedSetOpBranch(p0, &pctx, schema, left, 4, /*request_spill=*/true));
+      ASSERT_SUCCESS(p0.Finalize(&pctx).GetStatus());
+      ASSERT_SUCCESS(
+          FeedSetOpBranch(p1, &pctx, schema, right, 4, /*request_spill=*/true));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, psrc,
+                            p1.Finalize(&pctx));
+      ASSERT_TRUE(psrc->SupportsParallelPull());
+      ASSERT_SUCCESS(psrc->OpenParallel(&pctx, 2));
+      const size_t room = pctx.grant.GrantedBytes() - pctx.grant.UsedBytes();
+      ASSERT_TRUE(pctx.grant.TryConsume(room));
+      TileArena retry_arena = MakePipelineWireArena();
+      TileView retry_tile;
+      const StatusOr<bool> refused =
+          psrc->NextTileParallel(&pctx, 0, retry_arena, &retry_tile, 64);
+      pctx.grant.ReleaseConsumed(room);
+
+      const std::vector<std::string> parallel =
+          DrainSetOpCanonical(*psrc, &pctx, 2, false, /*call_release=*/false,
+                              /*already_open=*/true);
+      psrc.reset();
+      pc.reset();
+
+      ASSERT_FALSE(refused.HasValue());
+      EXPECT_EQ(refused.GetStatus().GetCode(),
+                StatusCode::kMemoryLimitExceeded);
+      EXPECT_GT(pctx.spill_store.Stats().bytes_written, 0U);
+      EXPECT_EQ(pctx.spill_store.Stats().current_active_bytes, 0U);
+      EXPECT_EQ(parallel, serial);
+      EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+      EXPECT_EQ(pctx.grant.ActiveConsumerCount(), 0U);
+    }
+  }
+
+  {
+    const TestKnobsGuard knobs(size_t{64} << 10, /*always_spill=*/true);
+    const Schema left_s("nl", {Column("k", ValueType::kInt64),
+                               Column("pad", ValueType::kVarChar)});
+    const Schema right_s("nr", {Column("k", ValueType::kDouble),
+                                Column("pad", ValueType::kVarChar)});
+    std::vector<Row> n_right;
+    n_right.reserve(right.size());
+    for (const Row& r : right) {
+      n_right.push_back(
+          Row({Value(static_cast<double>(r[0].AsInt64())), r[1]}));
+    }
+    QueryMemoryCoordinator qmc(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, sg,
+                          qmc.AcquireGrant(size_t{32} << 20));
+    PipelineContext sctx(nullptr, std::move(sg), 1);
+    auto sc = std::make_shared<OocSetOpCoordinator>(
+        SetOperationKind::kUnion, right_s,
+        std::vector<Schema>{left_s, right_s});
+    OocSetOpInputSink s0(sc, 0, false, nullptr);
+    OocSetOpInputSink s1(sc, 1, true, nullptr);
+    ASSERT_SUCCESS(FeedSetOpBranch(s0, &sctx, left_s, left, 1));
+    ASSERT_SUCCESS(s0.Finalize(&sctx).GetStatus());
+    ASSERT_SUCCESS(FeedSetOpBranch(s1, &sctx, right_s, n_right, 1));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, ssrc,
+                          s1.Finalize(&sctx));
+    const std::vector<std::string> serial =
+        DrainSetOpCanonical(*ssrc, &sctx, 1, false, true);
+    ssrc.reset();
+    sc.reset();
+
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, pg,
+                          qmc.AcquireGrant(size_t{32} << 20));
+    PipelineContext pctx(nullptr, std::move(pg), 4);
+    auto pc = std::make_shared<OocSetOpCoordinator>(
+        SetOperationKind::kUnion, right_s,
+        std::vector<Schema>{left_s, right_s});
+    OocSetOpInputSink p0(pc, 0, false, nullptr);
+    OocSetOpInputSink p1(pc, 1, true, nullptr);
+    ASSERT_SUCCESS(FeedSetOpBranch(p0, &pctx, left_s, left, 4));
+    ASSERT_SUCCESS(p0.Finalize(&pctx).GetStatus());
+    ASSERT_SUCCESS(FeedSetOpBranch(p1, &pctx, right_s, n_right, 4));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, psrc,
+                          p1.Finalize(&pctx));
+    ASSERT_TRUE(psrc->SupportsParallelPull());
+    const std::vector<std::string> parallel =
+        DrainSetOpCanonical(*psrc, &pctx, 4, false, /*call_release=*/false);
+    const size_t consumers_after = pctx.grant.ActiveConsumerCount();
+    const size_t used_after = pctx.grant.UsedBytes();
+    psrc.reset();
+    pc.reset();
+
+    EXPECT_GT(pctx.spill_store.Stats().bytes_written, 0U);
+    EXPECT_EQ(pctx.spill_store.Stats().current_active_bytes, 0U);
+    EXPECT_EQ(parallel, serial);
+    EXPECT_EQ(consumers_after, 0U);
+    EXPECT_EQ(used_after, 0U);
+
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, cg,
+                          qmc.AcquireGrant(size_t{32} << 20));
+    PipelineContext cctx(nullptr, std::move(cg), 4);
+    auto cc = std::make_shared<OocSetOpCoordinator>(
+        SetOperationKind::kUnion, right_s,
+        std::vector<Schema>{left_s, right_s});
+    OocSetOpInputSink c0(cc, 0, false, nullptr);
+    OocSetOpInputSink c1(cc, 1, true, nullptr);
+    ASSERT_SUCCESS(FeedSetOpBranch(c0, &cctx, left_s, left, 4));
+    ASSERT_SUCCESS(c0.Finalize(&cctx).GetStatus());
+    ASSERT_SUCCESS(FeedSetOpBranch(c1, &cctx, right_s, n_right, 4));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, csrc,
+                          c1.Finalize(&cctx));
+    ASSERT_TRUE(csrc->SupportsParallelPull());
+    const LeafPullResult canceled = DrainLeafSourceParallel(
+        *csrc, &cctx, 4, {.release = false, .expired_lane = size_t{1}});
+    const size_t c_consumers = cctx.grant.ActiveConsumerCount();
+    const size_t c_used = cctx.grant.UsedBytes();
+    csrc.reset();
+    cc.reset();
+
+    EXPECT_EQ(canceled.lane_status[1].GetCode(), StatusCode::kQueryCanceled);
+    for (size_t w : {0, 2, 3}) EXPECT_SUCCESS(canceled.lane_status[w]);
+    EXPECT_EQ(c_consumers, 0U);
+    EXPECT_EQ(c_used, 0U);
+  }
+
+  {
+    const Schema left_s("il", {Column("k", ValueType::kInt64)});
+    const Schema right_s("ir", {Column("k", ValueType::kDouble)});
+    std::vector<Row> n_left;
+    std::vector<Row> n_right;
+    for (int64_t i = 0; i < 1500; ++i) {
+      n_left.push_back(Row({Value(i)}));
+      if (i % 3 == 0) {
+        n_right.push_back(Row({Value(static_cast<double>(i))}));
+      }
+    }
+    QueryMemoryCoordinator qmc(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, pg,
+                          qmc.AcquireGrant(size_t{32} << 20));
+    PipelineContext pctx(nullptr, std::move(pg), 4);
+    auto pc = std::make_shared<OocSetOpCoordinator>(
+        SetOperationKind::kUnion, right_s,
+        std::vector<Schema>{left_s, right_s});
+    OocSetOpInputSink p0(pc, 0, false, nullptr);
+    OocSetOpInputSink p1(pc, 1, true, nullptr);
+    ASSERT_SUCCESS(FeedSetOpBranch(p0, &pctx, left_s, n_left, 4));
+    ASSERT_SUCCESS(p0.Finalize(&pctx).GetStatus());
+    ASSERT_SUCCESS(FeedSetOpBranch(p1, &pctx, right_s, n_right, 4));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, psrc,
+                          p1.Finalize(&pctx));
+    ASSERT_TRUE(psrc->SupportsParallelPull());
+    const std::vector<std::string> parallel =
+        DrainSetOpCanonical(*psrc, &pctx, 4, false, /*call_release=*/false);
+    const size_t consumers_after = pctx.grant.ActiveConsumerCount();
+    const size_t used_after = pctx.grant.UsedBytes();
+    psrc.reset();
+    pc.reset();
+
+    EXPECT_EQ(parallel.size(), 1500U);
+    EXPECT_EQ(consumers_after, 0U);
+    EXPECT_EQ(used_after, 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

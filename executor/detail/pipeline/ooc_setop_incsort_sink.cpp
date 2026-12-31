@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <array>
+#include <atomic>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -8,6 +9,7 @@
 
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
+#include "common/parallel_work.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
 #include "database/transaction_context.hpp"
@@ -1241,6 +1243,159 @@ class OocSetOpOutputSource final : public PipelineSource {
         grant_cache_(std::move(grant_cache)),
         explain_srcs_(std::move(explain_srcs)) {}
 
+  struct LaneKey {
+    explicit LaneKey() = default;
+  };
+  OocSetOpOutputSource(LaneKey /*key*/, OocSetOpOutputSource& parent,
+                       size_t lane_budget)
+      : op_(parent.op_),
+        output_schema_(parent.output_schema_),
+        num_sources_(parent.num_sources_),
+        width_(parent.width_),
+        common_types_(parent.common_types_),
+        store_(parent.store_),
+        budget_bytes_(std::max<size_t>(kMinBudget, lane_budget)),
+        parent_(&parent) {}
+
+  ~OocSetOpOutputSource() override {
+    if (parallel_ != nullptr) {
+      for (size_t w = 0; w < parallel_->lanes.size(); ++w) {
+        ReleaseParallelWorker(w);
+      }
+      parallel_.reset();
+    }
+    ReleaseOwnResources();
+  }
+
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    if (parent_ != nullptr || parallel_ != nullptr || ready_store_ != nullptr ||
+        skew_sorter_ != nullptr) {
+      return false;
+    }
+    if (leaves_.has_value()) {
+      return leaf_idx_ == 0 && ready_rows_.empty() &&
+             leaves_->leaves.size() > 1;
+    }
+    return ready_cursor_ == 0 && ready_rows_.size() > kDefaultVectorSize;
+  }
+
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return SupportsParallelPull();
+  }
+
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    if (parent_ == nullptr && !leaves_.has_value() && ready_store_ == nullptr &&
+        skew_sorter_ == nullptr && ready_cursor_ <= ready_rows_.size()) {
+      return static_cast<uint64_t>(ready_rows_.size() - ready_cursor_);
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* /*ctx*/) override {
+    if (!SupportsParallelPull()) {
+      return size_t{1};
+    }
+    if (leaves_.has_value()) {
+      return leaves_->leaves.size();
+    }
+    return (ready_rows_.size() + kDefaultVectorSize - 1U) / kDefaultVectorSize;
+  }
+
+  Status OpenParallel(PipelineContext* /*ctx*/, size_t worker_count) override {
+    if (!SupportsParallelPull()) {
+      return InvalidArg("OocSetOpOutputSource cannot pull in parallel");
+    }
+    const size_t max_lanes =
+        leaves_.has_value() ? leaves_->leaves.size()
+                            : (ready_rows_.size() + kDefaultVectorSize - 1U) /
+                                  kDefaultVectorSize;
+    const size_t lane_count =
+        std::min(std::max<size_t>(1, worker_count), max_lanes);
+    const size_t lane_budget =
+        budget_bytes_ == 0
+            ? 0
+            : std::max<size_t>(kMinBudget, budget_bytes_ / lane_count);
+    return RunAllocSafe(
+        [&]() -> Status {
+          auto pull = std::make_unique<ParallelPull>();
+          pull->released = std::make_unique<std::atomic<uint8_t>[]>(lane_count);
+          for (size_t i = 0; i < lane_count; ++i) {
+            pull->released[i].store(0, std::memory_order_relaxed);
+          }
+          pull->lanes.reserve(lane_count);
+          for (size_t i = 0; i < lane_count; ++i) {
+            pull->lanes.push_back(std::make_unique<OocSetOpOutputSource>(
+                LaneKey{}, *this, lane_budget));
+          }
+          parallel_ = std::move(pull);
+          return Status::kSuccess;
+        },
+        "set op parallel pull alloc failed");
+  }
+
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override {
+    out->Reset();
+    if (max_rows == 0) {
+      return false;
+    }
+    if (parallel_ == nullptr) {
+      return InvalidArg("OocSetOpOutputSource parallel pull is not open");
+    }
+    ParallelPull& pull = *parallel_;
+    if (worker_id >= pull.lanes.size() ||
+        pull.released[worker_id].load(std::memory_order_acquire) != 0 ||
+        pull.lanes[worker_id] == nullptr) {
+      return false;
+    }
+    if (pull.failed.load(std::memory_order_acquire)) {
+      ReleaseParallelWorker(worker_id);
+      return false;
+    }
+    OocSetOpOutputSource* lane = pull.lanes[worker_id].get();
+    StatusOr<bool> got =
+        leaves_.has_value()
+            ? lane->NextTile(ctx, arena, out, max_rows)
+            : NextReadySliceTile(ctx, lane, arena, out, max_rows);
+    if (!got.HasValue()) {
+      // The runner reclaims memory and retries kMemoryLimitExceeded; keep the
+      // lane and its claimed leaf/slice intact without poisoning `failed`.
+      if (got.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+        pull.failed.store(true, std::memory_order_release);
+        ReleaseParallelWorker(worker_id);
+      }
+      return got;
+    }
+    if (!got.Value()) {
+      // Wrappers do not forward ReleaseParallelWorker; self-release on EOF.
+      ReleaseParallelWorker(worker_id);
+    }
+    return got;
+  }
+
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    if (parallel_ == nullptr || worker_id >= parallel_->lanes.size()) {
+      return;
+    }
+    ParallelPull& pull = *parallel_;
+    if (pull.released[worker_id].exchange(1, std::memory_order_acq_rel) != 0) {
+      return;
+    }
+    if (OocSetOpOutputSource* lane = pull.lanes[worker_id].get()) {
+      lane->ReleaseOwnResources();
+      FinishLaneClaim(lane);
+      pull.lanes[worker_id].reset();
+    }
+    if (pull.finished.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+        pull.lanes.size()) {
+      // Every lane is destroyed before dropping parent leaves/rows/guard_.
+      ReleaseOwnResources();
+    }
+  }
+
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     out->Reset();
@@ -1319,20 +1474,34 @@ class OocSetOpOutputSource final : public PipelineSource {
         RETURN_IF_FAIL(PumpSkewSorter(ctx));
         continue;
       }
-      if (!leaves_.has_value() || leaf_idx_ >= leaves_->leaves.size()) {
-        ReleaseCache(grant_cache_, true);
-        guard_.reset();
-        break;
+      const PartitionLeaf* leaf = nullptr;
+      if (parent_ != nullptr) {
+        if (!claimed_leaf_.has_value()) {
+          claimed_leaf_ = parent_->ClaimNextLeaf();
+          if (!claimed_leaf_.has_value()) {
+            ReleaseCache(grant_cache_, true);
+            break;
+          }
+        }
+        leaf = &parent_->leaves_->leaves[*claimed_leaf_];
+      } else {
+        if (!leaves_.has_value() || leaf_idx_ >= leaves_->leaves.size()) {
+          ReleaseCache(grant_cache_, true);
+          guard_.reset();
+          break;
+        }
+        leaf = &leaves_->leaves[leaf_idx_];
       }
-      const PartitionLeaf& leaf = leaves_->leaves[leaf_idx_];
-      bool use_skew = leaf.skew_fallback;
+      bool use_skew = leaf->skew_fallback;
       if (!use_skew) {
-        RETURN_IF_FAIL(LoadHashLeaf(ctx, leaf, &use_skew));
+        RETURN_IF_FAIL(LoadHashLeaf(ctx, *leaf, &use_skew));
       }
       if (use_skew) {
-        RETURN_IF_FAIL(OpenSkewLeaf(ctx, leaf));
+        RETURN_IF_FAIL(OpenSkewLeaf(ctx, *leaf));
       }
-      if (leaves_.has_value()) {
+      if (parent_ != nullptr) {
+        parent_->FinishLaneClaim(this);
+      } else if (leaves_.has_value()) {
         leaves_->DropLeaf(leaf_idx_++);
       }
     }
@@ -1356,6 +1525,104 @@ class OocSetOpOutputSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return "SetOperation"; }
 
  private:
+  struct ParallelPull {
+    std::mutex mu;
+    size_t next_leaf{0};
+    std::atomic<size_t> next_row{0};
+    std::atomic<bool> failed{false};
+    std::vector<std::unique_ptr<OocSetOpOutputSource>> lanes;
+    std::unique_ptr<std::atomic<uint8_t>[]> released;
+    std::atomic<size_t> finished{0};
+  };
+
+  void ReleaseOwnResources() noexcept {
+    pending_out_.Release();
+    ready_store_tile_.Reset();
+    ready_store_arena_.ReleaseAll();
+    ready_store_.reset();
+    skew_sorter_.reset();
+    ClearSkewGroup();
+    skew_lookahead_.reset();
+    skew_images_ = Row();
+    FreeVec(skew_text_cols_);
+    FreeVec(ready_rows_);
+    ready_cursor_ = 0;
+    lane_ready_end_ = 0;
+    if (leaves_.has_value()) {
+      leaves_->DropAll();
+      leaves_.reset();
+    }
+    ReleaseCache(grant_cache_, true);
+    guard_.reset();
+  }
+
+  std::optional<size_t> ClaimNextLeaf() noexcept {
+    std::scoped_lock lock(parallel_->mu);
+    if (!leaves_.has_value() ||
+        parallel_->next_leaf >= leaves_->leaves.size()) {
+      return std::nullopt;
+    }
+    return parallel_->next_leaf++;
+  }
+
+  void FinishLaneClaim(OocSetOpOutputSource* lane) noexcept {
+    if (!lane->claimed_leaf_.has_value()) {
+      return;
+    }
+    const size_t idx = *lane->claimed_leaf_;
+    lane->claimed_leaf_.reset();
+    std::scoped_lock lock(parallel_->mu);
+    if (leaves_.has_value()) {
+      leaves_->DropLeaf(idx);
+    }
+  }
+
+  StatusOr<bool> NextReadySliceTile(const PipelineContext* ctx,
+                                    OocSetOpOutputSource* lane,
+                                    TileArena& arena, TileView* out,
+                                    size_t max_rows) {
+    if (!lane->pending_out_.Empty()) {
+      ASSIGN_OR_RETURN(
+          size_t, committed,
+          lane->pending_out_.Flush(arena, out, max_rows, &output_schema_));
+      return committed > 0;
+    }
+    const uint32_t cap = ClampTileRows(max_rows);
+    RETURN_IF_FAIL(lane->pending_out_.Reserve(cap));
+    size_t iter = 0;
+    while (lane->pending_out_.Size() < cap) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      if (lane->ready_cursor_ >= lane->lane_ready_end_) {
+        const size_t total = ready_rows_.size();
+        const size_t begin = parallel_->next_row.fetch_add(
+            kDefaultVectorSize, std::memory_order_relaxed);
+        if (begin >= total) {
+          break;
+        }
+        lane->ready_cursor_ = begin;
+        lane->lane_ready_end_ = std::min(total, begin + kDefaultVectorSize);
+      }
+      while (lane->pending_out_.Size() < cap &&
+             lane->ready_cursor_ < lane->lane_ready_end_) {
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() -> Status {
+              Row copy = ready_rows_[lane->ready_cursor_];
+              return lane->pending_out_.Push(std::move(copy));
+            },
+            "set op output row copy alloc failed"));
+        ++lane->ready_cursor_;
+      }
+    }
+    if (lane->pending_out_.Empty()) {
+      lane->pending_out_.Release();
+      return false;
+    }
+    ASSIGN_OR_RETURN(
+        size_t, committed,
+        lane->pending_out_.Flush(arena, out, max_rows, &output_schema_));
+    return committed > 0;
+  }
+
   Status OpenSkewLeaf(PipelineContext* ctx, const PartitionLeaf& leaf) {
     if (width_ > kMaxSlot + 1) {
       return InvalidArg("set operation sorter key column out of range");
@@ -1641,6 +1908,10 @@ class OocSetOpOutputSource final : public PipelineSource {
   std::optional<Row> skew_lookahead_;
   size_t skew_lookahead_src_{0};
   StagedRowTileBuffer pending_out_;
+  OocSetOpOutputSource* parent_{nullptr};
+  std::optional<size_t> claimed_leaf_;
+  size_t lane_ready_end_{0};
+  std::unique_ptr<ParallelPull> parallel_;
 };
 
 namespace {
@@ -2909,76 +3180,149 @@ class OocSetOpAggFilterSource final : public PipelineSource {
         slots_(slots),
         agg_exprs_(std::move(agg_exprs)),
         inner_(std::move(inner)),
-        in_arena_(MakePipelineWireArena()),
         explain_srcs_(std::move(explain_srcs)) {
     key_proj_.resize(width_);
     std::iota(key_proj_.begin(), key_proj_.end(), size_t{0});
   }
   ~OocSetOpAggFilterSource() override {
-    cur_.Reset();
+    if (parallel_ != nullptr) {
+      for (size_t w = 0; w < parallel_->lane_count; ++w) {
+        ReleaseParallelWorker(w);
+      }
+      parallel_.reset();
+    }
+    serial_state_.Release();
     inner_.reset();
     agg_exprs_.reset();
-    in_arena_.ReleaseAll();
   }
   Status Open(PipelineContext* ctx) override {
+    if (parallel_ != nullptr) {
+      for (size_t w = 0; w < parallel_->lane_count; ++w) {
+        ReleaseParallelWorker(w);
+      }
+      parallel_.reset();
+    }
+    serial_state_.Release();
     if (inner_ == nullptr) return Status::kSuccess;
     return inner_->Open(ctx);
   }
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return inner_ != nullptr && inner_->SupportsParallelPull();
+  }
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return inner_ != nullptr && inner_->SupportsParallelRoot();
+  }
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* ctx) override {
+    return inner_ != nullptr ? inner_->MaxParallelWorkers(ctx)
+                             : std::optional<size_t>{1};
+  }
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    if (inner_ == nullptr) return uint64_t{0};
+    return op_ == SetOperationKind::kUnion ? inner_->EstimatedRowCount()
+                                           : std::nullopt;
+  }
+  [[nodiscard]] std::optional<uint64_t> ObservedStateBytes()
+      const noexcept override {
+    return inner_ != nullptr ? inner_->ObservedStateBytes()
+                             : std::optional<uint64_t>{0};
+  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override {
+    if (parallel_ != nullptr) {
+      for (size_t w = 0; w < parallel_->lane_count; ++w) {
+        ReleaseParallelWorker(w);
+      }
+      parallel_.reset();
+    }
+    serial_state_.Release();
+    if (inner_ == nullptr) return Status::kSuccess;
+    if (!inner_->SupportsParallelPull()) {
+      return InvalidArg("OocSetOpAggFilterSource cannot pull in parallel");
+    }
+    const size_t nworkers = std::max<size_t>(1, worker_count);
+    std::unique_ptr<ParallelPull> pull;
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          pull = std::make_unique<ParallelPull>();
+          pull->lanes = std::make_unique<FilterLane[]>(nworkers);
+          pull->lane_count = nworkers;
+          return Status::kSuccess;
+        },
+        "set op filter parallel pull alloc failed"));
+    RETURN_IF_FAIL(inner_->OpenParallel(ctx, nworkers));
+    parallel_ = std::move(pull);
+    return Status::kSuccess;
+  }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
-    if (inner_ == nullptr) return false;
+    out->Reset();
+    if (inner_ == nullptr || max_rows == 0) return false;
     if (op_ == SetOperationKind::kUnion) {
       return inner_->NextTile(ctx, arena, out, max_rows);
     }
-    const size_t limit =
-        std::min(std::max<size_t>(1, max_rows), kDefaultVectorSize);
-    std::array<uint32_t, kDefaultVectorSize> emit_idx;
-    std::array<uint64_t, 32> counts{};
-    size_t emit_n = 0;
-    size_t iter = 0;
-    while (emit_n < limit) {
-      RETURN_IF_FAIL(PollCancel(ctx, iter));
-      if (pending_emits_ == 0 && cur_idx_ >= cur_.Size()) {
-        if (emit_n > 0) break;
-        cur_.Reset();
-        in_arena_.Reset();
-        ASSIGN_OR_RETURN(
-            bool, has,
-            inner_->NextTile(ctx, in_arena_, &cur_, kDefaultVectorSize));
-        if (!has) {
-          in_arena_.ReleaseAll();
-          break;
-        }
-        cur_idx_ = 0;
-        continue;
-      }
-      if (pending_emits_ == 0) {
-        const uint32_t pr = cur_.MapRow(static_cast<uint32_t>(cur_idx_));
-        for (size_t j = 0; j < slots_; ++j) {
-          counts[j] = ReadSetOpCountCell(cur_.Col(width_ + j), pr);
-        }
-        pending_emits_ = ComputeSetOpEmitCount(
-            op_, std::span<const uint64_t>(counts.data(), slots_));
-        if (pending_emits_ == 0) {
-          ++cur_idx_;
-          continue;
-        }
-      }
-      const size_t take = static_cast<size_t>(
-          std::min<uint64_t>(pending_emits_, limit - emit_n));
-      std::fill_n(emit_idx.data() + emit_n, take,
-                  static_cast<uint32_t>(cur_idx_));
-      emit_n += take;
-      pending_emits_ -= take;
-      if (pending_emits_ == 0) {
-        ++cur_idx_;
-      }
+    return FilterNextTile(
+        ctx,
+        [&](TileArena& a, TileView* t) {
+          return inner_->NextTile(ctx, a, t, kDefaultVectorSize);
+        },
+        &serial_state_, arena, out, max_rows);
+  }
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override {
+    out->Reset();
+    if (inner_ == nullptr || max_rows == 0) return false;
+    if (parallel_ == nullptr) {
+      return InvalidArg("OocSetOpAggFilterSource parallel pull is not open");
     }
-    if (emit_n == 0) return false;
-    RETURN_IF_FAIL(TileView::GatherInto(
-        cur_, std::span<const uint32_t>(emit_idx.data(), emit_n), arena, out,
-        key_proj_, /*copy_strings=*/true, /*preserve_dict=*/false));
-    return true;
+    ParallelPull& pull = *parallel_;
+    if (worker_id >= pull.lane_count) {
+      return InvalidArg("OocSetOpAggFilterSource worker_id out of range");
+    }
+    if (pull.lanes[worker_id].released.load(std::memory_order_acquire) != 0) {
+      return false;
+    }
+    if (pull.failed.load(std::memory_order_acquire)) {
+      ReleaseParallelWorker(worker_id);
+      return false;
+    }
+    StatusOr<bool> got =
+        op_ == SetOperationKind::kUnion
+            ? inner_->NextTileParallel(ctx, worker_id, arena, out, max_rows)
+            : FilterNextTile(
+                  ctx,
+                  [&](TileArena& a, TileView* t) {
+                    return inner_->NextTileParallel(ctx, worker_id, a, t,
+                                                    kDefaultVectorSize);
+                  },
+                  &pull.lanes[worker_id].state, arena, out, max_rows);
+    if (!got.HasValue()) {
+      // Keep the lane open and do not poison `failed` on retryable OOM.
+      if (got.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+        pull.failed.store(true, std::memory_order_release);
+        ReleaseParallelWorker(worker_id);
+      }
+      return got;
+    }
+    if (!got.Value()) {
+      // Wrappers do not forward ReleaseParallelWorker; self-release on EOF.
+      ReleaseParallelWorker(worker_id);
+    }
+    return got;
+  }
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    if (parallel_ == nullptr || worker_id >= parallel_->lane_count) {
+      return;
+    }
+    FilterLane& lane = parallel_->lanes[worker_id];
+    if (lane.released.exchange(1, std::memory_order_acq_rel) != 0) {
+      return;
+    }
+    lane.state.Release();
+    if (inner_ != nullptr) {
+      inner_->ReleaseParallelWorker(worker_id);
+    }
   }
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
@@ -2992,6 +3336,92 @@ class OocSetOpAggFilterSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return "SetOperation"; }
 
  private:
+  struct FilterState {
+    TileArena in_arena{MakePipelineWireArena()};
+    TileView cur;
+    size_t cur_idx{0};
+    uint64_t pending_emits{0};
+    void Release() noexcept {
+      cur.Reset();
+      in_arena.ReleaseAll();
+      cur_idx = 0;
+      pending_emits = 0;
+    }
+  };
+  struct alignas(64) FilterLane {
+    FilterState state;
+    std::atomic<uint8_t> released{0};
+  };
+  struct ParallelPull {
+    std::unique_ptr<FilterLane[]> lanes;
+    size_t lane_count{0};
+    std::atomic<bool> failed{false};
+  };
+
+  template <typename PullFn>
+  StatusOr<bool> FilterNextTile(const PipelineContext* ctx, PullFn&& pull_inner,
+                                FilterState* state, TileArena& arena,
+                                TileView* out, size_t max_rows) const {
+    const size_t limit =
+        std::min(std::max<size_t>(1, max_rows), kDefaultVectorSize);
+    std::array<uint32_t, kDefaultVectorSize> emit_idx;
+    std::array<uint64_t, 32> counts{};
+    size_t emit_n = 0;
+    size_t iter = 0;
+    size_t saved_idx = state->cur_idx;
+    uint64_t saved_pending = state->pending_emits;
+    while (emit_n < limit) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      if (state->pending_emits == 0 && state->cur_idx >= state->cur.Size()) {
+        if (emit_n > 0) break;
+        ResetWireTile(ctx, state->in_arena, state->cur);
+        state->cur_idx = 0;
+        saved_idx = 0;
+        saved_pending = 0;
+        ASSIGN_OR_RETURN(bool, has, pull_inner(state->in_arena, &state->cur));
+        if (!has) {
+          state->Release();
+          break;
+        }
+        continue;
+      }
+      if (state->pending_emits == 0) {
+        const uint32_t pr =
+            state->cur.MapRow(static_cast<uint32_t>(state->cur_idx));
+        for (size_t j = 0; j < slots_; ++j) {
+          counts[j] = ReadSetOpCountCell(state->cur.Col(width_ + j), pr);
+        }
+        state->pending_emits = ComputeSetOpEmitCount(
+            op_, std::span<const uint64_t>(counts.data(), slots_));
+        if (state->pending_emits == 0) {
+          ++state->cur_idx;
+          continue;
+        }
+      }
+      const size_t take = static_cast<size_t>(
+          std::min<uint64_t>(state->pending_emits, limit - emit_n));
+      std::fill_n(emit_idx.data() + emit_n, take,
+                  static_cast<uint32_t>(state->cur_idx));
+      emit_n += take;
+      state->pending_emits -= take;
+      if (state->pending_emits == 0) {
+        ++state->cur_idx;
+      }
+    }
+    if (emit_n == 0) return false;
+    const Status st = TileView::GatherInto(
+        state->cur, std::span<const uint32_t>(emit_idx.data(), emit_n), arena,
+        out, key_proj_, /*copy_strings=*/true, /*preserve_dict=*/false);
+    if (!st.ok()) {
+      // Restore cursor so a retryable OOM never drops gathered rows.
+      state->cur_idx = saved_idx;
+      state->pending_emits = saved_pending;
+      out->Reset();
+      return st;
+    }
+    return true;
+  }
+
   SetOperationKind op_;
   size_t width_{0};
   size_t slots_{0};
@@ -2999,10 +3429,8 @@ class OocSetOpAggFilterSource final : public PipelineSource {
   // Keep `agg_exprs_` before `inner_` so raw pointers outlive `inner_`.
   std::shared_ptr<AggExprVec> agg_exprs_;
   std::shared_ptr<PipelineSource> inner_;
-  TileArena in_arena_{nullptr};
-  TileView cur_;
-  size_t cur_idx_{0};
-  uint64_t pending_emits_{0};
+  FilterState serial_state_;
+  std::unique_ptr<ParallelPull> parallel_;
   std::vector<OocSetOpExplainRef> explain_srcs_;
 };
 
@@ -3060,6 +3488,11 @@ Column CloneSetOpKeyColumn(const Column& src, std::string name) {
 }
 
 // --- 3. OocSetOpCoordinator + OocSetOpInputSink ---
+
+struct alignas(64) OocSetOpCoordinator::WorkerSlot {
+  std::mutex mu;
+  TileArena aug_arena{MakePipelineWireArena()};
+};
 
 struct OocSetOpCoordinator::ResidentGroups : SetOpGroupTable {
   using SetOpGroupTable::SetOpGroupTable;
@@ -3145,20 +3578,123 @@ OocSetOpCoordinator::OocSetOpCoordinator(SetOperationKind operation,
           Schema("setop_in", std::move(in_cols)), std::move(group_keys),
           std::move(raw_aggs), Schema("setop_out", std::move(out_cols)),
           "SetOperation");
-      if (slots > 0U) {
-        aug_arena_ = MakePipelineWireArena();
-      }
     }
   }
 }
 
 OocSetOpCoordinator::~OocSetOpCoordinator() {
+  group_agg_initialized_.store(false, std::memory_order_release);
   group_agg_.reset();
   agg_exprs_.reset();
-  aug_arena_.ReleaseAll();
+  worker_slots_.reset();
+  group_agg_workers_ = 0;
   partitioner_.reset();
   groups_.reset();
   ReleaseCache(grant_cache_, true);
+  consumer_guard_.reset();
+}
+
+void OocSetOpCoordinator::ReleaseAugArenasLocked() noexcept {
+  if (worker_slots_ == nullptr) {
+    return;
+  }
+  for (size_t i = 0; i < group_agg_workers_; ++i) {
+    worker_slots_[i].aug_arena.ReleaseAll();
+  }
+}
+
+Status OocSetOpCoordinator::EnsureGroupAggInitializedLocked(
+    PipelineContext* ctx, size_t workers) {
+  const size_t w = std::max<size_t>(1, workers);
+  group_agg_initialized_.store(false, std::memory_order_release);
+  group_agg_workers_ = 0;
+  worker_slots_.reset();
+  RETURN_IF_FAIL(group_agg_->Init(ctx, w));
+  RETURN_IF_FAIL(
+      RunAllocSafe([&]() { worker_slots_ = std::make_unique<WorkerSlot[]>(w); },
+                   "setop worker slot alloc failed"));
+  group_agg_workers_ = w;
+  group_agg_initialized_.store(true, std::memory_order_release);
+  return Status::kSuccess;
+}
+
+Status OocSetOpCoordinator::InitStage(PipelineContext* ctx, size_t worker_count,
+                                      bool is_final) {
+  RETURN_IF_FAIL(common_type_status_);
+  const size_t req = std::max<size_t>(1, worker_count);
+  std::scoped_lock lock(mu_);
+  if (active_stages_ == 0 &&
+      group_agg_demoted_.load(std::memory_order_acquire) &&
+      group_agg_ != nullptr) {
+    RETURN_IF_FAIL(DrainDemotedGroupAggLocked(ctx));
+  }
+  if (group_agg_ != nullptr &&
+      !group_agg_demoted_.load(std::memory_order_acquire)) {
+    size_t target = req;
+    if (!is_final && num_sources_ > 1 && ctx != nullptr &&
+        ctx->permitted_dop > target) {
+      size_t budget = ctx->DopBudgetBytes();
+      const size_t granted = ctx->grant.GrantedBytes();
+      if (granted > 0) {
+        const size_t used = ctx->grant.UsedBytes();
+        budget = used >= granted ? 0 : std::min(budget, granted - used);
+      }
+      if (budget > 0 || ctx->grant.Unlimited()) {
+        const size_t ceiling = ParallelWorkerCount(ctx->permitted_dop);
+        const size_t max_dop = QueryMemoryGrant::ComputeEffectiveDop(
+            ceiling, budget, size_t{128} << 10);
+        target = std::max(target, max_dop);
+      }
+    }
+    const bool was_init =
+        group_agg_initialized_.load(std::memory_order_acquire);
+    if (!was_init) {
+      RETURN_IF_FAIL(EnsureGroupAggInitializedLocked(ctx, target));
+      stage_workers_.store(req, std::memory_order_release);
+    } else if (active_stages_ == 0) {
+      if (req > group_agg_workers_ &&
+          !group_agg_has_rows_.load(std::memory_order_acquire)) {
+        RETURN_IF_FAIL(EnsureGroupAggInitializedLocked(ctx, target));
+      }
+      stage_workers_.store(req, std::memory_order_release);
+    } else {
+      // Keep `worker_slots_` and `group_agg_workers_` fixed while overlapping
+      // stages are active; per-slot mutexes serialize concurrent callers.
+      stage_workers_.store(
+          std::max(stage_workers_.load(std::memory_order_relaxed), req),
+          std::memory_order_release);
+    }
+  }
+  ++active_stages_;
+  return Status::kSuccess;
+}
+
+Status OocSetOpCoordinator::EndStage(PipelineContext* ctx) {
+  std::scoped_lock lock(mu_);
+  if (active_stages_ > 0) {
+    --active_stages_;
+  }
+  if (active_stages_ > 0) {
+    return Status::kSuccess;
+  }
+  stage_workers_.store(0, std::memory_order_release);
+  ReleaseAugArenasLocked();
+  if (group_agg_ != nullptr &&
+      group_agg_demoted_.load(std::memory_order_acquire)) {
+    return DrainDemotedGroupAggLocked(ctx);
+  }
+  return Status::kSuccess;
+}
+
+void OocSetOpCoordinator::AbandonStage() noexcept {
+  std::scoped_lock lock(mu_);
+  if (active_stages_ > 0) {
+    --active_stages_;
+  }
+  if (active_stages_ == 0) {
+    stage_workers_.store(0, std::memory_order_release);
+    ReleaseAugArenasLocked();
+  }
 }
 
 void OocSetOpCoordinator::RegisterExplainSource(
@@ -3169,6 +3705,7 @@ void OocSetOpCoordinator::RegisterExplainSource(
   if (src != nullptr && fallback_explain.empty()) {
     CaptureSourceDumpSnapshot(src, &fallback_explain);
   }
+  std::scoped_lock lock(mu_);
   explain_sources_.push_back(
       {.source = src, .fallback_explain = std::move(fallback_explain)});
 }
@@ -3233,11 +3770,14 @@ bool OocSetOpCoordinator::TileMatchesDelegatedSchema(
   return true;
 }
 
-Status OocSetOpCoordinator::DemoteGroupAggToNative(PipelineContext* ctx) {
+Status OocSetOpCoordinator::DrainDemotedGroupAggLocked(PipelineContext* ctx) {
+  const bool was_init =
+      group_agg_initialized_.exchange(false, std::memory_order_acq_rel);
+  const bool had_rows =
+      group_agg_has_rows_.exchange(false, std::memory_order_acq_rel);
   std::unique_ptr<OocGroupAggSink> agg = std::move(group_agg_);
-  aug_arena_.ReleaseAll();
-  const bool was_init = initialized_;
-  initialized_ = false;
+  worker_slots_.reset();
+  group_agg_workers_ = 0;
   std::shared_ptr<PipelineSource> src;
   TileArena pull_arena = MakePipelineWireArena();
   TileArena gather_arena = MakePipelineWireArena();
@@ -3255,7 +3795,7 @@ Status OocSetOpCoordinator::DemoteGroupAggToNative(PipelineContext* ctx) {
     agg.reset();
     agg_exprs_.reset();
   });
-  if (agg == nullptr || !was_init) {
+  if (agg == nullptr || !was_init || !had_rows) {
     return Status::kSuccess;
   }
   RETURN_IF_FAIL(agg->Combine(ctx));
@@ -3336,6 +3876,145 @@ Status OocSetOpCoordinator::DemoteGroupAggToNative(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
+Status OocSetOpCoordinator::ConsumeDelegatedIntoSlotLocked(
+    PipelineContext* ctx, size_t source_idx, size_t slot,
+    const TileView& input) {
+  if (!group_agg_has_rows_.load(std::memory_order_relaxed)) {
+    group_agg_has_rows_.store(true, std::memory_order_release);
+  }
+  if (operation_ == SetOperationKind::kUnion) {
+    return group_agg_->ConsumeTile(ctx, slot, input);
+  }
+  const size_t cols = input.ColumnCount();
+  const size_t slots = SetCountSlots(operation_, num_sources_);
+  const size_t target_slot = std::min(source_idx, slots - 1U);
+  TileArena& aug_arena = worker_slots_[slot].aug_arena;
+  aug_arena.Reset();
+  TileView compacted;
+  TileView aug;
+  bool ok = false;
+  ScopeExit cleanup([&]() noexcept {
+    aug.Reset();
+    compacted.Reset();
+    if (ok) {
+      aug_arena.Reset();
+    } else {
+      aug_arena.ReleaseAll();
+    }
+  });
+  const TileView* base = &input;
+  if (input.HasSelection()) {
+    const uint32_t* sel = input.SelectionData();
+    const size_t sz = input.Size();
+    bool has_null_row = false;
+    for (size_t r = 0; r < sz; ++r) {
+      if (sel[r] == kNullRowIndex) {
+        has_null_row = true;
+        break;
+      }
+    }
+    if (has_null_row) {
+      RETURN_IF_FAIL(input.CompactInto(aug_arena, &compacted,
+                                       /*copy_strings=*/false,
+                                       /*preserve_dict=*/true));
+      base = &compacted;
+    }
+  }
+  const size_t phys_rows = base->PhysicalSize();
+  ASSIGN_OR_RETURN(
+      TileColumnView, one_col,
+      TileColumnView::MakeConstValue(Value(int64_t{1}), phys_rows, aug_arena));
+  ASSIGN_OR_RETURN(
+      TileColumnView, null_col,
+      TileColumnView::MakeConstNull(ValueType::kInt64,
+                                    PhysType::FromLogical(ValueType::kInt64),
+                                    phys_rows, aug_arena));
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() {
+        std::vector<TileColumnView> aug_cols;
+        aug_cols.reserve(cols + slots);
+        for (size_t c = 0; c < cols; ++c) {
+          aug_cols.push_back(base->Col(c));
+        }
+        for (size_t j = 0; j < slots; ++j) {
+          aug_cols.push_back(j == target_slot ? one_col : null_col);
+        }
+        aug.SetColumns(phys_rows, std::move(aug_cols));
+        if (base->HasSelection()) {
+          aug.SetSelection(base->SelectionData(), base->Size());
+        }
+      },
+      "setop augmented tile alloc failed"));
+  RETURN_IF_FAIL(group_agg_->ConsumeTile(ctx, slot, aug));
+  ok = true;
+  return Status::kSuccess;
+}
+
+Status OocSetOpCoordinator::ConsumeDelegatedLocked(PipelineContext* ctx,
+                                                   size_t source_idx,
+                                                   const TileView& input) {
+  const size_t cols = input.ColumnCount();
+  if (!width_.has_value() || *width_ != cols) {
+    return InvalidArg(kColCountErr);
+  }
+  if (source_idx >= num_sources_) {
+    return InvalidArg("set operation source index out of range");
+  }
+  if (!TileMatchesDelegatedSchema(input)) {
+    group_agg_demoted_.store(true, std::memory_order_release);
+    if (active_stages_ == 0) {
+      RETURN_IF_FAIL(DrainDemotedGroupAggLocked(ctx));
+    }
+    return ConsumeNativeLocked(ctx, source_idx, input);
+  }
+  if (!group_agg_initialized_.load(std::memory_order_acquire)) {
+    RETURN_IF_FAIL(EnsureGroupAggInitializedLocked(ctx, 1));
+  }
+  std::scoped_lock slot_lock(worker_slots_[0].mu);
+  return ConsumeDelegatedIntoSlotLocked(ctx, source_idx, 0, input);
+}
+
+Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
+                                              size_t source_idx,
+                                              size_t worker_id,
+                                              const TileView& input) {
+  RETURN_IF_FAIL(common_type_status_);
+  if (input.Empty()) {
+    return Status::kSuccess;
+  }
+  RETURN_IF_FAIL(CheckOocCancel(ctx));
+  // Check atomic state before reading `group_agg_`, `group_agg_workers_`, or
+  // `worker_slots_`.
+  if (group_agg_initialized_.load(std::memory_order_acquire) &&
+      !group_agg_demoted_.load(std::memory_order_acquire)) {
+    const size_t stage_w = stage_workers_.load(std::memory_order_acquire);
+    if (stage_w > 0) {
+      const size_t cols = input.ColumnCount();
+      if (!width_.has_value() || *width_ != cols) {
+        return InvalidArg(kColCountErr);
+      }
+      if (source_idx >= num_sources_) {
+        return InvalidArg("set operation source index out of range");
+      }
+      const size_t total_w = group_agg_workers_;
+      if (worker_id >= stage_w || total_w == 0) {
+        return InvalidArg("set operation worker_id out of range");
+      }
+      if (TileMatchesDelegatedSchema(input)) {
+        const size_t slot = worker_id % total_w;
+        std::scoped_lock slot_lock(worker_slots_[slot].mu);
+        return ConsumeDelegatedIntoSlotLocked(ctx, source_idx, slot, input);
+      }
+      // Defer draining `group_agg_` until EndStage/Finalize so peer workers
+      // finish without racing; `mu_` is acquired without holding any slot lock.
+      group_agg_demoted_.store(true, std::memory_order_release);
+      std::scoped_lock lock(mu_);
+      return ConsumeNativeLocked(ctx, source_idx, input);
+    }
+  }
+  return ConsumeFromSource(ctx, source_idx, input);
+}
+
 Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
                                               size_t source_idx,
                                               const TileView& input) {
@@ -3345,93 +4024,9 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   std::scoped_lock lock(mu_);
-  if (group_agg_ != nullptr) {
-    const size_t cols = input.ColumnCount();
-    if (!width_.has_value() || *width_ != cols) {
-      return InvalidArg(kColCountErr);
-    }
-    if (source_idx >= num_sources_) {
-      return InvalidArg("set operation source index out of range");
-    }
-    if (!TileMatchesDelegatedSchema(input)) {
-      RETURN_IF_FAIL(DemoteGroupAggToNative(ctx));
-      return ConsumeNativeLocked(ctx, source_idx, input);
-    }
-    if (!initialized_) {
-      RETURN_IF_FAIL(group_agg_->Init(ctx, 1));
-      initialized_ = true;
-    }
-    if (operation_ == SetOperationKind::kUnion) {
-      return group_agg_->ConsumeTile(ctx, 0, input);
-    }
-    const size_t slots = SetCountSlots(operation_, num_sources_);
-    const size_t target_slot = std::min(source_idx, slots - 1U);
-    aug_arena_.Reset();
-    TileView compacted;
-    const TileView* base = &input;
-    if (input.HasSelection()) {
-      const uint32_t* sel = input.SelectionData();
-      const size_t sz = input.Size();
-      bool has_null_row = false;
-      for (size_t r = 0; r < sz; ++r) {
-        if (sel[r] == kNullRowIndex) {
-          has_null_row = true;
-          break;
-        }
-      }
-      if (has_null_row) {
-        const Status cst =
-            input.CompactInto(aug_arena_, &compacted, /*copy_strings=*/false,
-                              /*preserve_dict=*/true);
-        if (!cst.ok()) {
-          compacted.Reset();
-          aug_arena_.ReleaseAll();
-          return cst;
-        }
-        base = &compacted;
-      }
-    }
-    const size_t phys_rows = base->PhysicalSize();
-    ASSIGN_OR_RETURN(TileColumnView, one_col,
-                     TileColumnView::MakeConstValue(Value(int64_t{1}),
-                                                    phys_rows, aug_arena_));
-    ASSIGN_OR_RETURN(
-        TileColumnView, null_col,
-        TileColumnView::MakeConstNull(ValueType::kInt64,
-                                      PhysType::FromLogical(ValueType::kInt64),
-                                      phys_rows, aug_arena_));
-    TileView aug;
-    const Status build_st = RunAllocSafe(
-        [&]() {
-          std::vector<TileColumnView> aug_cols;
-          aug_cols.reserve(cols + slots);
-          for (size_t c = 0; c < cols; ++c) {
-            aug_cols.push_back(base->Col(c));
-          }
-          for (size_t j = 0; j < slots; ++j) {
-            aug_cols.push_back(j == target_slot ? one_col : null_col);
-          }
-          aug.SetColumns(phys_rows, std::move(aug_cols));
-          if (base->HasSelection()) {
-            aug.SetSelection(base->SelectionData(), base->Size());
-          }
-        },
-        "setop augmented tile alloc failed");
-    if (!build_st.ok()) {
-      aug.Reset();
-      compacted.Reset();
-      aug_arena_.ReleaseAll();
-      return build_st;
-    }
-    const Status st = group_agg_->ConsumeTile(ctx, 0, aug);
-    aug.Reset();
-    compacted.Reset();
-    if (!st.ok()) {
-      aug_arena_.ReleaseAll();
-      return st;
-    }
-    aug_arena_.Reset();
-    return Status::kSuccess;
+  if (group_agg_ != nullptr &&
+      !group_agg_demoted_.load(std::memory_order_acquire)) {
+    return ConsumeDelegatedLocked(ctx, source_idx, input);
   }
   return ConsumeNativeLocked(ctx, source_idx, input);
 }
@@ -3439,8 +4034,8 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
 Status OocSetOpCoordinator::ConsumeNativeLocked(PipelineContext* ctx,
                                                 size_t source_idx,
                                                 const TileView& input) {
-  if (!initialized_) {
-    initialized_ = true;
+  if (!native_initialized_) {
+    native_initialized_ = true;
     consumer_guard_.emplace(&ctx->grant);
     budget_bytes_ = ctx->OperatorBudgetBytes();
     in_mem_budget_ =
@@ -3574,23 +4169,36 @@ Status OocSetOpCoordinator::ConsumeNativeLocked(PipelineContext* ctx,
 StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
     PipelineContext* ctx) {
   RETURN_IF_FAIL(common_type_status_);
-  aug_arena_.ReleaseAll();
+  std::scoped_lock lock(mu_);
+  stage_workers_.store(0, std::memory_order_release);
+  ReleaseAugArenasLocked();
+  if (group_agg_ != nullptr &&
+      group_agg_demoted_.load(std::memory_order_acquire)) {
+    RETURN_IF_FAIL(DrainDemotedGroupAggLocked(ctx));
+  }
   if (group_agg_ != nullptr) {
     const size_t w = width_.value_or(output_schema_.ColumnCount());
     const size_t slots = SetCountSlots(operation_, num_sources_);
-    if (!initialized_) {
+    if (!group_agg_initialized_.load(std::memory_order_acquire) ||
+        !group_agg_has_rows_.load(std::memory_order_acquire)) {
+      group_agg_initialized_.store(false, std::memory_order_release);
       group_agg_.reset();
+      worker_slots_.reset();
+      group_agg_workers_ = 0;
       return std::make_shared<OocSetOpAggFilterSource>(
           operation_, nullptr, w, slots, agg_exprs_, explain_sources_);
     }
     RETURN_IF_FAIL(group_agg_->Combine(ctx));
     ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, agg_src,
                      group_agg_->Finalize(ctx));
+    group_agg_initialized_.store(false, std::memory_order_release);
     group_agg_.reset();
+    worker_slots_.reset();
+    group_agg_workers_ = 0;
     return std::make_shared<OocSetOpAggFilterSource>(
         operation_, std::move(agg_src), w, slots, agg_exprs_, explain_sources_);
   }
-  if (!initialized_ || !spilled_) {
+  if (!native_initialized_ || !spilled_) {
     budget_bytes_ = ctx->OperatorBudgetBytes();
   }
   const size_t w = width_.value_or(output_schema_.ColumnCount());
@@ -3650,35 +4258,111 @@ OocSetOpInputSink::OocSetOpInputSink(
   CaptureSourceDumpSnapshot(explain_src, &explain_fallback_);
 }
 
-Status OocSetOpInputSink::Init(PipelineContext* /*ctx*/,
-                               size_t /*worker_count*/) {
+OocSetOpInputSink::~OocSetOpInputSink() {
+  if (stage_open_ && coord_ != nullptr) {
+    coord_->AbandonStage();
+  }
+}
+
+Status OocSetOpInputSink::Init(PipelineContext* ctx, size_t worker_count) {
   if (!explain_src_.expired() || !explain_fallback_.empty()) {
     coord_->RegisterExplainSource(explain_src_.lock(), explain_fallback_);
   }
+  if (stage_open_) {
+    RETURN_IF_FAIL(CloseStage(ctx));
+  }
+  RETURN_IF_FAIL(coord_->InitStage(ctx, worker_count, is_final_));
+  stage_open_ = true;
   return Status::kSuccess;
 }
 
-Status OocSetOpInputSink::ConsumeTile(PipelineContext* ctx,
-                                      size_t /*worker_id*/,
+Status OocSetOpInputSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                       const TileView& input) {
-  return coord_->ConsumeFromSource(ctx, source_idx_, input);
+  return coord_->ConsumeFromSource(ctx, source_idx_, worker_id, input);
+}
+
+Status OocSetOpInputSink::CloseStage(PipelineContext* ctx) {
+  if (!stage_open_) {
+    return Status::kSuccess;
+  }
+  stage_open_ = false;
+  return coord_ != nullptr ? coord_->EndStage(ctx) : Status::kSuccess;
+}
+
+Status OocSetOpInputSink::Combine(PipelineContext* ctx) {
+  return CloseStage(ctx);
 }
 
 Status OocSetOpCoordinator::OnSpillRequested(PipelineContext* ctx) {
   std::scoped_lock lock(mu_);
-  if (group_agg_ != nullptr) {
-    aug_arena_.ReleaseAll();
-    if (!initialized_) return Status::kSuccess;
-    return group_agg_->OnSpillRequested(ctx);
+  if (group_agg_initialized_.load(std::memory_order_acquire)) {
+    const size_t w = group_agg_workers_;
+    size_t locked = 0;
+    ScopeExit unlock_slots([&]() noexcept {
+      for (size_t s = locked; s > 0; --s) {
+        worker_slots_[s - 1].mu.unlock();
+      }
+    });
+    for (size_t s = 0; s < w; ++s) {
+      worker_slots_[s].mu.lock();
+      ++locked;
+    }
+    ReleaseAugArenasLocked();
+    RETURN_IF_FAIL(group_agg_->OnSpillRequested(ctx));
   }
-  if (!initialized_) {
-    return Status::kSuccess;
+  if (native_initialized_) {
+    if (!spilled_ && mem_bytes_ > 0) {
+      RETURN_IF_FAIL(TransitionToSpill(ctx));
+    }
+    if (grant_cache_.has_value()) {
+      grant_cache_->FlushUnusedCache();
+    }
   }
-  if (!spilled_ && mem_bytes_ > 0) {
-    RETURN_IF_FAIL(TransitionToSpill(ctx));
+  return Status::kSuccess;
+}
+
+Status OocSetOpCoordinator::OnSpillRequested(PipelineContext* ctx,
+                                             size_t worker_id) {
+  const bool ga_init = group_agg_initialized_.load(std::memory_order_acquire);
+  if (ga_init) {
+    const size_t stage_w = stage_workers_.load(std::memory_order_acquire);
+    if (stage_w == 0) {
+      return worker_id == 0 ? OnSpillRequested(ctx) : Status::kSuccess;
+    }
+    const size_t total_w = group_agg_workers_;
+    if (worker_id < stage_w && total_w > 0) {
+      const size_t slot = worker_id % total_w;
+      {
+        std::scoped_lock slot_lock(worker_slots_[slot].mu);
+        worker_slots_[slot].aug_arena.ReleaseAll();
+        RETURN_IF_FAIL(group_agg_->OnSpillRequested(ctx, slot));
+      }
+      // Allow any worker to flush idle higher-indexed slots populated by an
+      // earlier wider stage (worker 0 may already have exited on EOF). Lock
+      // one slot at a time so concurrent InitStage/Consume/Spill stay safe.
+      const size_t cur_stage_w = stage_workers_.load(std::memory_order_acquire);
+      if (cur_stage_w > 0 && cur_stage_w < total_w) {
+        for (size_t s = cur_stage_w; s < total_w; ++s) {
+          std::scoped_lock idle_lock(worker_slots_[s].mu);
+          if (s < stage_workers_.load(std::memory_order_acquire)) {
+            continue;
+          }
+          worker_slots_[s].aug_arena.ReleaseAll();
+          RETURN_IF_FAIL(group_agg_->OnSpillRequested(ctx, s));
+        }
+      }
+    }
   }
-  if (grant_cache_.has_value()) {
-    grant_cache_->FlushUnusedCache();
+  if (!ga_init || group_agg_demoted_.load(std::memory_order_acquire)) {
+    std::scoped_lock lock(mu_);
+    if (native_initialized_) {
+      if (!spilled_ && mem_bytes_ > 0) {
+        RETURN_IF_FAIL(TransitionToSpill(ctx));
+      }
+      if (grant_cache_.has_value()) {
+        grant_cache_->FlushUnusedCache();
+      }
+    }
   }
   return Status::kSuccess;
 }
@@ -3687,8 +4371,15 @@ Status OocSetOpInputSink::OnSpillRequested(PipelineContext* ctx) {
   return coord_ != nullptr ? coord_->OnSpillRequested(ctx) : Status::kSuccess;
 }
 
+Status OocSetOpInputSink::OnSpillRequested(PipelineContext* ctx,
+                                           size_t worker_id) {
+  return coord_ != nullptr ? coord_->OnSpillRequested(ctx, worker_id)
+                           : Status::kSuccess;
+}
+
 StatusOr<std::shared_ptr<PipelineSource>> OocSetOpInputSink::Finalize(
     PipelineContext* ctx) {
+  RETURN_IF_FAIL(CloseStage(ctx));
   if (!is_final_) {
     return std::make_shared<RowVectorSource>(std::vector<Row>{},
                                              "SetOpStagingDone");

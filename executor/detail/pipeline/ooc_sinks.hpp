@@ -2886,9 +2886,15 @@ class OocSetOpCoordinator {
   ~OocSetOpCoordinator();
   void RegisterExplainSource(const std::shared_ptr<PipelineSource>& src,
                              std::string fallback_explain = "");
+  Status InitStage(PipelineContext* ctx, size_t worker_count, bool is_final);
+  Status EndStage(PipelineContext* ctx);
+  void AbandonStage() noexcept;
   Status ConsumeFromSource(PipelineContext* ctx, size_t source_idx,
                            const TileView& input);
+  Status ConsumeFromSource(PipelineContext* ctx, size_t source_idx,
+                           size_t worker_id, const TileView& input);
   Status OnSpillRequested(PipelineContext* ctx);
+  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id);
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(PipelineContext* ctx);
   void DumpExplain(std::ostream& out, int indent) const;
 
@@ -2896,10 +2902,19 @@ class OocSetOpCoordinator {
   Status TransitionToSpill(PipelineContext* ctx);
   [[nodiscard]] bool TileMatchesDelegatedSchema(
       const TileView& input) const noexcept;
-  Status DemoteGroupAggToNative(PipelineContext* ctx);
+  Status EnsureGroupAggInitializedLocked(PipelineContext* ctx, size_t workers);
+  void ReleaseAugArenasLocked() noexcept;
+  Status DrainDemotedGroupAggLocked(PipelineContext* ctx);
+  Status ConsumeDelegatedIntoSlotLocked(PipelineContext* ctx, size_t source_idx,
+                                        size_t slot, const TileView& input);
+  Status ConsumeDelegatedLocked(PipelineContext* ctx, size_t source_idx,
+                                const TileView& input);
   Status ConsumeNativeLocked(PipelineContext* ctx, size_t source_idx,
                              const TileView& input);
   struct ResidentGroups;
+  struct WorkerSlot;
+  // Lock order: `mu_` -> `worker_slots_[0].mu` -> ... ->
+  // `worker_slots_[W-1].mu`. Never acquire `mu_` while holding any slot mutex.
   std::mutex mu_;
   SetOperationKind operation_;
   Schema output_schema_;
@@ -2908,7 +2923,13 @@ class OocSetOpCoordinator {
   std::vector<bool> col_has_ci_;
   Status common_type_status_{Status::kSuccess};
   std::optional<size_t> width_;
-  bool initialized_{false};
+  bool native_initialized_{false};
+  std::atomic<bool> group_agg_initialized_{false};
+  std::atomic<bool> group_agg_demoted_{false};
+  std::atomic<bool> group_agg_has_rows_{false};
+  std::atomic<size_t> stage_workers_{0};
+  size_t active_stages_{0};
+  size_t group_agg_workers_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
   size_t budget_bytes_{0};
@@ -2922,7 +2943,7 @@ class OocSetOpCoordinator {
   // `group_agg_` and any returned output source (shared via shared_ptr).
   std::shared_ptr<std::vector<std::shared_ptr<AggregateExpression>>> agg_exprs_;
   std::unique_ptr<OocGroupAggSink> group_agg_;
-  TileArena aug_arena_{nullptr};
+  std::unique_ptr<WorkerSlot[]> worker_slots_;
   std::vector<OocSetOpExplainRef> explain_sources_;
 };
 
@@ -2931,6 +2952,7 @@ class OocSetOpInputSink final : public PipelineSink {
   OocSetOpInputSink(std::shared_ptr<OocSetOpCoordinator> coord,
                     size_t source_idx, bool is_final,
                     const std::shared_ptr<PipelineSource>& explain_src);
+  ~OocSetOpInputSink() override;
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
@@ -2943,16 +2965,20 @@ class OocSetOpInputSink final : public PipelineSink {
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
                      const TileView& input) override;
+  Status Combine(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
+  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return "SetOperation"; }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
+  Status CloseStage(PipelineContext* ctx);
   std::shared_ptr<OocSetOpCoordinator> coord_;
   size_t source_idx_{0};
   bool is_final_{false};
+  bool stage_open_{false};
   std::weak_ptr<PipelineSource> explain_src_;
   std::string explain_fallback_;
 };
