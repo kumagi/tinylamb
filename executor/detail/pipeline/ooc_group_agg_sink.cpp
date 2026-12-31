@@ -27673,11 +27673,29 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               const ScopeExit release_masks([&]() noexcept {
                 if (held_bytes > 0) scratch.Release(held_bytes);
               });
-              auto seen = std::make_unique<std::atomic<uint64_t>[]>(words);
-              auto repeated = std::make_unique<std::atomic<uint64_t>[]>(words);
-              for (size_t w = 0; w < words; ++w) {
-                seen[w].store(0, std::memory_order_relaxed);
-                repeated[w].store(0, std::memory_order_relaxed);
+              auto seen =
+                  std::make_unique_for_overwrite<std::atomic<uint64_t>[]>(
+                      words);
+              auto repeated =
+                  std::make_unique_for_overwrite<std::atomic<uint64_t>[]>(
+                      words);
+              if (words >= 8192 && num_active > 1) {
+                const size_t chunks = std::min<size_t>(num_active, 32);
+                RETURN_IF_FAIL(
+                    RunParallelScoped(ctx, chunks, [&](size_t ci) -> Status {
+                      const size_t lo = (words * ci) / chunks;
+                      const size_t hi = (words * (ci + 1)) / chunks;
+                      for (size_t w = lo; w < hi; ++w) {
+                        seen[w].store(0, std::memory_order_relaxed);
+                        repeated[w].store(0, std::memory_order_relaxed);
+                      }
+                      return Status::kSuccess;
+                    }));
+              } else {
+                for (size_t w = 0; w < words; ++w) {
+                  seen[w].store(0, std::memory_order_relaxed);
+                  repeated[w].store(0, std::memory_order_relaxed);
+                }
               }
               RETURN_IF_FAIL(
                   RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
@@ -27740,8 +27758,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               seen.reset();
               scratch.Release(half_bytes);
               held_bytes -= half_bytes;
-              // Avoid fragmenting output for mostly shared keys.
-              if (singles >= total_partial_groups / 4) {
+              const bool early_limit_ok =
+                  emit_compact_chunks && !use_topk_hint && !having_predicate_ &&
+                  output_limit_.has_value() && *output_limit_ > 0 &&
+                  std::ranges::none_of(
+                      aggregates_, [](const auto* agg) noexcept {
+                        return agg != nullptr && (agg->GetType() == AT::kSum ||
+                                                  agg->GetType() == AT::kAvg);
+                      });
+              if (early_limit_ok && singles >= *output_limit_) {
+                used_disjoint = true;
+                disjoint_repeated = std::move(repeated);
+                disjoint_repeated_mask = mask;
+                disjoint_repeated_bytes = held_bytes;
+                held_bytes = 0;
+              } else if (singles >= total_partial_groups / 4) {
+                // Avoid fragmenting output for mostly shared keys.
                 used_disjoint = true;
                 const bool skip_unique = use_topk_hint && !having_predicate_;
                 RETURN_IF_FAIL(RunParallelScoped(
@@ -28527,6 +28559,25 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               size_t remaining = *output_limit_;
               for (size_t ai = 0; ai < num_active && remaining > 0; ++ai) {
                 const auto& wc = *workers_[active_indices[ai]]->compact_;
+                if (disjoint_repeated != nullptr) {
+                  std::vector<uint32_t> picked;
+                  picked.reserve(std::min(remaining, wc.Size()));
+                  for (size_t g = 0; g < wc.Size() && picked.size() < remaining;
+                       ++g) {
+                    const size_t b = wc.key_hashes[g] & disjoint_repeated_mask;
+                    if ((disjoint_repeated[b >> 6].load(
+                             std::memory_order_relaxed) &
+                         (uint64_t{1} << (b & 63U))) == 0ULL) {
+                      picked.push_back(static_cast<uint32_t>(g));
+                    }
+                  }
+                  if (picked.empty()) continue;
+                  RETURN_IF_FAIL(wc.FinishGidsToChunks(
+                      ctx, picked, aggregates_, output_schema_,
+                      &disjoint_out_chunks[ai], &disjoint_group_counts[ai]));
+                  remaining -= picked.size();
+                  continue;
+                }
                 const std::span<const uint32_t> unique_gids =
                     buckets[ai].gids ? buckets[ai].Slice(num_parts)
                                      : std::span<const uint32_t>{};
