@@ -1,5 +1,6 @@
 # Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
 
+import ctypes
 from datetime import date, datetime, timezone
 from pathlib import Path
 import subprocess
@@ -111,5 +112,39 @@ FROM UNNEST(GENERATE_ARRAY(1, 2300)) AS id;
         print(f"Read {len(expected)} rows in batches of {[b.num_rows for b in batches]}")
 
 
+def test_null_driver_rejected(driver: Path) -> None:
+    adbc_status_invalid_argument = 5
+
+    class AdbcError(ctypes.Structure):
+        pass
+
+    release_fn = ctypes.CFUNCTYPE(None, ctypes.POINTER(AdbcError))
+    AdbcError._fields_ = [
+        ("message", ctypes.c_char_p),
+        ("vendor_code", ctypes.c_int32),
+        ("sqlstate", ctypes.c_char * 5),
+        ("release", release_fn),
+        ("private_data", ctypes.c_void_p),
+        ("private_driver", ctypes.c_void_p),
+    ]
+    lib = ctypes.CDLL(str(driver))
+    init = lib.AdbcDriverInit
+    init.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(AdbcError)]
+    init.restype = ctypes.c_uint8
+    err = AdbcError()
+
+    rc_no_err = init(1_000_000, None, None)
+    rc_with_err = init(1_000_001, None, ctypes.byref(err))
+    msg = err.message.decode("utf-8") if err.message else ""
+    if bool(err.release):
+        err.release(ctypes.byref(err))
+
+    assert rc_no_err == adbc_status_invalid_argument, rc_no_err
+    assert rc_with_err == adbc_status_invalid_argument, rc_with_err
+    assert "non-null" in msg, msg
+
+
 if __name__ == "__main__":
-    test_embedded_select(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    driver_path = Path(sys.argv[1]).resolve()
+    test_null_driver_rejected(driver_path)
+    test_embedded_select(driver_path, Path(sys.argv[2]).resolve())

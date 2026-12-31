@@ -751,6 +751,9 @@ AdbcDriverInit(int version, void* raw_driver, AdbcError* error) {
   if (version != ADBC_VERSION_1_0_0 && version != ADBC_VERSION_1_1_0) {
     return tl::NotImpl(error, "Unsupported ADBC API version");
   }
+  if (raw_driver == nullptr) {
+    return tl::BadArg(error, "Expected a non-null AdbcDriver pointer");
+  }
   std::memset(raw_driver, 0,
               version == ADBC_VERSION_1_0_0 ? ADBC_DRIVER_1_0_0_SIZE
                                             : ADBC_DRIVER_1_1_0_SIZE);
