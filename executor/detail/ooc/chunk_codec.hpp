@@ -20,7 +20,8 @@ namespace tinylamb {
 // Appends one encoded chunk to `dst`, preserving any existing prefix.
 // The payload includes column types and flags, positions, nulls, collation,
 // and column data. Fallback values also carry their individual tags.
-// When Zstd is enabled and the encoded payload is at least 4 KiB and shrinks
+// When Zstd is enabled, the encoded payload is at least 32 KiB, lightweight
+// columnar encoding has not already shrunk it by at least 25%, and it shrinks
 // by more than 12.5% (including header), wraps it in a Zstd level-1 frame.
 [[nodiscard]] Status EncodeDataChunk(const DataChunk& chunk, std::string* dst);
 
@@ -54,9 +55,13 @@ struct ChunkDecodeOptions {
 
 // Reads the next framed DataChunk from `SpillSegmentReader`.
 // Returns `false` cleanly when `reader->Eof()` before reading the frame header.
+// Defaults `populate_zone_maps` to `false` since sequential spill readers
+// rarely prune decoded frames; pass `ChunkDecodeOptions{.populate_zone_maps =
+// true}` to rebuild zone maps.
 [[nodiscard]] StatusOr<bool> ReadDataChunk(
     SpillSegmentReader* reader, DataChunk* chunk_out,
-    std::string* scratch_buffer = nullptr);
+    std::string* scratch_buffer = nullptr,
+    ChunkDecodeOptions options = {.populate_zone_maps = false});
 
 // Estimates the in-memory footprint (bytes) of `tile`, including column
 // descriptors, buffers, out-of-line (>12B) StringSlice payloads, boxed Value
@@ -86,11 +91,13 @@ struct ChunkDecodeOptions {
                                size_t max_frame_bytes = 0);
 
 // Reads the next framed chunk from `reader` into `tile_out` backed by `arena`.
-// Returns `false` cleanly (and resets `tile_out`) on EOF.
+// Returns `false` cleanly (and resets `tile_out`) on EOF. Defaults
+// `populate_zone_maps` to `false` for sequential spill reads.
 [[nodiscard]] StatusOr<bool> ReadTile(SpillSegmentReader* reader,
                                       TileArena& arena, TileView* tile_out,
                                       std::string* scratch_buffer = nullptr,
-                                      ChunkDecodeOptions options = {});
+                                      ChunkDecodeOptions options = {
+                                          .populate_zone_maps = false});
 
 }  // namespace tinylamb
 

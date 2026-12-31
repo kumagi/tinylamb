@@ -61,12 +61,15 @@ Status MemExceeded(const char* msg) {
 }
 
 void AdviseBlockRun(int fd, uint32_t start, uint64_t count,
-                    std::atomic<uint64_t>& counter) noexcept {
+                    std::atomic<uint64_t>& counter,
+                    bool sync_writeback) noexcept {
   const int64_t off = BlockOffset(start);
   const int64_t len = BlockOffset(count);
   counter.fetch_add(count, std::memory_order_relaxed);
   if (fd >= 0 && off >= 0 && len > 0) {
-    platform::SyncFileRangeWrite(fd, off, len);
+    if (sync_writeback) {
+      platform::SyncFileRangeWrite(fd, off, len);
+    }
     platform::AdviseDontNeed(fd, off, len);
   }
 }
@@ -628,16 +631,12 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
         io_status = ErrnoToSpillStatus(errno, "spill write failed");
         break;
       }
-      // T2978: count every completed block handed to AdviseDontNeed.
-      if (run.completed_blocks > 0 && platform::kSupportsAdviseDontNeed) {
-        AdviseBlockRun(fd, run.start_block, run.completed_blocks,
-                       advise_calls_);
-      }
     }
   } catch (...) {
     io_status = StatusFromCurrentException("exception during spill write");
   }
 
+  bool check_write_advise = false;
   {
     std::scoped_lock lk(stripe.mu);
     RecordStripePhysicalExtentLocked(stripe, written_extent);
@@ -668,12 +667,28 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
                  : io_status;
     }
     seg->logical_bytes += len;
+    if (platform::kSupportsAdviseDontNeed) {
+      const auto completed =
+          static_cast<size_t>(seg->logical_bytes / kBlockSize);
+      check_write_advise =
+          completed >= seg->write_advised_blocks &&
+          completed - seg->write_advised_blocks >= kWriteAdviseWindowBlocks;
+    }
     seg->write_in_progress = false;
     --stripe.active_writes_total;
     NotifyIfDrainedLocked(stripe);
   }
   bytes_written_.fetch_add(len, std::memory_order_relaxed);
   ProcessMemoryBudget::Global().RecordSpillBytes(len, write_ns);
+  // Coalesce write-path writeback/eviction to kWriteAdviseWindowBlocks and
+  // gate on memory pressure outside stripe.mu (no /proc sampling under lock).
+  if (check_write_advise &&
+      ProcessMemoryBudget::Global().UnderMemoryPressure()) {
+    AdviseSegmentBlocks(
+        id, /*up_to_offset=*/std::numeric_limits<uint64_t>::max(),
+        /*min_blocks=*/kWriteAdviseWindowBlocks, /*write_path=*/true,
+        /*sync_writeback=*/true);
+  }
   return Status::kSuccess;
 }
 
@@ -763,15 +778,16 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
   return Status::kSuccess;
 }
 
-void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
-                                         uint64_t up_to_offset) const {
+void SpillStore::AdviseSegmentBlocks(SpillSegmentId id, uint64_t up_to_offset,
+                                     size_t min_blocks, bool write_path,
+                                     bool sync_writeback) const {
   if (!platform::kSupportsAdviseDontNeed || id == kInvalidSpillSegmentId ||
-      up_to_offset < kBlockSize) {
+      min_blocks == 0 || (!write_path && up_to_offset < kBlockSize)) {
     return;
   }
   Stripe& stripe = StripeFor(id);
   int fd = -1;
-  std::array<uint32_t, 64> stack_blocks{};
+  std::array<uint32_t, kWriteAdviseWindowBlocks> stack_blocks{};
   std::vector<uint32_t> heap_blocks;
   size_t count = 0;
   const uint32_t* pending = nullptr;
@@ -782,15 +798,18 @@ void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
     if (seg == nullptr) {
       return;
     }
+    const uint64_t capped_offset =
+        write_path ? seg->logical_bytes : up_to_offset;
     const auto completed = static_cast<size_t>(
-        std::min<uint64_t>(up_to_offset / kBlockSize, seg->blocks.size()));
-    if (completed <= seg->advised_blocks) {
+        std::min<uint64_t>(capped_offset / kBlockSize, seg->blocks.size()));
+    size_t& cursor =
+        write_path ? seg->write_advised_blocks : seg->advised_blocks;
+    if (completed <= cursor || completed - cursor < min_blocks) {
       return;
     }
     fd = stripe.fd;
-    const auto begin =
-        seg->blocks.begin() + static_cast<ptrdiff_t>(seg->advised_blocks);
-    count = completed - seg->advised_blocks;
+    const auto begin = seg->blocks.begin() + static_cast<ptrdiff_t>(cursor);
+    count = completed - cursor;
     if (count <= stack_blocks.size()) {
       std::copy_n(begin, count, stack_blocks.begin());
       pending = stack_blocks.data();
@@ -805,16 +824,27 @@ void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
       pending = heap_blocks.data();
     }
     // Claim the range and pin blocks before unlocking so each block is advised
-    // at most once and cannot be reused mid-syscall.
-    seg->advised_blocks = completed;
+    // at most once per cursor and cannot be reused mid-syscall.
+    cursor = completed;
     ++seg->active_reads;
     ++stripe.active_reads_total;
   }
   ScopeExit unpin([&] { ReleaseReadPin(stripe, id); });
   ForEachContiguousRun(pending, count, [&](uint32_t start, uint32_t len) {
-    AdviseBlockRun(fd, start, len, advise_calls_);
+    AdviseBlockRun(fd, start, len, advise_calls_, sync_writeback);
     return true;
   });
+}
+
+void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
+                                         uint64_t up_to_offset) const {
+  if (!platform::kSupportsAdviseDontNeed || id == kInvalidSpillSegmentId ||
+      up_to_offset < kBlockSize) {
+    return;
+  }
+  AdviseSegmentBlocks(
+      id, up_to_offset, /*min_blocks=*/1, /*write_path=*/false,
+      /*sync_writeback=*/ProcessMemoryBudget::Global().UnderMemoryPressure());
 }
 
 StatusOr<uint64_t> SpillStore::SegmentSize(SpillSegmentId id) const {

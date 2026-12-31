@@ -22,6 +22,7 @@
 #include "common/platform/file_io.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 
 namespace tinylamb {
 namespace {
@@ -600,23 +601,59 @@ TEST(SpillStoreTest, RejectedAppendDoesNotConsumeInjectionCountdown) {
   mem.SetTestSpillIoFailCountdown(0);
 }
 
-// T2978: the header promises "Total blocks handed to
-// platform::AdviseDontNeed since construction"; the write path now counts
-// its per-completed-block advisories instead of leaving them invisible.
+// T2978 + EXEC-03: write-path advisories are counted when issued, skipped when
+// ProcessMemoryBudget is not under pressure, and coalesced to
+// kWriteAdviseWindowBlocks (4 MiB) per segment under pressure.
 TEST(SpillStoreTest, WritePathAdvisoriesAreCounted) {
   if (!platform::kSupportsAdviseDontNeed) {
     GTEST_SKIP() << "AdviseDontNeed unsupported on this platform";
   }
   TempDirGuard dir("spill_store_advise_write");
+  ProcessMemoryBudget& mem = ProcessMemoryBudget::Global();
+  mem.ResetForTest(/*limit_bytes=*/size_t{10} << 20, 0, 0,
+                   /*check_rss_pressure=*/false);
+  const ScopeExit restore_budget([&] { mem.ResetForTest(0); });
   SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
   ASSERT_EQ(store.AdviseDontNeedCalls(), 0U);
-  constexpr size_t kBlocks = 3;
-  std::vector<uint8_t> data(kBlocks * SpillStore::kBlockSize, 0x5a);
+  const std::vector<uint8_t> one_window(SpillStore::kWriteAdviseWindowBytes,
+                                        0x5a);
+  auto idle_seg = store.AllocateSegment();
+  ASSERT_TRUE(idle_seg.HasValue());
+
+  ASSERT_FALSE(mem.UnderMemoryPressure());
+  ASSERT_EQ(
+      store.Append(idle_seg.Value(), one_window.data(), one_window.size()),
+      Status::kSuccess);
+
+  EXPECT_EQ(store.AdviseDontNeedCalls(), 0U);
+
+  const size_t soft = mem.SoftLimit();
+  ASSERT_TRUE(mem.TryReserve(MemoryPoolKind::kQuery, soft, true));
+  const ScopeExit release_mem(
+      [&] { mem.Release(MemoryPoolKind::kQuery, soft); });
+  ASSERT_TRUE(mem.UnderMemoryPressure());
   auto seg_or = store.AllocateSegment();
-  ASSERT_EQ(seg_or.GetStatus().GetCode(), StatusCode::kSuccess);
-  ASSERT_EQ(store.Append(seg_or.Value(), data.data(), data.size()),
+  ASSERT_TRUE(seg_or.HasValue());
+  constexpr size_t kSmallBlocks = 3;
+  const std::vector<uint8_t> small_data(kSmallBlocks * SpillStore::kBlockSize,
+                                        0x5b);
+  const std::vector<uint8_t> rest_data(
+      (SpillStore::kWriteAdviseWindowBlocks - kSmallBlocks) *
+          SpillStore::kBlockSize,
+      0x5c);
+  const std::vector<uint8_t> extra_block(SpillStore::kBlockSize, 0x5d);
+
+  ASSERT_EQ(store.Append(seg_or.Value(), small_data.data(), small_data.size()),
             Status::kSuccess);
-  EXPECT_EQ(store.AdviseDontNeedCalls(), kBlocks);
+  EXPECT_EQ(store.AdviseDontNeedCalls(), 0U);
+  ASSERT_EQ(store.Append(seg_or.Value(), rest_data.data(), rest_data.size()),
+            Status::kSuccess);
+  EXPECT_EQ(store.AdviseDontNeedCalls(), SpillStore::kWriteAdviseWindowBlocks);
+  ASSERT_EQ(
+      store.Append(seg_or.Value(), extra_block.data(), extra_block.size()),
+      Status::kSuccess);
+
+  EXPECT_EQ(store.AdviseDontNeedCalls(), SpillStore::kWriteAdviseWindowBlocks);
 }
 
 // T2066: an explicitly supplied (empty) temp_dir means the current working
@@ -1028,7 +1065,7 @@ TEST(SpillStoreTest, CoalescedMultiBlockIoAndExtentReuseMinimizeSyscalls) {
             Status::kSuccess);
   EXPECT_EQ(store.PhysicalWriteOps() - writes_before, 2U);
   if (platform::kSupportsAdviseDontNeed) {
-    EXPECT_EQ(store.AdviseDontNeedCalls() - advises_before, kBlocks);
+    EXPECT_EQ(store.AdviseDontNeedCalls() - advises_before, 0U);
   }
 
   std::vector<uint8_t> read_back(payload.size(), 0);

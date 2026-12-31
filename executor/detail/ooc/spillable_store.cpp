@@ -645,7 +645,8 @@ StatusOr<bool> SpillableStore::ReadNextChunk(DataChunk* chunk_out) {
         RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
         ASSIGN_OR_RETURN(
             bool, got,
-            ReadDataChunk(reader_.get(), chunk_out, &scratch_codec_));
+            ReadDataChunk(reader_.get(), chunk_out, &scratch_codec_,
+                          ChunkDecodeOptions{.populate_zone_maps = false}));
         TrimCodecScratch();
         return got;
       },
@@ -709,7 +710,8 @@ StatusOr<bool> SpillableStore::NextTile(TileArena& arena, TileView* tile_out) {
     }
     RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     const StatusOr<bool> got =
-        ReadTile(reader_.get(), arena, tile_out, &scratch_codec_);
+        ReadTile(reader_.get(), arena, tile_out, &scratch_codec_,
+                 ChunkDecodeOptions{.populate_zone_maps = false});
     TrimCodecScratch();
     if (!got.HasValue()) {
       tile_out->Reset();

@@ -7936,4 +7936,173 @@ TEST(RecursivePartitionerTest,
   EXPECT_EQ(store.Stats().live_segments, 0U);
 }
 
+TEST(ChunkCodecTest, ZstdSkipsSub32KiBAndColumnarCompressedFrames) {
+  const DataChunk sub_32k = MakeCompressibleMixedChunk(128);
+  constexpr uint32_t kForRows = 16384;
+  DataChunk for_chunk;
+  for_chunk.Initialize({ValueType::kInt64, ValueType::kDate}, 0);
+  std::vector<int64_t> keys(kForRows);
+  std::vector<int64_t> dates(kForRows);
+  for (uint32_t i = 0; i < kForRows; ++i) {
+    keys[i] = 100000 + static_cast<int64_t>((i * 7919U) % 50000U);
+    dates[i] = 2451000 + static_cast<int64_t>(i % 1825U);
+  }
+  for_chunk.ColumnAt(0).AppendIntBatch(ValueType::kInt64, false, keys.data(),
+                                       nullptr, kForRows);
+  for_chunk.ColumnAt(1).AppendIntBatch(ValueType::kDate, false, dates.data(),
+                                       nullptr, kForRows);
+  for_chunk.CommitBatchAppend(kForRows);
+  const DataChunk large_flat = MakeCompressibleMixedChunk(3072);
+  const DataChunk medium_flat = MakeCompressibleMixedChunk(512);
+  std::string enc_sub_32k;
+  std::string enc_for;
+  std::string enc_large;
+  std::string enc_medium;
+
+  ASSERT_SUCCESS(EncodeDataChunk(sub_32k, &enc_sub_32k));
+  ASSERT_SUCCESS(EncodeDataChunk(for_chunk, &enc_for));
+  ASSERT_SUCCESS(EncodeDataChunk(large_flat, &enc_large));
+  ASSERT_SUCCESS(EncodeDataChunk(medium_flat, &enc_medium));
+
+  EXPECT_GT(enc_sub_32k.size(), 4096U);
+  EXPECT_LT(enc_sub_32k.size(), 32768U);
+  EXPECT_EQ(ReadLeU32(enc_sub_32k, 0), 128U);
+  EXPECT_GT(enc_for.size(), 32768U);
+  EXPECT_EQ(ReadLeU32(enc_for, 0), kForRows);
+  if (tlcs_compression::HasZstdSupport()) {
+    EXPECT_EQ(ReadLeU32(enc_large, 0), kTestZstdFrameMagic);
+    EXPECT_EQ(ReadLeU32(enc_medium, 0), kTestZstdFrameMagic);
+  }
+
+  DataChunk dec_for;
+  DataChunk dec_large;
+  DataChunk dec_medium;
+  std::string_view sv_for(enc_for);
+  std::string_view sv_large(enc_large);
+  std::string_view sv_medium(enc_medium);
+
+  ASSERT_SUCCESS(DecodeDataChunk(&sv_for, &dec_for));
+  ASSERT_SUCCESS(DecodeDataChunk(&sv_large, &dec_large));
+  ASSERT_SUCCESS(DecodeDataChunk(&sv_medium, &dec_medium));
+
+  EXPECT_TRUE(sv_for.empty());
+  EXPECT_TRUE(sv_large.empty());
+  EXPECT_TRUE(sv_medium.empty());
+  ASSERT_EQ(dec_for.Size(), kForRows);
+  ASSERT_EQ(dec_large.Size(), large_flat.Size());
+  ASSERT_EQ(dec_medium.Size(), medium_flat.Size());
+  for (size_t i = 0; i < kForRows; i += 257) {
+    EXPECT_EQ(dec_for.RowAt(i), for_chunk.RowAt(i));
+  }
+  for (size_t i :
+       {size_t{0}, size_t{17}, size_t{19}, size_t{29}, large_flat.Size() - 1}) {
+    ExpectRowValuesBitEqual(dec_large.RowAt(i), large_flat.RowAt(i), i);
+  }
+  for (size_t i : {size_t{0}, size_t{17}, size_t{19}, size_t{29},
+                   medium_flat.Size() - 1}) {
+    ExpectRowValuesBitEqual(dec_medium.RowAt(i), medium_flat.RowAt(i), i);
+  }
+
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView for_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(for_chunk, arena, &for_tile));
+  std::string enc_for_tile;
+  TileView dec_for_tile;
+
+  ASSERT_SUCCESS(EncodeTile(for_tile, &enc_for_tile));
+  std::string_view tsv_for(enc_for_tile);
+  ASSERT_SUCCESS(DecodeTile(&tsv_for, arena, &dec_for_tile));
+
+  EXPECT_EQ(ReadLeU32(enc_for_tile, 0), kForRows);
+  EXPECT_TRUE(tsv_for.empty());
+  ASSERT_EQ(dec_for_tile.Size(), kForRows);
+  for (size_t i = 0; i < kForRows; i += 257) {
+    EXPECT_EQ(dec_for_tile.RowAt(i), for_chunk.RowAt(i));
+  }
+
+  Column dec_col("num", ValueType::kNumeric);
+  dec_col.SetNumericParameters(18, 4);
+  const Schema mixed_schema(
+      "m", {Column("id", ValueType::kInt64), Column("d", ValueType::kDouble),
+            dec_col, Column("s", ValueType::kVarChar)});
+  std::vector<Row> mixed_rows;
+  for (int i = 0; i < 64; ++i) {
+    mixed_rows.emplace_back(std::vector<Value>{
+        (i % 7 == 0) ? Value() : Value(int64_t{i}),
+        Value((i % 5 == 0)
+                  ? -0.0
+                  : ((i % 11 == 0) ? std::numeric_limits<double>::quiet_NaN()
+                                   : static_cast<double>(i) * 0.25)),
+        (i % 9 == 0) ? Value()
+                     : Value::Numeric(Decimal64ToNumeric(i * 10001LL, 4)),
+        Value("tile_rt_payload_" + std::to_string(i % 4))});
+  }
+  TileView mixed_tile;
+  ASSERT_SUCCESS(
+      PackRowSpanToTile(mixed_schema, mixed_rows, arena, &mixed_tile));
+  std::string enc_mixed;
+  TileView dec_mixed;
+
+  ASSERT_SUCCESS(EncodeTile(mixed_tile, &enc_mixed));
+  std::string_view tsv_mixed(enc_mixed);
+  ASSERT_SUCCESS(DecodeTile(&tsv_mixed, arena, &dec_mixed));
+
+  EXPECT_TRUE(tsv_mixed.empty());
+  ASSERT_EQ(dec_mixed.Size(), mixed_rows.size());
+  for (size_t i = 0; i < mixed_rows.size(); ++i) {
+    ExpectRowValuesBitEqual(dec_mixed.RowAt(i), mixed_rows[i], i);
+  }
+}
+
+TEST(ChunkCodecTest, SpillReadersSkipZoneMapsByDefaultAndHonorOptIn) {
+  TempDirGuard dir("ooc_codec_spill_zm");
+  SpillStore store(
+      SpillStoreOptions{.temp_dir = dir.path, .temp_dir_set = true});
+  const DataChunk chunk = MakeCompressibleMixedChunk(64);
+  SpillSegmentWriter writer(&store, 16384);
+  ASSERT_SUCCESS(WriteDataChunk(&writer, chunk));
+  ASSIGN_OR_ASSERT_FAIL(SpillSegmentId, seg_id, writer.Finish());
+  SpillSegmentReader reader_default(&store, seg_id, 16384);
+  SpillSegmentReader reader_opt_in(&store, seg_id, 16384);
+  SpillSegmentReader tile_default(&store, seg_id, 16384);
+  SpillSegmentReader tile_opt_in(&store, seg_id, 16384);
+  DataChunk chunk_no_zm;
+  DataChunk chunk_with_zm;
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tv_no_zm;
+  TileView tv_with_zm;
+  SpillableStore spilled(SpillableStore::Options{
+      .spill_store = &store,
+      .memory_budget_bytes = 64,
+      .force_spill = true,
+  });
+  ASSERT_SUCCESS(spilled.AppendChunk(chunk));
+  ASSERT_TRUE(spilled.Spilled());
+  TileView store_tile;
+
+  ASSIGN_OR_ASSERT_FAIL(bool, got1,
+                        ReadDataChunk(&reader_default, &chunk_no_zm));
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, got2,
+      ReadDataChunk(&reader_opt_in, &chunk_with_zm, nullptr,
+                    ChunkDecodeOptions{.populate_zone_maps = true}));
+  ASSIGN_OR_ASSERT_FAIL(bool, got3, ReadTile(&tile_default, arena, &tv_no_zm));
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, got4,
+      ReadTile(&tile_opt_in, arena, &tv_with_zm, nullptr,
+               ChunkDecodeOptions{.populate_zone_maps = true}));
+  ASSIGN_OR_ASSERT_FAIL(bool, got5, spilled.NextTile(arena, &store_tile));
+
+  ASSERT_TRUE(got1);
+  ASSERT_TRUE(got2);
+  ASSERT_TRUE(got3);
+  ASSERT_TRUE(got4);
+  ASSERT_TRUE(got5);
+  EXPECT_FALSE(chunk_no_zm.ZoneMapAt(0).Initialized());
+  EXPECT_TRUE(chunk_with_zm.ZoneMapAt(0).Initialized());
+  EXPECT_EQ(tv_no_zm.ZoneMapAt(0), nullptr);
+  EXPECT_NE(tv_with_zm.ZoneMapAt(0), nullptr);
+  EXPECT_EQ(store_tile.ZoneMapAt(0), nullptr);
+}
+
 }  // namespace tinylamb

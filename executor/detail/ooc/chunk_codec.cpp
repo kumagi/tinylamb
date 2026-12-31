@@ -45,6 +45,12 @@ inline Status TooBig(const char* msg) {
   return StatusError(StatusCode::kTooBigData, msg);
 }
 
+[[nodiscard]] inline size_t SatAdd(size_t a, size_t b) noexcept {
+  return b > std::numeric_limits<size_t>::max() - a
+             ? std::numeric_limits<size_t>::max()
+             : a + b;
+}
+
 template <typename T>
 void AppendPod(T val, std::string* dst) {
   dst->append(reinterpret_cast<const char*>(&val), sizeof(T));
@@ -159,12 +165,17 @@ constexpr size_t kZstdFrameHeaderBytes = sizeof(uint32_t) + sizeof(uint8_t) +
                                          sizeof(uint8_t) + sizeof(uint16_t) +
                                          sizeof(uint64_t) + sizeof(uint32_t);
 constexpr size_t kZstdMinRawBytes = 4096U;
+constexpr size_t kZstdCompressMinRawBytes = 32768U;
 constexpr uint64_t kZstdMaxRawBytes = uint64_t{256} << 20U;
 constexpr int kZstdCompressLevel = 1;
+static_assert(kZstdCompressMinRawBytes >= kZstdMinRawBytes,
+              "Zstd encode threshold must not be below decode minimum");
 static_assert(kZstdFrameMagic > kMaxFrameRows,
               "Zstd frame magic must not collide with valid row_count values");
 
 #ifdef TINYLAMB_HAS_ZSTD
+constexpr size_t kMaxRetainedZstdScratchBytes = size_t{256} << 10U;
+
 template <typename Ctx, size_t (*Free)(Ctx*)>
 struct ZstdCtxDeleter {
   void operator()(Ctx* p) const noexcept { Free(p); }
@@ -178,17 +189,68 @@ Ctx* GetThreadLocalZstdCtx() noexcept {
 }
 #endif
 
+// Re-entrancy-guarded Zstd scratch buffer that reuses a capped thread-local
+// string (<= kMaxRetainedZstdScratchBytes) on the hot path and falls back to a
+// transient heap string for larger frames.
+struct ZstdScratchBuffer {
+#ifdef TINYLAMB_HAS_ZSTD
+  std::string* buf{nullptr};
+  std::string owned;
+  bool* tls_in_use{nullptr};
+
+  ZstdScratchBuffer() = default;
+  ZstdScratchBuffer(const ZstdScratchBuffer&) = delete;
+  ZstdScratchBuffer& operator=(const ZstdScratchBuffer&) = delete;
+  ZstdScratchBuffer(ZstdScratchBuffer&&) = delete;
+  ZstdScratchBuffer& operator=(ZstdScratchBuffer&&) = delete;
+  ~ZstdScratchBuffer() {
+    if (tls_in_use != nullptr) {
+      if (buf != nullptr && buf->capacity() > kMaxRetainedZstdScratchBytes) {
+        std::string().swap(*buf);
+      }
+      *tls_in_use = false;
+    }
+  }
+
+  char* Acquire(size_t needed) {
+    static thread_local std::string tl_buf;
+    static thread_local bool tl_busy = false;
+    if (!tl_busy && needed <= kMaxRetainedZstdScratchBytes) {
+      if (needed > tl_buf.size()) {
+        const size_t grown =
+            std::min(kMaxRetainedZstdScratchBytes,
+                     std::max<size_t>(needed, tl_buf.size() * 2U));
+        tl_buf.resize(grown);
+      }
+      tl_busy = true;
+      tls_in_use = &tl_busy;
+      buf = &tl_buf;
+      return tl_buf.data();
+    }
+    owned.resize(needed);
+    buf = &owned;
+    return owned.data();
+  }
+#endif
+};
+
 // Optionally wraps dst[original_size..] in a Zstd level-1 frame when the raw
-// payload is >= 4 KiB and the complete wrapped frame is strictly smaller than
-// 87.5% of raw_size. Leaves dst untouched when bypassed or if Zstd declines.
-void MaybeCompressTailWithZstd(std::string* dst, size_t original_size) {
+// payload is >= 32 KiB, lightweight columnar encoding has not already saved at
+// least 25% of the unencoded payload, and the complete wrapped frame is
+// strictly smaller than 87.5% of raw_size.
+void MaybeCompressTailWithZstd(std::string* dst, size_t original_size,
+                               size_t columnar_saved_bytes) {
 #ifdef TINYLAMB_HAS_ZSTD
   if (dst->size() <= original_size) {
     return;
   }
   const size_t raw_size = dst->size() - original_size;
-  if (raw_size < kZstdMinRawBytes || raw_size > kZstdMaxRawBytes ||
+  if (raw_size < kZstdCompressMinRawBytes || raw_size > kZstdMaxRawBytes ||
       raw_size > ZSTD_MAX_INPUT_SIZE) {
+    return;
+  }
+  // saved >= 0.25 * (raw_size + saved)  <=>  3 * saved >= raw_size.
+  if (columnar_saved_bytes >= raw_size / 3U) {
     return;
   }
   const size_t target_limit = raw_size - (raw_size >> 3U);
@@ -196,16 +258,17 @@ void MaybeCompressTailWithZstd(std::string* dst, size_t original_size) {
     return;
   }
   const size_t dst_cap = target_limit - kZstdFrameHeaderBytes - 1U;
-  std::string comp_buf;
+  ZstdScratchBuffer scratch;
+  char* comp_data = nullptr;
   try {
-    comp_buf.resize(target_limit - 1U);
+    comp_data = scratch.Acquire(target_limit - 1U);
   } catch (const std::bad_alloc&) {
     return;
   }
   ZSTD_CCtx* cctx =
       GetThreadLocalZstdCtx<ZSTD_CCtx, ZSTD_createCCtx, ZSTD_freeCCtx>();
   const char* src_ptr = dst->data() + original_size;
-  char* out_ptr = comp_buf.data() + kZstdFrameHeaderBytes;
+  char* out_ptr = comp_data + kZstdFrameHeaderBytes;
   const size_t cs = cctx != nullptr
                         ? ZSTD_compressCCtx(cctx, out_ptr, dst_cap, src_ptr,
                                             raw_size, kZstdCompressLevel)
@@ -215,7 +278,7 @@ void MaybeCompressTailWithZstd(std::string* dst, size_t original_size) {
       cs > std::numeric_limits<uint32_t>::max()) {
     return;
   }
-  char* hdr = comp_buf.data();
+  char* hdr = comp_data;
   const uint32_t magic = kZstdFrameMagic;
   const uint8_t version = kZstdFrameVersion;
   const uint8_t flags = kZstdFrameFlagsNone;
@@ -233,16 +296,16 @@ void MaybeCompressTailWithZstd(std::string* dst, size_t original_size) {
   std::memcpy(hdr, &raw_u64, sizeof(raw_u64));
   hdr += sizeof(raw_u64);
   std::memcpy(hdr, &comp_u32, sizeof(comp_u32));
-  dst->replace(original_size, raw_size, comp_buf.data(),
-               kZstdFrameHeaderBytes + cs);
+  dst->replace(original_size, raw_size, comp_data, kZstdFrameHeaderBytes + cs);
 #else
   (void)dst;
   (void)original_size;
+  (void)columnar_saved_bytes;
 #endif
 }
 
 Status MaybeDecompressZstdFrame(std::string_view* src,
-                                std::string* decompressed_out,
+                                ZstdScratchBuffer* scratch,
                                 std::string_view* inner_out,
                                 const ChunkDecodeOptions& options,
                                 bool* was_zstd, size_t* temp_charged_out) {
@@ -321,28 +384,28 @@ Status MaybeDecompressZstdFrame(std::string_view* src,
     }
     *temp_charged_out = raw_bytes;
   }
-  decompressed_out->resize(raw_bytes);
+  char* out_ptr = scratch->Acquire(raw_bytes);
   ZSTD_DCtx* dctx =
       GetThreadLocalZstdCtx<ZSTD_DCtx, ZSTD_createDCtx, ZSTD_freeDCtx>();
-  const size_t rc =
-      dctx != nullptr
-          ? ZSTD_decompressDCtx(dctx, decompressed_out->data(), raw_bytes,
-                                zpayload.data(), zpayload.size())
-          : ZSTD_decompress(decompressed_out->data(), raw_bytes,
-                            zpayload.data(), zpayload.size());
+  const size_t rc = dctx != nullptr
+                        ? ZSTD_decompressDCtx(dctx, out_ptr, raw_bytes,
+                                              zpayload.data(), zpayload.size())
+                        : ZSTD_decompress(out_ptr, raw_bytes, zpayload.data(),
+                                          zpayload.size());
   if (ZSTD_isError(rc) != 0 || rc != raw_bytes) {
     return Corrupt("corrupt Zstd DataChunk frame");
   }
   *src = cursor;
-  *inner_out = *decompressed_out;
+  *inner_out = std::string_view(out_ptr, raw_bytes);
   return Status::kSuccess;
 #else
-  (void)decompressed_out;
+  (void)scratch;
   (void)inner_out;
   return Corrupt("Zstd DataChunk frame requires Zstd support");
 #endif
 }
 constexpr uint32_t kMinCompactRows = 4;
+constexpr uint32_t kMinDictRows = 32;
 constexpr uint32_t kForBitPackSentinel = 0xFFFFFFFEU;
 constexpr size_t kMaxDictEntries = 256;
 constexpr size_t kDictHashSlots = 512;
@@ -381,17 +444,25 @@ enum class ColumnEncoding : uint8_t {
 
 template <typename T>
 struct DictBuilder {
-  std::array<uint16_t, kDictHashSlots> table{};
-  std::array<T, kMaxDictEntries> vals{};
-  std::array<uint64_t, kMaxDictEntries> hashes{};
+  // Left uninitialized until Init() and only indexed for `< size` entries.
+  std::array<uint16_t, kDictHashSlots> table;
+  std::array<T, kMaxDictEntries> vals;
+  std::array<uint64_t, kMaxDictEntries> hashes;
   uint16_t size{0};
   bool ok{true};
+  bool initialized{false};
 
-  DictBuilder() { table.fill(kDictEmptySlot); }
+  void Init() noexcept {
+    table.fill(kDictEmptySlot);
+    initialized = true;
+  }
 
   bool Insert(T v, uint64_t h) {
     if (!ok) {
       return false;
+    }
+    if (!initialized) {
+      Init();
     }
     size_t slot = static_cast<size_t>(h) & kDictHashMask;
     while (true) {
@@ -431,12 +502,14 @@ struct ColumnPlan {
   ColumnEncoding encoding{ColumnEncoding::kFlat};
   T constant_val{};
   uint16_t dict_size{0};
-  std::array<T, kMaxDictEntries> dict_vals{};
+  // Only indices `[0, dict_size)` are populated when `encoding == kDictionary`.
+  std::array<T, kMaxDictEntries> dict_vals;
   std::vector<uint8_t> dict_codes;
   uint32_t run_count{0};
   bool use_for_bp{false};
   int64_t for_base{0};
   uint8_t for_bit_width{0};
+  size_t saved_bytes{0};
 };
 
 template <typename T, typename IsNullFn, typename GetVal>
@@ -445,7 +518,7 @@ void PopulateDictCodes(ColumnPlan<T>* plan, const DictBuilder<T>& dict,
                        GetVal get_val) {
   plan->encoding = ColumnEncoding::kDictionary;
   plan->dict_size = dict.size;
-  plan->dict_vals = dict.vals;
+  std::copy_n(dict.vals.data(), dict.size, plan->dict_vals.data());
   plan->dict_codes.resize(row_count);
   for (uint32_t r = 0; r < row_count; ++r) {
     if (any_null && is_null(r)) {
@@ -459,24 +532,27 @@ void PopulateDictCodes(ColumnPlan<T>* plan, const DictBuilder<T>& dict,
 
 template <typename T, typename IsNullFn, typename GetVal,
           typename FlatElemBytes>
-ColumnPlan<T> AnalyzeColumnPlan(bool is_unsigned_int64, IsNullFn is_null,
-                                uint32_t row_count, bool any_null,
-                                bool allow_for_bp, GetVal get_val,
-                                FlatElemBytes flat_elem_bytes) {
-  ColumnPlan<T> plan;
+void AnalyzeColumnPlan(bool is_unsigned_int64, IsNullFn is_null,
+                       uint32_t row_count, bool any_null, bool allow_for_bp,
+                       GetVal get_val, FlatElemBytes flat_elem_bytes,
+                       ColumnPlan<T>* plan) {
+  plan->encoding = ColumnEncoding::kFlat;
+  plan->saved_bytes = 0;
   if (row_count < kMinCompactRows) {
-    return plan;
+    return;
   }
   const bool is_unsigned = std::is_same_v<T, int64_t> && is_unsigned_int64;
 
   bool has_non_null = false;
   bool is_constant = true;
   T const_val{}, run_val{};
+  size_t const_elem_bytes = 0;
   int64_t min_val = 0, max_val = 0;
   uint32_t runs = 0;
   size_t rle_bytes = sizeof(uint32_t);
   size_t flat_bytes = 0;
   DictBuilder<T> dict;
+  dict.ok = row_count >= kMinDictRows;
   size_t dict_payload_bytes = sizeof(uint16_t) + row_count;
 
   for (uint32_t r = 0; r < row_count; ++r) {
@@ -493,14 +569,18 @@ ColumnPlan<T> AnalyzeColumnPlan(bool is_unsigned_int64, IsNullFn is_null,
     if (!has_non_null) {
       has_non_null = true;
       const_val = run_val = v;
+      const_elem_bytes = eb;
       if constexpr (std::is_same_v<T, int64_t>) {
         min_val = max_val = v;
       }
       runs = std::max<uint32_t>(runs, 1);
       rle_bytes += sizeof(uint32_t) + eb;
     } else {
-      if (v != const_val) {
+      if (is_constant && v != const_val) {
         is_constant = false;
+        if (dict.ok && dict.Insert(const_val, DictHash(const_val))) {
+          dict_payload_bytes += const_elem_bytes;
+        }
       }
       if constexpr (std::is_same_v<T, int64_t>) {
         if (is_unsigned) {
@@ -518,9 +598,9 @@ ColumnPlan<T> AnalyzeColumnPlan(bool is_unsigned_int64, IsNullFn is_null,
         ++runs;
         rle_bytes += sizeof(uint32_t) + eb;
       }
-    }
-    if (dict.Insert(v, DictHash(v))) {
-      dict_payload_bytes += eb;
+      if (!is_constant && dict.ok && dict.Insert(v, DictHash(v))) {
+        dict_payload_bytes += eb;
+      }
     }
   }
 
@@ -528,13 +608,16 @@ ColumnPlan<T> AnalyzeColumnPlan(bool is_unsigned_int64, IsNullFn is_null,
     const size_t const_bytes =
         has_non_null ? flat_elem_bytes(const_val) : flat_elem_bytes(T{});
     if constexpr (std::is_same_v<T, int64_t>) {
-      plan.encoding = ColumnEncoding::kConstant;
-      plan.constant_val = has_non_null ? const_val : 0;
+      plan->encoding = ColumnEncoding::kConstant;
+      plan->constant_val = has_non_null ? const_val : 0;
+      plan->saved_bytes =
+          flat_bytes > sizeof(int64_t) ? (flat_bytes - sizeof(int64_t)) : 0;
     } else if (const_bytes < flat_bytes) {
-      plan.encoding = ColumnEncoding::kConstant;
-      plan.constant_val = has_non_null ? const_val : T{};
+      plan->encoding = ColumnEncoding::kConstant;
+      plan->constant_val = has_non_null ? const_val : T{};
+      plan->saved_bytes = flat_bytes - const_bytes;
     }
-    return plan;
+    return;
   }
 
   const size_t threshold = (flat_bytes * 3) / 4;
@@ -560,24 +643,24 @@ ColumnPlan<T> AnalyzeColumnPlan(bool is_unsigned_int64, IsNullFn is_null,
 
   const size_t best = std::min({rle_bytes, dict_bytes, for_bp_bytes});
   if (best >= threshold) {
-    return plan;
+    return;
   }
+  plan->saved_bytes = flat_bytes - best;
   if constexpr (std::is_same_v<T, int64_t>) {
     if (for_bp_bytes == best) {
-      plan.encoding = ColumnEncoding::kRle;
-      plan.use_for_bp = true;
-      plan.for_base = min_val;
-      plan.for_bit_width = for_bw;
-      return plan;
+      plan->encoding = ColumnEncoding::kRle;
+      plan->use_for_bp = true;
+      plan->for_base = min_val;
+      plan->for_bit_width = for_bw;
+      return;
     }
   }
   if (rle_bytes == best) {
-    plan.encoding = ColumnEncoding::kRle;
-    plan.run_count = runs;
+    plan->encoding = ColumnEncoding::kRle;
+    plan->run_count = runs;
   } else if (dict_bytes == best) {
-    PopulateDictCodes(&plan, dict, is_null, row_count, any_null, get_val);
+    PopulateDictCodes(plan, dict, is_null, row_count, any_null, get_val);
   }
-  return plan;
 }
 
 bool IsNestedOrHetero(const ColumnVector& col) noexcept {
@@ -684,7 +767,9 @@ void EncodeForBitPackedInts(IsNullFn is_null, uint32_t row_count, bool any_null,
   }
 }
 
-Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
+Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst,
+                                  size_t* columnar_saved_out) {
+  size_t columnar_saved = 0;
   const auto row_count = static_cast<uint32_t>(chunk.Size());
   const auto col_count = static_cast<uint32_t>(chunk.ColumnCount());
   AppendPod(row_count, dst);
@@ -761,18 +846,21 @@ Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
       if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
           vt == ValueType::kTime) {
         const int64_t* vals = col.IntegerData().data();
-        int_plan = AnalyzeColumnPlan<int64_t>(
+        AnalyzeColumnPlan<int64_t>(
             is_unsigned_int64, is_null, row_count, any_null, allow_for_bp,
             [vals](uint32_t r) { return vals[r]; },
-            [](int64_t) { return sizeof(int64_t); });
+            [](int64_t) { return sizeof(int64_t); }, &int_plan);
         col_encoding = int_plan.encoding;
+        columnar_saved = SatAdd(columnar_saved, int_plan.saved_bytes);
       } else if (vt == ValueType::kVarChar || vt == ValueType::kBytes) {
         const auto& strs = col.StringData();
-        str_plan = AnalyzeColumnPlan<std::string_view>(
+        AnalyzeColumnPlan<std::string_view>(
             false, is_null, row_count, any_null, false,
             [&strs](uint32_t r) -> std::string_view { return strs[r]; },
-            [](std::string_view sv) { return sizeof(uint32_t) + sv.size(); });
+            [](std::string_view sv) { return sizeof(uint32_t) + sv.size(); },
+            &str_plan);
         col_encoding = str_plan.encoding;
+        columnar_saved = SatAdd(columnar_saved, str_plan.saved_bytes);
       }
     }
     flags |= EncodeColumnEncodingFlags(col_encoding);
@@ -928,6 +1016,9 @@ Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
       case ValueType::kInterval:
         break;
     }
+  }
+  if (columnar_saved_out != nullptr) {
+    *columnar_saved_out = columnar_saved;
   }
   return Status::kSuccess;
 }
@@ -1730,8 +1821,9 @@ Status EncodeDataChunk(const DataChunk& chunk, std::string* dst) {
   const size_t original_size = dst->size();
   const Status encoded = RunAllocSafe(
       [&]() -> Status {
-        RETURN_IF_FAIL(EncodeDataChunkPayloadImpl(chunk, dst));
-        MaybeCompressTailWithZstd(dst, original_size);
+        size_t columnar_saved = 0;
+        RETURN_IF_FAIL(EncodeDataChunkPayloadImpl(chunk, dst, &columnar_saved));
+        MaybeCompressTailWithZstd(dst, original_size, columnar_saved);
         return Status::kSuccess;
       },
       "EncodeDataChunk out of memory", StatusCode::kTooBigData);
@@ -1758,7 +1850,7 @@ Status DecodeDataChunk(std::string_view* src, DataChunk* chunk_out,
             temp_charged = 0;
           }
         });
-        std::string decompressed;
+        ZstdScratchBuffer decompressed;
         std::string_view inner;
         bool was_zstd = false;
         RETURN_IF_FAIL(MaybeDecompressZstdFrame(&remaining, &decompressed,
@@ -1797,7 +1889,8 @@ Status WriteDataChunk(SpillSegmentWriter* writer, const DataChunk& chunk,
 }
 
 StatusOr<bool> ReadDataChunk(SpillSegmentReader* reader, DataChunk* chunk_out,
-                             std::string* scratch_buffer) {
+                             std::string* scratch_buffer,
+                             ChunkDecodeOptions options) {
   if (reader == nullptr || chunk_out == nullptr) {
     return InvalidArg("null argument in ReadDataChunk");
   }
@@ -1824,7 +1917,7 @@ StatusOr<bool> ReadDataChunk(SpillSegmentReader* reader, DataChunk* chunk_out,
       "ReadDataChunk out of memory", StatusCode::kTooBigData));
   RETURN_IF_FAIL(reader->ReadExact(buf->data(), frame_bytes));
   std::string_view sv(*buf);
-  RETURN_IF_FAIL(DecodeDataChunk(&sv, chunk_out));
+  RETURN_IF_FAIL(DecodeDataChunk(&sv, chunk_out, options));
   if (!sv.empty()) {
     *chunk_out = DataChunk{};
     return Corrupt("trailing unconsumed bytes in DataChunk spill frame");
@@ -1833,12 +1926,6 @@ StatusOr<bool> ReadDataChunk(SpillSegmentReader* reader, DataChunk* chunk_out,
 }
 
 namespace {
-
-[[nodiscard]] inline size_t SatAdd(size_t a, size_t b) noexcept {
-  return b > std::numeric_limits<size_t>::max() - a
-             ? std::numeric_limits<size_t>::max()
-             : a + b;
-}
 
 [[nodiscard]] size_t EstimateTileColumnExtraBytes(
     const TileColumnView& col) noexcept {
@@ -1946,7 +2033,9 @@ void AppendZeroBytes(size_t bytes, std::string* dst) {
   }
 }
 
-Status EncodeTilePayloadImpl(const TileView& tile, std::string* dst) {
+Status EncodeTilePayloadImpl(const TileView& tile, std::string* dst,
+                             size_t* columnar_saved_out) {
+  size_t columnar_saved = 0;
   const uint32_t row_count = tile.Size();
   const auto col_count = static_cast<uint32_t>(tile.ColumnCount());
   const uint32_t* sel = tile.SelectionData();
@@ -2085,21 +2174,31 @@ Status EncodeTilePayloadImpl(const TileView& tile, std::string* dst) {
           col_encoding = ColumnEncoding::kConstant;
           int_plan.encoding = ColumnEncoding::kConstant;
           int_plan.constant_val = 0;
+          columnar_saved =
+              SatAdd(columnar_saved,
+                     static_cast<size_t>(row_count - 1U) * sizeof(int64_t));
         } else if (col.encoding == TileEncoding::kConst) {
           col_encoding = ColumnEncoding::kConstant;
           int_plan.encoding = ColumnEncoding::kConstant;
           int_plan.constant_val = tile_detail::ReadIntPhysical(col, 0);
+          columnar_saved =
+              SatAdd(columnar_saved,
+                     static_cast<size_t>(row_count - 1U) * sizeof(int64_t));
         } else {
-          int_plan = AnalyzeColumnPlan<int64_t>(
+          AnalyzeColumnPlan<int64_t>(
               is_unsigned, is_null, row_count, any_null, allow_for_bp, get_int,
-              [](int64_t) { return sizeof(int64_t); });
+              [](int64_t) { return sizeof(int64_t); }, &int_plan);
           col_encoding = int_plan.encoding;
+          columnar_saved = SatAdd(columnar_saved, int_plan.saved_bytes);
         }
       } else if (vt == ValueType::kVarChar || vt == ValueType::kBytes) {
         if (all_null) {
           col_encoding = ColumnEncoding::kConstant;
           str_plan.encoding = ColumnEncoding::kConstant;
           str_plan.constant_val = {};
+          columnar_saved =
+              SatAdd(columnar_saved,
+                     static_cast<size_t>(row_count - 1U) * sizeof(uint32_t));
         } else if (col.encoding == TileEncoding::kConst) {
           const std::string_view cv =
               tile_detail::ReadSlicePhysical(col, 0).View();
@@ -2122,10 +2221,15 @@ Status EncodeTilePayloadImpl(const TileView& tile, std::string* dst) {
             col_encoding = ColumnEncoding::kConstant;
             str_plan.encoding = ColumnEncoding::kConstant;
             str_plan.constant_val = {};
+            columnar_saved =
+                SatAdd(columnar_saved, flat_bytes > sizeof(uint32_t)
+                                           ? (flat_bytes - sizeof(uint32_t))
+                                           : 0);
           } else if (const_bytes < flat_bytes) {
             col_encoding = ColumnEncoding::kConstant;
             str_plan.encoding = ColumnEncoding::kConstant;
             str_plan.constant_val = cv;
+            columnar_saved = SatAdd(columnar_saved, flat_bytes - const_bytes);
           }
         } else if (col.encoding == TileEncoding::kDict &&
                    col.phys_type.kind == PhysTypeKind::kSlice16 &&
@@ -2191,26 +2295,37 @@ Status EncodeTilePayloadImpl(const TileView& tile, std::string* dst) {
             col_encoding = ColumnEncoding::kConstant;
             str_plan.encoding = ColumnEncoding::kConstant;
             str_plan.constant_val = {};
+            columnar_saved =
+                SatAdd(columnar_saved, flat_bytes > sizeof(uint32_t)
+                                           ? (flat_bytes - sizeof(uint32_t))
+                                           : 0);
           } else if (used_count == 1 &&
                      sizeof(uint32_t) + str_plan.dict_vals[0].size() <
                          flat_bytes) {
             col_encoding = ColumnEncoding::kConstant;
             str_plan.encoding = ColumnEncoding::kConstant;
             str_plan.constant_val = str_plan.dict_vals[0];
-          } else if (sizeof(uint16_t) + dict_entry_bytes + row_count <
-                     flat_bytes) {
+            columnar_saved = SatAdd(
+                columnar_saved,
+                flat_bytes - (sizeof(uint32_t) + str_plan.dict_vals[0].size()));
+          } else if (const size_t dict_bytes =
+                         sizeof(uint16_t) + dict_entry_bytes + row_count;
+                     dict_bytes < flat_bytes) {
             col_encoding = ColumnEncoding::kDictionary;
             str_plan.encoding = ColumnEncoding::kDictionary;
             str_plan.dict_size = used_count;
+            columnar_saved = SatAdd(columnar_saved, flat_bytes - dict_bytes);
           } else {
             col_encoding = ColumnEncoding::kFlat;
             str_plan.encoding = ColumnEncoding::kFlat;
           }
         } else {
-          str_plan = AnalyzeColumnPlan<std::string_view>(
+          AnalyzeColumnPlan<std::string_view>(
               false, is_null, row_count, any_null, false, get_str,
-              [](std::string_view sv) { return sizeof(uint32_t) + sv.size(); });
+              [](std::string_view sv) { return sizeof(uint32_t) + sv.size(); },
+              &str_plan);
           col_encoding = str_plan.encoding;
+          columnar_saved = SatAdd(columnar_saved, str_plan.saved_bytes);
         }
       }
     }
@@ -2425,6 +2540,9 @@ Status EncodeTilePayloadImpl(const TileView& tile, std::string* dst) {
       case ValueType::kInterval:
         break;
     }
+  }
+  if (columnar_saved_out != nullptr) {
+    *columnar_saved_out = columnar_saved;
   }
   return Status::kSuccess;
 }
@@ -3466,8 +3584,9 @@ Status EncodeTile(const TileView& tile, std::string* dst) {
   const size_t original_size = dst->size();
   const Status encoded = RunAllocSafe(
       [&]() -> Status {
-        RETURN_IF_FAIL(EncodeTilePayloadImpl(tile, dst));
-        MaybeCompressTailWithZstd(dst, original_size);
+        size_t columnar_saved = 0;
+        RETURN_IF_FAIL(EncodeTilePayloadImpl(tile, dst, &columnar_saved));
+        MaybeCompressTailWithZstd(dst, original_size, columnar_saved);
         return Status::kSuccess;
       },
       "EncodeTile out of memory", StatusCode::kTooBigData);
@@ -3495,7 +3614,7 @@ Status DecodeTile(std::string_view* src, TileArena& arena, TileView* tile_out,
             temp_charged = 0;
           }
         });
-        std::string decompressed;
+        ZstdScratchBuffer decompressed;
         std::string_view inner;
         bool was_zstd = false;
         RETURN_IF_FAIL(MaybeDecompressZstdFrame(&remaining, &decompressed,

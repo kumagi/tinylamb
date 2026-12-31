@@ -35,7 +35,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P2 実装済み: `common/spill
 4. 置き場は `ResolveTempDir(const SpillStoreOptions&)`（`common/spill/spill_store.cpp`）で決定する。明示指定された `options.temp_dir` があればそれを優先し、未指定時は `TINYLAMB_TEMP_DIR` を確認したうえで、共通の `ProcessMemoryBudget::ResolveTempDirectory()`（`TINYLAMB_TEMP`・既定 temp ディレクトリ・OS 一時領域）へ委譲する。この ADR の Status 行・`docs/environment_variables.md` の記載と一致させる。
 5. ディスク使用量の上限 `TINYLAMB_TEMP_LIMIT_BYTES` を新設する。超えたら `kNoSpace`。
 6. I/O バッファのメモリは、使う側の予約から払う（[ADR 0003](0003-memory-budget-thresholds.md)）。
-7. 書き終えたブロックは `AdviseDontNeed` でページキャッシュから外す。
+7. 書込経路の `SyncFileRangeWrite` / `AdviseDontNeed` は `ProcessMemoryBudget::UnderMemoryPressure()` 時に限り `SpillStore::kWriteAdviseWindowBlocks`（4 MiB）単位へコアレスして発行し、通常時はページキャッシュ上に保持して直後の読戻しに備える。読込済みブロックは `SpillSegmentReader` が `ReleaseSegmentPageCache` 経由で `AdviseDontNeed` により外す（`SyncFileRangeWrite` は圧迫時のみ）。
 8. ストレージのページプールは通さない。ページ層の作り直しが終わるまで依存させない。
 9. `SpillStore` 層自体は圧縮、`O_DIRECT`、非同期 I/O を持たない（`O_DIRECT` や非同期 I/O が必要になった場合は別 ADR とする。なお上位実行層の `executor/detail/ooc/chunk_codec.cpp` はチャンク直列化時に Constant / Dictionary / RLE / FOR+BitPacking 圧縮を行う）。
 

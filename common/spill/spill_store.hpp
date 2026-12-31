@@ -53,6 +53,9 @@ class SpillStore {  // NOLINT(clang-analyzer-optin.performance.Padding)
   static constexpr size_t kMaxStripeCount = 16;
   static constexpr size_t kMaxCoalesceBlocks = 16;
   static constexpr size_t kMaxCoalesceBytes = kMaxCoalesceBlocks * kBlockSize;
+  static constexpr size_t kWriteAdviseWindowBlocks = 64;
+  static constexpr size_t kWriteAdviseWindowBytes =
+      kWriteAdviseWindowBlocks * kBlockSize;
 
   explicit SpillStore(SpillStoreOptions options = {});
   ~SpillStore();
@@ -111,8 +114,10 @@ class SpillStore {  // NOLINT(clang-analyzer-optin.performance.Padding)
     // In-flight Read()/ReleaseSegmentPageCache() callers holding copied block
     // numbers outside stripe.mu; defers block reuse and truncation until zero.
     size_t active_reads{0};
-    // Blocks already passed to AdviseDontNeed (at most once per lifetime).
+    // Blocks already passed to AdviseDontNeed on read (at most once).
     size_t advised_blocks{0};
+    // Completed blocks already passed to write-path writeback + AdviseDontNeed.
+    size_t write_advised_blocks{0};
   };
   using SegmentMap = std::unordered_map<SpillSegmentId, SegmentState>;
 
@@ -160,6 +165,9 @@ class SpillStore {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void FinishSegmentIoLocked(Stripe& stripe, SpillSegmentId id, bool is_write,
                              bool force_truncate) const noexcept;
   void ReleaseReadPin(Stripe& stripe, SpillSegmentId id) const noexcept;
+  void AdviseSegmentBlocks(SpillSegmentId id, uint64_t up_to_offset,
+                           size_t min_blocks, bool write_path,
+                           bool sync_writeback) const;
 
   SpillStoreOptions options_;
   size_t stripe_count_{kDefaultStripeCount};
