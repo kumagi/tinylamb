@@ -102,7 +102,10 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
   `resident_mmap_` を次のように扱う。追跡量は減らないため `Size()` は `freed` に加算しない。
   - `from_rss_pressure == true`: ピン止めの有無に関係なく `MemoryMap::AdviseDontNeed`
     （POSIX では `MADV_DONTNEED`、Windows は no-op）でクリーンなファイルマップページを OS へ返し、
-    マッピング自体は保持する（アンマップと同じだけ RSS が減る）。
+    マッピング自体は保持する（アンマップと同じだけ RSS が減る）。ただし `AdviseDontNeed`
+    は追跡バイト数を `0` 返すため、`InvokeReclaimStage` がより新しい（ホットな）ファイルへ進む前に
+    `SampledRssBytes(true)` を再取得し、古いファイルや追跡キャッシュの回収で既に
+    `live_rss <= RssWarnLimit() - target_bytes` を満たしていれば `AdviseDontNeed` を省略する。
   - 追跡量だけの不足（`!from_rss_pressure`）: `freed < target_bytes && resident_mmap_.use_count() == 1`
     のときのみアンマップし、ピン止め中のマッピングには `AdviseDontNeed` しない。
     アンマップしたファイルは `ResolveMmap` がスキャンの読み取りコンテキストごとに最大 1 回、

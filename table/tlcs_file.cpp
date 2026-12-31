@@ -290,9 +290,20 @@ uint64_t ComputeMapOnlyCap(uint64_t budget_limit, uint64_t effective_col_max,
   const uint64_t mcap =
       std::min(effective_col_max / 2,
                env_limit.value_or(TlcsFile::kDefaultResidentMmapLimitBytes));
-  return (env_limit.has_value() || budget_limit == 0)
-             ? mcap
-             : std::max<uint64_t>(mcap, budget_limit / 2);
+  if (env_limit.has_value()) {
+    return mcap;
+  }
+  if constexpr (sizeof(void*) >= 8) {
+    (void)budget_limit;
+    // Read-only PROT_READ mmap consumes only virtual address space until
+    // touched; clean file-backed pages are reclaimed by the OS and via
+    // AdviseDontNeed under RSS pressure, so 64-bit builds avoid dropping large
+    // files (or budget_limit == 0) onto unmapped pread.
+    return mcap == 0 ? 0
+                     : std::max<uint64_t>(
+                           mcap, TlcsFile::kDefaultMapOnlyMmapLimitBytes);
+  }
+  return budget_limit == 0 ? mcap : std::max<uint64_t>(mcap, budget_limit / 2);
 }
 
 template <typename T>
@@ -4057,7 +4068,19 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     if (old_mmap != nullptr) {
       old_mmap.reset();
     } else if (snap != nullptr) {
-      snap->AdviseDontNeed(0, snap->Size());
+      // AdviseDontNeed reports 0 tracked bytes, so InvokeReclaimStage keeps
+      // walking newer (hotter) files after a colder file already relieved RSS.
+      // Re-sample live RSS before purging this mapping so actively scanned
+      // tables retain their resident pages once RssWarnLimit headroom holds.
+      const auto& budget = Budget::Global();
+      const size_t rss_warn = budget.RssWarnLimit();
+      const uint64_t live_rss =
+          (rss_warn > 0 && target_bytes <= rss_warn)
+              ? budget.SampledRssBytes(/*force_refresh=*/true)
+              : 0;
+      if (live_rss == 0 || live_rss > rss_warn - target_bytes) {
+        snap->AdviseDontNeed(0, snap->Size());
+      }
     }
   }
   return freed;

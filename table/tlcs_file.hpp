@@ -83,11 +83,15 @@ enum class TlcsStatsCodec : uint8_t {
 
 // Persistent columnar file reader/directory (`<db>.tlcs.<first_pid>`).
 // Keeps metadata + bounded caches in memory with three mmap tiers (eager
-// resident <=64 MiB default, mmap-only paged <=map_only_cap, or Pread paged).
+// resident <=64 MiB default, read-only mmap-only paged <=map_only_cap [up to
+// kDefaultMapOnlyMmapLimitBytes on 64-bit unless overridden by
+// TINYLAMB_TLCS_MMAP_LIMIT_BYTES], or Pread paged).
 class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
  public:
   static constexpr uint64_t kDefaultResidentMmapLimitBytes = uint64_t{1}
                                                              << 30;  // 1 GiB
+  static constexpr uint64_t kDefaultMapOnlyMmapLimitBytes = uint64_t{16}
+                                                            << 40;  // 16 TiB
   static constexpr uint64_t kEagerResidentFileBytes = uint64_t{64}
                                                       << 20;  // 64 MiB
   static constexpr uint32_t kFormatVersion = 5;
