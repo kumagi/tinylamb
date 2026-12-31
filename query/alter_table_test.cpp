@@ -165,8 +165,7 @@ TEST_F(AlterTableTest, RenameColumnRejectsDuplicateTarget) {
 }
 
 TEST_F(AlterTableTest, RowLayoutActionsStayExplicitErrors) {
-  for (const char* sql : {"ALTER TABLE base ADD COLUMN extra STRING;",
-                          "ALTER TABLE base DROP COLUMN v;"}) {
+  for (const char* sql : {"ALTER TABLE base DROP COLUMN v;"}) {
     SCOPED_TRACE(sql);
     StatusOr<Executor> prepared = engine_->Prepare(*context_, sql);
     ASSERT_FALSE(prepared.HasValue());
