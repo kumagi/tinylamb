@@ -14019,7 +14019,9 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
       std::max(kMinPerWorkerRptBloomBytes, kMaxRptBloomBytes / worker_count_);
   const size_t worker_bloom_share =
       budget_bytes_ / worker_count_ / bloom_denom / 2;
-  const size_t col_cap = ctx == nullptr
+  // A zero operator budget means unlimited (the OOC sink convention), so it
+  // keeps the aggregate per-worker cap instead of disabling every Bloom.
+  const size_t col_cap = (ctx == nullptr || budget_bytes_ == 0)
                              ? ClampRptBloomBudgetBytes(aggregate_worker_cap)
                              : ClampRptBloomBudgetBytes(std::min(
                                    worker_bloom_share, aggregate_worker_cap));
