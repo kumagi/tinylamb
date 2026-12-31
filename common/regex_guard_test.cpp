@@ -195,6 +195,29 @@ TEST(RegexGuardCompileTest,
   EXPECT_EQ(buf.calls, 2U);
 }
 
+TEST(RegexGuardCompileTest, EscapedDotReplacementBorrowsUtf8WithoutAlloc) {
+  struct Buffer {
+    size_t calls = 0;
+    std::string storage;
+  } buf;
+  const RegexOutput output{&buf, [](void* ctx, size_t size) -> StatusOr<char*> {
+                             auto& b = *static_cast<Buffer*>(ctx);
+                             ++b.calls;
+                             b.storage.resize(size);
+                             return b.storage.data();
+                           }};
+  const std::string input = "https://www.example.com/\xD0\xBF\xD1\x80/path";
+  const std::string_view pattern = R"(^https?://(?:www\.)?([^/]+)/[\s\S]*$)";
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::string_view, host,
+      ReplaceCheckedRegexInto(input, pattern, R"(\1)", false, output));
+
+  EXPECT_EQ(host, "example.com");
+  EXPECT_EQ(host.data(), input.data() + 12);
+  EXPECT_EQ(buf.calls, 0U);
+}
+
 TEST(RegexGuardCompileTest, ReplacementHonorsCancellationBeforeAllocation) {
   const std::atomic<bool> cancel{true};
   const ScopedStatementDeadline scope(0, &cancel);

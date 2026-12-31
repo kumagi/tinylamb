@@ -234,6 +234,10 @@ class OocDistinctSink final : public PipelineSink {
     return group_agg_ != nullptr &&
            !group_agg_demoted_.load(std::memory_order_acquire);
   }
+  void SetEarlyStopLimit(size_t limit);
+  [[nodiscard]] bool EarlyStopRequested() const noexcept override {
+    return early_stop_reached_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
   void SetDirectTopNConsumer(
       std::shared_ptr<OocSortSink> consumer,
@@ -313,6 +317,8 @@ class OocDistinctSink final : public PipelineSink {
   bool group_agg_finalized_{false};
   std::atomic<bool> group_agg_demoted_{false};
   std::atomic<bool> group_agg_has_rows_{false};
+  std::optional<size_t> early_stop_limit_;
+  std::atomic<bool> early_stop_reached_{false};
   std::atomic<bool> native_initialized_{false};
   std::mutex native_init_mu_;
 };

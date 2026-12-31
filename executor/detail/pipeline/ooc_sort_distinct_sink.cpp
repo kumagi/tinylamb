@@ -2988,12 +2988,20 @@ Status OocDistinctSink::DrainDemotedGroupAgg(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
+void OocDistinctSink::SetEarlyStopLimit(size_t limit) {
+  if (distinct_on_exprs_.empty() && !preserve_input_order_) {
+    early_stop_limit_ = limit;
+    group_agg_.reset();
+  }
+}
+
 Status OocDistinctSink::Init(PipelineContext* ctx, size_t worker_count) {
   worker_count_ = std::max<size_t>(1, worker_count);
   combined_ = false;
   group_agg_demoted_.store(false, std::memory_order_relaxed);
   group_agg_has_rows_.store(false, std::memory_order_relaxed);
   native_initialized_.store(false, std::memory_order_relaxed);
+  early_stop_reached_.store(false, std::memory_order_relaxed);
   workers_.clear();
   consumer_guard_.reset();
   if (group_agg_ != nullptr) {
@@ -3137,7 +3145,7 @@ Status OocDistinctSink::TransitionWorkerToSpill(PipelineContext* ctx,
 
 Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                     const TileView& input) {
-  if (input.Empty()) {
+  if (input.Empty() || early_stop_reached_.load(std::memory_order_acquire)) {
     return Status::kSuccess;
   }
   if (group_agg_ != nullptr) {
@@ -3288,6 +3296,11 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
             } else if (w.int_seen.size() < int_seen_cap) {
               w.int_seen.emplace(row_int_key, uint8_t{1});
             }
+          }
+          if (early_stop_limit_.has_value() &&
+              w.unique_rows.size() >= *early_stop_limit_) {
+            early_stop_reached_.store(true, std::memory_order_release);
+            break;
           }
         }
         continue;
@@ -3597,6 +3610,12 @@ void OocDistinctSink::DumpExplain(std::ostream& out, int indent) const {
   out << Pad(indent) << "HashDistinct";
   if (group_agg_ != nullptr && group_agg_finalized_) {
     out << " [r17_group_agg=true]";
+  }
+  if (early_stop_limit_.has_value()) {
+    out << " early_stop_limit=" << *early_stop_limit_;
+    if (early_stop_reached_.load(std::memory_order_acquire)) {
+      out << " early_stopped=true";
+    }
   }
   out << "\n";
 }

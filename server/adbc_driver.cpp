@@ -412,6 +412,29 @@ int AppendArrowColumn(const ColumnVector& col, const OutputColumn& out,
           : (col.Type() != out.type || avail < n)) {
     return EINVAL;
   }
+  const auto no_nulls = [&]() {
+    const auto bm = col.NullBitmap();
+    return std::ranges::all_of(bm, [](uint64_t w) { return w == 0U; });
+  };
+  if (!het &&
+      (at == NANOARROW_TYPE_INT64 || at == NANOARROW_TYPE_UINT64 ||
+       at == NANOARROW_TYPE_DOUBLE) &&
+      no_nulls()) {
+    const void* src = at == NANOARROW_TYPE_DOUBLE
+                          ? static_cast<const void*>(col.DoubleData().data())
+                          : static_cast<const void*>(col.IntegerData().data());
+    if (const int c =
+            ArrowBufferAppend(ArrowArrayBuffer(arr, 1), src,
+                              static_cast<int64_t>(n * sizeof(int64_t)));
+        c != 0) {
+      return c;
+    }
+    arr->length += static_cast<int64_t>(n);
+    return 0;
+  }
+  if (const int c = ArrowArrayReserve(arr, static_cast<int64_t>(n)); c != 0) {
+    return c;
+  }
   for (size_t i = 0; i < n; ++i) {
     int c = 0;
     if (col.IsNull(i)) {

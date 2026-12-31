@@ -1062,7 +1062,12 @@ struct BatchFrame {
     if (dense && !output && batch->HasSelection()) {
       RETURN_IF_FAIL(CompactTileSelection(*arena, batch, scratch));
     }
-    if (sink) RETURN_IF_FAIL(sink->ConsumeTile(ctx, worker, *batch));
+    if (sink) {
+      RETURN_IF_FAIL(sink->ConsumeTile(ctx, worker, *batch));
+      if (sink->EarlyStopRequested() && exhausted != nullptr) {
+        *exhausted = true;
+      }
+    }
     if (output) {
       if (!*output)
         *output = std::make_unique<SpillableStore>(
@@ -3031,7 +3036,11 @@ struct StageFrame {
     if (!stage->sink->SupportsSelectionInput() && tile.HasSelection()) {
       RETURN_IF_FAIL(CompactTileSelection(arena, &tile, &scratch));
     }
-    return stage->sink->ConsumeTile(ctx, id, tile);
+    RETURN_IF_FAIL(stage->sink->ConsumeTile(ctx, id, tile));
+    if (stage->sink->EarlyStopRequested() && exhausted != nullptr) {
+      *exhausted = true;
+    }
+    return Status::kSuccess;
   }
 
   Status FlushWorkerRefill(size_t id, StageTask& task,

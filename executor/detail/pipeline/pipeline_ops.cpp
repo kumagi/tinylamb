@@ -4048,32 +4048,46 @@ Status ParallelTableScanSource::PrepareMorsels(PipelineContext* ctx) {
     morsel_status_ = Status::kSuccess;
     return Status::kSuccess;
   }
-  std::shared_ptr<const LSTableStore> scheduling_store = lstable_store_;
-  if (!scheduling_store && ColumnarSnapshotGuard::Clean(txn)) {
-    scheduling_store = table_->GetProjectedLSTableStore();
-    if (scheduling_store != nullptr &&
-        (scheduling_store->uncommitted_owner_txn != 0 ||
-         !SnapshotOf(*scheduling_store).MatchesLayout(*table_))) {
-      scheduling_store.reset();
-    }
-  }
-  if (scheduling_store != nullptr) {
-    const size_t n_pages = scheduling_store->page_ids.size();
-    const size_t base_step = std::max<size_t>(1, pages_per_morsel_);
-    effective_morsel_pages_ = n_pages / 16 < base_step
-                                  ? std::max<size_t>(1, n_pages / 16)
-                                  : base_step;
-    morsel_store_ = std::move(scheduling_store);
-    morsel_status_ = Status::kSuccess;
-  } else {
-    effective_morsel_pages_ = std::max<size_t>(1, pages_per_morsel_);
+  const bool can_lstable_fast =
+      lstable_store_ != nullptr && CanUseLSTableFastPath(txn);
+  std::shared_ptr<const TlcsFile> tlcs_file;
+  if (!can_lstable_fast && txn.IsReadOnly()) {
     auto file = table_->GetBackingTlcsStore();
-    if (file && txn.IsReadOnly() && file->BlockCount() &&
+    if (file && file->BlockCount() &&
         ColumnarSnapshotGuard{file->LayoutGeneration(), file->FirstPageId()}
             .AllVisible(*table_, txn)) {
-      morsel_tlcs_ = std::move(file);
+      tlcs_file = std::move(file);
+    }
+  }
+  if (!can_lstable_fast && tlcs_file != nullptr &&
+      CanUseTlcsPinFastPath(*tlcs_file, txn)) {
+    effective_morsel_pages_ = std::max<size_t>(1, pages_per_morsel_);
+    morsel_tlcs_ = std::move(tlcs_file);
+    morsel_status_ = Status::kSuccess;
+  } else {
+    std::shared_ptr<const LSTableStore> scheduling_store = lstable_store_;
+    if (!scheduling_store && ColumnarSnapshotGuard::Clean(txn)) {
+      scheduling_store = table_->GetProjectedLSTableStore();
+      if (scheduling_store != nullptr &&
+          (scheduling_store->uncommitted_owner_txn != 0 ||
+           !SnapshotOf(*scheduling_store).MatchesLayout(*table_))) {
+        scheduling_store.reset();
+      }
+    }
+    if (scheduling_store != nullptr) {
+      const size_t n_pages = scheduling_store->page_ids.size();
+      const size_t base_step = std::max<size_t>(1, pages_per_morsel_);
+      effective_morsel_pages_ = n_pages / 16 < base_step
+                                    ? std::max<size_t>(1, n_pages / 16)
+                                    : base_step;
+      morsel_store_ = std::move(scheduling_store);
+      morsel_status_ = Status::kSuccess;
+    } else if (tlcs_file != nullptr) {
+      effective_morsel_pages_ = std::max<size_t>(1, pages_per_morsel_);
+      morsel_tlcs_ = std::move(tlcs_file);
       morsel_status_ = Status::kSuccess;
     } else {
+      effective_morsel_pages_ = std::max<size_t>(1, pages_per_morsel_);
       morsels_ =
           table_->BuildScanMorsels(txn, pages_per_morsel_, &morsel_status_);
     }
@@ -4610,7 +4624,8 @@ bool ParallelTableScanSource::CanUseTlcsPinFastPath(
     if (col.IsUnsigned() || col.IsVector() || col.GetCollation() != 0 ||
         (t != ValueType::kInt64 && t != ValueType::kDate &&
          t != ValueType::kTime && t != ValueType::kDouble &&
-         t != ValueType::kVarChar) ||
+         t != ValueType::kVarChar && t != ValueType::kTimestamp &&
+         t != ValueType::kDatetime) ||
         TableColumnSlot(oc) >= file.ColumnCount()) {
       return false;
     }
@@ -12340,7 +12355,82 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           }
         }
       }
-      if (!representatives)
+      bool fence_filtered = false;
+      if (!representatives && !is_lazy && top_k_fence_ != nullptr &&
+          top_k_fence_output_col_ < OutputColumnCount() &&
+          OutputColumnCount() >= 2 && take > 0 && take <= kDefaultVectorSize) {
+        const uint64_t fv_ver = top_k_fence_->Version();
+        if (fv_ver != w.top_k_fence_version) {
+          top_k_fence_->CopySnapshot(&w.top_k_fence_version, &w.top_k_fence_has,
+                                     &w.top_k_fence_values);
+        }
+        if (w.top_k_fence_has && !w.top_k_fence_values.empty()) {
+          const Value& fv = w.top_k_fence_values[0];
+          const slot_t tcol = TableColumnSlot(top_k_fence_output_col_);
+          if (!fv.IsNull() && fv.type == top_k_fence_type_ &&
+              !fv.IsUnsigned() && tcol < blk.columns.size()) {
+            const LSTableColumnBlock& cb = blk.columns[tcol];
+            if (cb.type == top_k_fence_type_ && !cb.is_unsigned) {
+              const uint32_t r0 = w.lstable_row_cursor;
+              const uint8_t* nulls =
+                  (cb.has_null && cb.Nulls().size() >= r0 + take)
+                      ? (cb.Nulls().data() + r0)
+                      : nullptr;
+              std::array<int64_t, kDefaultVectorSize> fvals;
+              const int64_t* vptr = nullptr;
+              const bool has_for_storage =
+                  cb.dict == nullptr &&
+                  ((cb.for_width == 0 && cb.has_min_max &&
+                    cb.min_int == cb.max_int && cb.min_int == cb.for_base) ||
+                   ((cb.for_width == 1 || cb.for_width == 2 ||
+                     cb.for_width == 4) &&
+                    cb.for_bytes.size() >=
+                        static_cast<size_t>(blk.row_count) * cb.for_width));
+              if (!cb.int_cells.empty()) {
+                vptr = cb.int_cells.data() + r0;
+              } else if (!has_for_storage &&
+                         HasValidLSTablePaxBlock(cb, blk.row_count)) {
+                ASSIGN_OR_RETURN(const int64_t*, pax_data,
+                                 w.pax_num_scratch.GetOrDecode(blk, tcol, cb));
+                if (pax_data != nullptr && r0 <= blk.row_count &&
+                    take <= blk.row_count - r0) {
+                  vptr = pax_data + r0;
+                }
+              } else {
+                cb.MaterializeIntSlice(r0, take, fvals.data());
+                vptr = fvals.data();
+              }
+              if (vptr != nullptr) {
+                const int64_t f = fv.value.int_value;
+                std::array<uint32_t, kDefaultVectorSize> keep_sel;
+                size_t kept = 0;
+                for (size_t i = 0; i < take; ++i) {
+                  if (nulls != nullptr && nulls[i] != 0U) {
+                    if (top_k_fence_nulls_first_) {
+                      keep_sel[kept++] = static_cast<uint32_t>(i);
+                    }
+                    continue;
+                  }
+                  const bool pass =
+                      top_k_fence_ascending_ ? (vptr[i] <= f) : (vptr[i] >= f);
+                  if (pass) {
+                    keep_sel[kept++] = static_cast<uint32_t>(i);
+                  }
+                }
+                if (kept < take) {
+                  if (kept > 0) {
+                    RETURN_IF_FAIL(append_block_rows.template operator()<true>(
+                        blk, r0, kept, keep_sel.data(), &out_writer,
+                        /*emit_only=*/false));
+                  }
+                  fence_filtered = true;
+                }
+              }
+            }
+          }
+        }
+      }
+      if (!representatives && !fence_filtered)
         RETURN_IF_FAIL(append_block_rows.template operator()<false>(
             blk, w.lstable_row_cursor, take, nullptr, &out_writer,
             /*emit_only=*/false));
@@ -13448,6 +13538,19 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             .alias_set = ReprFacts::kUnknownAliasSet,
             .alignment = static_cast<uint32_t>(kTileAlignBytes),
             .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+            .slice_zero_padded = false,
+        };
+      } else if (col_type == ValueType::kTimestamp ||
+                 col_type == ValueType::kDatetime) {
+        if (chunk.timestamp_cells.size() < r0 + take) {
+          return Status::kCorrupt;
+        }
+        cv.data = chunk.timestamp_cells.data() + r0;
+        cv.encoding = TileEncoding::kFlat;
+        cv.repr = ReprFacts{
+            .alias_set = ReprFacts::kUnknownAliasSet,
+            .alignment = static_cast<uint32_t>(alignof(TimestampValue)),
+            .tail_padding_bytes = 0,
             .slice_zero_padded = false,
         };
       } else {

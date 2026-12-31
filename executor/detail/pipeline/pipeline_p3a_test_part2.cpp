@@ -1593,11 +1593,12 @@ TEST(PipelineP3aTest, HashProbeThenAggregateExplainAndParityAllJoinKinds) {
     auto grouped = std::make_shared<HashAggregatePlan>(
         join, AggregatePayload{
                   .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
-                  .aggregates = {
-                      NamedExpression("sum_rv", AggregateExpressionExp(
-                                                    AggregationType::kSum,
-                                                    ColumnValueExp("rv"))),
-                  },
+                  .aggregates =
+                      {
+                          NamedExpression("sum_rv", AggregateExpressionExp(
+                                                        AggregationType::kSum,
+                                                        ColumnValueExp("rv"))),
+                      },
               });
     verify_plan(grouped, /*expect_aggregate=*/true);
   }
@@ -1630,14 +1631,15 @@ TEST(PipelineP3aTest, HashProbeThenAggregateExplainAndParityAllJoinKinds) {
         projected,
         AggregatePayload{
             .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
-            .aggregates = {
-                NamedExpression("cnt",
-                                AggregateExpressionExp(AggregationType::kCount,
-                                                       ColumnValueExp("lv"))),
-                NamedExpression("sum_rv",
-                                AggregateExpressionExp(AggregationType::kSum,
-                                                       ColumnValueExp("rv"))),
-            },
+            .aggregates =
+                {
+                    NamedExpression(
+                        "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp("lv"))),
+                    NamedExpression(
+                        "sum_rv", AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("rv"))),
+                },
             .having = BinaryExpressionExp(ColumnValueExp("cnt"),
                                           BinaryOperation::kGreaterThanEquals,
                                           ConstantValueExp(Value(int64_t{1}))),
@@ -1930,17 +1932,19 @@ TEST(PipelineP3aTest,
         lplan, std::vector<ColumnName>{ColumnName("tags")}, rplan,
         std::vector<ColumnName>{ColumnName("tag_name")}, JoinKind::kLeftOuter);
     auto agg = std::make_shared<HashAggregatePlan>(
-        join, AggregatePayload{
-                  .group_keys = {},
-                  .aggregates = {
-                      NamedExpression(
-                          "n", AggregateExpressionExp(AggregationType::kCount,
-                                                      ColumnValueExp("*"))),
-                      NamedExpression("v", AggregateExpressionExp(
-                                               AggregationType::kSum,
-                                               ColumnValueExp("view_count"))),
-                  },
-              });
+        join,
+        AggregatePayload{
+            .group_keys = {},
+            .aggregates =
+                {
+                    NamedExpression(
+                        "n", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("*"))),
+                    NamedExpression("v", AggregateExpressionExp(
+                                             AggregationType::kSum,
+                                             ColumnValueExp("view_count"))),
+                },
+        });
 
     auto graph_or = PipelineLowering::Lower(agg, txn);
     ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
@@ -2033,22 +2037,25 @@ TEST(PipelineP3aTest,
                             BinaryOperation::kSubtract,
                             ColumnValueExp("l_discount")));
     return std::make_shared<HashAggregatePlan>(
-        join, AggregatePayload{
-                  .group_keys = {
-                      NamedExpression("c_custkey", ColumnValueExp("c_custkey")),
-                      NamedExpression("c_name", ColumnValueExp("c_name")),
-                      NamedExpression("c_acctbal", ColumnValueExp("c_acctbal")),
-                      NamedExpression("c_phone", ColumnValueExp("c_phone")),
-                      NamedExpression("n_name", ColumnValueExp("n_name")),
-                      NamedExpression("c_address", ColumnValueExp("c_address")),
-                      NamedExpression("c_comment", ColumnValueExp("c_comment")),
-                  },
-                  .aggregates = {
-                      NamedExpression("revenue", AggregateExpressionExp(
-                                                     AggregationType::kSum,
-                                                     std::move(rev_expr))),
-                  },
-              });
+        join,
+        AggregatePayload{
+            .group_keys =
+                {
+                    NamedExpression("c_custkey", ColumnValueExp("c_custkey")),
+                    NamedExpression("c_name", ColumnValueExp("c_name")),
+                    NamedExpression("c_acctbal", ColumnValueExp("c_acctbal")),
+                    NamedExpression("c_phone", ColumnValueExp("c_phone")),
+                    NamedExpression("n_name", ColumnValueExp("n_name")),
+                    NamedExpression("c_address", ColumnValueExp("c_address")),
+                    NamedExpression("c_comment", ColumnValueExp("c_comment")),
+                },
+            .aggregates =
+                {
+                    NamedExpression(
+                        "revenue", AggregateExpressionExp(AggregationType::kSum,
+                                                          std::move(rev_expr))),
+                },
+        });
   };
 
   auto grouped = build_plan();
@@ -9819,6 +9826,166 @@ TEST(PipelineP3aTest, TlcsPinFastPathSupportsCompositeRuntimeFilter) {
   }
   EXPECT_EQ(empty_count, 0U);
   EXPECT_EQ(reject_all->RejectedRows(), 400U);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest, TlcsPinFastPathNotShadowedByProjectedLSTableStore) {
+  const std::string db_name = "tlcs_pin_proj_shadow_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  const Schema schema("tp_shadow", {Column("a", ValueType::kInt64),
+                                    Column("b", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "tp_shadow"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+
+  ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "tp_shadow"));
+  const auto tlcs = tbl.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_TRUE(tlcs->IsPaged());
+
+  const std::vector<slot_t> proj_a = {0};
+  const auto store_a = GetOrBuildLSTableStore(
+      ro.txn_, tbl, /*allow_lazy_build=*/true, &proj_a, false);
+  ASSERT_NE(store_a, nullptr);
+  ASSERT_NE(tbl.GetProjectedLSTableStore(), nullptr);
+
+  ParallelTableScanSource scan(&tbl, schema);
+  scan.SetCapturePositions(false);
+  ASSERT_TRUE(scan.BindOutputColumns({1}, 2));
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+  ASSERT_SUCCESS(scan.Open(&ctx));
+
+  std::ostringstream exp;
+  scan.DumpExplain(exp, 0);
+  EXPECT_NE(exp.str().find("ranges=tlcs"), std::string::npos) << exp.str();
+  EXPECT_NE(exp.str().find("tlcs_pin=true"), std::string::npos) << exp.str();
+  EXPECT_EQ(exp.str().find("ranges=lstable"), std::string::npos) << exp.str();
+
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  size_t count = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 64));
+    if (!more) break;
+    count += tile.Size();
+  }
+  EXPECT_EQ(count, 400U);
+  EXPECT_EQ(tlcs->CachedEncodedBlocksForTest(), 0U);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest, TlcsPinFastPathSupportsTimestampAndDatetime) {
+  const std::string db_name = "tlcs_pin_ts_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  const Schema schema("tp_ts", {Column("id", ValueType::kInt64),
+                                Column("ts", ValueType::kTimestamp),
+                                Column("dt", ValueType::kDatetime)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < 300; ++i) {
+      Value ts = (i % 7 == 0)
+                     ? Value()
+                     : Value::Timestamp(TimestampValue{
+                           1700000000 + i, static_cast<int32_t>(i * 1000)});
+      Value dt = (i % 5 == 0)
+                     ? Value()
+                     : Value::Datetime(TimestampValue{
+                           1700001000 + i, static_cast<int32_t>(i * 500)});
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(i), ts, dt})).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "tp_ts"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+
+  ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "tp_ts"));
+  const auto tlcs = tbl.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_TRUE(tlcs->IsPaged());
+
+  ParallelTableScanSource scan(&tbl, schema);
+  scan.SetCapturePositions(false);
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+  ASSERT_SUCCESS(scan.Open(&ctx));
+
+  std::ostringstream exp;
+  scan.DumpExplain(exp, 0);
+  EXPECT_NE(exp.str().find("ranges=tlcs"), std::string::npos) << exp.str();
+  EXPECT_NE(exp.str().find("tlcs_pin=true"), std::string::npos) << exp.str();
+
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  size_t count = 0;
+  size_t ts_nulls = 0;
+  size_t dt_nulls = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 64));
+    if (!more) break;
+    DataChunk chunk;
+    ASSERT_SUCCESS(MaterializeTileToDataChunk(tile, &chunk, &schema));
+    for (size_t r = 0; r < chunk.Size(); ++r) {
+      const Row row = chunk.RowAt(r);
+      const int64_t id = row[0].AsInt64();
+      const Value& ts = row[1];
+      const Value& dt = row[2];
+      if (id % 7 == 0) {
+        EXPECT_TRUE(ts.IsNull());
+        ++ts_nulls;
+      } else {
+        ASSERT_FALSE(ts.IsNull());
+        EXPECT_EQ(ts.AsTimestamp().seconds, 1700000000 + id);
+        EXPECT_EQ(ts.AsTimestamp().nanos, static_cast<int32_t>(id * 1000));
+      }
+      if (id % 5 == 0) {
+        EXPECT_TRUE(dt.IsNull());
+        ++dt_nulls;
+      } else {
+        ASSERT_FALSE(dt.IsNull());
+        EXPECT_EQ(dt.AsDatetime().seconds, 1700001000 + id);
+        EXPECT_EQ(dt.AsDatetime().nanos, static_cast<int32_t>(id * 500));
+      }
+      ++count;
+    }
+  }
+  EXPECT_EQ(count, 300U);
+  EXPECT_EQ(ts_nulls, 43U);
+  EXPECT_EQ(dt_nulls, 60U);
+  EXPECT_EQ(tlcs->CachedEncodedBlocksForTest(), 0U);
   ASSERT_SUCCESS(ro.Abort());
 }
 

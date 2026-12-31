@@ -748,6 +748,9 @@ class PipelineOperator {
   [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
     return false;
   }
+  [[nodiscard]] virtual bool EarlyStopRequested() const noexcept {
+    return false;
+  }
   [[nodiscard]] virtual Status ProcessTileInPlaceSelection(
       PipelineContext* /*ctx*/, TileArena& /*arena*/, TileView* /*tile*/,
       bool* /*exhausted*/, bool* handled) {
@@ -825,6 +828,9 @@ class PipelineSink {
     return false;
   }
   [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
+    return false;
+  }
+  [[nodiscard]] virtual bool EarlyStopRequested() const noexcept {
     return false;
   }
   [[nodiscard]] virtual Status Init(PipelineContext* ctx,

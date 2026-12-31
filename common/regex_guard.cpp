@@ -992,13 +992,32 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
   if (pieces.size() == 1 && pieces[0].is_capture) {
     single_capture = pieces[0].capture_index;
   }
+  bool has_unescaped_dot = false;
+  {
+    bool in_class = false;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+      const char c = pattern[i];
+      if (c == '\\') {
+        ++i;
+        continue;
+      }
+      if (!in_class && c == '[') {
+        in_class = true;
+      } else if (in_class && c == ']') {
+        in_class = false;
+      } else if (!in_class && c == '.') {
+        has_unescaped_dot = true;
+        break;
+      }
+    }
+  }
   return ReplacementProgram{
       .compiled = std::move(compiled),
       .rewrite_pieces = std::move(pieces),
       .single_capture = single_capture,
       .nsubmatch = nsubmatch,
       .prefix_vm = LinearPrefixVM::TryCompile(pattern, mark_count),
-      .has_dot = pattern.find('.') != std::string_view::npos,
+      .has_dot = has_unescaped_dot,
 #ifdef TINYLAMB_HAVE_RE2
       .linear = std::move(linear),
       .anchored_both = anchored_both,

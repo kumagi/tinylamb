@@ -2912,8 +2912,8 @@ TEST(TlcsFileTest,
   db->DeleteAll();
 }
 
-TEST(TlcsFileTest, PaxNative67SchemeRoundTripAndBenchmarkSchemas) {
-  const std::string prefix = "tlcs_pax_native_67_" + RandomString();
+TEST(TlcsFileTest, PaxNativeSchemeRoundTripAndBenchmarkSchemas) {
+  const std::string prefix = "tlcs_pax_native_" + RandomString();
   Schema schema("bench_shapes", {Column("mono_id", ValueType::kInt64),
                                  Column("rle_bucket", ValueType::kInt64),
                                  Column("sparse_metric", ValueType::kInt64),

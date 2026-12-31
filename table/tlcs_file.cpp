@@ -6204,7 +6204,7 @@ TlcsFile::BuildColumnCacheEntries(
     auto charge =
         std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
     if (base_est > effective_max_bytes || !charge->TryAdd(base_est, true)) {
-      if (rejected_cols != nullptr) {
+      if (rejected_cols != nullptr && base_est > effective_max_bytes) {
         rejected_cols->push_back(col);
       }
       continue;

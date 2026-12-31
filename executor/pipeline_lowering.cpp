@@ -4622,6 +4622,11 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                   graph->stages[*deferred->UpstreamStageId()].sink.get());
               agg != nullptr) {
             agg->SetOutputLimit(*slice.limit);
+          } else if (auto* dist = Dyn<OocDistinctSink>(
+                         graph->stages[*deferred->UpstreamStageId()]
+                             .sink.get());
+                     dist != nullptr) {
+            dist->SetEarlyStopLimit(*slice.limit);
           }
         }
       }
@@ -4669,6 +4674,12 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                              ? ins.label
                              : (top.with_ties ? "TopNWithTies" : "TopN");
     auto* scan = Dyn<ParallelTableScanSource>(out->source.get());
+    if (scan != nullptr && AreOperatorsRescannable(out->operators)) {
+      ConfigureState(
+          *graph,
+          std::static_pointer_cast<ParallelTableScanSource>(out->source),
+          [](auto& s) { s.SetCapturePositions(false); });
+    }
     std::shared_ptr<SharedTopKFence> top_k_fence;
     slot_t lead_slot = 0;
     ValueType lead_type = ValueType::kNull;
@@ -5081,6 +5092,65 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         TryBuildReduceChainKeys(*ins.partition_chain, spec, input_slots,
                                 agg_in_schema, agg_schema,
                                 /*compound=*/false, &in_keys, &out_keys);
+    if (!want_chain && !group_key_exprs.empty()) {
+      bool any_computed_gk = false;
+      bool can_preproject = true;
+      for (size_t gi = 0; gi < group_key_exprs.size(); ++gi) {
+        if (ResolveColumnExprOffset(out->schema, group_key_exprs[gi])
+                .has_value()) {
+          continue;
+        }
+        any_computed_gk = true;
+        if (gi >= agg_schema.ColumnCount() ||
+            ContainsQuery(group_key_exprs[gi]) ||
+            ContainsVolatileCall(group_key_exprs[gi])) {
+          can_preproject = false;
+          break;
+        }
+      }
+      if (any_computed_gk && can_preproject) {
+        const size_t base_cols = out->schema.ColumnCount();
+        vector<NamedExpression> proj_exprs;
+        proj_exprs.reserve(base_cols + group_key_exprs.size());
+        vector<Column> proj_cols;
+        proj_cols.reserve(base_cols + group_key_exprs.size());
+        for (size_t c = 0; c < base_cols; ++c) {
+          const Column& col = out->schema.GetColumn(c);
+          const ColumnName name = col.Name();
+          if (out->schema.Offset(name) != static_cast<int>(c)) {
+            can_preproject = false;
+            break;
+          }
+          proj_exprs.emplace_back(name.name, ColumnValueExp(name));
+          proj_cols.push_back(col);
+        }
+        if (can_preproject) {
+          vector<Expression> rebound_gks = group_key_exprs;
+          for (size_t gi = 0; gi < group_key_exprs.size(); ++gi) {
+            if (ResolveColumnExprOffset(out->schema, group_key_exprs[gi])
+                    .has_value()) {
+              continue;
+            }
+            const std::string alias = "__gk_pre_" + std::to_string(gi);
+            if (out->schema.Offset(ColumnName("", alias)) >= 0) {
+              can_preproject = false;
+              break;
+            }
+            proj_exprs.emplace_back(alias, group_key_exprs[gi]);
+            Column gcol = agg_schema.GetColumn(gi);
+            gcol.Name() = ColumnName("", alias);
+            proj_cols.push_back(std::move(gcol));
+            rebound_gks[gi] = ColumnValueExp(ColumnName("", alias));
+          }
+          if (can_preproject) {
+            out->operators.push_back(MakeState<ProjectOp>(
+                graph, std::move(proj_exprs), out->schema));
+            out->schema = Schema(out->schema.Name(), std::move(proj_cols));
+            group_key_exprs = std::move(rebound_gks);
+          }
+        }
+      }
+    }
     PipelinePartitionChain::SinkFactory chain_factory;
     auto sink =
         MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),

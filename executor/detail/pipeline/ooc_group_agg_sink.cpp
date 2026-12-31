@@ -17018,7 +17018,7 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
   }
   const auto& updates = compact_->layout.updates;
   const size_t width = updates.size();
-  constexpr size_t kMaxFastAggs = 32;
+  constexpr size_t kMaxFastAggs = 128;
   if (width == 0 || width > kMaxFastAggs) {
     return Status::kSuccess;
   }
@@ -17052,6 +17052,16 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
     if (agg_direct_slots_[u].volatile_child ||
         child_stages_->keys[u] != SIZE_MAX || f.has_tag) {
       return Status::kSuccess;
+    }
+    const bool is_direct_sum_i64 =
+        agg_direct_slots_[u].child_slot.has_value() &&
+        aggregates_[u]->GetType() == AT::kSum &&
+        f.kind == JitStageAggKind::kSumInt64 &&
+        f.static_kind == CompactState::kKindInt64 &&
+        (compact_->agg_expected_types[u] == VT::kNull ||
+         compact_->agg_expected_types[u] == VT::kInt64);
+    if (is_direct_sum_i64) {
+      continue;
     }
     const bool has_affine_plan = u < child_stages_->affine_plans.size() &&
                                  child_stages_->affine_plans[u].has_value();
@@ -17090,6 +17100,81 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
     int64_t prev_count{0};
   };
   std::array<Pending, kMaxFastAggs> pending{};
+  struct SumColCacheEntry {
+    size_t col{SIZE_MAX};
+    platform::Int128 sum{0};
+    uint64_t count{0};
+  };
+  std::array<SumColCacheEntry, 8> sum_col_cache{};
+  size_t sum_col_cache_n = 0;
+  auto sum_signed_i64_col = [&](size_t x_col, bool zm_ok, int64_t zm_lo,
+                                int64_t zm_hi, platform::Int128* sum_out,
+                                uint64_t* count_out) -> bool {
+    for (size_t ci = 0; ci < sum_col_cache_n; ++ci) {
+      if (sum_col_cache[ci].col == x_col) {
+        *sum_out = sum_col_cache[ci].sum;
+        *count_out = sum_col_cache[ci].count;
+        return true;
+      }
+    }
+    if (x_col >= input.ColumnCount()) return false;
+    const TileColumnView& col = input.Col(x_col);
+    const int64_t* vals = nullptr;
+    const uint64_t* nulls = nullptr;
+    bool all_null = false;
+    platform::Int128 sum_x = 0;
+    uint64_t count_x = 0;
+    const bool fits_i64_sum =
+        zm_ok && zm_lo >= std::numeric_limits<int32_t>::min() &&
+        zm_hi <= std::numeric_limits<int32_t>::max() && n <= (size_t{1} << 30U);
+    if (TryBorrowFlatSignedI64(col, phys_n, &vals, &nulls, &all_null)) {
+      if (!all_null) {
+        SumFlatSignedI64(vals, nulls, in_sel, n, fits_i64_sum, &sum_x,
+                         &count_x);
+      }
+    } else if (!col.is_heterogeneous && !col.is_json && !col.is_bool &&
+               !col.IsUnsigned() && col.logical_type == VT::kInt64 &&
+               col.encoding == TileEncoding::kForBp &&
+               col.phys_type.kind == PhysTypeKind::kI64 &&
+               col.phys_rows == phys_n) {
+      const uint64_t* nbm = col.HasNulls() ? col.null_bm : nullptr;
+      if (col.HasNulls() && nbm == nullptr) return false;
+      if (fits_i64_sum) {
+        int64_t acc = 0;
+        if (in_sel == nullptr && nbm == nullptr) {
+          for (size_t i = 0; i < n; ++i) {
+            acc += col.ForBpValueAt(static_cast<uint32_t>(i));
+          }
+          count_x = static_cast<uint64_t>(n);
+        } else {
+          for (size_t i = 0; i < n; ++i) {
+            const uint32_t idx =
+                in_sel != nullptr ? in_sel[i] : static_cast<uint32_t>(i);
+            if (nbm != nullptr && tile_detail::TestNullBit(nbm, idx)) continue;
+            acc += col.ForBpValueAt(idx);
+            ++count_x;
+          }
+        }
+        sum_x = static_cast<platform::Int128>(acc);
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          const uint32_t idx =
+              in_sel != nullptr ? in_sel[i] : static_cast<uint32_t>(i);
+          if (nbm != nullptr && tile_detail::TestNullBit(nbm, idx)) continue;
+          sum_x += static_cast<platform::Int128>(col.ForBpValueAt(idx));
+          ++count_x;
+        }
+      }
+    } else {
+      return false;
+    }
+    if (sum_col_cache_n < sum_col_cache.size()) {
+      sum_col_cache[sum_col_cache_n++] = {x_col, sum_x, count_x};
+    }
+    *sum_out = sum_x;
+    *count_out = count_x;
+    return true;
+  };
   size_t used_affine = 0;
   size_t used_cond = 0;
   const ChildStages::CondAggPlan* last_cond = nullptr;
@@ -17229,6 +17314,30 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
         prev_kind != CompactState::kKindInt64) {
       return Status::kSuccess;
     }
+    if (agg_direct_slots_[u].child_slot.has_value() &&
+        aggregates_[u]->GetType() == AT::kSum) {
+      const size_t x_col = *agg_direct_slots_[u].child_slot;
+      const ZoneMap* zm = input.ZoneMapAt(x_col);
+      const bool zm_ok =
+          zm != nullptr && zm->EnvelopeTrusted() && zm->ValueCount() > 0 &&
+          zm->Minimum() && zm->Maximum() && zm->Minimum()->type == VT::kInt64 &&
+          zm->Maximum()->type == VT::kInt64 && !zm->Minimum()->IsUnsigned() &&
+          !zm->Maximum()->IsUnsigned() &&
+          zm->Minimum()->value.int_value <= zm->Maximum()->value.int_value;
+      const int64_t zm_lo = zm_ok ? zm->Minimum()->value.int_value : 0;
+      const int64_t zm_hi = zm_ok ? zm->Maximum()->value.int_value : 0;
+      platform::Int128 sum_x = 0;
+      uint64_t count_x = 0;
+      if (!sum_signed_i64_col(x_col, zm_ok, zm_lo, zm_hi, &sum_x, &count_x)) {
+        return Status::kSuccess;
+      }
+      if (count_x > 0) {
+        p.has_value = true;
+        p.delta_sum = sum_x;
+        p.delta_count = count_x;
+      }
+      continue;
+    }
     const auto& plan = *child_stages_->affine_plans[u];
     const Child* child = ChildStage(u);
     if (child == nullptr || plan.x_col >= input.ColumnCount()) {
@@ -17320,22 +17429,10 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
       return Status::kSuccess;
     }
     const size_t x_col = child->stage.inputs[factor.x_input_slot];
-    if (x_col >= input.ColumnCount()) return Status::kSuccess;
-    const int64_t* vals = nullptr;
-    const uint64_t* nulls = nullptr;
-    bool all_null = false;
-    if (!TryBorrowFlatSignedI64(input.Col(x_col), phys_n, &vals, &nulls,
-                                &all_null)) {
-      return Status::kSuccess;
-    }
     platform::Int128 sum_x = 0;
     uint64_t count_x = 0;
-    if (!all_null) {
-      const bool fits_i64_sum = zm_ok &&
-                                zm_lo >= std::numeric_limits<int32_t>::min() &&
-                                zm_hi <= std::numeric_limits<int32_t>::max() &&
-                                n <= (size_t{1} << 30U);
-      SumFlatSignedI64(vals, nulls, in_sel, n, fits_i64_sum, &sum_x, &count_x);
+    if (!sum_signed_i64_col(x_col, zm_ok, zm_lo, zm_hi, &sum_x, &count_x)) {
+      return Status::kSuccess;
     }
     auto fin = FinalizeAffineSum(factor, sum_x, count_x);
     if (fin.HasValue()) {
