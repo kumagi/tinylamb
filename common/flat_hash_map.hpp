@@ -433,31 +433,64 @@ class FlatHashMap {
     ctrl[idx] = H2(h);
   }
 
+  // Throwing-move but copyable entries are relocated by copy so that a failed
+  // rehash leaves the table untouched (strong guarantee).
+  static constexpr bool kRehashByCopy =
+      !(std::is_nothrow_move_constructible_v<Key> &&
+        std::is_nothrow_move_constructible_v<Value>) &&
+      std::is_copy_constructible_v<Key> && std::is_copy_constructible_v<Value>;
+
   void RehashTo(size_type new_cap) {
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     auto new_ctrl = std::make_unique<uint8_t[]>(new_cap);
     std::fill_n(new_ctrl.get(), new_cap, kEmpty);
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     auto new_slots = std::make_unique<Slot[]>(new_cap);
-    size_type moved = 0;
-    RollbackGuard rollback([&]() noexcept {
-      DestroyOccupiedIn(new_ctrl.get(), new_slots.get(), new_cap);
-      size_ -= moved;
-      tombstones_ += moved;
-    });
     const size_type new_mask = new_cap - 1;
-    for (size_type i = 0; i < capacity_; ++i) {
-      if (IsOccupied(ctrl_[i])) {
-        auto& old_kv = slots_[i].kv;
-        PlaceUnique(new_ctrl.get(), new_slots.get(), new_mask,
-                    std::move(const_cast<Key&>(old_kv.first)),
-                    std::move(old_kv.second));
-        std::destroy_at(&old_kv);
-        ctrl_[i] = kTombstone;
-        ++moved;
+    if constexpr (kRehashByCopy) {
+      RollbackGuard rollback([&]() noexcept {
+        DestroyOccupiedIn(new_ctrl.get(), new_slots.get(), new_cap);
+      });
+      for (size_type i = 0; i < capacity_; ++i) {
+        if (IsOccupied(ctrl_[i])) {
+          const auto& old_kv = slots_[i].kv;
+          PlaceUnique(new_ctrl.get(), new_slots.get(), new_mask, old_kv.first,
+                      old_kv.second);
+        }
       }
+      rollback.Release();
+      DestroyOccupied();
+    } else {
+      size_type moved = 0;
+      RollbackGuard rollback([&]() noexcept {
+        DestroyOccupiedIn(new_ctrl.get(), new_slots.get(), new_cap);
+        size_ -= moved;
+        tombstones_ += moved;
+      });
+      for (size_type i = 0; i < capacity_; ++i) {
+        if (!IsOccupied(ctrl_[i])) {
+          continue;
+        }
+        auto& old_kv = slots_[i].kv;
+        const auto h = static_cast<uint64_t>(hash_(old_kv.first));
+        size_type idx = static_cast<size_type>(h) & new_mask;
+        while (new_ctrl[idx] != kEmpty) {
+          idx = (idx + 1) & new_mask;
+        }
+        // Once the move starts, the source key may already be moved-from, so
+        // retire the old slot whether or not construction succeeds.
+        RollbackGuard retire_old([&]() noexcept {
+          std::destroy_at(&old_kv);
+          ctrl_[i] = kTombstone;
+          ++moved;
+        });
+        std::construct_at(&new_slots[idx].kv,
+                          std::move(const_cast<Key&>(old_kv.first)),
+                          std::move(old_kv.second));
+        new_ctrl[idx] = H2(h);
+      }
+      rollback.Release();
     }
-    rollback.Release();
     ctrl_ = std::move(new_ctrl);
     slots_ = std::move(new_slots);
     capacity_ = new_cap;

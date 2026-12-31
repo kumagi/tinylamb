@@ -16,6 +16,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "common/digest.hpp"
 #include "common/flat_hash_map.hpp"
@@ -477,13 +478,13 @@ TEST(FlatHashMapTest, RehashAndCopyExceptionsDoNotLeakOrDoubleFree) {
       map.emplace(i, Tracked(&tr, i * 10));
     }
     ASSERT_EQ(tr.live.size(), 8U);
-    tr.moves = 0;
-    tr.throw_on_move_at = 4;
+    tr.copies = 0;
+    tr.throw_on_copy_at = 4;
     EXPECT_THROW(map.reserve(64), std::runtime_error);
-    tr.throw_on_move_at = 0;
+    tr.throw_on_copy_at = 0;
     EXPECT_EQ(tr.double_destroys, 0);
     EXPECT_EQ(tr.live.size(), map.size());
-    EXPECT_GT(map.size(), 0U);
+    EXPECT_EQ(map.size(), 8U);
     for (const auto& [k, v] : map) {
       const auto it = map.find(k);
       ASSERT_NE(it, map.end());
@@ -736,6 +737,166 @@ TEST(MathUtilsTest, ScaleRoundDoubleFastPathMatchesExactDifferentialRandom) {
 
   EXPECT_GT(fast_hits, 6000U);
   EXPECT_LT(fast_hits, 10000U);
+}
+
+namespace {
+
+struct RehashThrowCounters {
+  int copies{0};
+  int moves{0};
+  int throw_on_copy_at{0};
+  int throw_on_move_at{0};
+  int live{0};
+};
+
+struct ThrowingMoveCopyable {
+  RehashThrowCounters* c;
+  int val;
+  ThrowingMoveCopyable(RehashThrowCounters* counters, int v)
+      : c(counters), val(v) {
+    ++c->live;
+  }
+  ThrowingMoveCopyable(const ThrowingMoveCopyable& o) : c(o.c), val(o.val) {
+    if (c->throw_on_copy_at > 0 && ++c->copies == c->throw_on_copy_at) {
+      throw std::runtime_error("copy boom");
+    }
+    ++c->live;
+  }
+  ThrowingMoveCopyable(ThrowingMoveCopyable&& o) noexcept(false)
+      : c(o.c), val(o.val) {
+    if (c->throw_on_move_at > 0 && ++c->moves == c->throw_on_move_at) {
+      throw std::runtime_error("move boom");
+    }
+    ++c->live;
+  }
+  ThrowingMoveCopyable& operator=(const ThrowingMoveCopyable&) = delete;
+  ThrowingMoveCopyable& operator=(ThrowingMoveCopyable&&) = delete;
+  ~ThrowingMoveCopyable() { --c->live; }
+};
+
+struct ThrowingMoveOnly {
+  RehashThrowCounters* c;
+  int val;
+  ThrowingMoveOnly(RehashThrowCounters* counters, int v) : c(counters), val(v) {
+    ++c->live;
+  }
+  ThrowingMoveOnly(const ThrowingMoveOnly&) = delete;
+  ThrowingMoveOnly(ThrowingMoveOnly&& o) noexcept(false) : c(o.c), val(o.val) {
+    if (c->throw_on_move_at > 0 && ++c->moves == c->throw_on_move_at) {
+      throw std::runtime_error("move boom");
+    }
+    ++c->live;
+  }
+  ThrowingMoveOnly& operator=(const ThrowingMoveOnly&) = delete;
+  ThrowingMoveOnly& operator=(ThrowingMoveOnly&&) = delete;
+  ~ThrowingMoveOnly() { --c->live; }
+};
+
+std::string RehashKey(int i) { return "key_" + std::to_string(i); }
+
+}  // namespace
+
+TEST(FlatHashMapTest, ThrowingMoveCopyableRehashHasStrongGuarantee) {
+  RehashThrowCounters c;
+  FlatHashMap<std::string, ThrowingMoveCopyable> map;
+  map.reserve(8);
+  for (int i = 0; i < 8; ++i) {
+    map.emplace(RehashKey(i), ThrowingMoveCopyable(&c, i));
+  }
+  const size_t cap_before = map.capacity();
+  c.moves = 0;
+  c.copies = 0;
+  c.throw_on_move_at = 1;
+  c.throw_on_copy_at = 4;
+
+  bool threw = false;
+  try {
+    map.reserve(64);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  const size_t size_after_throw = map.size();
+  const size_t cap_after_throw = map.capacity();
+  std::vector<int> vals_after_throw;
+  for (int i = 0; i < 8; ++i) {
+    const auto it = map.find(RehashKey(i));
+    vals_after_throw.push_back(it == map.end() ? -1 : it->second.val);
+  }
+  const bool empty_key_after_throw = map.find(std::string()) != map.end();
+  const int moves_during_rehash = c.moves;
+  c.throw_on_move_at = 0;
+  c.throw_on_copy_at = 0;
+  map.reserve(64);
+
+  EXPECT_TRUE(threw);
+  EXPECT_EQ(moves_during_rehash, 0);
+  EXPECT_EQ(size_after_throw, 8U);
+  EXPECT_EQ(cap_after_throw, cap_before);
+  EXPECT_EQ(vals_after_throw, (std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}));
+  EXPECT_FALSE(empty_key_after_throw);
+  EXPECT_GE(map.capacity(), 64U);
+  ASSERT_EQ(map.size(), 8U);
+  for (int i = 0; i < 8; ++i) {
+    const auto it = map.find(RehashKey(i));
+    ASSERT_NE(it, map.end());
+    EXPECT_EQ(it->second.val, i);
+  }
+  const FlatHashMap<std::string, ThrowingMoveCopyable> copied(map);
+  EXPECT_EQ(copied.size(), 8U);
+  EXPECT_EQ(c.live, 16);
+}
+
+TEST(FlatHashMapTest, ThrowingMoveOnlyRehashLeavesNoMovedFromLiveKey) {
+  RehashThrowCounters c;
+  FlatHashMap<std::string, ThrowingMoveOnly> map;
+  map.reserve(8);
+  for (int i = 0; i < 8; ++i) {
+    map.emplace(RehashKey(i), ThrowingMoveOnly(&c, i));
+  }
+  c.moves = 0;
+  c.throw_on_move_at = 4;
+
+  bool threw = false;
+  try {
+    map.reserve(64);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  c.throw_on_move_at = 0;
+  const size_t size_after_throw = map.size();
+  std::unordered_set<std::string> survivors;
+  bool all_findable = true;
+  for (const auto& [k, v] : map) {
+    survivors.insert(k);
+    const auto it = map.find(k);
+    all_findable = all_findable && it != map.end() && it->second.val == v.val &&
+                   k == RehashKey(v.val);
+  }
+  const int live_after_throw = c.live;
+  for (int i = 100; i < 140; ++i) {
+    map.emplace(RehashKey(i), ThrowingMoveOnly(&c, i));
+  }
+  const FlatHashMap<std::string, ThrowingMoveOnly> moved_map(std::move(map));
+  std::unordered_set<std::string> final_keys;
+  for (const auto& [k, v] : moved_map) {
+    final_keys.insert(k);
+  }
+
+  EXPECT_TRUE(threw);
+  EXPECT_GT(size_after_throw, 0U);
+  EXPECT_LT(size_after_throw, 8U);
+  EXPECT_EQ(survivors.size(), size_after_throw);
+  EXPECT_FALSE(survivors.contains(std::string()));
+  EXPECT_TRUE(all_findable);
+  EXPECT_EQ(live_after_throw, static_cast<int>(size_after_throw));
+  EXPECT_EQ(moved_map.size(), size_after_throw + 40U);
+  EXPECT_EQ(final_keys.size(), moved_map.size());
+  EXPECT_FALSE(final_keys.contains(std::string()));
+  EXPECT_EQ(moved_map.find(std::string()), moved_map.end());
+  for (const std::string& k : survivors) {
+    EXPECT_NE(moved_map.find(k), moved_map.end()) << k;
+  }
+  EXPECT_EQ(c.live, static_cast<int>(moved_map.size()));
 }
 
 }  // namespace tinylamb
