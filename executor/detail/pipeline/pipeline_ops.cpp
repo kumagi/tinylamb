@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <cstddef>
 #include <limits>
 #include <new>
 #include <type_traits>
@@ -4625,12 +4626,30 @@ bool ParallelTableScanSource::CanUseTlcsPinFastPath(
   for (size_t oc = 0; oc < col_count; ++oc) {
     const Column& col = output_schema_.GetColumn(oc);
     const ValueType t = col.Type();
-    if (col.IsUnsigned() || col.IsVector() || col.GetCollation() != 0 ||
-        (t != ValueType::kInt64 && t != ValueType::kDate &&
-         t != ValueType::kTime && t != ValueType::kDouble &&
-         t != ValueType::kVarChar && t != ValueType::kTimestamp &&
-         t != ValueType::kDatetime) ||
-        TableColumnSlot(oc) >= file.ColumnCount()) {
+    if (TableColumnSlot(oc) >= file.ColumnCount() || col.IsVector()) {
+      return false;
+    }
+    if (col.IsUnsigned() && t != ValueType::kInt64) {
+      return false;
+    }
+    if (col.GetCollation() != 0 &&
+        (t != ValueType::kVarChar ||
+         col.GetCollation() >
+             static_cast<uint8_t>(Collation::kCaseInsensitive))) {
+      return false;
+    }
+    if (t == ValueType::kNumeric) {
+      const LSTableDecimalSpec spec = ClassifyLSTableDecimal(col);
+      if (spec.kind != LSTableDecimalKind::kDec64 &&
+          spec.kind != LSTableDecimalKind::kDec128) {
+        return false;
+      }
+      continue;
+    }
+    if (t != ValueType::kInt64 && t != ValueType::kDate &&
+        t != ValueType::kTime && t != ValueType::kDouble &&
+        t != ValueType::kVarChar && t != ValueType::kBytes &&
+        t != ValueType::kTimestamp && t != ValueType::kDatetime) {
       return false;
     }
   }
@@ -13711,13 +13730,46 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       any_zm = true;
       return Status::kSuccess;
     };
+    const auto resolve_col_phys =
+        [](const Column& sc, PhysType* phys_out,
+           LSTableDecimalSpec* dec_out) noexcept -> bool {
+      const ValueType ct = sc.Type();
+      const bool is_u = (ct == ValueType::kInt64) && sc.IsUnsigned();
+      *dec_out = {};
+      DecimalLayout dec_layout = DecimalLayout::kNone;
+      if (ct == ValueType::kNumeric) {
+        *dec_out = ClassifyLSTableDecimal(sc);
+        if (dec_out->kind == LSTableDecimalKind::kDec64) {
+          dec_layout = DecimalLayout::kDec64;
+        } else if (dec_out->kind == LSTableDecimalKind::kDec128) {
+          dec_layout = DecimalLayout::kDec128;
+        } else {
+          return false;
+        }
+      }
+      *phys_out = PhysType::FromLogical(ct, is_u, dec_layout, dec_out->scale);
+      return true;
+    };
     const auto build_col_view =
         [&](size_t oc, const TlcsFile::DecodedColumnChunk* sparse_chunk,
             std::span<const uint32_t> sel, bool copy_strings,
             TileColumnView* cv_out) -> Status {
       const Column& sc = output_schema_.GetColumn(oc);
       const ValueType col_type = sc.Type();
-      const PhysType phys_type = PhysType::FromLogical(col_type, false);
+      PhysType phys_type{};
+      LSTableDecimalSpec dec_spec{};
+      if (!resolve_col_phys(sc, &phys_type, &dec_spec)) {
+        return Status::kCorrupt;
+      }
+      const bool is_unsigned = phys_type.is_unsigned;
+      const Collation collation =
+          col_type == ValueType::kVarChar
+              ? static_cast<Collation>(sc.GetCollation())
+              : Collation::kNone;
+      const bool is_bool =
+          (col_type == ValueType::kInt64) && !is_unsigned && sc.IsBool();
+      const uint8_t precision =
+          col_type == ValueType::kNumeric ? sc.NumericPrecision() : uint8_t{0};
       if (sparse_chunk == nullptr && forbp_slices[oc].has_value()) {
         const TlcsFile::PinnedForBpBlock& fb = *w.tlcs_forbp_pins[oc];
         if (fb.Type() != col_type || fb.RowCount() < r0 + take ||
@@ -13807,14 +13859,15 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         ASSIGN_OR_RETURN(
             TileColumnView, null_cv,
             TileColumnView::MakeConstNull(col_type, phys_type, take, arena));
-        null_cv.collation = static_cast<Collation>(sc.GetCollation());
-        null_cv.is_bool = (col_type == ValueType::kInt64) && sc.IsBool();
+        null_cv.collation = collation;
+        null_cv.precision = precision;
+        null_cv.is_bool = is_bool;
         RETURN_IF_FAIL(ensure_zm(oc));
         zm_ptr[oc].AddNulls(take);
         *cv_out = null_cv;
         return Status::kSuccess;
       }
-      if (chunk.type != col_type ||
+      if (chunk.type != col_type || chunk.is_unsigned != is_unsigned ||
           (chunk.has_null && chunk.nulls.size() < r0 + take)) {
         return Status::kCorrupt;
       }
@@ -13840,14 +13893,17 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       cv.null_count = null_count;
       cv.logical_type = col_type;
       cv.phys_type = phys_type;
-      cv.collation = static_cast<Collation>(sc.GetCollation());
-      cv.is_bool = (col_type == ValueType::kInt64) && sc.IsBool();
-      if (col_type == ValueType::kVarChar) {
+      cv.collation = collation;
+      cv.precision = precision;
+      cv.is_bool = is_bool;
+      if (col_type == ValueType::kVarChar || col_type == ValueType::kBytes) {
         const slot_t tc = TableColumnSlot(oc);
         const LSTableColumnDictionary* dict =
             chunk.dict != nullptr ? chunk.dict : &morsel_tlcs_->Dictionary(tc);
-        if (!copy_strings && chunk.dict_encoded && dict != nullptr &&
-            dict->active && dict->bytewise_equality &&
+        if (col_type == ValueType::kVarChar && !copy_strings &&
+            chunk.dict_encoded && dict != nullptr && dict->active &&
+            dict->bytewise_equality &&
+            dict->value_type == ValueType::kVarChar &&
             chunk.dict_codes.size() >= r0 + take &&
             dict->StringEntryCount() > 0 && dict->StringEntryCount() <= 256) {
           const size_t dsz = dict->StringEntryCount();
@@ -13912,8 +13968,10 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         }
         ASSIGN_OR_RETURN(double*, dst,
                          arena.AllocTypedPadded<double>(take, false));
-        std::memcpy(dst, chunk.int_cells.data() + r0,
-                    static_cast<size_t>(take) * sizeof(double));
+        if (take > 0) {
+          std::memcpy(dst, chunk.int_cells.data() + r0,
+                      static_cast<size_t>(take) * sizeof(double));
+        }
         cv.data = dst;
         cv.encoding = TileEncoding::kFlat;
         cv.repr = ReprFacts{
@@ -13922,6 +13980,52 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
             .slice_zero_padded = false,
         };
+      } else if (col_type == ValueType::kNumeric) {
+        if (chunk.decimal_kind != dec_spec.kind ||
+            chunk.decimal_scale != dec_spec.scale) {
+          return Status::kCorrupt;
+        }
+        if (dec_spec.kind == LSTableDecimalKind::kDec64) {
+          if (chunk.int_cells.size() < r0 + take) {
+            return Status::kCorrupt;
+          }
+          cv.data = chunk.int_cells.data() + r0;
+          cv.encoding = TileEncoding::kFlat;
+          cv.repr = ReprFacts{
+              .alias_set = ReprFacts::kUnknownAliasSet,
+              .alignment = static_cast<uint32_t>(alignof(int64_t)),
+              .tail_padding_bytes = 0,
+              .slice_zero_padded = false,
+          };
+        } else {
+          static_assert(sizeof(LSTableDecimal128) == sizeof(Decimal128Bits));
+          static_assert(alignof(LSTableDecimal128) == alignof(Decimal128Bits));
+          static_assert(std::is_trivially_copyable_v<LSTableDecimal128>);
+          static_assert(std::is_trivially_copyable_v<Decimal128Bits>);
+          static_assert(std::is_standard_layout_v<LSTableDecimal128>);
+          static_assert(std::is_standard_layout_v<Decimal128Bits>);
+          static_assert(offsetof(LSTableDecimal128, lo) ==
+                        offsetof(Decimal128Bits, lo));
+          static_assert(offsetof(LSTableDecimal128, hi) ==
+                        offsetof(Decimal128Bits, hi));
+          if (chunk.decimal128_cells.size() < r0 + take) {
+            return Status::kCorrupt;
+          }
+          ASSIGN_OR_RETURN(Decimal128Bits*, dst,
+                           arena.AllocTypedPadded<Decimal128Bits>(take, false));
+          if (take > 0) {
+            std::memcpy(dst, chunk.decimal128_cells.data() + r0,
+                        static_cast<size_t>(take) * sizeof(Decimal128Bits));
+          }
+          cv.data = dst;
+          cv.encoding = TileEncoding::kFlat;
+          cv.repr = ReprFacts{
+              .alias_set = ReprFacts::kUnknownAliasSet,
+              .alignment = static_cast<uint32_t>(kTileAlignBytes),
+              .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+              .slice_zero_padded = false,
+          };
+        }
       } else if (col_type == ValueType::kTimestamp ||
                  col_type == ValueType::kDatetime) {
         if (chunk.timestamp_cells.size() < r0 + take) {
@@ -13953,11 +14057,15 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         if (non_null == 0) {
           RETURN_IF_FAIL(ensure_zm(oc));
           zm_ptr[oc].AddNulls(null_count);
-        } else if ((col_type == ValueType::kInt64 ||
-                    col_type == ValueType::kTime) &&
-                   !sc.IsUnsigned()) {
+        } else if (col_type == ValueType::kInt64 ||
+                   col_type == ValueType::kTime) {
           RETURN_IF_FAIL(ensure_zm(oc));
-          if (chunk.has_min_max && chunk.min_int <= chunk.max_int) {
+          if (is_unsigned) {
+            UpdateIntZoneMap(
+                &zm_ptr[oc], col_type, /*is_unsigned=*/true,
+                chunk.int_cells.data() + r0,
+                chunk.has_null ? (chunk.nulls.data() + r0) : nullptr, take);
+          } else if (chunk.has_min_max && chunk.min_int <= chunk.max_int) {
             if (null_count > 0) {
               zm_ptr[oc].AddNulls(null_count);
             }
@@ -14018,12 +14126,22 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
           (unpinned || defer_payload_views || is_emit[oc] == 0U)) {
         const Column& sc = output_schema_.GetColumn(oc);
         const ValueType col_type = sc.Type();
-        const PhysType phys_type = PhysType::FromLogical(col_type, false);
+        PhysType phys_type{};
+        LSTableDecimalSpec dec_spec{};
+        if (!resolve_col_phys(sc, &phys_type, &dec_spec)) {
+          return Status::kCorrupt;
+        }
         ASSIGN_OR_RETURN(
             TileColumnView, placeholder,
             TileColumnView::MakeConstNull(col_type, phys_type, take, arena));
-        placeholder.collation = static_cast<Collation>(sc.GetCollation());
-        placeholder.is_bool = (col_type == ValueType::kInt64) && sc.IsBool();
+        placeholder.collation = col_type == ValueType::kVarChar
+                                    ? static_cast<Collation>(sc.GetCollation())
+                                    : Collation::kNone;
+        placeholder.precision = col_type == ValueType::kNumeric
+                                    ? sc.NumericPrecision()
+                                    : uint8_t{0};
+        placeholder.is_bool = (col_type == ValueType::kInt64) &&
+                              !phys_type.is_unsigned && sc.IsBool();
         out_cols.push_back(placeholder);
         if (is_emit[oc] != 0U) {
           col_deferred[oc] = 1U;

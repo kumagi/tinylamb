@@ -14737,5 +14737,351 @@ TEST(PipelineP3aTest, TlcsPinFastPathLateMaterializesWidePayloadColumns) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3aTest, TlcsPinFastPathSupportsNumericUnsignedBytesAndCollated) {
+  const std::string db_name = "tlcs_pin_scan08_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    if (db != nullptr) {
+      db->DeleteAll();
+    }
+  });
+  Column d64_col("d64", ValueType::kNumeric);
+  d64_col.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  d64_col.SetNumericParameters(18, 2);
+  Column d128_col("d128", ValueType::kNumeric);
+  d128_col.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  d128_col.SetNumericParameters(38, 9);
+  Column dbare_col("d_bare", ValueType::kNumeric);
+  dbare_col.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  Column dnull_col("d_null", ValueType::kNumeric);
+  dnull_col.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  dnull_col.SetNumericParameters(18, 2);
+  Column u64_col("u64", ValueType::kInt64);
+  u64_col.SetUnsigned(true);
+  Column raw_col("raw", ValueType::kBytes);
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema schema("tp_s08", {d64_col, d128_col, dbare_col, dnull_col,
+                                 u64_col, raw_col, ci_col, bin_col});
+  const std::string short_bytes("\x00\x01\xff\x00", 4);
+  const std::string long_bytes(
+      "\x00\xfe\xed\xfa\xce\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\xff", 16);
+  const std::array<uint64_t, 5> u_vals = {
+      0ULL, 1ULL, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL,
+      std::numeric_limits<uint64_t>::max()};
+  const std::array<std::string_view, 5> ci_vals = {"Alpha", "alpha", "ALPHA",
+                                                   "Beta", "beta"};
+  const std::array<std::string_view, 2> bin_vals = {"Alpha", "alpha"};
+  constexpr size_t kRows = 120;
+  std::vector<Row> expected;
+  expected.reserve(kRows);
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (size_t i = 0; i < kRows; ++i) {
+      Value d64;
+      switch (i % 6) {
+        case 0:
+          break;
+        case 1:
+          d64 = Value::Numeric(Numeric128::FromRaw(0, 0, 2));
+          break;
+        case 2:
+          d64 = Value::Numeric(Decimal64ToNumeric(-12345678, 2));
+          break;
+        case 3:
+          d64 = Value::Numeric(Decimal64ToNumeric(kDecimal64MaxUnscaled, 2));
+          break;
+        case 4:
+          d64 = Value::Numeric(Decimal64ToNumeric(kDecimal64MinUnscaled, 2));
+          break;
+        default:
+          d64 = Value::Numeric(
+              Decimal64ToNumeric(static_cast<int64_t>(i) * 100 + 5, 2));
+          break;
+      }
+      Value d128;
+      switch (i % 5) {
+        case 0:
+          break;
+        case 1:
+          d128 = Value::Numeric(Numeric128::FromRaw(0, 0, 9));
+          break;
+        case 2:
+          d128 = Value::Numeric(Numeric128::FromRaw(1, 0, 9));
+          break;
+        case 3:
+          d128 = Value::Numeric(Numeric128::FromRaw(-2, 0, 9));
+          break;
+        default:
+          d128 = Value::Numeric(Numeric128::FromRaw(0, 42, 9));
+          break;
+      }
+      Value dbare =
+          (i % 4 == 0) ? Value() : Value::Numeric(Numeric128::FromRaw(1, i, 9));
+      Value u64 = (i % 7 == 0)
+                      ? Value()
+                      : Value(static_cast<int64_t>(u_vals[i % u_vals.size()]))
+                            .WithUnsigned();
+      Value raw;
+      switch (i % 4) {
+        case 0:
+          break;
+        case 1:
+          raw = Value::Bytes("");
+          break;
+        case 2:
+          raw = Value::Bytes(short_bytes);
+          break;
+        default:
+          raw = Value::Bytes(long_bytes);
+          break;
+      }
+      Value ci = (i % 8 == 0) ? Value()
+                              : Value(std::string(ci_vals[i % ci_vals.size()]))
+                                    .WithCollation(static_cast<uint8_t>(
+                                        Collation::kCaseInsensitive));
+      Value bin =
+          (i % 9 == 0)
+              ? Value()
+              : Value(std::string(bin_vals[i % bin_vals.size()]))
+                    .WithCollation(static_cast<uint8_t>(Collation::kBinary));
+      Row row({d64, d128, dbare, Value(), u64, raw, ci, bin});
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, row).GetStatus());
+      expected.push_back(std::move(row));
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "tp_s08"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  db.reset();
+
+  const ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "tp_s08"));
+  const auto tlcs = tbl.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_TRUE(tlcs->IsPaged());
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+
+  ParallelTableScanSource full_scan(&tbl, schema);
+  full_scan.SetCapturePositions(false);
+  ASSERT_SUCCESS(full_scan.Open(&ctx));
+  std::ostringstream exp;
+  full_scan.DumpExplain(exp, 0);
+  EXPECT_NE(exp.str().find("ranges=tlcs"), std::string::npos) << exp.str();
+  EXPECT_NE(exp.str().find("tlcs_pin=true"), std::string::npos) << exp.str();
+
+  std::vector<Row> got;
+  std::vector<Row> got_chunk;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          full_scan.NextTile(&ctx, arena, &tile, 1024));
+    if (!more) {
+      break;
+    }
+    EXPECT_TRUE(tile.Valid());
+    EXPECT_EQ(tile.Col(0).phys_type.kind, PhysTypeKind::kDec64);
+    EXPECT_EQ(tile.Col(0).Scale(), 2U);
+    EXPECT_EQ(tile.Col(1).phys_type.kind, PhysTypeKind::kDec128);
+    EXPECT_EQ(tile.Col(1).Scale(), 9U);
+    EXPECT_EQ(tile.Col(2).phys_type.kind, PhysTypeKind::kDec128);
+    EXPECT_EQ(tile.Col(2).Scale(), 9U);
+    EXPECT_EQ(tile.Col(3).phys_type.kind, PhysTypeKind::kDec64);
+    EXPECT_TRUE(tile.Col(3).IsAllNull());
+    EXPECT_EQ(tile.Col(4).phys_type.kind, PhysTypeKind::kI64);
+    EXPECT_TRUE(tile.Col(4).IsUnsigned());
+    EXPECT_EQ(tile.Col(5).phys_type.kind, PhysTypeKind::kSlice16);
+    EXPECT_EQ(tile.Col(5).encoding, TileEncoding::kFlat);
+    EXPECT_EQ(tile.Col(6).collation, Collation::kCaseInsensitive);
+    if (tile.Col(6).encoding == TileEncoding::kDict) {
+      EXPECT_FALSE(tile.Col(6).meta.dict.ordered);
+    }
+    EXPECT_EQ(tile.Col(7).collation, Collation::kBinary);
+    const ZoneMap* zm_u = tile.ZoneMapAt(4);
+    ASSERT_NE(zm_u, nullptr);
+    ASSERT_TRUE(zm_u->Minimum().has_value() && zm_u->Maximum().has_value());
+    EXPECT_TRUE(zm_u->Minimum()->IsUnsigned());
+    EXPECT_TRUE(zm_u->Maximum()->IsUnsigned());
+    EXPECT_EQ(static_cast<uint64_t>(zm_u->Minimum()->AsInt64()), 0ULL);
+    EXPECT_EQ(static_cast<uint64_t>(zm_u->Maximum()->AsInt64()),
+              std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(zm_u->ValueCount() + zm_u->NullCount(), tile.Col(4).phys_rows);
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      got.push_back(tile.RowAt(r));
+    }
+    DataChunk chunk;
+    ASSERT_SUCCESS(MaterializeTileToDataChunk(tile, &chunk, &schema));
+    for (size_t r = 0; r < chunk.Size(); ++r) {
+      got_chunk.push_back(chunk.RowAt(r));
+    }
+  }
+  ASSERT_SUCCESS(full_scan.Reset(&ctx));
+
+  ASSERT_EQ(got.size(), kRows);
+  ASSERT_EQ(got_chunk.size(), kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    for (const Row& actual : {got[i], got_chunk[i]}) {
+      for (size_t c = 0; c < schema.ColumnCount(); ++c) {
+        ASSERT_EQ(actual[c].IsNull(), expected[i][c].IsNull())
+            << "row=" << i << " col=" << c;
+        if (actual[c].IsNull()) {
+          continue;
+        }
+        EXPECT_EQ(actual[c].type, expected[i][c].type);
+        EXPECT_EQ(actual[c].IsUnsigned(), expected[i][c].IsUnsigned());
+        EXPECT_EQ(actual[c].Collation(), expected[i][c].Collation());
+        if (actual[c].type == ValueType::kNumeric) {
+          const Numeric128 a = actual[c].value.numeric_value;
+          const Numeric128 e = expected[i][c].value.numeric_value;
+          EXPECT_EQ(a.RawHi(), e.RawHi());
+          EXPECT_EQ(a.RawLo(), e.RawLo());
+          EXPECT_EQ(a.Scale(), e.Scale());
+        } else if (actual[c].type == ValueType::kInt64) {
+          EXPECT_EQ(actual[c].AsInt64(), expected[i][c].AsInt64());
+        } else {
+          EXPECT_EQ(actual[c].AsStringView(), expected[i][c].AsStringView());
+        }
+      }
+    }
+  }
+
+  const auto run_filtered =
+      [&](const Expression& pred,
+          const std::shared_ptr<const RuntimeFilterGroup>& bytes_rf,
+          size_t* count_out, std::vector<Row>* rows_out = nullptr) {
+        auto compiled =
+            relational_detail::CompileScanFilter({pred}, schema, nullptr);
+        auto programs =
+            relational_detail::CompileWorkerFilter(compiled, schema);
+        ParallelTableScanSource scan(&tbl, schema);
+        scan.SetCapturePositions(false);
+        scan.SetRowFilter({pred}, std::move(compiled), std::move(programs));
+        if (bytes_rf != nullptr) {
+          ASSERT_TRUE(scan.AttachRuntimeFilter(bytes_rf, 5, ValueType::kBytes));
+        }
+        ASSERT_SUCCESS(scan.Open(&ctx));
+        std::ostringstream fexp;
+        scan.DumpExplain(fexp, 0);
+        EXPECT_NE(fexp.str().find("tlcs_pin=true"), std::string::npos)
+            << fexp.str();
+        *count_out = 0;
+        if (rows_out != nullptr) {
+          rows_out->clear();
+        }
+        while (true) {
+          arena.Reset();
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                scan.NextTile(&ctx, arena, &tile, 64));
+          if (!more) {
+            break;
+          }
+          *count_out += tile.Size();
+          if (rows_out != nullptr) {
+            for (uint32_t r = 0; r < tile.Size(); ++r) {
+              rows_out->push_back(tile.RowAt(r));
+            }
+          }
+        }
+        ASSERT_SUCCESS(scan.Reset(&ctx));
+      };
+
+  const Expression u_pred = BinaryExpressionExp(
+      ColumnValueExp("u64"), BinaryOperation::kGreaterThan,
+      ConstantValueExp(
+          Value(std::numeric_limits<int64_t>::max()).WithUnsigned()));
+  size_t u_want = 0;
+  for (const Row& r : expected) {
+    if (!r[4].IsNull() &&
+        static_cast<uint64_t>(r[4].AsInt64()) >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      ++u_want;
+    }
+  }
+  size_t u_got = 0;
+  run_filtered(u_pred, nullptr, &u_got);
+  EXPECT_EQ(u_got, u_want);
+  EXPECT_GT(u_want, 0U);
+
+  const Expression ci_pred =
+      BinaryExpressionExp(ColumnValueExp("ci"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("ALPHA")));
+  size_t ci_want = 0;
+  for (const Row& r : expected) {
+    if (!r[6].IsNull() &&
+        (r[6].AsStringView() == "Alpha" || r[6].AsStringView() == "alpha" ||
+         r[6].AsStringView() == "ALPHA")) {
+      ++ci_want;
+    }
+  }
+  size_t ci_got = 0;
+  run_filtered(ci_pred, nullptr, &ci_got);
+  EXPECT_EQ(ci_got, ci_want);
+  EXPECT_GT(ci_want, 0U);
+
+  StringRuntimeFilterBuilder brf_builder(/*case_insensitive=*/false);
+  brf_builder.Observe(short_bytes);
+  const auto brf = brf_builder.Build();
+  const Expression bin_pred =
+      BinaryExpressionExp(ColumnValueExp("bin"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("Alpha")));
+  size_t bb_want = 0;
+  for (const Row& r : expected) {
+    if (!r[5].IsNull() && r[5].AsStringView() == short_bytes &&
+        !r[7].IsNull() && r[7].AsStringView() == "Alpha") {
+      ++bb_want;
+    }
+  }
+  size_t bb_got = 0;
+  std::vector<Row> bb_rows;
+  run_filtered(bin_pred, brf, &bb_got, &bb_rows);
+  EXPECT_EQ(bb_got, bb_want);
+  EXPECT_GT(bb_want, 0U);
+  for (const Row& r : bb_rows) {
+    EXPECT_EQ(r[5].AsStringView(), short_bytes);
+    EXPECT_EQ(r[7].AsStringView(), "Alpha");
+  }
+
+  const Expression num_pred = BinaryExpressionExp(
+      BinaryExpressionExp(
+          ColumnValueExp("d64"), BinaryOperation::kGreaterThan,
+          ConstantValueExp(Value::Numeric(Numeric128::FromRaw(0, 0, 2)))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          ColumnValueExp("d128"), BinaryOperation::kGreaterThan,
+          ConstantValueExp(Value::Numeric(Numeric128::FromRaw(0, 0, 9)))));
+  size_t num_want = 0;
+  for (const Row& r : expected) {
+    if (!r[0].IsNull() && r[0].value.numeric_value.RawHi() >= 0 &&
+        (r[0].value.numeric_value.RawHi() > 0 ||
+         r[0].value.numeric_value.RawLo() > 0) &&
+        !r[1].IsNull() && r[1].value.numeric_value.RawHi() >= 0 &&
+        (r[1].value.numeric_value.RawHi() > 0 ||
+         r[1].value.numeric_value.RawLo() > 0)) {
+      ++num_want;
+    }
+  }
+  size_t num_got = 0;
+  run_filtered(num_pred, nullptr, &num_got);
+  EXPECT_EQ(num_got, num_want);
+  EXPECT_GT(num_want, 0U);
+  tile.Reset();
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
