@@ -5469,5 +5469,49 @@ TEST(RboSargPropagationTest, DisjointGroupKeyAggBranchSharingFollowsCostGate) {
   EXPECT_EQ(three_two_same.leaf_consumers, 6U);
 }
 
+TEST(RboSargPropagationTest, CteUnionAllCollapseKeepsCollatedAndCoercedRows) {
+  SargSql sql;
+  sql.Exec("CREATE TABLE ci_t (s STRING COLLATE 'und:ci', v INT64);");
+  sql.Exec("INSERT INTO ci_t VALUES ('a', 10), ('A', 20);");
+  sql.Exec("CREATE TABLE dt (d DOUBLE, v INT64);");
+  sql.Exec("INSERT INTO dt VALUES (9007199254740992.0, 10);");
+  sql.Exec("ANALYZE ci_t;");
+  sql.Exec("ANALYZE dt;");
+  const std::string ci_q =
+      "WITH c AS (SELECT s, AVG(v) AS avg_v FROM ci_t GROUP BY s) "
+      "SELECT avg_v FROM c WHERE s = 'a' UNION ALL "
+      "SELECT avg_v FROM c WHERE s = 'A' ORDER BY avg_v";
+  const std::string dt_q =
+      "WITH c AS (SELECT d, AVG(v) AS avg_v FROM dt GROUP BY d) "
+      "SELECT avg_v FROM c WHERE d = 9007199254740992 UNION ALL "
+      "SELECT avg_v FROM c WHERE d = 9007199254740993 ORDER BY avg_v";
+
+  const int64_t ci_expected =
+      sql.Count(
+          "SELECT COUNT(*) FROM (SELECT s FROM ci_t GROUP BY s) g "
+          "WHERE s = 'a'") +
+      sql.Count(
+          "SELECT COUNT(*) FROM (SELECT s FROM ci_t GROUP BY s) g "
+          "WHERE s = 'A'");
+  const int64_t dt_expected =
+      sql.Count("SELECT COUNT(*) FROM dt WHERE d = 9007199254740992") +
+      sql.Count("SELECT COUNT(*) FROM dt WHERE d = 9007199254740993");
+  const std::vector<Row> ci_rows = sql.Query(ci_q);
+  const std::vector<Row> dt_rows = sql.Query(dt_q);
+
+  // und:ci folds 'a' and 'A' into one group that both branches select.
+  EXPECT_EQ(ci_expected, 2);
+  ASSERT_EQ(static_cast<int64_t>(ci_rows.size()), ci_expected);
+  for (const Row& r : ci_rows) {
+    EXPECT_DOUBLE_EQ(r.values_[0].value.double_value, 15.0);
+  }
+  // Each branch keeps exactly the rows the runtime DOUBLE = INT64 comparison
+  // selects, so the collapse never merges literals that coerce to one value.
+  ASSERT_EQ(static_cast<int64_t>(dt_rows.size()), dt_expected);
+  for (const Row& r : dt_rows) {
+    EXPECT_DOUBLE_EQ(r.values_[0].value.double_value, 10.0);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

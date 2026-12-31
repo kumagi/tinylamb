@@ -15994,6 +15994,60 @@ size_t OptimizeCteAnchorNode(const Memo& m,
             }
             return false;
           };
+          // Two distinct literals only prove `col = v0 AND col = v1`
+          // unsatisfiable when `col` compares exactly in the literals' domain:
+          // same type and signedness, no BOOL flag, binary text. A DOUBLE
+          // column matches both 2^53 and 2^53 + 1 after coercion, and an
+          // und:ci column matches both 'a' and 'A', so every metadata source
+          // that resolves `col` (the consumer/CTE output schema and the
+          // producer's base column) must agree, and an unresolved column
+          // fails closed.
+          const auto* cte_meta = m.Ctes().Find(cid);
+          const Schema* cons_sc =
+              c0->expr.output_schema.ColumnCount() > 0
+                  ? &c0->expr.output_schema
+                  : (cte_meta != nullptr ? &cte_meta->output_schema : nullptr);
+          const auto col_compares_exactly = [&](const Col& col,
+                                                const Value& v) -> bool {
+            if (col.name.empty() || col.name == "*" ||
+                (!col.schema.empty() && !IdentifierEquals(col.schema, a0))) {
+              return false;
+            }
+            const auto exact = [&](const Column& cm) {
+              return cm.Type() == v.type && cm.IsUnsigned() == v.IsUnsigned() &&
+                     !cm.IsBool() && !cm.IsVector() && cm.GetCollation() == 0;
+            };
+            bool resolved = false;
+            if (cons_sc != nullptr) {
+              const Column* hit = nullptr;
+              for (size_t i = 0; i < cons_sc->ColumnCount(); ++i) {
+                if (IdentifierEquals(cons_sc->GetColumn(i).Name().name,
+                                     col.name)) {
+                  if (hit != nullptr) {
+                    return false;
+                  }
+                  hit = &cons_sc->GetColumn(i);
+                }
+              }
+              if (hit != nullptr) {
+                if (!exact(*hit)) {
+                  return false;
+                }
+                resolved = true;
+              }
+            }
+            if (const Expr pc = TranslateConsumerExprToProducer(
+                    m, ColumnValueExp(Col(a0, col.name)), a0, prod_body);
+                pc && rd::IsCol(pc)) {
+              if (const Column* pm = rd::LookupMemoCol(m, rd::ColOf(pc))) {
+                if (!exact(*pm)) {
+                  return false;
+                }
+                resolved = true;
+              }
+            }
+            return resolved;
+          };
           for (const Expr& e0 : SplitConjuncts(c0->scan_filter)) {
             Col col0;
             Value v0;
@@ -16011,7 +16065,8 @@ size_t OptimizeCteAnchorNode(const Memo& m,
                   v0.Collation() == v1.Collation() &&
                   rd::OneOf(v0.type, VT::kInt64, VT::kDate, VT::kTimestamp,
                             VT::kDatetime, VT::kTime, VT::kVarChar) &&
-                  v0.Collation() == 0 && !(v0 == v1)) {
+                  v0.Collation() == 0 && !(v0 == v1) &&
+                  col_compares_exactly(col0, v0)) {
                 disjoint = true;
                 break;
               }
