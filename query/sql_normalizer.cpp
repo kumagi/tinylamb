@@ -1177,7 +1177,7 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
     sources[on_idx].join_condition =
         AndExpr(sources[on_idx].join_condition, *rb_where);
   } else {
-    m.where = AndExpr(std::move(m.where), *rb_where);
+    m.where = AndExpr(*rb_where, std::move(m.where));
   }
   sources[index].table = base.table;
   sources[index].query = nullptr;
