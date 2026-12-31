@@ -2592,6 +2592,9 @@ class OocWindowSink final : public PipelineSink {
   [[nodiscard]] uint64_t RowFallbackCount() const noexcept {
     return runtime_row_fallbacks_->load(std::memory_order_relaxed);
   }
+  [[nodiscard]] size_t ParallelBufferedBytesForTest() const noexcept {
+    return parallel_buffered_bytes_.load(std::memory_order_relaxed);
+  }
   struct CallSpec {
     size_t output_idx{0};
     // A spilled window source can outlive both the sink and the optimizer.

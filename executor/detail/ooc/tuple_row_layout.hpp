@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -185,6 +186,9 @@ class TupleDataCollection {
   RetainedArenas() const noexcept {
     return retained_arenas_;
   }
+  static void SetBeforeRetainArenasReserveHookForTest(
+      std::function<void()> hook);
+  static void SetBeforeAppendTileHookForTest(std::function<void()> hook);
 
  private:
   uint8_t* AllocateRows(size_t count, size_t* out_block_idx,

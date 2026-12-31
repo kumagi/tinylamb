@@ -13,6 +13,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -7573,6 +7574,86 @@ TEST(RecursivePartitionerTest,
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before + 2U);
   EXPECT_EQ(read_tag_executed("tinylamb_swc_scatter_id"), 2U);
   EXPECT_EQ(read_tag_executed("tinylamb_swc_scatter_phys"), 1U);
+}
+
+TEST(TupleDataCollectionTest, AdoptFromStrongExceptionSafetyOnArenaReserve) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(schema));
+  auto make_coll = [&](const std::string& val) {
+    DataChunk chunk(schema, 1);
+    chunk.Append(Row({Value(std::string(val))}));
+    ooc::TupleDataCollection coll(layout);
+    EXPECT_TRUE(coll.AppendChunk(chunk));
+    return coll;
+  };
+  const std::string kDst = "destination-string-exceeds-inline-limit";
+  const std::string kSrc1 = "source-one-string-exceeds-inline-limit";
+  const std::string kSrc2 = "source-two-string-exceeds-inline-limit";
+  const std::string kSrc3 = "source-three-string-exceeds-inline-limit";
+  ooc::TupleDataCollection dst = make_coll(kDst);
+  const ScopeExit clear_hook([] {
+    ooc::TupleDataCollection::SetBeforeRetainArenasReserveHookForTest({});
+  });
+
+  bool threw_once = false;
+  ooc::TupleDataCollection::SetBeforeRetainArenasReserveHookForTest([&] {
+    if (!threw_once) {
+      threw_once = true;
+      throw std::bad_alloc();
+    }
+  });
+  {
+    ooc::TupleDataCollection src = make_coll(kSrc1);
+    EXPECT_THROW(dst.AdoptFrom(std::move(src)), std::bad_alloc);
+    EXPECT_EQ(src.RowCount(), 1U);
+    EXPECT_EQ(src.BlockCount(), 1U);
+    EXPECT_NE(src.Arena(), nullptr);
+  }
+  ooc::TupleDataCollection::SetBeforeRetainArenasReserveHookForTest({});
+
+  EXPECT_EQ(dst.RowCount(), 1U);
+  EXPECT_EQ(dst.BlockCount(), 1U);
+  EXPECT_TRUE(dst.RetainedArenas().empty());
+  DataChunk out;
+  dst.ScatterBlockToChunk(0, &out);
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_EQ(out.RowAt(0)[0], Value(std::string(kDst)));
+
+  {
+    ooc::TupleDataCollection src_nested = make_coll(kSrc2);
+    src_nested.AdoptFrom(make_coll(kSrc3));
+    ASSERT_EQ(src_nested.RetainedArenas().size(), 1U);
+    bool threw_nested = false;
+    ooc::TupleDataCollection::SetBeforeRetainArenasReserveHookForTest([&] {
+      if (!threw_nested) {
+        threw_nested = true;
+        throw std::bad_alloc();
+      }
+    });
+    EXPECT_THROW(dst.AdoptFrom(std::move(src_nested)), std::bad_alloc);
+    EXPECT_EQ(dst.RowCount(), 1U);
+    EXPECT_EQ(src_nested.RowCount(), 2U);
+    EXPECT_EQ(src_nested.RetainedArenas().size(), 1U);
+
+    dst.AdoptFrom(std::move(src_nested));
+  }
+  ooc::TupleDataCollection::SetBeforeRetainArenasReserveHookForTest({});
+
+  EXPECT_EQ(dst.RowCount(), 3U);
+  EXPECT_EQ(dst.RetainedArenas().size(), 2U);
+  std::vector<const uint8_t*> ptrs;
+  dst.BuildRowIndex(&ptrs);
+  DataChunk merged;
+  dst.GatherRowsToChunk(ptrs, &merged);
+  ASSERT_EQ(merged.Size(), 3U);
+  EXPECT_EQ(merged.RowAt(0)[0], Value(std::string(kDst)));
+  EXPECT_EQ(merged.RowAt(1)[0], Value(std::string(kSrc2)));
+  EXPECT_EQ(merged.RowAt(2)[0], Value(std::string(kSrc3)));
+
+  ooc::TupleDataCollection* self = &dst;
+  dst.AdoptFrom(std::move(*self));
+  EXPECT_EQ(dst.RowCount(), 3U);
 }
 
 }  // namespace tinylamb

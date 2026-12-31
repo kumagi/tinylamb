@@ -25,9 +25,11 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -35,10 +37,12 @@
 #include "common/parallel_work.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -2814,6 +2818,56 @@ TEST_F(ParallelPartitionWindowTest, EmptyParallelInputReleasesGrant) {
   EXPECT_TRUE(run.rows.empty());
   EXPECT_EQ(run.used_after, 0U);
   EXPECT_EQ(run.consumers_after, 0U);
+}
+
+TEST_F(ParallelPartitionWindowTest,
+       ConsumeParallelTileRollsBackCountersOnAppendOom) {
+  const std::vector<Row> rows = MakeRows(64);
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{64} << 20));
+  OocQueryMetrics metrics;
+  PipelineContext ctx(context_.get(), std::move(grant), /*worker_count=*/2);
+  OocQueryScope scope(&metrics, &ctx.grant);
+  ctx.permitted_dop = 2;
+  OocWindowSink sink(input_schema_, output_schema_, outputs_,
+                     /*preserve_input_order=*/false,
+                     /*spill_capable_plan=*/true, size_t{64} << 20);
+  ASSERT_TRUE(sink.SupportsParallelConsume());
+  ASSERT_SUCCESS(sink.Init(&ctx, 2));
+  DataChunk chunk(input_schema_, rows.size());
+  for (const Row& r : rows) {
+    chunk.Append(r);
+  }
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(chunk, arena, &tile));
+  const ScopeExit clear_hook(
+      [] { ooc::TupleDataCollection::SetBeforeAppendTileHookForTest({}); });
+
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+  const size_t after_w0 = sink.ParallelBufferedBytesForTest();
+  ASSERT_GT(after_w0, 0U);
+
+  ooc::TupleDataCollection::SetBeforeAppendTileHookForTest(
+      [] { throw std::bad_alloc(); });
+  const Status w1_st = sink.ConsumeTile(&ctx, 1, tile);
+  const size_t after_w1_fail = sink.ParallelBufferedBytesForTest();
+
+  const Status w0_st = sink.ConsumeTile(&ctx, 0, tile);
+  const size_t after_w0_fail = sink.ParallelBufferedBytesForTest();
+  ooc::TupleDataCollection::SetBeforeAppendTileHookForTest(
+      [] { throw std::length_error("oversized"); });
+  const Status w1_len_st = sink.ConsumeTile(&ctx, 1, tile);
+  ooc::TupleDataCollection::SetBeforeAppendTileHookForTest({});
+
+  EXPECT_EQ(w1_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(after_w1_fail, after_w0);
+  EXPECT_EQ(w0_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(after_w0_fail, 0U);
+  EXPECT_EQ(w1_len_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(sink.ParallelBufferedBytesForTest(), 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
 TEST_F(ParallelPartitionWindowTest, OrderDependentOrImpureWindowsStaySerial) {

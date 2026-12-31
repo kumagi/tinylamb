@@ -9490,10 +9490,13 @@ Status OocWindowSink::ConsumeParallelWindowTile(PipelineContext* ctx,
   auto reserve = [&](size_t bytes) -> bool {
     const size_t prev =
         parallel_buffered_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    ScopeExit rollback([&]() noexcept {
+      parallel_buffered_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    });
     if (TryReserveWindowBytes(ctx, prev, bytes, &*w->grant_cache)) {
+      rollback.Release();
       return true;
     }
-    parallel_buffered_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
     return false;
   };
   if (w->sorter == nullptr && w->partitioner == nullptr &&
@@ -9502,7 +9505,21 @@ Status OocWindowSink::ConsumeParallelWindowTile(PipelineContext* ctx,
     bool representable = true;
     if (!always_spill && reserve(est)) {
       const size_t before_bytes = w->tuples->MemoryBytes();
-      if (w->tuples->AppendTile(input)) {
+      const StatusOr<bool> appended = RunAllocSafeWithRollback(
+          [&]() -> StatusOr<bool> { return w->tuples->AppendTile(input); },
+          [&]() {
+            w->tuples->Clear();
+            w->grant_cache->ReleaseAll();
+            parallel_buffered_bytes_.fetch_sub(w->buffered_bytes + est,
+                                               std::memory_order_relaxed);
+            w->buffered_bytes = 0;
+          },
+          "window worker tuple append allocation failed",
+          SC::kMemoryLimitExceeded);
+      if (!appended.HasValue()) {
+        return appended.GetStatus();
+      }
+      if (appended.Value()) {
         const size_t after_bytes = w->tuples->MemoryBytes();
         const size_t actual =
             after_bytes >= before_bytes ? after_bytes - before_bytes : 0;

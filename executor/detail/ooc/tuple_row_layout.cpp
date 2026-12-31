@@ -8,6 +8,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <numeric>
 #include <type_traits>
 
@@ -25,6 +27,37 @@ namespace tinylamb::ooc {
 namespace {
 
 inline size_t AlignUp8(size_t n) noexcept { return (n + 7U) & ~size_t{7}; }
+
+struct TupleHookState {
+  std::mutex mu;
+  std::function<void()> before_retain_arenas_reserve;
+  std::function<void()> before_append_tile;
+};
+
+TupleHookState& GetTupleHookState() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): immortal singleton.
+  static auto* state = new TupleHookState();
+  return *state;
+}
+
+std::atomic<bool> g_has_before_retain_arenas_hook{false};
+std::atomic<bool> g_has_before_append_tile_hook{false};
+
+void InvokeTupleHook(const std::atomic<bool>& flag,
+                     std::function<void()> TupleHookState::* member) {
+  if (!flag.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::function<void()> hook;
+  {
+    auto& state = GetTupleHookState();
+    std::scoped_lock lk(state.mu);
+    hook = state.*member;
+  }
+  if (hook) {
+    hook();
+  }
+}
 
 // These slots are process-local. Spill still goes through the chunk codec.
 static_assert(std::is_trivially_copyable_v<Numeric128>);
@@ -261,6 +294,33 @@ bool TupleRowLayout::Initialize(std::span<const ValueType> types,
   }
   row_width_ = std::max<size_t>(8, AlignUp8(off));
   return true;
+}
+
+void TupleDataCollection::SetBeforeRetainArenasReserveHookForTest(
+    std::function<void()> hook) {
+  std::function<void()> old;
+  {
+    auto& state = GetTupleHookState();
+    std::scoped_lock lk(state.mu);
+    old = std::move(state.before_retain_arenas_reserve);
+    state.before_retain_arenas_reserve = std::move(hook);
+    g_has_before_retain_arenas_hook.store(
+        static_cast<bool>(state.before_retain_arenas_reserve),
+        std::memory_order_release);
+  }
+}
+
+void TupleDataCollection::SetBeforeAppendTileHookForTest(
+    std::function<void()> hook) {
+  std::function<void()> old;
+  {
+    auto& state = GetTupleHookState();
+    std::scoped_lock lk(state.mu);
+    old = std::move(state.before_append_tile);
+    state.before_append_tile = std::move(hook);
+    g_has_before_append_tile_hook.store(
+        static_cast<bool>(state.before_append_tile), std::memory_order_release);
+  }
 }
 
 TupleDataCollection::TupleDataCollection(TupleRowLayout layout) {
@@ -667,6 +727,9 @@ bool TupleDataCollection::AppendTile(const TileView& tile) {
     }
   }
 
+  InvokeTupleHook(g_has_before_append_tile_hook,
+                  &TupleHookState::before_append_tile);
+
   const size_t w = layout_.RowWidth();
   const size_t ncols = layout_.ColumnCount();
   size_t done = 0;
@@ -857,7 +920,7 @@ bool TupleDataCollection::AppendTile(const TileView& tile) {
 }
 
 void TupleDataCollection::AdoptFrom(TupleDataCollection&& other) {
-  if (other.Empty()) {
+  if (this == &other || other.Empty()) {
     return;
   }
   assert(layout_.RowWidth() == other.layout_.RowWidth() &&
@@ -878,8 +941,17 @@ void TupleDataCollection::AdoptFrom(TupleDataCollection&& other) {
     other.Clear();
     return;
   }
+  // Reserve all destination vectors before moving any block so the commit
+  // phase below cannot throw and leave `blocks_` pointing at unretained arenas.
+  const size_t extra_arenas =
+      other.retained_arenas_.size() + (other.arena_ != nullptr ? 1U : 0U);
   ReserveGeometric(blocks_, other.blocks_.size());
   ReserveGeometric(block_row_counts_, other.block_row_counts_.size());
+  if (extra_arenas > 0U) {
+    InvokeTupleHook(g_has_before_retain_arenas_hook,
+                    &TupleHookState::before_retain_arenas_reserve);
+    ReserveGeometric(retained_arenas_, extra_arenas);
+  }
   for (size_t i = 0; i < other.blocks_.size(); ++i) {
     blocks_.push_back(std::move(other.blocks_[i]));
     block_row_counts_.push_back(other.block_row_counts_[i]);
