@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -1767,6 +1768,189 @@ optional<BranchScalarType> BranchConstantType(const Value& v) {
       .is_unsigned = v.IsUnsigned(),
       .is_bool = v.type == VT::kInt64 && v.Collation() == 4};
 }
+
+using BranchTypeLookup =
+    std::function<optional<BranchScalarType>(const CN& column)>;
+
+bool IsSignedOrDoubleNumber(const BranchScalarType& t) {
+  return (t.type == VT::kInt64 && !t.is_unsigned && !t.is_bool) ||
+         (t.type == VT::kDouble && !t.is_float32) || t.type == VT::kNull;
+}
+
+// Static type of columns, literals, INT64/DOUBLE `+ - * /`, boolean operators
+// and COALESCE/IFNULL; nullopt (unknown) for everything else.
+optional<BranchScalarType> BranchExprType(  // NOLINT(misc-no-recursion)
+    const Expr& e, const BranchTypeLookup& lookup, size_t depth = 0) {
+  if (!e || depth > 64) {
+    return nullopt;
+  }
+  switch (e->Type()) {
+    case TT::kConstantValue:
+      return IsNonParamConstant(e)
+                 ? BranchConstantType(e->AsConstantValue().GetValue())
+                 : nullopt;
+    case TT::kColumnValue:
+      return IsStarColumn(e) ? nullopt : lookup(Col(e));
+    case TT::kBinaryExp: {
+      const auto& b = e->AsBinaryExpression();
+      const BO op = b.Op();
+      if (In(op, BO::kAnd, BO::kOr, BO::kEquals, BO::kNotEquals, BO::kLessThan,
+             BO::kLessThanEquals, BO::kGreaterThan, BO::kGreaterThanEquals,
+             BO::kIsDistinctFrom, BO::kIsNotDistinctFrom)) {
+        return BranchScalarType{.type = VT::kInt64, .is_bool = true};
+      }
+      if (!In(op, BO::kAdd, BO::kSubtract, BO::kMultiply, BO::kDivide)) {
+        return nullopt;
+      }
+      const auto l = BranchExprType(b.Left(), lookup, depth + 1);
+      const auto r = BranchExprType(b.Right(), lookup, depth + 1);
+      if (!l || !r || !IsSignedOrDoubleNumber(*l) ||
+          !IsSignedOrDoubleNumber(*r) ||
+          (l->type == VT::kNull && r->type == VT::kNull)) {
+        return nullopt;
+      }
+      const bool dbl =
+          op == BO::kDivide || l->type == VT::kDouble || r->type == VT::kDouble;
+      return BranchScalarType{.type = dbl ? VT::kDouble : VT::kInt64};
+    }
+    case TT::kFunctionCallExp: {
+      const auto& fn = e->AsFunctionCallExpression();
+      if (!IdEq(fn.FuncName(), "coalesce") && !IdEq(fn.FuncName(), "ifnull")) {
+        return nullopt;
+      }
+      optional<BranchScalarType> out;
+      for (const Expr& arg : fn.Args()) {
+        const auto at = BranchExprType(arg, lookup, depth + 1);
+        if (!at) {
+          return nullopt;
+        }
+        if (at->type == VT::kNull) {
+          continue;
+        }
+        if (out && *out != *at) {
+          return nullopt;
+        }
+        out = at;
+      }
+      return out;
+    }
+    default:
+      return nullopt;
+  }
+}
+
+// PushSharedCteRestrictions adds the consumers' restriction to a CTE body or
+// union branch, so rows (or whole groups) that every consumer would discard
+// are never evaluated. That is only sound when evaluating them could not
+// raise a hard error or observe a volatile call. Mirrors the RBO hard-throw
+// gate (CteExprHasHardThrow): subqueries, parameter slots, volatile calls,
+// CAST, unknown or partial functions, unsafe divisors, `+ - *` that
+// SafeToReduceEvaluationCount cannot prove total (INT64 and DOUBLE overflow
+// raise), SUM (INT64 overflow, infinite DOUBLE total) and aggregates other
+// than COUNT, ANY_VALUE, AVG over INT64/DOUBLE and MIN/MAX over a proven
+// scalar all fail closed.
+bool BranchExprHasHardThrow(  // NOLINT(misc-no-recursion)
+    const Expr& e, const Schema& sc, const BranchTypeLookup& lookup,
+    size_t depth = 0) {
+  if (!e) {
+    return false;
+  }
+  if (depth > 64 || ContainsQueryExpression(e) || ContainsVolatileCall(e) ||
+      ContainsParameterSlot(e)) {
+    return true;
+  }
+  if (SafeToReduceEvaluationCountWithSchema(e, sc)) {
+    return false;
+  }
+  const auto rec = [&](const Expr& ch) {
+    return BranchExprHasHardThrow(ch, sc, lookup, depth + 1);
+  };
+  switch (e->Type()) {
+    case TT::kConstantValue:
+    case TT::kColumnValue:
+      return false;
+    case TT::kBinaryExp: {
+      const auto& b = e->AsBinaryExpression();
+      const BO op = b.Op();
+      if (In(op, BO::kAnd, BO::kOr, BO::kEquals, BO::kNotEquals, BO::kLessThan,
+             BO::kLessThanEquals, BO::kGreaterThan, BO::kGreaterThanEquals,
+             BO::kIsDistinctFrom, BO::kIsNotDistinctFrom)) {
+        return rec(b.Left()) || rec(b.Right());
+      }
+      if (In(op, BO::kAdd, BO::kSubtract, BO::kMultiply)) {
+        // Only reached when SafeToReduceEvaluationCount could not prove the
+        // operation total: INT64 overflow and DOUBLE overflow both raise.
+        return true;
+      }
+      if (op == BO::kDivide && IsNonParamConstant(b.Right())) {
+        const Value& rv = b.Right()->AsConstantValue().GetValue();
+        const bool safe_div =
+            (rv.type == VT::kInt64 &&
+             (rv.IsUnsigned()
+                  ? static_cast<uint64_t>(rv.value.int_value) != 0
+                  : (rv.value.int_value != 0 && rv.value.int_value != -1))) ||
+            (rv.type == VT::kDouble && std::isfinite(rv.value.double_value) &&
+             std::abs(rv.value.double_value) >= 1.0);
+        return !safe_div || !BranchExprType(e, lookup) || rec(b.Left());
+      }
+      return true;
+    }
+    case TT::kUnaryExp: {
+      const auto& u = e->AsUnaryExpression();
+      return !In(u.Op(), UO::kNot, UO::kIsNull, UO::kIsNotNull) ||
+             rec(u.Child());
+    }
+    case TT::kAggregateExp: {
+      const auto& a = e->AsAggregateExpression();
+      const AT t = a.GetType();
+      if (!In(t, AT::kCount, AT::kAvg, AT::kMin, AT::kMax, AT::kAnyValue) ||
+          a.Having() != AggregateHavingModifier::kNone || a.HavingCondition() ||
+          a.HasWhereFilter() || !a.InnerOrderBy().empty() || a.InnerLimit() ||
+          !a.TrailingArgs().empty() || a.SecondaryArg() ||
+          a.HasInnerGroupBy() || a.GetPartialMode() != PartialAggMode::kNone ||
+          !a.Child()) {
+        return true;
+      }
+      if (IsStarColumn(a.Child())) {
+        return t != AT::kCount || a.Distinct();
+      }
+      if (rec(a.Child())) {
+        return true;
+      }
+      if (In(t, AT::kCount, AT::kAnyValue)) {
+        return false;
+      }
+      const auto at = BranchExprType(a.Child(), lookup);
+      if (!at || at->type == VT::kNull) {
+        return true;
+      }
+      if (t == AT::kAvg) {
+        return !((at->type == VT::kInt64 && !at->is_bool) ||
+                 at->type == VT::kDouble);
+      }
+      return false;
+    }
+    case TT::kCaseExp: {
+      const auto& c = e->AsCaseExpression();
+      for (const auto& [cond, val] : c.when_clauses_) {
+        if (rec(cond) || rec(val)) {
+          return true;
+        }
+      }
+      return rec(c.else_clause_);
+    }
+    case TT::kInExp:
+      return rg::any_of(ExpressionChildren(e), rec);
+    case TT::kFunctionCallExp: {
+      const auto& fn = e->AsFunctionCallExpression();
+      return (!IdEq(fn.FuncName(), "coalesce") &&
+              !IdEq(fn.FuncName(), "ifnull")) ||
+             rg::any_of(fn.Args(), rec);
+    }
+    default:
+      return true;
+  }
+}
 }  // namespace
 
 size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
@@ -2394,8 +2578,8 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
 
   auto try_push_union_branch_restrictions =
       [&](Stmt& body, const vector<CteRefSite>& sites,
-          const std::unordered_map<Str, Str>* outer_to_inner =
-              nullptr) -> bool {
+          const std::unordered_map<Str, Str>* outer_to_inner = nullptr,
+          const Stmt* grouped_body = nullptr) -> bool {
     if (!body.WithQueries().empty() || body.UnionByName() ||
         !body.OrderBy().empty() || body.HasLimit() || body.Offset() != 0 ||
         !body.DistinctOn().empty() || body.Qualify() || !IsSetOp(body) ||
@@ -2452,6 +2636,114 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
           return false;
         }
         branch_tables[bi].push_back(is.table);
+      }
+    }
+    // The pushed restriction stops evaluating every branch row (and, through
+    // `grouped_body`, every group) that all consumers discard, so refuse when
+    // evaluating one of them could raise or observe a volatile call.
+    vector<BranchTypeLookup> branch_types;
+    branch_types.reserve(branches.size());
+    for (const Stmt* br : branches) {
+      vector<Column> bcols;
+      for (const auto& is : br->Sources()) {
+        auto t = ctx.GetTable(is.table);
+        if (!t.HasValue() || !t.Value()) {
+          return false;
+        }
+        const Str qual = SourceEffectiveName(is);
+        const auto& tsc = t.Value()->GetSchema();
+        for (slot_t c = 0; c < tsc.ColumnCount(); ++c) {
+          bcols.push_back(tsc.GetColumn(c).Projected(
+              CN(qual, tsc.GetColumn(c).Name().name)));
+        }
+      }
+      const Schema bsc("", std::move(bcols));
+      BranchTypeLookup lookup =
+          [&ctx, br](const CN& c) -> optional<BranchScalarType> {
+        Str q, tname;
+        const Column* col = nullptr;
+        if (!ResolveCteSourceCol(br->Sources(), c, ctx, &q, &tname, &col)) {
+          return nullopt;
+        }
+        return BranchColumnType(*col);
+      };
+      const auto hard = [&](const Expr& e) {
+        return BranchExprHasHardThrow(e, bsc, lookup);
+      };
+      if (rg::any_of(br->SelectList(),
+                     [&](const NE& it) { return hard(it.expression); }) ||
+          hard(br->WhereClause()) || rg::any_of(br->GroupBy(), hard) ||
+          hard(br->Having()) || hard(br->Qualify()) ||
+          rg::any_of(br->Sources(),
+                     [&](const Src& s) { return hard(s.join_condition); })) {
+        return false;
+      }
+      branch_types.push_back(std::move(lookup));
+    }
+    if (grouped_body != nullptr) {
+      const Str& dalias = grouped_body->Sources().front().alias;
+      std::unordered_map<Str, BranchScalarType> out_types;
+      StrSet seen_out, dup_out;
+      for (size_t ci = 0; ci < ncols; ++ci) {
+        const Str out_key = Low(OutName(first->SelectList()[ci]));
+        if (out_key.empty()) {
+          continue;
+        }
+        if (!seen_out.insert(out_key).second) {
+          dup_out.insert(out_key);
+          continue;
+        }
+        optional<BranchScalarType> ot;
+        bool known = true;
+        for (size_t bi = 0; known && bi < branches.size(); ++bi) {
+          const auto bt = BranchExprType(
+              branches[bi]->SelectList()[ci].expression, branch_types[bi]);
+          if (!bt || (bt->type != VT::kNull && ot && *ot != *bt)) {
+            known = false;
+          } else if (bt->type != VT::kNull) {
+            ot = bt;
+          }
+        }
+        if (known && ot) {
+          out_types.emplace(out_key, *ot);
+        }
+      }
+      for (const Str& d : dup_out) {
+        out_types.erase(d);
+      }
+      vector<Column> ocols;
+      for (size_t ci = 0; ci < ncols; ++ci) {
+        const Str out_name = OutName(first->SelectList()[ci]);
+        const auto it = out_types.find(Low(out_name));
+        if (it == out_types.end() || rg::any_of(ocols, [&](const Column& oc) {
+              return IdEq(oc.Name().name, out_name);
+            })) {
+          continue;
+        }
+        Column oc(CN(dalias, out_name), it->second.type);
+        oc.SetUnsigned(it->second.is_unsigned);
+        oc.SetBool(it->second.is_bool);
+        ocols.push_back(std::move(oc));
+      }
+      const Schema osc("", std::move(ocols));
+      const BranchTypeLookup olookup =
+          [&](const CN& c) -> optional<BranchScalarType> {
+        if (!c.schema.empty() && !IdEq(c.schema, dalias)) {
+          return nullopt;
+        }
+        const auto it = out_types.find(Low(c.name));
+        return it == out_types.end() ? nullopt
+                                     : optional<BranchScalarType>(it->second);
+      };
+      const auto hard = [&](const Expr& e) {
+        return BranchExprHasHardThrow(e, osc, olookup);
+      };
+      if (rg::any_of(grouped_body->SelectList(),
+                     [&](const NE& it) { return hard(it.expression); }) ||
+          hard(grouped_body->WhereClause()) ||
+          rg::any_of(grouped_body->GroupBy(), hard) ||
+          hard(grouped_body->Having()) || hard(grouped_body->Qualify())) {
+        return false;
       }
     }
     struct BranchCol {
@@ -2746,7 +3038,7 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
           return false;
         }
         return try_push_union_branch_restrictions(*src.query, sites,
-                                                  &outer_to_inner);
+                                                  &outer_to_inner, &body);
       };
       if ((IsSetOp(body) && try_push_union_branch_restrictions(body, sites)) ||
           try_push_grouped_union_cte()) {

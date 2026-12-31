@@ -1839,13 +1839,13 @@ TEST_F(SelectRewritesTest, PushSharedCteRestrictionsThroughUnionGroupBy) {
 
   const std::string sql =
       "WITH all_sales AS ("
-      "  SELECT d_year, s_k, SUM(net_v) AS total_v "
+      "  SELECT d_year, s_k, MAX(net_v) AS total_v "
       "  FROM ("
-      "    SELECT d_year, u_s1.s_k, s_v - COALESCE(r_v, 0) AS net_v "
+      "    SELECT d_year, u_s1.s_k, COALESCE(r_v, s_v) AS net_v "
       "    FROM u_s1 JOIN u_date ON d_sk = s_d "
       "    LEFT JOIN u_r1 ON r_k = u_s1.s_k "
       "    UNION DISTINCT "
-      "    SELECT d_year, u_s2.s_k, s_v - COALESCE(r_v, 0) AS net_v "
+      "    SELECT d_year, u_s2.s_k, COALESCE(r_v, s_v) AS net_v "
       "    FROM u_s2 JOIN u_date ON d_sk = s_d "
       "    LEFT JOIN u_r2 ON r_k = u_s2.s_k"
       "  ) AS detail "
@@ -1891,7 +1891,7 @@ TEST_F(SelectRewritesTest, PushSharedCteRestrictionsThroughUnionGroupBy) {
 
   const std::string qualified_sql =
       "WITH all_sales AS ("
-      "  SELECT detail.d_year, detail.s_k, SUM(detail.net_v) AS total_v "
+      "  SELECT detail.d_year, detail.s_k, MAX(detail.net_v) AS total_v "
       "  FROM ("
       "    SELECT d1.d_year, s1.s_k, s1.s_v AS net_v "
       "    FROM u_s1 AS s1 JOIN u_date AS d1 ON d1.d_sk = s1.s_d "
@@ -1915,6 +1915,34 @@ TEST_F(SelectRewritesTest, PushSharedCteRestrictionsThroughUnionGroupBy) {
   ASSERT_NE(qinner.UnionAll()[0]->WhereClause(), nullptr);
   EXPECT_NE(qinner.UnionAll()[0]->WhereClause()->ToString().find("d2.d_year"),
             std::string::npos);
+
+  // q75's `s_v - COALESCE(r_v, 0)` can overflow INT64 and SUM can overflow
+  // too, so neither may stop being evaluated for the pruned years.
+  for (const char* body :
+       {"  SELECT d_year, s_k, MAX(net_v) AS total_v FROM ("
+        "    SELECT d_year, u_s1.s_k, s_v - COALESCE(r_v, 0) AS net_v "
+        "    FROM u_s1 JOIN u_date ON d_sk = s_d "
+        "    LEFT JOIN u_r1 ON r_k = u_s1.s_k "
+        "    UNION DISTINCT "
+        "    SELECT d_year, u_s2.s_k, s_v - COALESCE(r_v, 0) AS net_v "
+        "    FROM u_s2 JOIN u_date ON d_sk = s_d "
+        "    LEFT JOIN u_r2 ON r_k = u_s2.s_k"
+        "  ) AS detail GROUP BY d_year, s_k",
+        "  SELECT detail.d_year, detail.s_k, SUM(detail.net_v) AS total_v "
+        "  FROM ("
+        "    SELECT d1.d_year, s1.s_k, s1.s_v AS net_v "
+        "    FROM u_s1 AS s1 JOIN u_date AS d1 ON d1.d_sk = s1.s_d "
+        "    UNION ALL "
+        "    SELECT d2.d_year, s2.s_k, s2.s_v AS net_v "
+        "    FROM u_s2 AS s2 JOIN u_date AS d2 ON d2.d_sk = s2.s_d"
+        "  ) AS detail GROUP BY detail.d_year, detail.s_k"}) {
+    auto raising = ParseSelect(
+        std::string("WITH all_sales AS (") + body +
+        ") SELECT c.total_v, p.total_v FROM all_sales AS c, all_sales AS p "
+        "WHERE c.s_k = p.s_k AND c.d_year = 2002 AND p.d_year = 2001");
+    ASSERT_NE(raising, nullptr) << body;
+    EXPECT_EQ(PushSharedCteRestrictions(raising.get(), *ctx_), 0U) << body;
+  }
 }
 
 TEST_F(SelectRewritesTest,
@@ -1939,10 +1967,10 @@ TEST_F(SelectRewritesTest,
 
   const std::string sql =
       "WITH year_total AS ("
-      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total, 's' AS sale_type "
+      "  SELECT s_k AS k, d_year AS dyear, MAX(s_v) AS total, 's' AS sale_type "
       "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year "
       "  UNION ALL "
-      "  SELECT w_k AS k, d_year AS dyear, SUM(w_v) AS total, 'w' AS sale_type "
+      "  SELECT w_k AS k, d_year AS dyear, MAX(w_v) AS total, 'w' AS sale_type "
       "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY w_k, d_year"
       ") "
       "SELECT s1.k, s1.total, s2.total, w1.total, w2.total "
@@ -1996,12 +2024,23 @@ TEST_F(SelectRewritesTest,
             Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{20}),
                  Value(int64_t{30}), Value(int64_t{40})}));
 
+  // The same shape with SUM keeps every branch unfiltered: a pruned year
+  // could overflow.
+  std::string sum_sql = sql;
+  for (size_t pos = 0; (pos = sum_sql.find("MAX(", pos)) != std::string::npos;
+       pos += 4) {
+    sum_sql.replace(pos, 4, "SUM(");
+  }
+  auto sum_stmt = ParseSelect(sum_sql);
+  ASSERT_NE(sum_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(sum_stmt.get(), *ctx_), 0U);
+
   const std::string unconstrained_sql =
       "WITH year_total AS ("
-      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total, 's' AS sale_type "
+      "  SELECT s_k AS k, d_year AS dyear, MAX(s_v) AS total, 's' AS sale_type "
       "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year "
       "  UNION ALL "
-      "  SELECT w_k AS k, d_year AS dyear, SUM(w_v) AS total, 'w' AS sale_type "
+      "  SELECT w_k AS k, d_year AS dyear, MAX(w_v) AS total, 'w' AS sale_type "
       "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY w_k, d_year"
       ") "
       "SELECT s1.k FROM year_total s1, year_total s2 "
@@ -2012,11 +2051,11 @@ TEST_F(SelectRewritesTest,
 
   const std::string having_sql =
       "WITH year_total AS ("
-      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total, 's' AS sale_type "
+      "  SELECT s_k AS k, d_year AS dyear, MAX(s_v) AS total, 's' AS sale_type "
       "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year HAVING "
-      "  SUM(s_v) > 0 "
+      "  MAX(s_v) > 0 "
       "  UNION ALL "
-      "  SELECT w_k AS k, d_year AS dyear, SUM(w_v) AS total, 'w' AS sale_type "
+      "  SELECT w_k AS k, d_year AS dyear, MAX(w_v) AS total, 'w' AS sale_type "
       "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY w_k, d_year"
       ") "
       "SELECT s1.k FROM year_total s1, year_total s2 "
@@ -2039,10 +2078,10 @@ TEST_F(SelectRewritesTest,
 
   const std::string alias_mismatch_sql =
       "WITH year_total AS ("
-      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total "
+      "  SELECT s_k AS k, d_year AS dyear, MAX(s_v) AS total "
       "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year "
       "  UNION ALL "
-      "  SELECT w_k AS x, d_year AS k, SUM(w_v) AS total "
+      "  SELECT w_k AS x, d_year AS k, MAX(w_v) AS total "
       "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY k"
       ") "
       "SELECT s1.k FROM year_total s1, year_total s2 "
@@ -2053,9 +2092,9 @@ TEST_F(SelectRewritesTest,
 
   const std::string shadow_dup_sql =
       "WITH year_total AS ("
-      "  SELECT SUM(s_v) AS k, s_k AS k FROM du_s GROUP BY s_k "
+      "  SELECT MAX(s_v) AS k, s_k AS k FROM du_s GROUP BY s_k "
       "  UNION ALL "
-      "  SELECT SUM(w_v) AS k, w_k AS k FROM du_w GROUP BY w_k"
+      "  SELECT MAX(w_v) AS k, w_k AS k FROM du_w GROUP BY w_k"
       ") "
       "SELECT s1.k FROM year_total s1, year_total s2 "
       "WHERE s1.k = 10 AND s2.k = 20";
@@ -2065,10 +2104,10 @@ TEST_F(SelectRewritesTest,
 
   const std::string rollup_sql =
       "WITH year_total AS ("
-      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total "
+      "  SELECT s_k AS k, d_year AS dyear, MAX(s_v) AS total "
       "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY ROLLUP(s_k, d_year) "
       "  UNION ALL "
-      "  SELECT w_k AS k, d_year AS dyear, SUM(w_v) AS total "
+      "  SELECT w_k AS k, d_year AS dyear, MAX(w_v) AS total "
       "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY w_k, d_year"
       ") "
       "SELECT s1.k FROM year_total s1, year_total s2 "
@@ -2079,10 +2118,10 @@ TEST_F(SelectRewritesTest,
 
   const std::string branch_alias_sql =
       "WITH year_total AS ("
-      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total "
+      "  SELECT s_k AS k, d_year AS dyear, MAX(s_v) AS total "
       "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year "
       "  UNION ALL "
-      "  SELECT w_k AS wk, d_year AS my_yr, SUM(w_v) AS total "
+      "  SELECT w_k AS wk, d_year AS my_yr, MAX(w_v) AS total "
       "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY wk, my_yr"
       ") "
       "SELECT s1.k FROM year_total s1, year_total s2 "
