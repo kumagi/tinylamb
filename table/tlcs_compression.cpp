@@ -389,6 +389,10 @@ bool DecodeVarCharFrontDictImpl(U8Span enc, const uint8_t* nulls, uint32_t n,
     const uint32_t id =
         bw > 0 ? static_cast<uint32_t>(reader.ReadFast56(bw, mask)) : 0U;
     const bool non_null = (nulls == nullptr || nulls[r] == 0);
+    if (non_null && id >= ds) {
+      bytes_out->clear();
+      return false;
+    }
     const bool hit = has_sel && si < sel.size() && sel[si] == r;
     if (hit) {
       ++si;
@@ -396,7 +400,7 @@ bool DecodeVarCharFrontDictImpl(U8Span enc, const uint8_t* nulls, uint32_t n,
     const bool take = non_null && (!has_sel || hit);
     const uint32_t l = take ? dends[id + 1U] - dends[id] : 0U;
     tot += l;
-    if ((non_null && id >= ds) || tot > kMaxFrontDictBytes) {
+    if (tot > kMaxFrontDictBytes) {
       bytes_out->clear();
       return false;
     }

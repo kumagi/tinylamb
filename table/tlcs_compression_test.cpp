@@ -678,5 +678,95 @@ TEST(TlcsCompressionTest, ZstdFrameRejectsPayloadAboveCallerCapBeforeAlloc) {
   EXPECT_LE(kMaxZstdFramePayloadBytes, size_t{256} << 20U);
 }
 
+TEST(TlcsCompressionTest, FrontDictRejectsOutOfRangeDictId) {
+  auto append_u32_le = [](std::vector<uint8_t>* out, uint32_t v) {
+    out->push_back(static_cast<uint8_t>(v & 0xFFU));
+    out->push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+    out->push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+    out->push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+  };
+  auto append_varu32 = [](std::vector<uint8_t>* out, uint32_t v) {
+    while (v >= 0x80U) {
+      out->push_back(static_cast<uint8_t>((v & 0x7FU) | 0x80U));
+      v >>= 7U;
+    }
+    out->push_back(static_cast<uint8_t>(v));
+  };
+  auto build_block = [&](uint32_t ds, uint8_t bw,
+                         const std::vector<uint32_t>& ids) {
+    std::vector<uint8_t> enc;
+    append_u32_le(&enc, ds);
+    enc.push_back(bw);
+    for (uint32_t i = 0; i < ds; ++i) {
+      const std::string entry = "e" + std::to_string(i);
+      append_varu32(&enc, 0U);
+      append_varu32(&enc, static_cast<uint32_t>(entry.size()));
+      enc.insert(enc.end(), entry.begin(), entry.end());
+    }
+    uint64_t buf = 0;
+    unsigned nbits = 0;
+    for (const uint32_t id : ids) {
+      buf |= static_cast<uint64_t>(id) << nbits;
+      nbits += bw;
+      while (nbits >= 8U) {
+        enc.push_back(static_cast<uint8_t>(buf & 0xFFU));
+        buf >>= 8U;
+        nbits -= 8U;
+      }
+    }
+    if (nbits > 0U) {
+      enc.push_back(static_cast<uint8_t>(buf & 0xFFU));
+    }
+    return enc;
+  };
+  const std::vector<uint8_t> small_bad = build_block(3U, 2U, {0U, 1U, 2U, 3U});
+  const std::array<uint8_t, 4> last_null{0U, 0U, 0U, 1U};
+  const std::array<uint32_t, 2> sel_with_bad{0U, 3U};
+  const std::array<uint32_t, 1> sel_without_bad{0U};
+  std::vector<uint32_t> large_ids;
+  large_ids.reserve(34U);
+  for (uint32_t i = 0; i < 33U; ++i) {
+    large_ids.push_back(i);
+  }
+  large_ids.push_back(63U);
+  const std::vector<uint8_t> large_bad = build_block(33U, 6U, large_ids);
+  std::vector<uint8_t> out_bytes{0xAAU};
+  std::vector<char> out_chars{'x'};
+  std::vector<uint32_t> out_ends;
+
+  const bool full_ok = DecodeVarCharFrontDictBytes(
+      small_bad, nullptr, 4U, &out_bytes, &out_ends, /*lengths_only=*/false);
+  const bool full_cleared = out_bytes.empty();
+  const bool len_ok = DecodeVarCharFrontDictBytes(
+      small_bad, nullptr, 4U, &out_bytes, &out_ends, /*lengths_only=*/true);
+  const bool char_ok =
+      DecodeVarCharFrontDict(small_bad, nullptr, 4U, &out_chars, &out_ends);
+  const bool char_cleared = out_chars.empty();
+  const bool sel_bad_ok =
+      DecodeVarCharFrontDictBytes(small_bad, nullptr, 4U, &out_bytes, &out_ends,
+                                  /*lengths_only=*/false, sel_with_bad);
+  const bool sel_skip_ok =
+      DecodeVarCharFrontDictBytes(small_bad, nullptr, 4U, &out_bytes, &out_ends,
+                                  /*lengths_only=*/false, sel_without_bad);
+  const bool large_ok = DecodeVarCharFrontDictBytes(
+      large_bad, nullptr, 34U, &out_bytes, &out_ends, /*lengths_only=*/false);
+  const bool null_ok = DecodeVarCharFrontDictBytes(small_bad, last_null.data(),
+                                                   4U, &out_bytes, &out_ends,
+                                                   /*lengths_only=*/false);
+
+  EXPECT_FALSE(full_ok);
+  EXPECT_TRUE(full_cleared);
+  EXPECT_FALSE(len_ok);
+  EXPECT_FALSE(char_ok);
+  EXPECT_TRUE(char_cleared);
+  EXPECT_FALSE(sel_bad_ok);
+  EXPECT_FALSE(sel_skip_ok);
+  EXPECT_FALSE(large_ok);
+  ASSERT_TRUE(null_ok);
+  ASSERT_EQ(out_ends.size(), 4U);
+  EXPECT_EQ(std::string(out_bytes.begin(), out_bytes.end()), "e0e1e2");
+  EXPECT_EQ(out_ends[3], out_ends[2]);
+}
+
 }  // namespace
 }  // namespace tinylamb::tlcs_compression
