@@ -68,6 +68,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_compression.hpp"
+#include "table/tlcs_import.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
 #include "type/numeric.hpp"
@@ -9763,6 +9764,477 @@ TEST(TlcsFileTest, GetDirGroupSingleflightRecoversFromException) {
   EXPECT_TRUE(leader_threw);
   EXPECT_EQ(follower_idx, LSTableStore::kInvalidBlockIndex);
   EXPECT_EQ(retry_idx, 0U);
+}
+
+Schema ParallelImportParitySchema() {
+  return Schema(
+      "par_import_tbl",
+      {Column("id", ValueType::kInt64), Column("rle_key", ValueType::kInt64),
+       Column("day", ValueType::kDate), Column("tod", ValueType::kTime),
+       Column("val", ValueType::kDouble), Column("flag", ValueType::kVarChar),
+       Column("wide", ValueType::kVarChar),
+       Column("note", ValueType::kVarChar)});
+}
+
+Status FillParallelImportBlock(size_t b, uint32_t rows, ImportBlock& block) {
+  constexpr std::array<std::string_view, 4> kFlags = {"A", "B", "C", "D"};
+  block.rows = rows;
+  block.columns.assign(8, ImportColumn{});
+  for (uint32_t r = 0; r < rows; ++r) {
+    const int64_t gid = static_cast<int64_t>((b * 300U) + r);
+    block.columns[0].words.push_back(gid + 1);
+    block.columns[1].words.push_back((r / 64U) == 0U
+                                         ? static_cast<int64_t>(b)
+                                         : static_cast<int64_t>(b + 1));
+    block.columns[2].words.push_back(19000 + (gid % 400));
+    block.columns[3].words.push_back((gid % 86400) * 1'000'000'000LL);
+    double dv = static_cast<double>(gid) * 0.25 - 10.0;
+    if (b == 1 && r == 3) {
+      dv = -0.0;
+    } else if (b == 2 && r == 5) {
+      dv = std::numeric_limits<double>::quiet_NaN();
+    }
+    block.columns[4].words.push_back(std::bit_cast<int64_t>(dv));
+
+    const std::string_view flag =
+        (b < 2) ? kFlags[0] : kFlags[gid % kFlags.size()];
+    block.columns[5].bytes.insert(block.columns[5].bytes.end(), flag.begin(),
+                                  flag.end());
+    block.columns[5].ends.push_back(
+        static_cast<uint32_t>(block.columns[5].bytes.size()));
+
+    const std::string wide = "w_" + std::to_string((b * 70U) + (r % 70U));
+    block.columns[6].bytes.insert(block.columns[6].bytes.end(), wide.begin(),
+                                  wide.end());
+    block.columns[6].ends.push_back(
+        static_cast<uint32_t>(block.columns[6].bytes.size()));
+
+    const std::string note =
+        (r % 19 == 0)
+            ? std::string{}
+            : std::format(
+                  "regularly express ironic packages along block {} row {}", b,
+                  r);
+    block.columns[7].bytes.insert(block.columns[7].bytes.end(), note.begin(),
+                                  note.end());
+    block.columns[7].ends.push_back(
+        static_cast<uint32_t>(block.columns[7].bytes.size()));
+  }
+  return Status::kSuccess;
+}
+
+void WriteParallelImportFile(const std::string& prefix,
+                             const TlcsImportSource& source,
+                             const Schema& schema, std::string* path,
+                             bool* columnar_balanced) {
+  auto& budget = ProcessMemoryBudget::Global();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(ctx, schema));
+  *path = prefix + ".imp.tlcs";
+  const size_t before = budget.ColumnarUsed();
+  ASSIGN_OR_ASSERT_FAIL(
+      PendingTlcsCommit, pending,
+      WriteTlcsTempFile(ctx.txn_, table, nullptr, *path + ".tmp", {}, &source));
+  *columnar_balanced = (budget.ColumnarUsed() == before);
+  std::vector<page_id_t> stub_pids(pending.block_count);
+  std::iota(stub_pids.begin(), stub_pids.end(), page_id_t{2000});
+  ASSERT_SUCCESS(FinalizeTlcsTempFile(pending, stub_pids, 1));
+  ASSERT_SUCCESS(RenameFinalizedTlcsTemp(pending, *path));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST(TlcsFileTest, ParallelImportChunksMatchesSerialAndRoundTrips) {
+  const Schema schema = ParallelImportParitySchema();
+  constexpr size_t kBlocks = 13;
+  constexpr uint32_t kFullRows = 300;
+  constexpr uint32_t kTailRows = 37;
+  auto rows_for = [](size_t b) {
+    return b + 1 == kBlocks ? kTailRows : kFullRows;
+  };
+  const std::string p1 = "tlcs_imp_s_" + RandomString();
+  const std::string p4 = "tlcs_imp_p_" + RandomString();
+  std::string path1;
+  std::string path4;
+  bool balanced1 = false;
+  bool balanced4 = false;
+  const ScopeExit cleanup([&] {
+    RemovePinTestTlcs(p1, path1);
+    RemovePinTestTlcs(p4, path4);
+  });
+  TlcsImportSource src1{.blocks = kBlocks,
+                        .workers = 1,
+                        .read = [&](size_t b, ImportBlock& block) {
+                          return FillParallelImportBlock(b, rows_for(b), block);
+                        }};
+  size_t prep_calls = 0;
+  TlcsImportSource src4{
+      .blocks = kBlocks,
+      .workers = 4,
+      .read = [&](size_t b, ImportBlock& block) {
+        return FillParallelImportBlock(b, rows_for(b), block);
+      },
+      .prepare = [&](size_t first, size_t capacity) -> StatusOr<size_t> {
+        ++prep_calls;
+        if (first >= kBlocks) {
+          return size_t{0};
+        }
+        return std::min(capacity, kBlocks - first);
+      }};
+
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(p1, src1, schema, &path1, &balanced1));
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(p4, src4, schema, &path4, &balanced4));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f1,
+                        TlcsFile::Open(path1, schema));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f4,
+                        TlcsFile::Open(path4, schema));
+
+  EXPECT_TRUE(balanced1);
+  EXPECT_TRUE(balanced4);
+  EXPECT_GE(prep_calls, 2U);
+  EXPECT_EQ(f4->BlockCount(), kBlocks);
+  EXPECT_EQ(f1->BlockCount(), f4->BlockCount());
+  EXPECT_EQ(f4->TotalRows(), (kBlocks - 1) * kFullRows + kTailRows);
+  EXPECT_EQ(f1->TotalRows(), f4->TotalRows());
+  EXPECT_TRUE(f1->HasSerializedColumnStats());
+  EXPECT_EQ(f1->HasSerializedColumnStats(), f4->HasSerializedColumnStats());
+  EXPECT_EQ(f1->SerializedColumnStats(), f4->SerializedColumnStats());
+  ASSERT_EQ(f1->ColumnSynopses().size(), schema.ColumnCount());
+  ASSERT_EQ(f4->ColumnSynopses().size(), schema.ColumnCount());
+  for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+    EXPECT_EQ(f1->DictionaryKind(c), f4->DictionaryKind(c)) << "col=" << c;
+    const auto& d1 = f1->Dictionary(c);
+    const auto& d4 = f4->Dictionary(c);
+    EXPECT_EQ(d1.int_entries, d4.int_entries) << "col=" << c;
+    EXPECT_EQ(d1.entries, d4.entries) << "col=" << c;
+    EXPECT_EQ(d1.active, d4.active) << "col=" << c;
+    EXPECT_EQ(d1.all_single_byte, d4.all_single_byte) << "col=" << c;
+    const auto& s1 = f1->ColumnSynopses()[c];
+    const auto& s4 = f4->ColumnSynopses()[c];
+    EXPECT_EQ(s1.has_null, s4.has_null) << "col=" << c;
+    EXPECT_EQ(s1.is_monotonic, s4.is_monotonic) << "col=" << c;
+    EXPECT_EQ(s1.is_unique_nonnull, s4.is_unique_nonnull) << "col=" << c;
+    EXPECT_EQ(s1.is_identity_1_to_n, s4.is_identity_1_to_n) << "col=" << c;
+    EXPECT_EQ(s1.min_int, s4.min_int) << "col=" << c;
+    EXPECT_EQ(s1.max_int, s4.max_int) << "col=" << c;
+  }
+  EXPECT_EQ(f4->DictionaryKind(5), TlcsDictKind::kCompleteNarrow);
+  EXPECT_EQ(f4->DictionaryKind(6), TlcsDictKind::kPartialFrozen);
+  EXPECT_TRUE(f4->ColumnSynopses()[0].is_identity_1_to_n);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg1,
+                        f1->GetDirGroup(0));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg4,
+                        f4->GetDirGroup(0));
+  ASSERT_EQ(dg1->blocks.size(), kBlocks);
+  ASSERT_EQ(dg4->blocks.size(), kBlocks);
+  for (size_t b = 0; b < kBlocks; ++b) {
+    const uint32_t expected_rows = rows_for(b);
+    EXPECT_EQ(dg4->blocks[b].row_count, expected_rows);
+    for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+      const auto& m1 = dg1->blocks[b].columns[c];
+      const auto& m4 = dg4->blocks[b].columns[c];
+      EXPECT_EQ(m1.has_null, m4.has_null);
+      EXPECT_EQ(m1.has_min_max, m4.has_min_max);
+      EXPECT_EQ(m1.min_int, m4.min_int);
+      EXPECT_EQ(m1.max_int, m4.max_int);
+      EXPECT_EQ(m1.has_double_min_max, m4.has_double_min_max);
+      EXPECT_EQ(m1.has_nan, m4.has_nan);
+      EXPECT_EQ(m1.all_single_byte_varchar, m4.all_single_byte_varchar);
+      if (m1.has_double_min_max) {
+        EXPECT_EQ(std::bit_cast<uint64_t>(m1.min_double),
+                  std::bit_cast<uint64_t>(m4.min_double));
+        EXPECT_EQ(std::bit_cast<uint64_t>(m1.max_double),
+                  std::bit_cast<uint64_t>(m4.max_double));
+      }
+      if (m1.encoding == TlcsColumnEncoding::kNarrowDict ||
+          m4.encoding == TlcsColumnEncoding::kNarrowDict) {
+        EXPECT_EQ(m1.encoding, m4.encoding);
+        EXPECT_EQ(m1.is_const_code, m4.is_const_code);
+        EXPECT_EQ(m1.const_code, m4.const_code);
+        EXPECT_EQ(m1.min_code, m4.min_code);
+        EXPECT_EQ(m1.max_code, m4.max_code);
+        EXPECT_EQ(m1.dict_mask, m4.dict_mask);
+      }
+    }
+    ImportBlock expected;
+    ASSERT_SUCCESS(FillParallelImportBlock(b, expected_rows, expected));
+    for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+      ASSIGN_OR_ASSERT_FAIL(
+          TlcsFile::BufferPin, pin,
+          f4->PinBlockColumn(static_cast<uint32_t>(b), c, schema));
+      const auto& chunk = *pin.Chunk();
+      ASSERT_EQ(chunk.row_count, expected_rows);
+      for (uint32_t r = 0; r < expected_rows; ++r) {
+        ASSERT_FALSE(chunk.IsNull(r));
+        if (schema.GetColumn(c).Type() == ValueType::kVarChar) {
+          const uint32_t b0 = r > 0 ? expected.columns[c].ends[r - 1] : 0U;
+          const std::string_view exp_sv(
+              expected.columns[c].bytes.empty()
+                  ? ""
+                  : reinterpret_cast<const char*>(
+                        expected.columns[c].bytes.data()) +
+                        b0,
+              expected.columns[c].ends[r] - b0);
+          EXPECT_EQ(chunk.VarcharAt(r), exp_sv);
+        } else {
+          EXPECT_EQ(chunk.IntAt(r), expected.columns[c].words[r]);
+        }
+      }
+    }
+  }
+}
+
+TEST(TlcsFileTest, ParallelImportChunksTightBudgetAndAlwaysSpillNoLeak) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const Schema schema("par_imp_tight",
+                      {Column("id", ValueType::kInt64),
+                       Column("payload", ValueType::kVarChar)});
+  constexpr size_t kBlocks = 6;
+  constexpr uint32_t kRows = 40;
+  auto make_src = [] {
+    return TlcsImportSource{
+        .blocks = kBlocks,
+        .workers = 4,
+        .read = [](size_t b, ImportBlock& block) -> Status {
+          block.rows = kRows;
+          block.columns.assign(2, ImportColumn{});
+          for (uint32_t r = 0; r < kRows; ++r) {
+            block.columns[0].words.push_back(
+                static_cast<int64_t>((b * kRows) + r));
+            const std::string s(1024, static_cast<char>('a' + ((b + r) % 26)));
+            block.columns[1].bytes.insert(block.columns[1].bytes.end(),
+                                          s.begin(), s.end());
+            block.columns[1].ends.push_back(
+                static_cast<uint32_t>(block.columns[1].bytes.size()));
+          }
+          return Status::kSuccess;
+        }};
+  };
+  const std::string pt = "tlcs_imp_tight_" + RandomString();
+  const std::string ps = "tlcs_imp_spill_" + RandomString();
+  std::string path_t;
+  std::string path_s;
+  bool balanced_t = false;
+  bool balanced_s = false;
+  const ScopeExit cleanup([&] {
+    RemovePinTestTlcs(pt, path_t);
+    RemovePinTestTlcs(ps, path_s);
+  });
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{128} << 10,
+                      /*check_rss_pressure=*/false);
+
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(pt, make_src(), schema, &path_t, &balanced_t));
+  budget.SetTestAlwaysSpill(true);
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(ps, make_src(), schema, &path_s, &balanced_s));
+  budget.ResetTestKnobs();
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, ft,
+                        TlcsFile::Open(path_t, schema));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, fs,
+                        TlcsFile::Open(path_s, schema));
+
+  EXPECT_TRUE(balanced_t);
+  EXPECT_TRUE(balanced_s);
+  EXPECT_EQ(ft->BlockCount(), kBlocks);
+  EXPECT_EQ(fs->BlockCount(), kBlocks);
+  EXPECT_EQ(ft->TotalRows(), kBlocks * kRows);
+  EXPECT_EQ(fs->TotalRows(), kBlocks * kRows);
+  for (size_t b = 0; b < kBlocks; ++b) {
+    ASSIGN_OR_ASSERT_FAIL(
+        TlcsFile::BufferPin, pin,
+        ft->PinBlockColumn(static_cast<uint32_t>(b), 0, schema));
+    ASSERT_EQ(pin.Chunk()->row_count, kRows);
+    EXPECT_EQ(pin.Chunk()->IntAt(0), static_cast<int64_t>(b * kRows));
+    EXPECT_EQ(pin.Chunk()->IntAt(kRows - 1),
+              static_cast<int64_t>((b * kRows) + kRows - 1));
+  }
+}
+
+TEST(TlcsFileTest, ParallelImportChunksErrorsCleanTempAndBudget) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const Schema schema("par_imp_err", {Column("id", ValueType::kInt64)});
+  const std::string prefix = "tlcs_imp_err_" + RandomString();
+  const ScopeExit cleanup([&] {
+    if (auto db = Database::Create(prefix); db.HasValue()) {
+      db.Value()->DeleteAll();
+    }
+  });
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(ctx, schema));
+  const std::string tmp_io = prefix + ".io.tmp";
+  const std::string tmp_bad = prefix + ".bad.tmp";
+  const std::string tmp_oom = prefix + ".oom.tmp";
+  const std::string tmp_prep = prefix + ".prep.tmp";
+  TlcsImportSource io_src{
+      .blocks = 12,
+      .workers = 4,
+      .read = [](size_t b, ImportBlock& block) -> Status {
+        if (b == 5) {
+          return Status::kIOError;
+        }
+        block.rows = 4;
+        block.columns.assign(
+            1, ImportColumn{.words = {1, 2, 3, 4}, .bytes = {}, .ends = {}});
+        return Status::kSuccess;
+      }};
+  TlcsImportSource bad_src{
+      .blocks = 8,
+      .workers = 4,
+      .read = [](size_t b, ImportBlock& block) -> Status {
+        block.rows = (b == 3) ? 0U : 2U;
+        block.columns.assign(
+            1, ImportColumn{.words = {1, 2}, .bytes = {}, .ends = {}});
+        return Status::kSuccess;
+      }};
+  TlcsImportSource oom_src{
+      .blocks = 8,
+      .workers = 4,
+      .read = [](size_t b, ImportBlock& block) -> Status {
+        if (b == 2) {
+          throw std::bad_alloc();
+        }
+        block.rows = 2;
+        block.columns.assign(
+            1, ImportColumn{.words = {1, 2}, .bytes = {}, .ends = {}});
+        return Status::kSuccess;
+      }};
+  TlcsImportSource prep_src{
+      .blocks = 8,
+      .workers = 4,
+      .read = [](size_t, ImportBlock&) { return Status::kSuccess; },
+      .prepare = [](size_t, size_t) -> StatusOr<size_t> {
+        return Status::kIOError;
+      }};
+  const size_t before = budget.ColumnarUsed();
+
+  const auto r_io =
+      WriteTlcsTempFile(ctx.txn_, table, nullptr, tmp_io, {}, &io_src);
+  const auto r_bad =
+      WriteTlcsTempFile(ctx.txn_, table, nullptr, tmp_bad, {}, &bad_src);
+  const auto r_oom =
+      WriteTlcsTempFile(ctx.txn_, table, nullptr, tmp_oom, {}, &oom_src);
+  const auto r_prep =
+      WriteTlcsTempFile(ctx.txn_, table, nullptr, tmp_prep, {}, &prep_src);
+
+  EXPECT_EQ(r_io.GetStatus().GetCode(), StatusCode::kIOError);
+  EXPECT_EQ(r_bad.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(r_oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(r_prep.GetStatus().GetCode(), StatusCode::kIOError);
+  EXPECT_FALSE(std::filesystem::exists(tmp_io));
+  EXPECT_FALSE(std::filesystem::exists(tmp_bad));
+  EXPECT_FALSE(std::filesystem::exists(tmp_oom));
+  EXPECT_FALSE(std::filesystem::exists(tmp_prep));
+  EXPECT_EQ(budget.ColumnarUsed(), before);
+}
+
+TEST(TlcsFileTest, ParallelImportChunksRawVarCharEdgeCountsAndSubWaves) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const Schema schema("par_imp_raw", {Column("id", ValueType::kInt64),
+                                      Column("tag", ValueType::kVarChar),
+                                      Column("txt", ValueType::kVarChar)});
+  const std::string p_raw = "tlcs_imp_raw_" + RandomString();
+  const std::string p_one = "tlcs_imp_one_" + RandomString();
+  const std::string p_zero = "tlcs_imp_zero_" + RandomString();
+  std::string path_raw;
+  std::string path_one;
+  std::string path_zero;
+  bool bal_raw = false;
+  bool bal_one = false;
+  bool bal_zero = false;
+  const ScopeExit cleanup([&] {
+    RemovePinTestTlcs(p_raw, path_raw);
+    RemovePinTestTlcs(p_one, path_one);
+    RemovePinTestTlcs(p_zero, path_zero);
+  });
+  constexpr size_t kBlocks = 6;
+  constexpr uint32_t kRows = 64;
+  TlcsImportSource raw_src{
+      .blocks = kBlocks,
+      .workers = 4,
+      .read = [](size_t b, ImportBlock& block) -> Status {
+        block.rows = kRows;
+        block.columns.assign(3, ImportColumn{});
+        for (uint32_t r = 0; r < kRows; ++r) {
+          const int64_t gid = static_cast<int64_t>((b * kRows) + r);
+          block.columns[0].words.push_back(gid);
+          const std::string_view tag = "K";
+          block.columns[1].bytes.insert(block.columns[1].bytes.end(),
+                                        tag.begin(), tag.end());
+          block.columns[1].ends.push_back(
+              static_cast<uint32_t>(block.columns[1].bytes.size()));
+          const std::string txt =
+              (b == 5) ? std::string{}
+                       : std::string(1024, 'x') + std::to_string(gid);
+          block.columns[2].bytes.insert(block.columns[2].bytes.end(),
+                                        txt.begin(), txt.end());
+          block.columns[2].ends.push_back(
+              static_cast<uint32_t>(block.columns[2].bytes.size()));
+        }
+        return Status::kSuccess;
+      }};
+  TlcsImportSource one_src{.blocks = 1,
+                           .workers = 4,
+                           .read = [](size_t, ImportBlock& block) -> Status {
+                             block.rows = 1;
+                             block.columns.assign(3, ImportColumn{});
+                             block.columns[0].words.push_back(42);
+                             block.columns[1].ends.push_back(0);
+                             block.columns[2].ends.push_back(0);
+                             return Status::kSuccess;
+                           }};
+  TlcsImportSource zero_src{.blocks = 0, .workers = 4, .read = {}};
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{1} << 20,
+                      /*check_rss_pressure=*/false);
+  ScopedEnvVar disable_comp("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(p_raw, raw_src, schema, &path_raw, &bal_raw));
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(p_one, one_src, schema, &path_one, &bal_one));
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(p_zero, zero_src, schema, &path_zero, &bal_zero));
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f_raw,
+                        TlcsFile::Open(path_raw, schema));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f_one,
+                        TlcsFile::Open(path_one, schema));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f_zero,
+                        TlcsFile::Open(path_zero, schema));
+
+  EXPECT_TRUE(bal_raw);
+  EXPECT_TRUE(bal_one);
+  EXPECT_TRUE(bal_zero);
+  EXPECT_EQ(f_raw->BlockCount(), kBlocks);
+  EXPECT_EQ(f_raw->TotalRows(), kBlocks * kRows);
+  EXPECT_EQ(f_one->BlockCount(), 1U);
+  EXPECT_EQ(f_one->TotalRows(), 1U);
+  EXPECT_EQ(f_zero->BlockCount(), 0U);
+  EXPECT_EQ(f_zero->TotalRows(), 0U);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg,
+                        f_raw->GetDirGroup(0));
+  EXPECT_EQ(dg->blocks[5].columns[2].encoding, TlcsColumnEncoding::kVarChar);
+  EXPECT_EQ(dg->blocks[5].columns[2].data_size, 0U);
+  EXPECT_EQ(dg->blocks[5].columns[2].aux_size, kRows * 4U);
+  ASSIGN_OR_ASSERT_FAIL(TlcsFile::BufferPin, p4,
+                        f_raw->PinBlockColumn(4, 2, schema));
+  EXPECT_EQ(p4.Chunk()->VarcharAt(0), std::string(1024, 'x') + "256");
+  ASSIGN_OR_ASSERT_FAIL(TlcsFile::BufferPin, p5,
+                        f_raw->PinBlockColumn(5, 2, schema));
+  EXPECT_EQ(p5.Chunk()->VarcharAt(0), "");
+  ASSIGN_OR_ASSERT_FAIL(TlcsFile::BufferPin, po,
+                        f_one->PinBlockColumn(0, 0, schema));
+  EXPECT_EQ(po.Chunk()->IntAt(0), 42);
 }
 
 }  // namespace

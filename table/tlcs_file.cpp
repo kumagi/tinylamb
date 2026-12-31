@@ -100,6 +100,16 @@ Status Require(bool ok, const char* m) {
 constexpr bool InWindow(uint64_t off, uint64_t sz, uint64_t limit) noexcept {
   return sz == 0 || (off <= limit && sz <= limit - off);
 }
+constexpr size_t SatAdd(size_t a, size_t b) noexcept {
+  return std::numeric_limits<size_t>::max() - a < b
+             ? std::numeric_limits<size_t>::max()
+             : a + b;
+}
+constexpr size_t SatMul(size_t a, size_t b) noexcept {
+  return (a != 0 && std::numeric_limits<size_t>::max() / a < b)
+             ? std::numeric_limits<size_t>::max()
+             : a * b;
+}
 constexpr bool IsByteStringType(ValueType t) noexcept {
   return t == ValueType::kVarChar || t == ValueType::kBytes;
 }
@@ -1028,15 +1038,13 @@ void PackForBytes(std::span<const int64_t> vals, int64_t for_base, uint8_t fw,
   }
 }
 
-Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
-                            WriterColState& st, const WriteOpts& opts,
-                            std::vector<uint8_t>& s1, std::vector<uint8_t>& s2,
-                            Meta* m) {
+void InitColumnMeta(const WriterColBuf& col, const LSTableDecimalSpec& decimal,
+                    Meta* m) noexcept {
   *m = Meta{};
   m->type = col.type;
   m->is_unsigned = col.is_unsigned;
-  m->decimal_kind = st.decimal.kind;
-  m->decimal_scale = st.decimal.scale;
+  m->decimal_kind = decimal.kind;
+  m->decimal_scale = decimal.scale;
   m->has_null = col.has_null;
   m->has_min_max = col.has_min_max;
   m->has_double_min_max = col.has_double_min_max;
@@ -1046,48 +1054,40 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
   m->max_int = col.max_int;
   m->min_double = col.min_double;
   m->max_double = col.max_double;
-  if (n == 0) {
-    m->encoding = Enc::kConstNull;
-    return Status::kSuccess;
-  }
-  if (col.has_null) {
-    col.nulls.resize(n, 0);
-    std::span<const uint8_t> nsrc(col.nulls);
-    if (!opts.disable_comp &&
-        tlcs_compression::TryEncodeCompactNulls(col.nulls, &s1)) {
-      nsrc = s1;
-    }
+}
+
+Status WriteColumnData(BufferedSeqWriter& w, Meta* m, Enc enc, const void* dp,
+                       uint64_t ds, const void* ap = nullptr, uint64_t as = 0) {
+  m->encoding = enc;
+  if (ds > 0) {
     RETURN_IF_FAIL(w.AlignTo8());
-    m->nulls_offset = w.Offset();
-    m->nulls_size = nsrc.size();
-    RETURN_IF_FAIL(w.Append(nsrc.data(), nsrc.size()));
+    m->data_offset = w.Offset();
+    m->data_size = ds;
+    RETURN_IF_FAIL(w.Append(dp, ds));
   }
-  if (!col.has_nonnull) {
-    m->encoding = IsIntLikeType(col.type) ? Enc::kFor : Enc::kConstNull;
-    return Status::kSuccess;
+  if (as > 0) {
+    RETURN_IF_FAIL(w.AlignTo8());
+    m->aux_offset = w.Offset();
+    m->aux_size = as;
+    RETURN_IF_FAIL(w.Append(ap, as));
   }
+  return Status::kSuccess;
+}
+
+// Attempts table-shared online dictionary encoding (`kNarrowDict`) for a
+// non-empty column containing at least one non-NULL cell, updating `st.dict`
+// in strict block order. Returns true when encoded (writing codes into `s1`
+// unless `m->is_const_code && !opts.disable_comp`).
+bool TryEncodeColumnWithDict(const WriterColBuf& col, uint32_t n,
+                             const WriteOpts& opts, WriterColState& st,
+                             std::vector<uint8_t>& s1, Meta* m,
+                             bool* prefer_rle_out, bool* force_pax_out) {
   const uint8_t* np = col.has_null ? col.nulls.data() : nullptr;
-  auto write_data = [&](Enc enc, const void* dp, uint64_t ds,
-                        const void* ap = nullptr, uint64_t as = 0) -> Status {
-    m->encoding = enc;
-    if (ds > 0) {
-      RETURN_IF_FAIL(w.AlignTo8());
-      m->data_offset = w.Offset();
-      m->data_size = ds;
-      RETURN_IF_FAIL(w.Append(dp, ds));
-    }
-    if (as > 0) {
-      RETURN_IF_FAIL(w.AlignTo8());
-      m->aux_offset = w.Offset();
-      m->aux_size = as;
-      RETURN_IF_FAIL(w.Append(ap, as));
-    }
-    return Status::kSuccess;
-  };
   const bool force_pax_scheme =
       !opts.disable_comp && !opts.disable_pax &&
       ForceSchemeMatchesColumnType(opts.raw_force_scheme, col.type,
                                    st.decimal.kind);
+  *force_pax_out = force_pax_scheme;
   auto allow = [&](Enc e) { return !opts.forced || *opts.forced == e; };
 
   // Prefer PAX-native RLE over per-row kNarrowDict codes when an auto-selected
@@ -1125,6 +1125,7 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
       }
     }
   }
+  *prefer_rle_out = prefer_rle_over_dict;
 
   if (!prefer_rle_over_dict && !force_pax_scheme &&
       !IsTimestampType(col.type) && col.type != ValueType::kNumeric &&
@@ -1153,12 +1154,21 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
           m->const_code = m->min_code;
         }
       }
-      if (m->is_const_code && !opts.disable_comp) {
-        return write_data(Enc::kNarrowDict, nullptr, 0);
-      }
-      return write_data(Enc::kNarrowDict, s1.data(), s1.size());
+      return true;
     }
   }
+  return false;
+}
+
+template <typename EmitFn>
+Status EncodeColumnNonDict(const WriterColBuf& col, uint32_t n,
+                           const LSTableDecimalSpec& decimal,
+                           const WriteOpts& opts, bool prefer_rle_over_dict,
+                           bool force_pax_scheme, PaxColumnSchemeHint* pax_hint,
+                           std::vector<uint8_t>& s1, std::vector<uint8_t>& s2,
+                           Meta* m, EmitFn&& write_data) {
+  const uint8_t* np = col.has_null ? col.nulls.data() : nullptr;
+  auto allow = [&](Enc e) { return !opts.forced || *opts.forced == e; };
 
   Enc best_enc{};
   uint64_t best_sz = 0;
@@ -1205,7 +1215,7 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
     return write_data(Enc::kFor, s1.data(), s1.size());
   }
 
-  if (IsDec128Kind(st.decimal.kind)) {
+  if (IsDec128Kind(decimal.kind)) {
     // TLCS v4 Decimal128 SoA layout: n * LE uint64 lo (sign-extended from
     // int64 on decode when sub == 8), followed by n * LE int64 hi when any
     // non-NULL row falls outside signed int64 (sub == 16).
@@ -1238,9 +1248,9 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
     return write_data(Enc::kFor, s1.data(), s1.size());
   }
 
-  if (IsInt64Storage(col.type, st.decimal.kind) ||
+  if (IsInt64Storage(col.type, decimal.kind) ||
       col.type == ValueType::kDouble) {
-    const bool is_int = IsInt64Storage(col.type, st.decimal.kind);
+    const bool is_int = IsInt64Storage(col.type, decimal.kind);
     const uint64_t span = is_int ? static_cast<uint64_t>(col.max_int) -
                                        static_cast<uint64_t>(col.min_int)
                                  : 0;
@@ -1258,7 +1268,7 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
     if (force_pax_scheme) {
       if (SerializePaxNativeBlock(
               EncodePaxNativeNumericBlock(col.type, is_int && col.is_unsigned,
-                                          col.ints, col.nulls, &st.pax_hint),
+                                          col.ints, col.nulls, pax_hint),
               &s2)) {
         m->for_width = 0;
         return write_data(Enc::kPaxNativeNumeric, s2.data(), s2.size());
@@ -1271,13 +1281,13 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
       PaxColumnSchemeHint rle_hint{.valid = true,
                                    .scheme = PaxChunk::Scheme::kRle,
                                    .blocks_since_probe = 0};
-      PaxColumnSchemeHint* pax_hint =
-          (auto_comp && prefer_rle_over_dict) ? &rle_hint : &st.pax_hint;
+      PaxColumnSchemeHint* eff_pax_hint =
+          (auto_comp && prefer_rle_over_dict) ? &rle_hint : pax_hint;
       if (((auto_comp && !opts.disable_pax) ||
            opts.forced == Enc::kPaxNativeNumeric) &&
           SerializePaxNativeBlock(
               EncodePaxNativeNumericBlock(col.type, is_int && col.is_unsigned,
-                                          col.ints, col.nulls, pax_hint),
+                                          col.ints, col.nulls, eff_pax_hint),
               &s2)) {
         pick(Enc::kPaxNativeNumeric, is_int);
       }
@@ -1322,7 +1332,7 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
   if (force_pax_scheme) {
     if (SerializePaxNativeBlock(
             EncodePaxNativeVarcharBlock(col.vbytes, col.vends, col.nulls, n,
-                                        &st.pax_hint),
+                                        pax_hint),
             &s2)) {
       return write_data(Enc::kPaxNativeVarChar, s2.data(), s2.size());
     }
@@ -1369,7 +1379,7 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
           allow(Enc::kPaxNativeVarChar) &&
           SerializePaxNativeBlock(
               EncodePaxNativeVarcharBlock(col.vbytes, col.vends, col.nulls, n,
-                                          &st.pax_hint),
+                                          pax_hint),
               &s2)) {
         pick(Enc::kPaxNativeVarChar, false);
       }
@@ -1392,6 +1402,49 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
   }
   return write_data(Enc::kVarChar, col.vbytes.data(), col.vbytes.size(),
                     s1.data(), s1.size());
+}
+
+Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
+                            WriterColState& st, const WriteOpts& opts,
+                            std::vector<uint8_t>& s1, std::vector<uint8_t>& s2,
+                            Meta* m) {
+  InitColumnMeta(col, st.decimal, m);
+  if (n == 0) {
+    m->encoding = Enc::kConstNull;
+    return Status::kSuccess;
+  }
+  if (col.has_null) {
+    col.nulls.resize(n, 0);
+    std::span<const uint8_t> nsrc(col.nulls);
+    if (!opts.disable_comp &&
+        tlcs_compression::TryEncodeCompactNulls(col.nulls, &s1)) {
+      nsrc = s1;
+    }
+    RETURN_IF_FAIL(w.AlignTo8());
+    m->nulls_offset = w.Offset();
+    m->nulls_size = nsrc.size();
+    RETURN_IF_FAIL(w.Append(nsrc.data(), nsrc.size()));
+  }
+  if (!col.has_nonnull) {
+    m->encoding = IsIntLikeType(col.type) ? Enc::kFor : Enc::kConstNull;
+    return Status::kSuccess;
+  }
+  auto write_data = [&](Enc enc, const void* dp, uint64_t ds,
+                        const void* ap = nullptr, uint64_t as = 0) -> Status {
+    return WriteColumnData(w, m, enc, dp, ds, ap, as);
+  };
+  bool prefer_rle_over_dict = false;
+  bool force_pax_scheme = false;
+  if (TryEncodeColumnWithDict(col, n, opts, st, s1, m, &prefer_rle_over_dict,
+                              &force_pax_scheme)) {
+    if (m->is_const_code && !opts.disable_comp) {
+      return write_data(Enc::kNarrowDict, nullptr, 0);
+    }
+    return write_data(Enc::kNarrowDict, s1.data(), s1.size());
+  }
+  return EncodeColumnNonDict(col, n, st.decimal, opts, prefer_rle_over_dict,
+                             force_pax_scheme, &st.pax_hint, s1, s2, m,
+                             write_data);
 }
 
 void SerializeMeta(std::string& dst, const Meta& m) {
@@ -7176,6 +7229,22 @@ struct WriteAccum {
     }
   }
 
+  Status CommitBlockMeta(uint32_t rows, bool any_null,
+                         std::span<const Meta> metas) {
+    AppendAll(grp_body, rows, static_cast<uint8_t>(any_null ? 1 : 0));
+    for (const auto& m : metas) {
+      SerializeMeta(grp_body, m);
+    }
+    grp_pids.push_back(0);
+    pc.block_row_counts.push_back(rows);
+    pc.total_rows += rows;
+    ++pc.block_count;
+    if (grp_pids.size() >= TlcsFile::kDirGroupSize) {
+      return FlushDirGroup(w, grp_pids, grp_body, &pc.dir_groups);
+    }
+    return Status::kSuccess;
+  }
+
   Status Flush(bool force = false) {
     if (cur_rows == 0 || (!force && cur_rows < RowPage::kMaxColumnarRows)) {
       return Status::kSuccess;
@@ -7199,19 +7268,9 @@ struct WriteAccum {
     if (collect_parachute) {
       parachute->EndBlock();
     }
-    AppendAll(grp_body, cur_rows, static_cast<uint8_t>(any_null ? 1 : 0));
-    for (const auto& m : metas) {
-      SerializeMeta(grp_body, m);
-    }
-    grp_pids.push_back(0);
-    pc.block_row_counts.push_back(cur_rows);
-    pc.total_rows += cur_rows;
-    ++pc.block_count;
+    const uint32_t rows = cur_rows;
     cur_rows = 0;
-    if (grp_pids.size() >= TlcsFile::kDirGroupSize) {
-      return FlushDirGroup(w, grp_pids, grp_body, &pc.dir_groups);
-    }
-    return Status::kSuccess;
+    return CommitBlockMeta(rows, any_null, metas);
   }
 
   Status AddRow(const Row& row) {
@@ -7279,9 +7338,339 @@ Status ValidateImportBlock(const Schema& schema, const ImportBlock& ib) {
   return Status::kSuccess;
 }
 
+struct StagedImportBlock {
+  uint32_t rows{0};
+  size_t raw_bytes{0};
+  std::vector<WriterColBuf> cols;
+};
+
+struct EncodedImportCol {
+  Meta meta;
+  bool dict_encoded{false};
+  bool prefer_rle{false};
+  bool force_pax{false};
+  bool use_raw_vbytes{false};
+  PaxColumnSchemeHint hint_after{};
+  std::vector<uint8_t> data;
+  std::vector<uint8_t> aux;
+};
+
+struct EncodedImportBlock {
+  std::vector<EncodedImportCol> cols;
+};
+
+constexpr bool PaxHintChanged(const PaxColumnSchemeHint& before,
+                              const PaxColumnSchemeHint& after) noexcept {
+  return before.valid != after.valid || before.scheme != after.scheme ||
+         before.blocks_since_probe != after.blocks_since_probe;
+}
+
+constexpr size_t kMinImportParallelWindowBytes = size_t{256} << 10;
+constexpr size_t kMaxImportParallelWindowBytes = size_t{768} << 20;
+
+size_t ComputeImportParallelHeadroomBytes() noexcept {
+  const auto& budget = Budget::Global();
+  if (budget.AlwaysSpillEnabled()) {
+    return 0;
+  }
+  const size_t headroom = budget.ReserveHeadroom(MemoryPoolKind::kColumnar);
+  return std::min(headroom / 2, kMaxImportParallelWindowBytes);
+}
+
+size_t EstimateImportEncodedBytes(size_t raw_bytes, slot_t cc,
+                                  const WriteOpts& opts) noexcept {
+  const bool forced_any =
+      opts.forced.has_value() ||
+      (!opts.disable_comp && !opts.disable_pax &&
+       opts.raw_force_scheme != nullptr && opts.raw_force_scheme[0] != '\0');
+  return forced_any ? SatAdd(SatMul(raw_bytes, size_t{2}),
+                             SatMul(size_t{cc}, size_t{4096}))
+                    : SatAdd(raw_bytes, SatMul(size_t{cc}, size_t{256}));
+}
+
+void StageImportBlock(const Schema& schema, ImportBlock&& ib,
+                      StagedImportBlock* out) {
+  const slot_t cc = schema.ColumnCount();
+  const uint32_t n = ib.rows;
+  out->rows = n;
+  out->raw_bytes = 0;
+  out->cols.resize(cc);
+  for (slot_t c = 0; c < cc; ++c) {
+    const ValueType vt = schema.GetColumn(c).Type();
+    WriterColBuf& col = out->cols[c];
+    col.Reset(vt, /*u=*/false);
+    col.has_nonnull = true;
+    ImportColumn& ic = ib.columns[c];
+    if (IsIntLikeType(vt)) {
+      col.ints = std::move(ic.words);
+      for (uint32_t r = 0; r < n; ++r) {
+        const int64_t iv = col.ints[r];
+        col.min_int = std::min(col.min_int, iv);
+        col.max_int = std::max(col.max_int, iv);
+      }
+      col.has_min_max = true;
+      out->raw_bytes =
+          SatAdd(out->raw_bytes, SatMul(col.ints.size(), sizeof(int64_t)));
+    } else if (vt == ValueType::kDouble) {
+      col.ints = std::move(ic.words);
+      for (uint32_t r = 0; r < n; ++r) {
+        const auto dv = std::bit_cast<double>(col.ints[r]);
+        if (std::isnan(dv)) {
+          col.has_nan = true;
+        } else {
+          col.min_double = std::min(col.min_double, dv);
+          col.max_double = std::max(col.max_double, dv);
+          col.has_double_min_max = true;
+        }
+      }
+      out->raw_bytes =
+          SatAdd(out->raw_bytes, SatMul(col.ints.size(), sizeof(int64_t)));
+    } else {
+      col.vbytes = std::move(ic.bytes);
+      col.vends = std::move(ic.ends);
+      uint32_t prev = 0;
+      for (uint32_t r = 0; r < n; ++r) {
+        const uint32_t end = col.vends[r];
+        if (end - prev != 1U) {
+          col.all_single_byte = false;
+          break;
+        }
+        prev = end;
+      }
+      out->raw_bytes = SatAdd(
+          out->raw_bytes, SatAdd(col.vbytes.size(),
+                                 SatMul(col.vends.size(), sizeof(uint32_t))));
+    }
+  }
+}
+
+void FeedImportStatsAndSynopsis(const StagedImportBlock& sb, WriteAccum& ctx) {
+  const slot_t cc = ctx.pc.schema.ColumnCount();
+  const uint32_t n = sb.rows;
+  for (uint32_t r = 0; r < n; ++r) {
+    ctx.stats.BeginRow();
+    for (slot_t c = 0; c < cc; ++c) {
+      const WriterColBuf& col = sb.cols[c];
+      if (IsIntLikeType(col.type)) {
+        const int64_t iv = col.ints[r];
+        ctx.stats.AddInt(c, iv, /*is_unsigned=*/false);
+        ctx.states[c].synopsis.AddInt(iv);
+      } else if (col.type == ValueType::kDouble) {
+        ctx.stats.AddDouble(c, std::bit_cast<double>(col.ints[r]));
+      } else {
+        const uint32_t b0 = r > 0 ? col.vends[r - 1] : 0U;
+        const char* base =
+            col.vbytes.empty()
+                ? ""
+                : reinterpret_cast<const char*>(col.vbytes.data());
+        ctx.stats.AddVarChar(c, std::string_view(base + b0, col.vends[r] - b0),
+                             /*is_json=*/false);
+      }
+    }
+    ctx.stats.EndRow();
+  }
+}
+
+Status FlushStagedBlockSerial(StagedImportBlock& sb, WriteAccum& ctx) {
+  try {
+    FeedImportStatsAndSynopsis(sb, ctx);
+    ctx.cols.swap(sb.cols);
+    ctx.cur_rows = sb.rows;
+    sb = StagedImportBlock{};
+    return ctx.Flush(true);
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+}
+
+Status EncodeAndWriteImportSubWave(std::vector<StagedImportBlock>& staged,
+                                   size_t sub, size_t sub_len, size_t workers,
+                                   WriteAccum& ctx,
+                                   ProcessMemoryCharge* raw_charge,
+                                   size_t* wave_max_block_bytes) {
+  const slot_t cc = ctx.pc.schema.ColumnCount();
+  std::vector<EncodedImportBlock> encoded;
+  std::vector<PaxColumnSchemeHint> hint_snapshot;
+  std::vector<Status> enc_err;
+  std::vector<Meta> metas;
+  try {
+    encoded.resize(sub_len);
+    for (EncodedImportBlock& eb : encoded) {
+      eb.cols.resize(cc);
+    }
+    hint_snapshot.resize(cc);
+    enc_err.resize(sub_len, Status::kSuccess);
+    metas.resize(cc);
+    std::vector<uint8_t> dict_scratch;
+    for (size_t k = 0; k < sub_len; ++k) {
+      const StagedImportBlock& sb = staged[sub + k];
+      for (slot_t c = 0; c < cc; ++c) {
+        EncodedImportCol& ec = encoded[k].cols[c];
+        InitColumnMeta(sb.cols[c], ctx.states[c].decimal, &ec.meta);
+        if (TryEncodeColumnWithDict(sb.cols[c], sb.rows, ctx.wopt,
+                                    ctx.states[c], dict_scratch, &ec.meta,
+                                    &ec.prefer_rle, &ec.force_pax)) {
+          ec.dict_encoded = true;
+          ec.meta.encoding = Enc::kNarrowDict;
+          if (!(ec.meta.is_const_code && !ctx.wopt.disable_comp)) {
+            ec.data.swap(dict_scratch);
+          }
+        }
+      }
+    }
+    for (slot_t c = 0; c < cc; ++c) {
+      hint_snapshot[c] = ctx.states[c].pax_hint;
+    }
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+
+  const size_t enc_team = std::min(workers, sub_len + 1);
+  std::atomic<size_t> next_k{0};
+  std::atomic<bool> cancel{false};
+  Status stats_err = Status::kSuccess;
+  const Status par_st = RunParallelTasks(enc_team, [&](size_t worker_id) {
+    if (worker_id == 0) {
+      try {
+        for (size_t k = 0; k < sub_len; ++k) {
+          if (cancel.load(std::memory_order_relaxed)) {
+            return;
+          }
+          if (Status st = Transaction::CheckThreadStatementTimeout();
+              !st.ok()) {
+            stats_err = std::move(st);
+            cancel.store(true, std::memory_order_relaxed);
+            return;
+          }
+          FeedImportStatsAndSynopsis(staged[sub + k], ctx);
+        }
+      } catch (const std::bad_alloc&) {
+        stats_err = Status::kMemoryLimitExceeded;
+        cancel.store(true, std::memory_order_relaxed);
+        return;
+      }
+    }
+    std::vector<uint8_t> s1;
+    std::vector<uint8_t> s2;
+    while (!cancel.load(std::memory_order_relaxed)) {
+      const size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+      if (k >= sub_len) {
+        break;
+      }
+      if (Status st = Transaction::CheckThreadStatementTimeout(); !st.ok()) {
+        enc_err[k] = std::move(st);
+        cancel.store(true, std::memory_order_relaxed);
+        break;
+      }
+      const StagedImportBlock& sb = staged[sub + k];
+      try {
+        for (slot_t c = 0; c < cc; ++c) {
+          if (cancel.load(std::memory_order_relaxed)) {
+            break;
+          }
+          EncodedImportCol& ec = encoded[k].cols[c];
+          if (ec.dict_encoded) {
+            continue;
+          }
+          const WriterColBuf& col = sb.cols[c];
+          PaxColumnSchemeHint local_hint = hint_snapshot[c];
+          auto emit = [&](Enc enc, const void* dp, uint64_t ds,
+                          const void* ap = nullptr, uint64_t as = 0) -> Status {
+            ec.meta.encoding = enc;
+            if (ds > 0) {
+              if (enc == Enc::kVarChar && dp == col.vbytes.data()) {
+                ec.use_raw_vbytes = true;
+              } else {
+                const auto* p = static_cast<const uint8_t*>(dp);
+                ec.data.assign(p, p + static_cast<size_t>(ds));
+              }
+            }
+            if (as > 0) {
+              const auto* p = static_cast<const uint8_t*>(ap);
+              ec.aux.assign(p, p + static_cast<size_t>(as));
+            }
+            return Status::kSuccess;
+          };
+          if (Status st = EncodeColumnNonDict(
+                  col, sb.rows, ctx.states[c].decimal, ctx.wopt, ec.prefer_rle,
+                  ec.force_pax, &local_hint, s1, s2, &ec.meta, emit);
+              !st.ok()) {
+            enc_err[k] = std::move(st);
+            cancel.store(true, std::memory_order_relaxed);
+            break;
+          }
+          ec.hint_after = local_hint;
+        }
+      } catch (const std::bad_alloc&) {
+        enc_err[k] = Status::kMemoryLimitExceeded;
+        cancel.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+  });
+  for (size_t k = 0; k < sub_len; ++k) {
+    RETURN_IF_FAIL(enc_err[k]);
+  }
+  RETURN_IF_FAIL(stats_err);
+  RETURN_IF_FAIL(par_st);
+
+  const bool collect_parachute =
+      ctx.parachute != nullptr && !ctx.parachute->Empty();
+  try {
+    for (size_t k = 0; k < sub_len; ++k) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      StagedImportBlock& sb = staged[sub + k];
+      const uint32_t n = sb.rows;
+      if (collect_parachute) {
+        ctx.parachute->BeginBlock(n);
+      }
+      size_t actual_enc = 0;
+      for (slot_t c = 0; c < cc; ++c) {
+        const WriterColBuf& col = sb.cols[c];
+        if (collect_parachute && ctx.parachute->NeedsChildColumn(c)) {
+          ctx.parachute->ObserveBlockColumn(c, col.ints, col.nulls, n);
+        }
+        EncodedImportCol& ec = encoded[k].cols[c];
+        metas[c] = ec.meta;
+        const void* dp = ec.use_raw_vbytes
+                             ? static_cast<const void*>(col.vbytes.data())
+                             : static_cast<const void*>(ec.data.data());
+        const uint64_t ds =
+            ec.use_raw_vbytes ? col.vbytes.size() : ec.data.size();
+        const void* ap = ec.aux.empty() ? nullptr : ec.aux.data();
+        RETURN_IF_FAIL(WriteColumnData(ctx.w, &metas[c], ec.meta.encoding, dp,
+                                       ds, ap, ec.aux.size()));
+        actual_enc = SatAdd(actual_enc, SatAdd(ec.data.size(), ec.aux.size()));
+        if (!ec.dict_encoded &&
+            PaxHintChanged(hint_snapshot[c], ec.hint_after)) {
+          ctx.states[c].pax_hint = ec.hint_after;
+        }
+      }
+      if (collect_parachute) {
+        ctx.parachute->EndBlock();
+      }
+      RETURN_IF_FAIL(ctx.CommitBlockMeta(n, /*any_null=*/false, metas));
+      const size_t sb_raw = sb.raw_bytes;
+      *wave_max_block_bytes =
+          std::max(*wave_max_block_bytes, SatAdd(sb_raw, actual_enc));
+      encoded[k] = EncodedImportBlock{};
+      sb = StagedImportBlock{};
+      if (raw_charge != nullptr) {
+        raw_charge->Release(sb_raw);
+      }
+    }
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+  return Status::kSuccess;
+}
+
 Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
   if (chunks.blocks > UINT32_MAX) {
     return Status::kTooBigData;
+  }
+  if (chunks.blocks > 0 && !chunks.read) {
+    return BadArg("tlcs import missing block reader");
   }
   const slot_t cc = ctx.pc.schema.ColumnCount();
   for (slot_t c = 0; c < cc; ++c) {
@@ -7294,62 +7683,182 @@ Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
       return BadArg("tlcs import unsupported column schema");
     }
   }
-  const size_t workers = std::clamp(chunks.workers, size_t{1}, size_t{64});
-  const size_t wave = workers * 2;
-  std::vector<ImportBlock> ibuf(wave);
-  Status err = Status::kSuccess;
+  constexpr size_t kMinEstBlockBytes = size_t{64} << 10;
+  constexpr size_t kInitEstBlockBytes = size_t{8} << 20;
+  const size_t workers =
+      ParallelWorkerCount(std::max<size_t>(size_t{1}, chunks.workers));
+  const size_t max_wave = SatMul(workers, size_t{2});
+  bool have_obs = false;
+  size_t obs_block_bytes = kInitEstBlockBytes;
   for (size_t base = 0; base < chunks.blocks;) {
-    size_t cnt = std::min(wave, chunks.blocks - base);
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    const size_t remaining = chunks.blocks - base;
+    const size_t window_budget =
+        workers > 1 ? ComputeImportParallelHeadroomBytes() : size_t{0};
+    size_t wave_cap = 1;
+    if (workers > 1 && window_budget >= kMinImportParallelWindowBytes) {
+      wave_cap =
+          std::clamp(window_budget / obs_block_bytes, size_t{1}, max_wave);
+    }
+    wave_cap = std::min(wave_cap, remaining);
+    size_t cnt = wave_cap;
     if (chunks.prepare) {
-      ASSIGN_OR_RETURN(size_t, prep, chunks.prepare(base, wave));
-      if (prep > cnt) {
-        return Status::kTooBigData;
+      try {
+        ASSIGN_OR_RETURN(size_t, prep, chunks.prepare(base, wave_cap));
+        if (prep > wave_cap) {
+          return Status::kTooBigData;
+        }
+        cnt = prep;
+      } catch (const std::bad_alloc&) {
+        return Status::kMemoryLimitExceeded;
       }
-      cnt = prep;
     }
     if (cnt == 0) {
       break;
     }
-    if (workers > 1 && cnt > 1) {
-      std::mutex err_mu;
-      RETURN_IF_FAIL(RunParallelTasks(cnt, [&](size_t j) {
-        ibuf[j] = ImportBlock{};
-        if (Status st = chunks.read(base + j, ibuf[j]); !st.ok()) {
-          std::scoped_lock lk(err_mu);
-          if (err.ok()) {
-            err = std::move(st);
-          }
-        }
-      }));
-      RETURN_IF_FAIL(err);
-    } else {
-      for (size_t j = 0; j < cnt; ++j) {
-        ibuf[j] = ImportBlock{};
-        RETURN_IF_FAIL(chunks.read(base + j, ibuf[j]));
+    if (workers <= 1 || cnt <= 1) {
+      try {
+        ImportBlock ib;
+        RETURN_IF_FAIL(chunks.read(base, ib));
+        RETURN_IF_FAIL(ValidateImportBlock(ctx.pc.schema, ib));
+        StagedImportBlock sb;
+        StageImportBlock(ctx.pc.schema, std::move(ib), &sb);
+        ib = ImportBlock{};
+        const size_t block_bytes =
+            SatAdd(sb.raw_bytes,
+                   EstimateImportEncodedBytes(sb.raw_bytes, cc, ctx.wopt));
+        obs_block_bytes = have_obs ? std::max(obs_block_bytes, block_bytes)
+                                   : std::max(kMinEstBlockBytes, block_bytes);
+        have_obs = true;
+        RETURN_IF_FAIL(FlushStagedBlockSerial(sb, ctx));
+      } catch (const std::bad_alloc&) {
+        return Status::kMemoryLimitExceeded;
       }
+      ++base;
+      continue;
+    }
+
+    // Declared before `staged` so error unwind frees buffers before releasing
+    // their `kColumnar` budget charges.
+    ProcessMemoryCharge raw_charge(MemoryPoolKind::kColumnar);
+    ProcessMemoryCharge enc_charge(MemoryPoolKind::kColumnar);
+    std::vector<StagedImportBlock> staged;
+    std::vector<Status> read_err;
+    std::vector<Status> val_err;
+    try {
+      staged.resize(cnt);
+      read_err.resize(cnt, Status::kSuccess);
+      val_err.resize(cnt, Status::kSuccess);
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
+    }
+    const size_t read_team = std::min(workers, cnt);
+    std::atomic<size_t> next_j{0};
+    std::atomic<bool> read_failed{false};
+    const Status read_par_st = RunParallelTasks(read_team, [&](size_t) {
+      while (!read_failed.load(std::memory_order_relaxed)) {
+        const size_t j = next_j.fetch_add(1, std::memory_order_relaxed);
+        if (j >= cnt) {
+          break;
+        }
+        if (Status st = Transaction::CheckThreadStatementTimeout(); !st.ok()) {
+          read_err[j] = std::move(st);
+          read_failed.store(true, std::memory_order_relaxed);
+          break;
+        }
+        try {
+          ImportBlock ib;
+          if (Status st = chunks.read(base + j, ib); !st.ok()) {
+            read_err[j] = std::move(st);
+            read_failed.store(true, std::memory_order_relaxed);
+            break;
+          }
+          if (Status st = ValidateImportBlock(ctx.pc.schema, ib); !st.ok()) {
+            val_err[j] = std::move(st);
+            read_failed.store(true, std::memory_order_relaxed);
+            break;
+          }
+          StageImportBlock(ctx.pc.schema, std::move(ib), &staged[j]);
+        } catch (const std::bad_alloc&) {
+          read_err[j] = Status::kMemoryLimitExceeded;
+          read_failed.store(true, std::memory_order_relaxed);
+          break;
+        }
+      }
+    });
+    for (size_t j = 0; j < cnt; ++j) {
+      RETURN_IF_FAIL(read_err[j]);
     }
     for (size_t j = 0; j < cnt; ++j) {
-      const auto& ib = ibuf[j];
-      RETURN_IF_FAIL(ValidateImportBlock(ctx.pc.schema, ib));
-      for (uint32_t r = 0; r < ib.rows; ++r) {
-        ctx.stats.BeginRow();
-        for (slot_t c = 0; c < cc; ++c) {
-          const auto& ic = ib.columns[c];
-          const bool bs = IsByteStringType(ctx.states[c].type);
-          const uint32_t b0 = (bs && r > 0) ? ic.ends[r - 1] : 0U;
-          RETURN_IF_FAIL(ctx.cols[c].AddCell(
-              ctx.cur_rows, false, bs ? 0 : ic.words[r],
-              bs ? std::string_view(
-                       reinterpret_cast<const char*>(ic.bytes.data()) + b0,
-                       ic.ends[r] - b0)
-                 : std::string_view{},
-              &ctx.states[c], &ctx.stats, c));
-        }
-        ctx.stats.EndRow();
-        ++ctx.cur_rows;
-      }
-      RETURN_IF_FAIL(ctx.Flush(true));
+      RETURN_IF_FAIL(val_err[j]);
     }
+    RETURN_IF_FAIL(read_par_st);
+
+    size_t total_raw = 0;
+    for (size_t j = 0; j < cnt; ++j) {
+      total_raw = SatAdd(total_raw, staged[j].raw_bytes);
+    }
+    const bool raw_charged = raw_charge.TryAdd(total_raw);
+    size_t wave_max_block_bytes = 0;
+    for (size_t sub = 0; sub < cnt;) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      const size_t rem_window =
+          raw_charged ? ComputeImportParallelHeadroomBytes() : size_t{0};
+      const size_t cap_rem =
+          kMaxImportParallelWindowBytes > raw_charge.Bytes()
+              ? kMaxImportParallelWindowBytes - raw_charge.Bytes()
+              : size_t{0};
+      const size_t enc_budget = std::min(rem_window, cap_rem);
+      size_t sub_len = 0;
+      if (raw_charged && cnt - sub >= 2 && enc_budget > 0) {
+        size_t sub_enc_bytes = 0;
+        while (sub + sub_len < cnt) {
+          const size_t ec_bytes = EstimateImportEncodedBytes(
+              staged[sub + sub_len].raw_bytes, cc, ctx.wopt);
+          const size_t next_bytes = SatAdd(sub_enc_bytes, ec_bytes);
+          if (next_bytes > enc_budget) {
+            break;
+          }
+          sub_enc_bytes = next_bytes;
+          ++sub_len;
+        }
+        while (sub_len >= 2) {
+          size_t attempt_bytes = 0;
+          for (size_t k = 0; k < sub_len; ++k) {
+            attempt_bytes = SatAdd(
+                attempt_bytes, EstimateImportEncodedBytes(
+                                   staged[sub + k].raw_bytes, cc, ctx.wopt));
+          }
+          if (enc_charge.TryAdd(attempt_bytes)) {
+            break;
+          }
+          sub_len /= 2;
+        }
+      }
+      if (sub_len < 2) {
+        enc_charge.ReleaseAll();
+        const size_t sb_raw = staged[sub].raw_bytes;
+        const size_t block_bytes =
+            SatAdd(sb_raw, EstimateImportEncodedBytes(sb_raw, cc, ctx.wopt));
+        RETURN_IF_FAIL(FlushStagedBlockSerial(staged[sub], ctx));
+        if (raw_charged) {
+          raw_charge.Release(sb_raw);
+        }
+        wave_max_block_bytes = std::max(wave_max_block_bytes, block_bytes);
+        ++sub;
+        continue;
+      }
+      RETURN_IF_FAIL(EncodeAndWriteImportSubWave(
+          staged, sub, sub_len, workers, ctx,
+          raw_charged ? &raw_charge : nullptr, &wave_max_block_bytes));
+      enc_charge.ReleaseAll();
+      sub += sub_len;
+    }
+    raw_charge.ReleaseAll();
+    obs_block_bytes = have_obs
+                          ? std::max(obs_block_bytes, wave_max_block_bytes)
+                          : std::max(kMinEstBlockBytes, wave_max_block_bytes);
+    have_obs = true;
     base += cnt;
   }
   return Status::kSuccess;
