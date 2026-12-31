@@ -15951,7 +15951,7 @@ TEST_F(ImplementationRulesTest,
 
   const auto eval_cte = [&](const Expression& pred) {
     Memo memo;
-    const GroupId gc = memo.EnsureGroup({"c"});
+    const GroupId gc = memo.Build({"c"});
     memo.Get(gc).filter = pred;
     memo.Get(gc).filter_version = 1;
     std::unordered_map<plan_ir::CteId, cascades::ActiveCteState> active;
@@ -15973,7 +15973,7 @@ TEST_F(ImplementationRulesTest,
   };
   const auto eval_derived = [&](const Expression& pred, bool shared) {
     Memo memo;
-    const GroupId gc = memo.EnsureGroup({"c"});
+    const GroupId gc = memo.Build({"c"});
     if (pred) {
       memo.Get(gc).filter = pred;
       memo.Get(gc).filter_version = 1;
@@ -16004,7 +16004,7 @@ TEST_F(ImplementationRulesTest,
 
   Memo alias_memo;
   const std::string alias = "__cte_sp_0_" + tname;
-  const GroupId ga = alias_memo.EnsureGroup({alias});
+  const GroupId ga = alias_memo.Build({alias});
   alias_memo.Get(ga).filter = eq_lit(alias, 7);
   alias_memo.Get(ga).filter_version = 1;
   RuleContext scan_ctx;

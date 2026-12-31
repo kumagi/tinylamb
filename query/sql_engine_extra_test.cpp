@@ -429,11 +429,14 @@ TEST_F(SqlEngineExtraTest, SubqueryRegionsUseOneInstructionSpace) {
 
 TEST_F(SqlEngineExtraTest, CommandInputsShareTheCommandInstructionSpace) {
   engine_->SetCapturePipelineExplain(true);
-  // Wrap the scalar subquery in IFERROR so it remains an un-unnested call=%
-  // edge on op=map even though FROM-less SELECT now lowers via kDummyScan.
+  // Wrap the scalar subquery in IFERROR with a non-constant divisor (MIN(k) =
+  // 1) so it stays potentially raising and remains an un-unnested call=% edge
+  // on op=map even though FROM-less SELECT lowers via kDummyScan and constant
+  // division by 1.0 is proven total.
   auto result = engine_->Prepare(*context_,
                                  "INSERT INTO t (k,s,f) SELECT 4, 'c', "
-                                 "IFERROR((SELECT MAX(f) / 1.0 FROM t), 0.0)");
+                                 "IFERROR((SELECT MAX(f) / MIN(k) FROM t), "
+                                 "0.0)");
   ASSERT_TRUE(result.HasValue()) << engine_->LastError();
   auto exec = result.MoveValue();
 
@@ -5673,7 +5676,13 @@ TEST_F(SqlEngineExtraTest,
       << wide_plan;
   EXPECT_NE(wide_plan.find("IndexOnlyScan est_rows=1"), std::string::npos)
       << wide_plan;
-  EXPECT_NE(wide_plan.find("filter_redundant"), std::string::npos) << wide_plan;
+  // Stage 1b OptimizeCteAnchorNode Step 4 pushes the shared identical predicate
+  // `k = 1` into `c` and clears all 4 consumer scan_filters up front, so no
+  // redundant consumer Selection/op=filter survives for LambIR R3 to rewrite.
+  EXPECT_NE(wide_plan.find("rbo:simplify_setops_unnest_cte"), std::string::npos)
+      << wide_plan;
+  EXPECT_EQ(wide_plan.find("op=filter"), std::string::npos) << wide_plan;
+  EXPECT_EQ(wide_plan.find("Selection"), std::string::npos) << wide_plan;
   ASSERT_EQ(wide_rows.size(), 1U);
   EXPECT_EQ(wide_rows[0], Row({Value(int64_t{1})}));
 
@@ -7105,10 +7114,29 @@ TEST_F(SqlEngineExtraTest,
 
   // 2. DML with a decorrelatable subquery snapshots the subquery table's stats
   // epoch before planning (even when absent from ctx.tables_) and invalidates
-  // when that subquery table is re-ANALYZEd.
-  const std::string del_sql =
+  // when that subquery table is re-ANALYZEd. Use `ci_b.v = 2` (inside exact
+  // [1, 2] min/max, matching only k = 30 so 0 rows are deleted); out-of-range
+  // `ci_b.v = 999` triggers stats_minmax_empty_prune and is intentionally
+  // excluded from the plan cache via DependsOnSnapshotProof().
+  const std::string pruned_del_sql =
       "DELETE FROM ci_a WHERE EXISTS "
       "(SELECT 1 FROM ci_b WHERE ci_b.k = ci_a.k AND ci_b.v = 999)";
+  {
+    TransactionContext p1 = database_->BeginContext();
+    (void)RunSql(engine_.get(), &p1, pruned_del_sql);
+    ASSERT_EQ(p1.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t pruned_replays_before = PlanCacheStats().replays.load();
+  {
+    TransactionContext p2 = database_->BeginContext();
+    (void)RunSql(engine_.get(), &p2, pruned_del_sql);
+    ASSERT_EQ(p2.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(PlanCacheStats().replays.load(), pruned_replays_before);
+
+  const std::string del_sql =
+      "DELETE FROM ci_a WHERE EXISTS "
+      "(SELECT 1 FROM ci_b WHERE ci_b.k = ci_a.k AND ci_b.v = 2)";
   {
     TransactionContext d1 = database_->BeginContext();
     (void)RunSql(engine_.get(), &d1, del_sql);
@@ -7458,7 +7486,20 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_TRUE(sh_plan.find("IndexOnlyScan est_rows=1") != std::string::npos ||
               sh_plan.find("IndexScan est_rows=1") != std::string::npos)
       << sh_plan;
-  EXPECT_NE(sh_plan.find("filter_redundant"), std::string::npos) << sh_plan;
+  // Stage 1b OptimizeCteAnchorNode Step 4 pushes `k = 1` into `inl` and clears
+  // both `i1.k = 1` and `i2.k = 1` consumer filters up front (leaving only the
+  // two unpushed filters: `RAND() >= 0.0` on `ip_sh` and `d.k = "a"` above
+  // `Rename: d`).
+  EXPECT_NE(sh_plan.find("rbo:simplify_setops_unnest_cte"), std::string::npos)
+      << sh_plan;
+  size_t sh_filter_ops = 0;
+  for (size_t pos = sh_plan.find("op=filter"); pos != std::string::npos;
+       pos = sh_plan.find("op=filter", pos + 1)) {
+    ++sh_filter_ops;
+  }
+  EXPECT_EQ(sh_filter_ops, 2U) << sh_plan;
+  EXPECT_EQ(sh_plan.find("i1.k"), std::string::npos) << sh_plan;
+  EXPECT_EQ(sh_plan.find("i2.k"), std::string::npos) << sh_plan;
   EXPECT_NE(sh_plan.find("Aggregate est_rows="), std::string::npos) << sh_plan;
   const size_t sel_pos = sh_plan.find("Selection: (d.k = \"a\")");
   const size_t ren_pos = sh_plan.find("Rename: d");
