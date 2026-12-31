@@ -160,13 +160,14 @@ TEST_F(QueryTest, SharedGroupedUnionCtePushesToBranchZeroAndQualifiedCols) {
   };
   // EXPLAIN does not expand SharedCteScan producers or print predicates inside
   // "Plan nodes:", so verify the pushed filter appears in both UNION branches
-  // across the two consumer copies in "Plan nodes:" (4 Selection est_rows=2
-  // lines; outer consumer filters are est_rows=1) and in HighIR (4 op=filter).
+  // across the two consumer copies (4 lines) plus the 2 outer consumer filters
+  // (also est_rows=2 once SharedCteConsumer uses producer stats est_rows=4),
+  // for 6 "Selection est_rows=2" lines total, and 4 op=filter nodes in HighIR.
   EXPECT_EQ(count_substr(plan_nodes_section(unq_plan), "Selection est_rows=2"),
-            4U)
+            6U)
       << unq_plan;
   EXPECT_EQ(count_substr(plan_nodes_section(qual_plan), "Selection est_rows=2"),
-            4U)
+            6U)
       << qual_plan;
   EXPECT_EQ(count_substr(unq_plan, "op=filter"), 4U) << unq_plan;
   EXPECT_EQ(count_substr(qual_plan, "op=filter"), 4U) << qual_plan;
