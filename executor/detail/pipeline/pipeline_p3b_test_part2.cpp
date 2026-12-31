@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -15,8 +17,10 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -36698,6 +36702,125 @@ TEST(PipelineP3bTest, GroupAggLeafParallelPullReleasesLanesAtEof) {
   EXPECT_EQ(sink->OutputGroupsSnapshot(), 0U);
   EXPECT_EQ(consumers_after, 0U);
   EXPECT_EQ(used_after, 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafParallelPullDropsTopKWhenSiblingLaneFails) {
+  constexpr size_t kLanes = 2;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  std::set<std::string> keys;
+  auto sink =
+      MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kLeafPullGroups, &keys);
+  sink->SetTopKHint(
+      {.keys = {{.agg_output_slot = 2, .ascending = false}}, .keep_count = 10});
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+  ASSERT_SUCCESS(src->OpenParallel(&ctx, kLanes));
+  const std::shared_ptr<const QueryMemoryGrant::LifetimeAnchor> anchor =
+      ctx.grant.LifetimeToken().lock();
+  ASSERT_NE(anchor, nullptr);
+  std::atomic<int> stage{0};
+  const auto wait_for_stage = [&](int s) {
+    for (int i = 0; i < 5000 && stage.load(std::memory_order_acquire) < s;
+         ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  std::optional<StatusOr<bool>> lane0;
+  uint32_t lane0_rows = 0;
+  Status lane1 = Status::kSuccess;
+
+  // Lane 1 holds the grant's lifetime latch, which parks lane 0 at its first
+  // grant refill: past its own failure check, in the middle of buffering its
+  // local top-K. Lane 1 then fails with a non-OOM error and lets lane 0 go.
+  const Status run = RunParallelTasks(kLanes, [&](size_t t) {
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    if (t == 1) {
+      wait_for_stage(1);
+      lane0 = src->NextTileParallel(&ctx, 0, arena, &tile, 256);
+      lane0_rows = tile.Size();
+      return;
+    }
+    const std::unique_lock<std::shared_mutex> parked(anchor->mu);
+    stage.store(1, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const Transaction::ScopedThreadStatementDeadline expired(int64_t{1});
+    lane1 = src->NextTileParallel(&ctx, 1, arena, &tile, 256).GetStatus();
+  });
+  for (size_t w = 0; w < kLanes; ++w) src->ReleaseParallelWorker(w);
+  const size_t consumers_after = ctx.grant.ActiveConsumerCount();
+  src.reset();
+
+  ASSERT_SUCCESS(run);
+  EXPECT_EQ(lane1.GetCode(), StatusCode::kQueryCanceled);
+  ASSERT_TRUE(lane0.has_value());
+  ASSERT_TRUE(lane0->HasValue()) << lane0->GetStatus();
+  EXPECT_FALSE(lane0->Value());
+  EXPECT_EQ(lane0_rows, 0U);
+  EXPECT_GT(keys.size(), 0U);
+  EXPECT_TRUE(sink->HasDeferredGroupCount());
+  EXPECT_EQ(consumers_after, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggLeafEarlyTeardownReleasesBytesBeforeConsumer) {
+  constexpr size_t kLanes = 4;
+  const TestKnobsGuard knobs(size_t{8} << 20, /*always_spill=*/true);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{64} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kLanes);
+  auto sink =
+      MakeSpilledLeafAgg(&ctx, 2, /*generic=*/false, kLeafPullGroups, nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_TRUE(src->SupportsParallelPull());
+  ASSERT_SUCCESS(src->OpenParallel(&ctx, kLanes));
+  // Two lanes stop mid-group (small tiles keep their group tables charged)
+  // and two never start; no lane is released.
+  for (size_t w = 0; w < 2; ++w) {
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    ASSERT_SUCCESS_AND_EQ(src->NextTileParallel(&ctx, w, arena, &tile, 8),
+                          true);
+  }
+  const size_t consumers_open = ctx.grant.ActiveConsumerCount();
+  const size_t used_open = ctx.grant.UsedBytes();
+  std::atomic<bool> watching{false};
+  std::atomic<bool> torn_down{false};
+  bool charged_after_leaving = false;
+
+  // The watcher reads the consumer count before the used bytes: once the
+  // source has left the grant, nothing it owned may still be charged.
+  const Status run = RunParallelTasks(2, [&](size_t t) {
+    if (t == 0) {
+      for (int i = 0; i < 5000 && !watching.load(std::memory_order_acquire);
+           ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      src.reset();
+      torn_down.store(true, std::memory_order_release);
+      return;
+    }
+    watching.store(true, std::memory_order_release);
+    while (!torn_down.load(std::memory_order_acquire)) {
+      if (ctx.grant.ActiveConsumerCount() == 0 && ctx.grant.UsedBytes() > 0) {
+        charged_after_leaving = true;
+      }
+    }
+  });
+
+  ASSERT_SUCCESS(run);
+  EXPECT_EQ(consumers_open, 1U);
+  EXPECT_GT(used_open, 0U);
+  EXPECT_FALSE(charged_after_leaving);
+  EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
 TEST(PipelineP3bTest, GroupAggLeafSourceKeepsSubqueryHavingSerial) {

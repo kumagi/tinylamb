@@ -2722,6 +2722,12 @@ class
         if (parent_ != nullptr) {
           ASSIGN_OR_RETURN(bool, claimed, parent_->ClaimLeafGroup(this));
           if (claimed) continue;
+          // A sibling lane ended the drain with an error: its top-K share is
+          // lost, so this lane's local top-K is no longer a valid partial.
+          if (parent_->parallel_->failed.load(std::memory_order_acquire)) {
+            ReleaseResources();
+            return false;
+          }
         }
         if (use_leaf_topk_ && !topk_emitted_) {
           topk_emitted_ = true;
@@ -3071,7 +3077,6 @@ class
     if (GroupAggLeafSource* lane = pull.lanes[worker_id].get()) {
       // Free the lane's rows and segments before releasing their charges.
       lane->ReleaseResources();
-      lane->leaves_.DropAll();
       FinishLaneClaim(lane);
       pull.lanes[worker_id].reset();
     }
@@ -3450,11 +3455,20 @@ class
     }
   }
 
+  // Frees every row, segment and grant charge this source (and, for a parent
+  // opened for parallel pull, every lane) holds, then leaves the grant's
+  // active consumers last (ADR-0004), so an early teardown never releases
+  // bytes after the consumer is gone. Lanes go before the parent's leaves:
+  // they take `parent_leaves_mu` and own entries moved out of `leaves_`.
+  // `ReleaseParallelWorker` never calls this on the parent, so `parallel_`
+  // outlives every lane still reading it.
   void ReleaseResources() noexcept {
     if (output_groups_ != nullptr && parallel_ == nullptr &&
         (leaf_idx_ >= leaves_.leaves.size() || LimitReached())) {
       output_groups_->store(emitted_groups_, std::memory_order_relaxed);
     }
+    parallel_.reset();
+    leaves_.DropAll();
     active_compact_.reset();
     active_compact_cursor_ = 0;
     active_compact_overflow_checked_ = false;
@@ -3472,8 +3486,8 @@ class
     if (leaf_grant_cache_.has_value()) {
       leaf_grant_cache_->ReleaseAll();
     }
-    consumer_guard_.reset();
     pending_out_.Release();
+    consumer_guard_.reset();
   }
 
   [[nodiscard]] size_t EffectiveLeafBudgetBytes() const noexcept {
