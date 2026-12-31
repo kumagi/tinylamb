@@ -17,6 +17,7 @@
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/swc_buffer.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "expression/jit.hpp"
 #include "expression/scalar_utils.hpp"
 #include "expression/tier_c0.hpp"
@@ -28,6 +29,11 @@ namespace {
 
 constexpr size_t kPartitionWriteBatchRows = 128;
 constexpr size_t kPartitionWriteBatchBytes = 16ULL << 10;
+constexpr uint32_t kPartitionTileStageMaxRows =
+    static_cast<uint32_t>(kDefaultVectorSize);
+constexpr size_t kPartitionTileStageMaxChunks = 64;
+constexpr size_t kPartitionTileStageMinBucketBytes = 1024;
+constexpr size_t kPartitionTileStageMaxBucketBytes = 32ULL << 10;
 constexpr size_t kPeakReportStepBytes = size_t{64} << 10;
 constexpr size_t kMaxSwcFanout = ooc::kMaxSwcRadixFanout;
 
@@ -143,6 +149,36 @@ void ReserveIoBudget(std::optional<QueryMemoryGrant::LocalBatchCache>* cache,
     } else {
       *unreserved_out = true;
     }
+  }
+}
+
+template <typename Stage>
+void SyncTileStageBytes(Stage* stage, size_t* total_stage_bytes) noexcept {
+  const size_t next =
+      stage->arena.has_value() ? stage->arena->CapacityBytes() : size_t{0};
+  if (total_stage_bytes != nullptr) {
+    if (next >= stage->charged_bytes) {
+      const size_t delta = next - stage->charged_bytes;
+      *total_stage_bytes =
+          delta > std::numeric_limits<size_t>::max() - *total_stage_bytes
+              ? std::numeric_limits<size_t>::max()
+              : *total_stage_bytes + delta;
+    } else {
+      const size_t delta = stage->charged_bytes - next;
+      *total_stage_bytes =
+          *total_stage_bytes > delta ? (*total_stage_bytes - delta) : 0;
+    }
+  }
+  stage->charged_bytes = next;
+}
+
+template <typename Stage>
+void DropTileStage(Stage* stage, size_t* total_stage_bytes) noexcept {
+  const size_t prev = stage->charged_bytes;
+  stage->Clear();
+  if (total_stage_bytes != nullptr) {
+    *total_stage_bytes =
+        *total_stage_bytes > prev ? (*total_stage_bytes - prev) : 0;
   }
 }
 
@@ -444,6 +480,7 @@ void RecursivePartitioner::FlushPeakMemoryMetric() noexcept {
 void RecursivePartitioner::CleanupInternal() noexcept {
   FlushPeakMemoryMetric();
   for (BucketWriter& bw : root_writers_) {
+    bw.tile_stage.Clear();
     if (bw.writer != nullptr) {
       bw.writer->Abort();
     }
@@ -462,6 +499,7 @@ void RecursivePartitioner::CleanupInternal() noexcept {
   mem_bytes_ = 0;
   root_writer_buf_bytes_ = 0;
   root_writer_reserved_bytes_ = 0;
+  root_tile_stage_bytes_ = 0;
   root_writers_unreserved_ = false;
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
@@ -486,6 +524,219 @@ void RecursivePartitioner::Reset() noexcept {
   spilled_ = false;
   finalization_started_ = false;
   finalized_ = false;
+}
+
+void RecursivePartitioner::ComputeTileStageCaps(
+    size_t fanout, size_t writer_buf, size_t current_staged,
+    size_t* per_bucket_cap_out, size_t* total_cap_out) const noexcept {
+  *per_bucket_cap_out = 0;
+  *total_cap_out = 0;
+  if (fanout == 0 || writer_buf < kPartitionTileStageMinBucketBytes) {
+    return;
+  }
+  const size_t io_total = SaturatedMul(fanout, writer_buf);
+  size_t total_cap = io_total;
+  const size_t budget = EffectiveBudgetBytes();
+  if (budget > 0) {
+    total_cap = std::min(total_cap, budget / 4);
+  }
+  if (options_.grant != nullptr && !options_.grant->Unlimited()) {
+    const size_t granted = options_.grant->GrantedBytes();
+    const size_t used = options_.grant->UsedBytes();
+    const size_t avail = granted > used ? (granted - used) : 0;
+    const size_t headroom =
+        current_staged > std::numeric_limits<size_t>::max() - avail
+            ? std::numeric_limits<size_t>::max()
+            : avail + current_staged;
+    total_cap = std::min(total_cap, headroom / 2);
+  }
+  const size_t per_bucket =
+      std::min<size_t>(kPartitionTileStageMaxBucketBytes, total_cap / fanout);
+  if (per_bucket < kPartitionTileStageMinBucketBytes) {
+    return;
+  }
+  *per_bucket_cap_out = per_bucket;
+  *total_cap_out = std::min(total_cap, SaturatedMul(fanout, per_bucket));
+}
+
+Status RecursivePartitioner::FlushTileBucket(
+    BucketWriter* bucket, std::string* scratch, size_t writer_buf,
+    size_t retain_cap, size_t* total_stage_bytes,
+    bool flush_writer_if_unreserved, bool release_arena, bool poison_on_error) {
+  if (bucket->failed_status != Status::kSuccess) {
+    return bucket->failed_status;
+  }
+  TileStage& stage = bucket->tile_stage;
+  const bool drop_arena =
+      release_arena ||
+      (options_.grant != nullptr && options_.grant->SpillRequested()) ||
+      retain_cap == 0;
+  if (stage.Empty()) {
+    if (drop_arena || (stage.arena.has_value() &&
+                       stage.arena->CapacityBytes() > retain_cap)) {
+      DropTileStage(&stage, total_stage_bytes);
+    }
+    return Status::kSuccess;
+  }
+  if (bucket->writer == nullptr) {
+    DropTileStage(&stage, total_stage_bytes);
+    return Status::kSuccess;
+  }
+
+  const size_t max_frame = writer_buf > 0 ? std::max<size_t>(4096, writer_buf)
+                                          : kPartitionWriteBatchBytes;
+  const size_t num_chunks = stage.chunks.size();
+  size_t written_prefix = 0;
+  ScopeExit trim_partial([&]() noexcept {
+    if (written_prefix == 0 || stage.chunks.empty()) {
+      return;
+    }
+    if (written_prefix >= stage.chunks.size()) {
+      std::vector<StagedTileChunk>().swap(stage.chunks);
+      stage.rows = 0;
+      stage.est_bytes = 0;
+      stage.col_count = 0;
+      if (drop_arena || !stage.arena.has_value()) {
+        DropTileStage(&stage, total_stage_bytes);
+        return;
+      }
+      stage.arena->Reset();
+      if (stage.arena->CapacityBytes() > retain_cap) {
+        DropTileStage(&stage, total_stage_bytes);
+        return;
+      }
+      SyncTileStageBytes(&stage, total_stage_bytes);
+      return;
+    }
+    uint32_t drop_rows = 0;
+    size_t drop_bytes = 0;
+    for (size_t i = 0; i < written_prefix; ++i) {
+      drop_rows += stage.chunks[i].tile.Size();
+      drop_bytes += stage.chunks[i].est_bytes;
+    }
+    stage.chunks.erase(
+        stage.chunks.begin(),
+        stage.chunks.begin() + static_cast<std::ptrdiff_t>(written_prefix));
+    stage.rows = stage.rows > drop_rows ? (stage.rows - drop_rows) : 0;
+    stage.est_bytes =
+        stage.est_bytes > drop_bytes ? (stage.est_bytes - drop_bytes) : 0;
+  });
+
+  auto fail_write = [&](Status st) noexcept -> Status {
+    if (poison_on_error) {
+      DropTileStage(&stage, total_stage_bytes);
+      return PoisonBucket(bucket, std::move(st));
+    }
+    return st;
+  };
+
+  auto write_chunks_direct = [&](size_t begin, size_t end) -> Status {
+    for (size_t k = begin; k < end; ++k) {
+      const Status st = WriteTile(bucket->writer.get(), stage.chunks[k].tile,
+                                  scratch, max_frame);
+      TrimEncodeScratch(scratch, writer_buf);
+      if (st != Status::kSuccess) {
+        return fail_write(st);
+      }
+      written_prefix = k + 1;
+      if (flush_writer_if_unreserved) {
+        const Status wf = bucket->writer->Flush();
+        if (wf != Status::kSuccess) {
+          return fail_write(wf);
+        }
+      }
+    }
+    return Status::kSuccess;
+  };
+
+  std::array<uint32_t, kDefaultVectorSize> identity{};
+  bool identity_ready = false;
+  for (size_t g_begin = 0; g_begin < num_chunks;) {
+    size_t g_end = g_begin + 1;
+    uint32_t group_rows = stage.chunks[g_begin].tile.Size();
+    size_t group_bytes = stage.chunks[g_begin].est_bytes;
+    bool keep_pos = stage.chunks[g_begin].tile.HasPositions();
+    while (g_end < num_chunks &&
+           stage.chunks[g_end].tile.Size() <=
+               kPartitionTileStageMaxRows - group_rows &&
+           stage.chunks[g_end].est_bytes <=
+               max_frame - std::min(group_bytes, max_frame)) {
+      group_rows += stage.chunks[g_end].tile.Size();
+      group_bytes += stage.chunks[g_end].est_bytes;
+      keep_pos = keep_pos || stage.chunks[g_end].tile.HasPositions();
+      ++g_end;
+    }
+    if (g_end - g_begin == 1) {
+      RETURN_IF_FAIL(write_chunks_direct(g_begin, g_end));
+      g_begin = g_end;
+      continue;
+    }
+    if (!identity_ready) {
+      for (uint32_t i = 0; i < kPartitionTileStageMaxRows; ++i) {
+        identity[i] = i;
+      }
+      identity_ready = true;
+    }
+    const size_t init_slab = std::clamp<size_t>(
+        std::max<size_t>(group_bytes, kTileAlignBytes), kTileAlignBytes,
+        std::min<size_t>(max_frame, TileArena::kMaxGrowthSlabBytes));
+    TileArena flush_arena(options_.grant, TileArenaBilling::kGrantOrGlobal,
+                          init_slab);
+    TileBuilder tb;
+    TileView dense;
+    const Status coalesce_st = RunAllocSafe(
+        [&]() -> Status {
+          tb.ResetFromColumns(flush_arena, stage.chunks[g_begin].tile.Columns(),
+                              group_rows, keep_pos, /*exact_capacity=*/true);
+          for (size_t k = g_begin; k < g_end; ++k) {
+            const TileView& chunk = stage.chunks[k].tile;
+            // `stage.arena` outlives `WriteTile`, so skip copying strings.
+            RETURN_IF_FAIL(tb.AppendGather(
+                chunk, std::span<const uint32_t>(identity.data(), chunk.Size()),
+                std::nullopt, /*copy_strings=*/false));
+          }
+          return tb.Finish(&dense);
+        },
+        "RecursivePartitioner tile stage coalesce alloc failed",
+        StatusCode::kMemoryLimitExceeded);
+    if (!coalesce_st.ok()) {
+      tb.Abort();
+      flush_arena.ReleaseAll();
+      RETURN_IF_FAIL(write_chunks_direct(g_begin, g_end));
+      g_begin = g_end;
+      continue;
+    }
+    const Status wt =
+        WriteTile(bucket->writer.get(), dense, scratch, max_frame);
+    TrimEncodeScratch(scratch, writer_buf);
+    if (wt != Status::kSuccess) {
+      return fail_write(wt);
+    }
+    written_prefix = g_end;
+    if (flush_writer_if_unreserved) {
+      const Status wf = bucket->writer->Flush();
+      if (wf != Status::kSuccess) {
+        return fail_write(wf);
+      }
+    }
+    g_begin = g_end;
+  }
+  return Status::kSuccess;
+}
+
+Status RecursivePartitioner::FlushAllTileBuckets(
+    std::vector<BucketWriter>* writers, std::string* scratch, size_t writer_buf,
+    size_t* total_stage_bytes, bool flush_writer_if_unreserved,
+    bool release_arena, bool poison_on_error) {
+  for (BucketWriter& bw : *writers) {
+    if (!bw.tile_stage.Empty() ||
+        (release_arena && bw.tile_stage.charged_bytes > 0)) {
+      RETURN_IF_FAIL(FlushTileBucket(
+          &bw, scratch, writer_buf, /*retain_cap=*/0, total_stage_bytes,
+          flush_writer_if_unreserved, release_arena, poison_on_error));
+    }
+  }
+  return Status::kSuccess;
 }
 
 Status RecursivePartitioner::FlushBucket(BucketWriter* bucket,
@@ -623,7 +874,8 @@ Status RecursivePartitioner::HashTile(const TileView& tile,
 Status RecursivePartitioner::ScatterTileToBuckets(
     const TileView& tile, std::span<const uint64_t> hashes, uint32_t bit_offset,
     uint32_t fanout_bits, size_t writer_buf, std::vector<BucketWriter>* writers,
-    std::string* scratch, bool flush_writer_if_unreserved) {
+    std::string* scratch, size_t* total_stage_bytes,
+    bool flush_writer_if_unreserved) {
   return RunAllocSafe(
       [&]() -> Status {
         const uint32_t n = tile.Size();
@@ -645,9 +897,25 @@ Status RecursivePartitioner::ScatterTileToBuckets(
         auto mapped_row = [&](uint32_t r) noexcept -> uint32_t {
           return has_sel ? base_sel[r] : r;
         };
+        // `scattered` holds physical row indices (plus optional kNullRowIndex),
+        // so strip selection once before gathering into per-bucket stages.
+        TileView raw_tile = tile;
+        raw_tile.ClearSelection();
 
         auto emit_buckets = [&](const uint32_t* scattered,
                                 auto count_at) -> Status {
+          size_t per_bucket_cap = 0;
+          size_t total_cap = 0;
+          ComputeTileStageCaps(
+              fanout, writer_buf,
+              total_stage_bytes != nullptr ? *total_stage_bytes : size_t{0},
+              &per_bucket_cap, &total_cap);
+          if (per_bucket_cap == 0 && total_stage_bytes != nullptr &&
+              *total_stage_bytes > 0) {
+            RETURN_IF_FAIL(FlushAllTileBuckets(
+                writers, scratch, writer_buf, total_stage_bytes,
+                flush_writer_if_unreserved, /*release_arena=*/true));
+          }
           for (size_t b = 0; b < fanout; ++b) {
             const size_t b_begin = count_at(b);
             const size_t b_end = count_at(b + 1);
@@ -659,21 +927,122 @@ Status RecursivePartitioner::ScatterTileToBuckets(
               return bw.failed_status;
             }
             const size_t cnt = b_end - b_begin;
-            TileView sel_view = tile;
-            sel_view.SetSelection(scattered + b_begin,
-                                  static_cast<uint32_t>(cnt));
-            const Status st =
-                WriteTile(bw.writer.get(), sel_view, scratch, max_frame);
-            TrimEncodeScratch(scratch, writer_buf);
-            if (st != Status::kSuccess) {
-              return PoisonBucket(&bw, st);
+            const uint64_t est = std::max<uint64_t>(
+                1, (tile_bytes / n) * cnt + ((tile_bytes % n) * cnt) / n);
+            auto write_direct = [&]() -> Status {
+              if (!bw.tile_stage.Empty()) {
+                RETURN_IF_FAIL(FlushTileBucket(
+                    &bw, scratch, writer_buf, per_bucket_cap, total_stage_bytes,
+                    flush_writer_if_unreserved,
+                    /*release_arena=*/per_bucket_cap == 0));
+              }
+              TileView sel_view = tile;
+              sel_view.SetSelection(scattered + b_begin,
+                                    static_cast<uint32_t>(cnt));
+              const Status st =
+                  WriteTile(bw.writer.get(), sel_view, scratch, max_frame);
+              TrimEncodeScratch(scratch, writer_buf);
+              if (st != Status::kSuccess) {
+                return PoisonBucket(&bw, st);
+              }
+              RETURN_IF_FAIL(
+                  FlushBucketWriterIfNeeded(&bw, flush_writer_if_unreserved));
+              bw.estimated_bytes += est;
+              bw.row_count += cnt;
+              return Status::kSuccess;
+            };
+
+            if (total_stage_bytes == nullptr || per_bucket_cap == 0 ||
+                cnt >= kPartitionTileStageMaxRows ||
+                est >= static_cast<uint64_t>(per_bucket_cap)) {
+              RETURN_IF_FAIL(write_direct());
+              continue;
             }
-            RETURN_IF_FAIL(
-                FlushBucketWriterIfNeeded(&bw, flush_writer_if_unreserved));
-            const uint64_t est =
-                (tile_bytes / n) * cnt + ((tile_bytes % n) * cnt) / n;
-            bw.estimated_bytes += std::max<uint64_t>(1, est);
+
+            TileStage& stage = bw.tile_stage;
+            if (!stage.Empty() && stage.col_count != tile.ColumnCount()) {
+              RETURN_IF_FAIL(FlushTileBucket(
+                  &bw, scratch, writer_buf, per_bucket_cap, total_stage_bytes,
+                  flush_writer_if_unreserved, /*release_arena=*/false));
+            }
+            const auto est_sz = static_cast<size_t>(est);
+            while (*total_stage_bytes > total_cap - est_sz) {
+              size_t victim = fanout;
+              size_t victim_bytes = 0;
+              for (size_t v = 0; v < fanout; ++v) {
+                const size_t cb = (*writers)[v].tile_stage.charged_bytes;
+                if (cb > victim_bytes) {
+                  victim_bytes = cb;
+                  victim = v;
+                }
+              }
+              if (victim == fanout) {
+                break;
+              }
+              RETURN_IF_FAIL(FlushTileBucket(
+                  &(*writers)[victim], scratch, writer_buf, /*retain_cap=*/0,
+                  total_stage_bytes, flush_writer_if_unreserved,
+                  /*release_arena=*/true));
+            }
+
+            if (!stage.arena.has_value()) {
+              const size_t init_slab = std::clamp<size_t>(
+                  std::max<size_t>(est_sz,
+                                   std::min<size_t>(4096, per_bucket_cap)),
+                  kTileAlignBytes, per_bucket_cap);
+              stage.arena.emplace(options_.grant,
+                                  TileArenaBilling::kGrantOrGlobal, init_slab);
+            }
+            const TileArena::Watermark mark = stage.arena->Mark();
+            TileBuilder tb;
+            TileView chunk;
+            const Status stage_st = RunAllocSafe(
+                [&]() -> Status {
+                  tb.ResetFromColumns(
+                      *stage.arena, raw_tile.Columns(),
+                      static_cast<uint32_t>(cnt),
+                      /*keep_positions=*/raw_tile.HasPositions(),
+                      /*exact_capacity=*/true);
+                  RETURN_IF_FAIL(tb.AppendGather(
+                      raw_tile,
+                      std::span<const uint32_t>(scattered + b_begin, cnt),
+                      std::nullopt, /*copy_strings=*/true));
+                  RETURN_IF_FAIL(tb.Finish(&chunk));
+                  ReserveGeometric(stage.chunks, 1);
+                  stage.chunks.push_back(StagedTileChunk{
+                      .tile = std::move(chunk),
+                      .est_bytes = est_sz,
+                  });
+                  return Status::kSuccess;
+                },
+                "RecursivePartitioner tile stage append failed",
+                StatusCode::kMemoryLimitExceeded);
+            if (!stage_st.ok()) {
+              tb.Abort();
+              stage.arena->Rewind(mark);
+              SyncTileStageBytes(&stage, total_stage_bytes);
+              RETURN_IF_FAIL(FlushAllTileBuckets(
+                  writers, scratch, writer_buf, total_stage_bytes,
+                  flush_writer_if_unreserved, /*release_arena=*/true));
+              if (grant_cache_.has_value()) {
+                grant_cache_->FlushUnusedCache();
+              }
+              RETURN_IF_FAIL(write_direct());
+              continue;
+            }
+            stage.col_count = tile.ColumnCount();
+            stage.rows += static_cast<uint32_t>(cnt);
+            stage.est_bytes += est_sz;
+            SyncTileStageBytes(&stage, total_stage_bytes);
+            bw.estimated_bytes += est;
             bw.row_count += cnt;
+            if (stage.rows >= kPartitionTileStageMaxRows ||
+                stage.chunks.size() >= kPartitionTileStageMaxChunks ||
+                stage.arena->UsedBytes() >= per_bucket_cap) {
+              RETURN_IF_FAIL(FlushTileBucket(
+                  &bw, scratch, writer_buf, per_bucket_cap, total_stage_bytes,
+                  flush_writer_if_unreserved, /*release_arena=*/false));
+            }
           }
           return Status::kSuccess;
         };
@@ -880,6 +1249,7 @@ Status RecursivePartitioner::TransitionTilesToSpill() {
         }
         std::string scratch;
         std::vector<uint64_t> hashes;
+        size_t pending_stage_bytes = 0;
         FlushPeakMemoryMetric();
         for (size_t i = 0; i < mem_tiles_.size(); ++i) {
           RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
@@ -891,9 +1261,12 @@ Status RecursivePartitioner::TransitionTilesToSpill() {
           RETURN_IF_FAIL(HashTile(t, hashes.data()));
           RETURN_IF_FAIL(ScatterTileToBuckets(
               t, hashes, options_.initial_bit_offset, fanout_bits,
-              writer_buffer, &pending, &scratch,
+              writer_buffer, &pending, &scratch, &pending_stage_bytes,
               /*flush_writer_if_unreserved=*/false));
         }
+        RETURN_IF_FAIL(FlushAllTileBuckets(
+            &pending, &scratch, writer_buffer, &pending_stage_bytes,
+            /*flush_writer_if_unreserved=*/false, /*release_arena=*/true));
         for (size_t b = 0; b < fanout; ++b) {
           RETURN_IF_FAIL(pending[b].writer->Flush());
         }
@@ -1206,10 +1579,10 @@ Status RecursivePartitioner::AddTile(const TileView& tile,
     }
     RETURN_IF_FAIL(TransitionTilesToSpill());
   }
-  RETURN_IF_FAIL(ScatterTileToBuckets(tile, hashes, options_.initial_bit_offset,
-                                      root_fanout_bits_, root_writer_buf_bytes_,
-                                      &root_writers_, &encode_scratch_,
-                                      root_writers_unreserved_));
+  RETURN_IF_FAIL(ScatterTileToBuckets(
+      tile, hashes, options_.initial_bit_offset, root_fanout_bits_,
+      root_writer_buf_bytes_, &root_writers_, &encode_scratch_,
+      &root_tile_stage_bytes_, root_writers_unreserved_));
   total_rows_ += tile.Size();
   return Status::kSuccess;
 }
@@ -1246,6 +1619,7 @@ Status RecursivePartitioner::SplitOversizedTilePartition(
         std::string read_scratch;
         std::string write_scratch;
         std::vector<uint64_t> hashes;
+        size_t split_stage_bytes = 0;
         const uint32_t next_depth = part.depth + 1;
         while (true) {
           RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
@@ -1265,14 +1639,20 @@ Status RecursivePartitioner::SplitOversizedTilePartition(
           RETURN_IF_FAIL(HashTile(tile, hashes.data()));
           RETURN_IF_FAIL(ScatterTileToBuckets(
               tile, hashes, part.bit_offset, fanout_bits, bounded_writer_buf,
-              &writers, &write_scratch, flush_writer_if_unreserved));
+              &writers, &write_scratch, &split_stage_bytes,
+              flush_writer_if_unreserved));
         }
 
         ReserveGeometric(*children_out, writers.size());
         for (BucketWriter& bw : writers) {
           if (bw.row_count == 0) {
+            DropTileStage(&bw.tile_stage, &split_stage_bytes);
             continue;
           }
+          RETURN_IF_FAIL(FlushTileBucket(
+              &bw, &write_scratch, bounded_writer_buf, /*retain_cap=*/0,
+              &split_stage_bytes, flush_writer_if_unreserved,
+              /*release_arena=*/true));
           RETURN_IF_FAIL(bw.writer->Flush());
           ASSIGN_OR_RETURN(SpillSegmentId, id, bw.writer->Finish(false));
           OocQueryScope::RecordSpillPartition(bw.writer->BytesWritten(),
@@ -1456,9 +1836,16 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
             continue;
           }
           if (bw.row_count == 0) {
+            DropTileStage(&bw.tile_stage, &root_tile_stage_bytes_);
             bw.writer.reset();
             release_one_root_writer();
             continue;
+          }
+          if (!bw.tile_stage.Empty() || bw.tile_stage.charged_bytes > 0) {
+            RETURN_IF_FAIL(FlushTileBucket(
+                &bw, &encode_scratch_, root_writer_buf_bytes_, /*retain_cap=*/0,
+                &root_tile_stage_bytes_, /*flush_writer_if_unreserved=*/false,
+                /*release_arena=*/true, /*poison_on_error=*/false));
           }
           RETURN_IF_FAIL(bw.writer->Flush());
           if (!bw.batch.empty()) {
@@ -1495,6 +1882,7 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
         std::string().swap(encode_scratch_);
         root_writer_buf_bytes_ = 0;
         root_writer_reserved_bytes_ = 0;
+        root_tile_stage_bytes_ = 0;
         root_writers_unreserved_ = false;
         if (grant_cache_.has_value()) {
           grant_cache_->ReleaseAll();
@@ -1630,8 +2018,10 @@ Status RecursivePartitioner::ReadLeafTiles(
           } else {
             frame_arena = MakePartitionTileArena(grant, 0);
           }
-          ASSIGN_OR_RETURN(bool, has_more,
-                           ReadTile(&reader, *frame_arena, &tile, &scratch));
+          ASSIGN_OR_RETURN(
+              bool, has_more,
+              ReadTile(&reader, *frame_arena, &tile, &scratch,
+                       ChunkDecodeOptions{.populate_zone_maps = false}));
           if (!has_more) {
             break;
           }

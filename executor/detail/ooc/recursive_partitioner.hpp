@@ -143,11 +143,40 @@ class RecursivePartitioner {
   }
 
  private:
+  struct StagedTileChunk {
+    TileView tile;
+    size_t est_bytes{0};
+  };
+
+  struct TileStage {
+    // Declared before `chunks` so TileViews are destroyed before their arena.
+    std::optional<TileArena> arena;
+    std::vector<StagedTileChunk> chunks;
+    size_t col_count{0};
+    uint32_t rows{0};
+    size_t est_bytes{0};
+    size_t charged_bytes{0};
+
+    [[nodiscard]] bool Empty() const noexcept { return chunks.empty(); }
+    void Clear() noexcept {
+      std::vector<StagedTileChunk>().swap(chunks);
+      if (arena.has_value()) {
+        arena->ReleaseAll();
+        arena.reset();
+      }
+      col_count = 0;
+      rows = 0;
+      est_bytes = 0;
+      charged_bytes = 0;
+    }
+  };
+
   struct BucketWriter {
     std::unique_ptr<SpillSegmentWriter> writer;
     std::vector<Row> batch;
     size_t batch_bytes{0};
     size_t batch_reserved_bytes{0};
+    TileStage tile_stage;
     uint64_t row_count{0};
     uint64_t estimated_bytes{0};
     Status failed_status{Status::kSuccess};
@@ -181,8 +210,25 @@ class RecursivePartitioner {
       size_t writer_buf) const noexcept;
   void TrimEncodeScratch(std::string* scratch,
                          size_t writer_buf) const noexcept;
+  void ComputeTileStageCaps(size_t fanout, size_t writer_buf,
+                            size_t current_staged, size_t* per_bucket_cap_out,
+                            size_t* total_cap_out) const noexcept;
   [[nodiscard]] Status FlushBucket(BucketWriter* bucket, std::string* scratch,
                                    size_t writer_buf);
+  [[nodiscard]] Status FlushTileBucket(BucketWriter* bucket,
+                                       std::string* scratch, size_t writer_buf,
+                                       size_t retain_cap,
+                                       size_t* total_stage_bytes,
+                                       bool flush_writer_if_unreserved,
+                                       bool release_arena,
+                                       bool poison_on_error = true);
+  [[nodiscard]] Status FlushAllTileBuckets(std::vector<BucketWriter>* writers,
+                                           std::string* scratch,
+                                           size_t writer_buf,
+                                           size_t* total_stage_bytes,
+                                           bool flush_writer_if_unreserved,
+                                           bool release_arena,
+                                           bool poison_on_error = true);
   [[nodiscard]] Status WriteRowToBucket(BucketWriter* bucket, Row&& row,
                                         size_t est_bytes, std::string* scratch,
                                         size_t writer_buf,
@@ -198,7 +244,7 @@ class RecursivePartitioner {
       const TileView& tile, std::span<const uint64_t> hashes,
       uint32_t bit_offset, uint32_t fanout_bits, size_t writer_buf,
       std::vector<BucketWriter>* writers, std::string* scratch,
-      bool flush_writer_if_unreserved);
+      size_t* total_stage_bytes, bool flush_writer_if_unreserved);
   [[nodiscard]] Status SplitOversizedPartition(
       const PendingPartition& part, uint32_t fanout_bits, size_t writer_buf,
       std::vector<PendingPartition>* children_out);
@@ -220,6 +266,7 @@ class RecursivePartitioner {
   uint32_t root_fanout_bits_{4};
   size_t root_writer_buf_bytes_{0};
   size_t root_writer_reserved_bytes_{0};
+  size_t root_tile_stage_bytes_{0};
   bool root_writers_unreserved_{false};
   std::string encode_scratch_;
 
