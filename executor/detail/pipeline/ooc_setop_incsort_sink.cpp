@@ -4331,6 +4331,9 @@ Status OocSetOpCoordinator::OnSpillRequested(PipelineContext* ctx) {
     if (!spilled_ && mem_bytes_ > 0) {
       RETURN_IF_FAIL(TransitionToSpill(ctx));
     }
+    if (spilled_ && partitioner_ != nullptr) {
+      RETURN_IF_FAIL(partitioner_->FlushStagedTiles());
+    }
     if (grant_cache_.has_value()) {
       grant_cache_->FlushUnusedCache();
     }
@@ -4375,6 +4378,9 @@ Status OocSetOpCoordinator::OnSpillRequested(PipelineContext* ctx,
     if (native_initialized_) {
       if (!spilled_ && mem_bytes_ > 0) {
         RETURN_IF_FAIL(TransitionToSpill(ctx));
+      }
+      if (spilled_ && partitioner_ != nullptr) {
+        RETURN_IF_FAIL(partitioner_->FlushStagedTiles());
       }
       if (grant_cache_.has_value()) {
         grant_cache_->FlushUnusedCache();
