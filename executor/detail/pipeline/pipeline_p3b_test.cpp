@@ -11965,5 +11965,107 @@ TEST(PipelineP3bTest,
   }
 }
 
+TEST(PipelineP3bTest, DistinctFinalizeReleasesIndexAndBudgetsParallelMerge) {
+  const Schema sc(
+      "d", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+
+  auto run_case = [&](size_t op_budget, size_t workers, bool preserve_order,
+                      size_t n_distinct, size_t reps, size_t* used_combine_out,
+                      size_t* used_finalize_out, bool* spilled_consume_out,
+                      bool* spilled_total_out) {
+    QueryMemoryCoordinator coord;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(op_budget));
+    PipelineContext ctx(nullptr, std::move(grant), workers);
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics);
+    auto sink = std::make_shared<OocDistinctSink>(
+        sc, std::vector<slot_t>{0, 1}, "NativeDistinct",
+        std::vector<Expression>{}, preserve_order);
+    if (!preserve_order) {
+      sink->SetEarlyStopLimit(n_distinct + 100);
+    }
+    ASSERT_SUCCESS(sink->Init(&ctx, workers));
+    DataChunk chunk(sc, 1024);
+    size_t tile_idx = 0;
+    for (size_t rep = 0; rep < reps; ++rep) {
+      for (size_t i = 0; i < n_distinct; ++i) {
+        chunk.Append(Row({Value(static_cast<int64_t>(i)),
+                          Value("payload_" + std::string(40, 'a'))}));
+        if (chunk.Size() == 1024) {
+          ASSERT_SUCCESS(
+              TestConsumeChunk(*sink, &ctx, tile_idx++ % workers, chunk));
+          chunk = DataChunk(sc, 1024);
+        }
+      }
+    }
+    if (chunk.Size() > 0) {
+      ASSERT_SUCCESS(
+          TestConsumeChunk(*sink, &ctx, tile_idx++ % workers, chunk));
+    }
+
+    ASSERT_SUCCESS(sink->Combine(&ctx));
+    *spilled_consume_out = metrics.Snapshot().spill_bytes > 0U;
+    *used_combine_out = ctx.grant.UsedBytes();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    *used_finalize_out = ctx.grant.UsedBytes();
+    ASSERT_SUCCESS(src->Open(&ctx));
+    size_t got = 0;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 1024));
+      if (!more) break;
+      got += out.Size();
+    }
+    src.reset();
+    sink.reset();
+    *spilled_total_out = metrics.Snapshot().spill_bytes > 0U;
+
+    EXPECT_EQ(got, n_distinct);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  };
+
+  size_t u_comb = 0;
+  size_t u_fin = 0;
+  bool sp_cons = false;
+  bool sp_tot = false;
+
+  // Single-worker path releases only.index before transferring grant_cache.
+  run_case(size_t{32} << 20, 1, /*preserve_order=*/true, 8192, 1, &u_comb,
+           &u_fin, &sp_cons, &sp_tot);
+  EXPECT_FALSE(sp_tot);
+  EXPECT_GT(u_fin, 0U);
+  EXPECT_LT(u_fin, u_comb);
+
+  // Parallel merge succeeds under generous budget with index bytes released.
+  run_case(size_t{64} << 20, 4, /*preserve_order=*/false, 12000, 1, &u_comb,
+           &u_fin, &sp_cons, &sp_tot);
+  EXPECT_FALSE(sp_tot);
+  EXPECT_GT(u_fin, 0U);
+  EXPECT_LT(u_fin, u_comb);
+
+  // Parallel merge under a budget above resident input size (including scatter
+  // buckets) but below the 2x merge peak spills via budgeted overflow without
+  // losing rows or leaking grant bytes.
+  const size_t tight_merge_budget = u_comb + (u_fin / 2);
+  size_t u_comb_t = 0;
+  size_t u_fin_t = 0;
+  bool sp_cons_t = false;
+  bool sp_tot_t = false;
+  run_case(tight_merge_budget, 4, /*preserve_order=*/false, 12000, 1, &u_comb_t,
+           &u_fin_t, &sp_cons_t, &sp_tot_t);
+  EXPECT_FALSE(sp_cons_t);
+  EXPECT_TRUE(sp_tot_t);
+
+  // Serial merge releases merged_idx and keeps w.unique_rows charged until
+  // free.
+  run_case(size_t{32} << 20, 2, /*preserve_order=*/true, 4096, 2, &u_comb,
+           &u_fin, &sp_cons, &sp_tot);
+  EXPECT_FALSE(sp_tot);
+  EXPECT_GT(u_fin, 0U);
+  EXPECT_LT(u_fin, u_comb);
+}
+
 }  // namespace
 }  // namespace tinylamb

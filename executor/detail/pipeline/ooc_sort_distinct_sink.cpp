@@ -230,15 +230,48 @@ void TryCacheIntSeen(FlatHashMap<int64_t, uint8_t>& int_seen,
   }
 }
 
+[[nodiscard]] size_t SaturatingAddSize(size_t a, size_t b) noexcept {
+  return a > kMaxSize - b ? kMaxSize : (a + b);
+}
+
+[[nodiscard]] size_t DistinctFlatIndexBytes(const FlatIndex& index) noexcept {
+  size_t bytes = (index.slots.size() * sizeof(uint32_t)) +
+                 (index.row_hashes.capacity() * sizeof(uint64_t)) +
+                 (index.computed_keys.capacity() * sizeof(Row));
+  for (const Row& k : index.computed_keys) {
+    bytes = SaturatingAddSize(bytes, EstimateRowMemoryBytes(k));
+  }
+  return bytes;
+}
+
+void ReleaseDistinctIndex(FlatIndex& index, size_t& mem_bytes, OptCache& cache,
+                          bool flush = false,
+                          SharedOpBudgetLease* op_lease = nullptr) noexcept {
+  const size_t rel = DistinctFlatIndexBytes(index);
+  index.Reset();
+  if (rel > 0) {
+    mem_bytes = mem_bytes > rel ? (mem_bytes - rel) : 0;
+    if (cache.has_value()) {
+      cache->Release(std::min(rel, cache->HeldBytes()));
+    }
+    if (op_lease != nullptr) {
+      op_lease->Release(rel);
+    }
+  }
+  if (flush && cache.has_value()) {
+    cache->FlushUnusedCache();
+  }
+}
+
 void ClearDistinctMem(FlatIndex& idx, std::vector<Row>& rows, size_t& mem,
                       OptCache& cache, bool reset = false,
                       SharedOpBudgetLease* op_lease = nullptr) noexcept {
+  FreeVec(rows);
+  idx.Reset();
   if (op_lease != nullptr) {
     op_lease->Release(mem);
     op_lease->ReleaseCredit();
   }
-  FreeVec(rows);
-  idx.Reset();
   mem = 0;
   ReleaseCache(cache, reset);
 }
@@ -3496,6 +3529,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
         distinct_on_exprs_, preserve_input_order_, budget_bytes_, label_,
         &ctx->grant);
   };
+  const size_t cur_budget = budget_bytes_.load(std::memory_order_acquire);
   std::vector<size_t> active;
   bool any_spilled = false;
   size_t total_rows = 0, total_bytes = 0;
@@ -3509,7 +3543,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
       total_rows += w.unique_rows.size();
       total_bytes += w.mem_bytes;
     } else {
-      ReleaseCache(w.grant_cache);
+      SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
+                                cur_budget, w.op_refill_bytes};
+      ReleaseIntSeen(w.int_seen, w.int_seen_bytes, w.int_null_seen, w.mem_bytes,
+                     w.grant_cache, &lease);
+      ClearDistinctMem(w.index, w.unique_rows, w.mem_bytes, w.grant_cache,
+                       /*reset=*/true, &lease);
     }
   }
   if (active.empty()) {
@@ -3518,9 +3557,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
   if (active.size() == 1) {
     WorkerState& only = workers_[active[0]];
     if (!only.spilled) {
-      std::vector<Row> rows = std::move(only.unique_rows);
+      SharedOpBudgetLease lease{&shared_mem_bytes_, &only.op_credit_bytes,
+                                cur_budget, only.op_refill_bytes};
+      ReleaseIntSeen(only.int_seen, only.int_seen_bytes, only.int_null_seen,
+                     only.mem_bytes, only.grant_cache, &lease);
+      ReleaseDistinctIndex(only.index, only.mem_bytes, only.grant_cache,
+                           /*flush=*/true, &lease);
+      lease.ReleaseCredit();
       OptCache cache = std::move(only.grant_cache);
       only.grant_cache.reset();
+      std::vector<Row> rows = std::move(only.unique_rows);
       return make_row_src(std::move(rows), std::move(cache));
     }
     PartitionLeafSet leaves;
@@ -3534,34 +3580,42 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
   Status key_st = Status::kSuccess;
   auto make_merged_part = [&]() {
     return MakeDistinctPartitioner(
-        ctx, budget_bytes_, &key_st,
+        ctx, cur_budget, &key_st,
         [this](const Row& r) { return ExtractKey(r); });
   };
   std::unique_ptr<RecursivePartitioner> merged_part;
   if (!any_spilled) {
-    const bool can_parallel =
-        !preserve_input_order_ && distinct_on_exprs_.empty() &&
-        total_rows > 4096 && active.size() >= 2 && !AlwaysSpill() &&
-        (budget_bytes_ == 0 || total_bytes <= budget_bytes_);
+    const bool can_parallel = !preserve_input_order_ &&
+                              distinct_on_exprs_.empty() && total_rows > 4096 &&
+                              active.size() >= 2 && !AlwaysSpill() &&
+                              (cur_budget == 0 || total_bytes <= cur_budget);
+    size_t num_parts = 4;
+    const size_t max_parts = std::min<size_t>(active.size(), 32);
+    while (num_parts * 2 <= max_parts && total_rows / (num_parts * 2) >= 256) {
+      num_parts *= 2;
+    }
+    const size_t nact = active.size();
+    const size_t bucket_elems =
+        SaturatingAddSize(total_rows, nact * num_parts * size_t{8});
+    const size_t bucket_bytes = bucket_elems > kMaxSize / sizeof(uint32_t)
+                                    ? kMaxSize
+                                    : bucket_elems * sizeof(uint32_t);
     OptCache bucket_cache;
-    if (can_parallel &&
-        TryReserveCache(ctx, bucket_cache, total_rows * sizeof(uint32_t),
-                        budget_bytes_, total_bytes)) {
-      size_t num_parts = 4;
-      const size_t max_parts = std::min<size_t>(active.size(), 32);
-      while (num_parts * 2 <= max_parts &&
-             total_rows / (num_parts * 2) >= 256) {
-        num_parts *= 2;
+    if (can_parallel && TryReserveCache(ctx, bucket_cache, bucket_bytes,
+                                        cur_budget, total_bytes)) {
+      if (bucket_cache.has_value()) {
+        bucket_cache->FlushUnusedCache();
       }
-      const size_t nact = active.size();
       std::vector<std::vector<std::vector<uint32_t>>> buckets(
           nact, std::vector<std::vector<uint32_t>>(num_parts));
+      std::atomic<size_t> total_bytes_after_scatter{0};
       RETURN_IF_FAIL(RunParallelStatuses(ctx, nact, false, [&](size_t ai) {
         WorkerState& w = workers_[active[ai]];
+        const size_t idx_bytes = DistinctFlatIndexBytes(w.index);
         std::vector<uint64_t> hashes = std::move(w.index.row_hashes);
         w.index.Reset();
         const size_t nr = w.unique_rows.size();
-        return RunAllocSafe(
+        const Status st = RunAllocSafe(
             [&]() {
               for (auto& b : buckets[ai]) {
                 b.reserve((nr / num_parts) + 8);
@@ -3577,51 +3631,160 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
             },
             "distinct scatter alloc failed", StatusCode::kMemoryLimitExceeded,
             "distinct scatter buffer too large");
+        FreeVec(hashes);
+        SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
+                                  cur_budget, w.op_refill_bytes};
+        if (idx_bytes > 0) {
+          w.mem_bytes = w.mem_bytes > idx_bytes ? (w.mem_bytes - idx_bytes) : 0;
+          if (w.grant_cache.has_value()) {
+            w.grant_cache->Release(
+                std::min(idx_bytes, w.grant_cache->HeldBytes()));
+          }
+          lease.Release(idx_bytes);
+        }
+        lease.ReleaseCredit();
+        if (w.grant_cache.has_value()) {
+          w.grant_cache->FlushUnusedCache();
+        }
+        total_bytes_after_scatter.fetch_add(w.mem_bytes,
+                                            std::memory_order_relaxed);
+        return st;
       }));
+      struct alignas(64) PartResume {
+        size_t ai{0};
+        size_t bi{0};
+        std::optional<Row> pending;
+        bool overflowed{false};
+      };
+      const size_t part_refill =
+          cur_budget > 0
+              ? std::clamp<size_t>(cur_budget / (num_parts * 4), size_t{4096},
+                                   BatchCache::kDefaultRefillBytes)
+              : BatchCache::kDefaultRefillBytes;
+      // Declare partition and merged grant caches before partition row buffers
+      // so unwind always frees rows before releasing grant reservations.
+      std::vector<OptCache> part_caches(num_parts);
+      OptCache out_cache;
+      if (ctx != nullptr) {
+        for (OptCache& pc : part_caches) {
+          pc.emplace(&ctx->grant, part_refill);
+        }
+      }
       std::vector<std::vector<Row>> part_unique(num_parts);
       std::vector<size_t> part_bytes(num_parts, 0);
-      Status merge_st = Status::kSuccess;
+      std::vector<PartResume> resume(num_parts);
+      std::atomic<size_t> merge_shared_used{SaturatingAddSize(
+          total_bytes_after_scatter.load(std::memory_order_relaxed),
+          bucket_bytes)};
+      std::atomic<bool> any_overflow{false};
       {
         ScopeExit drop_inputs([&]() {
           FreeVec(buckets);
           ReleaseCache(bucket_cache, true);
           for (WorkerState& w : workers_) {
             SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
-                                      budget_bytes_, w.op_refill_bytes};
+                                      cur_budget, w.op_refill_bytes};
             ClearDistinctMem(w.index, w.unique_rows, w.mem_bytes, w.grant_cache,
-                             false, &lease);
+                             /*reset=*/true, &lease);
           }
           workers_.clear();
         });
-        merge_st = RunParallelStatuses(ctx, num_parts, false, [&](size_t p) {
-          return RunExceptionSafe(
-              [&]() -> Status {
-                FlatIndex idx;
-                size_t step = 0;
-                for (size_t ai = 0; ai < nact; ++ai) {
-                  auto& rows = workers_[active[ai]].unique_rows;
-                  for (const uint32_t r : buckets[ai][p]) {
-                    RETURN_IF_FAIL(PollCancel(ctx, step));
-                    Row row = std::move(rows[r]);
-                    RETURN_IF_FAIL(TryInsertDistinctRow(&idx, &part_unique[p],
-                                                        &row, spec, kMaxSize, 0,
-                                                        nullptr, &part_bytes[p])
-                                       .GetStatus());
-                  }
-                }
-                return Status::kSuccess;
-              },
-              "distinct merge alloc failed", StatusCode::kRuntimeError);
-        });
+        const Status merge_st =
+            RunParallelStatuses(ctx, num_parts, false, [&](size_t p) {
+              return RunExceptionSafe(
+                  [&]() -> Status {
+                    size_t local_credit = 0;
+                    SharedOpBudgetLease part_lease{&merge_shared_used,
+                                                   &local_credit, cur_budget,
+                                                   part_refill};
+                    FlatIndex idx;
+                    ScopeExit release_idx([&]() {
+                      ReleaseDistinctIndex(idx, part_bytes[p], part_caches[p],
+                                           /*flush=*/true, &part_lease);
+                      part_lease.ReleaseCredit();
+                    });
+                    size_t step = 0;
+                    for (size_t ai = 0; ai < nact; ++ai) {
+                      auto& rows = workers_[active[ai]].unique_rows;
+                      const auto& b = buckets[ai][p];
+                      for (size_t bi = 0; bi < b.size(); ++bi) {
+                        RETURN_IF_FAIL(PollCancel(ctx, step));
+                        if ((step & 63U) == 0 &&
+                            any_overflow.load(std::memory_order_relaxed)) {
+                          resume[p] = PartResume{.ai = ai,
+                                                 .bi = bi,
+                                                 .pending = std::nullopt,
+                                                 .overflowed = true};
+                          return Status::kSuccess;
+                        }
+                        Row row = std::move(rows[b[bi]]);
+                        ASSIGN_OR_RETURN(
+                            DistinctInsertOutcome, res,
+                            TryInsertDistinctRow(&idx, &part_unique[p], &row,
+                                                 spec, kMaxSize, cur_budget,
+                                                 &part_caches[p],
+                                                 &part_bytes[p], &part_lease));
+                        if (res == DistinctInsertOutcome::kOverflow) {
+                          resume[p] = PartResume{.ai = ai,
+                                                 .bi = bi + 1,
+                                                 .pending = std::move(row),
+                                                 .overflowed = true};
+                          any_overflow.store(true, std::memory_order_relaxed);
+                          return Status::kSuccess;
+                        }
+                      }
+                    }
+                    return Status::kSuccess;
+                  },
+                  "distinct merge alloc failed", StatusCode::kRuntimeError);
+            });
+        RETURN_IF_FAIL(merge_st);
+        if (any_overflow.load(std::memory_order_acquire)) {
+          merged_part = make_merged_part();
+          size_t iter = 0;
+          for (size_t p = 0; p < num_parts; ++p) {
+            RETURN_IF_FAIL(SpillRowsToPartitioner(
+                ctx, merged_part.get(), part_unique[p], key_st, iter));
+            FreeVec(part_unique[p]);
+            if (resume[p].pending.has_value()) {
+              RETURN_IF_FAIL(
+                  merged_part->AddRow(std::move(*resume[p].pending)));
+              RETURN_IF_FAIL(key_st);
+              resume[p].pending.reset();
+            }
+            ReleaseCache(part_caches[p], /*reset=*/true);
+          }
+          for (size_t p = 0; p < num_parts; ++p) {
+            if (!resume[p].overflowed) {
+              continue;
+            }
+            for (size_t ai = resume[p].ai; ai < nact; ++ai) {
+              auto& rows = workers_[active[ai]].unique_rows;
+              const auto& b = buckets[ai][p];
+              const size_t start_bi = (ai == resume[p].ai) ? resume[p].bi : 0;
+              for (size_t bi = start_bi; bi < b.size(); ++bi) {
+                RETURN_IF_FAIL(PollCancel(ctx, iter));
+                RETURN_IF_FAIL(merged_part->AddRow(std::move(rows[b[bi]])));
+                RETURN_IF_FAIL(key_st);
+              }
+            }
+          }
+        }
       }
-      RETURN_IF_FAIL(merge_st);
-      size_t total_out = 0, merged_mem = 0;
-      for (size_t p = 0; p < num_parts; ++p) {
-        total_out += part_unique[p].size();
-        merged_mem += part_bytes[p];
-      }
-      OptCache out_cache;
-      if (TryReserveCache(ctx, out_cache, merged_mem, budget_bytes_)) {
+      if (merged_part == nullptr) {
+        size_t total_out = 0;
+        for (size_t p = 0; p < num_parts; ++p) {
+          total_out += part_unique[p].size();
+        }
+        if (ctx != nullptr) {
+          out_cache.emplace(&ctx->grant, BatchCache::kDefaultRefillBytes);
+          for (OptCache& pc : part_caches) {
+            if (pc.has_value()) {
+              out_cache->Absorb(std::move(*pc));
+              pc.reset();
+            }
+          }
+        }
         std::vector<Row> merged_rows;
         RETURN_IF_FAIL(RunAllocSafe(
             [&]() {
@@ -3635,51 +3798,81 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
             },
             "distinct merged alloc failed", StatusCode::kMemoryLimitExceeded,
             "distinct merged buffer too large"));
+        if (out_cache.has_value()) {
+          out_cache->FlushUnusedCache();
+        }
         return make_row_src(std::move(merged_rows), std::move(out_cache));
-      }
-      ReleaseCache(out_cache, true);
-      merged_part = make_merged_part();
-      size_t iter = 0;
-      for (auto& pv : part_unique) {
-        RETURN_IF_FAIL(
-            SpillRowsToPartitioner(ctx, merged_part.get(), pv, key_st, iter));
-        FreeVec(pv);
       }
     } else {
       ReleaseCache(bucket_cache, true);
       WorkerState& base = workers_[active[0]];
+      SharedOpBudgetLease base_lease{&shared_mem_bytes_, &base.op_credit_bytes,
+                                     cur_budget, base.op_refill_bytes};
+      ReleaseIntSeen(base.int_seen, base.int_seen_bytes, base.int_null_seen,
+                     base.mem_bytes, base.grant_cache, &base_lease);
+      OptCache merged_cache = std::move(base.grant_cache);
+      base.grant_cache.reset();
       FlatIndex merged_idx = std::move(base.index);
       std::vector<Row> merged_rows = std::move(base.unique_rows);
       size_t merged_mem = base.mem_bytes,
              merged_peak = base.last_reported_peak_bytes;
-      OptCache merged_cache = std::move(base.grant_cache);
-      SharedOpBudgetLease base_lease{&shared_mem_bytes_, &base.op_credit_bytes,
-                                     budget_bytes_, base.op_refill_bytes};
       ClearDistinctMem(base.index, base.unique_rows, base.mem_bytes,
-                       base.grant_cache, true, &base_lease);
+                       base.grant_cache, /*reset=*/true, &base_lease);
       size_t iter = 0;
       for (size_t idx = 1; idx < active.size(); ++idx) {
         WorkerState& w = workers_[active[idx]];
         SharedOpBudgetLease w_lease{&shared_mem_bytes_, &w.op_credit_bytes,
-                                    budget_bytes_, w.op_refill_bytes};
-        w_lease.Release(w.mem_bytes);
+                                    cur_budget, w.op_refill_bytes};
+        ReleaseIntSeen(w.int_seen, w.int_seen_bytes, w.int_null_seen,
+                       w.mem_bytes, w.grant_cache, &w_lease);
+        ReleaseDistinctIndex(w.index, w.mem_bytes, w.grant_cache,
+                             /*flush=*/true, &w_lease);
         w_lease.ReleaseCredit();
-        w.mem_bytes = 0;
-        ReleaseCache(w.grant_cache, /*reset=*/true);
-        w.index.Reset();
+        ScopeExit release_worker([&]() {
+          ClearDistinctMem(w.index, w.unique_rows, w.mem_bytes, w.grant_cache,
+                           /*reset=*/true, &w_lease);
+        });
         for (auto& unique_row : w.unique_rows) {
           RETURN_IF_FAIL(PollCancel(ctx, iter));
+          const size_t row_bytes = EstimateRowMemoryBytes(unique_row);
           Row row = std::move(unique_row);
+          auto release_moved_row = [&]() noexcept {
+            if (row_bytes == 0) {
+              return;
+            }
+            w.mem_bytes =
+                w.mem_bytes > row_bytes ? (w.mem_bytes - row_bytes) : 0;
+            if (w.grant_cache.has_value()) {
+              w.grant_cache->Release(
+                  std::min(row_bytes, w.grant_cache->HeldBytes()));
+              if ((iter & 255U) == 0) {
+                w.grant_cache->FlushUnusedCache();
+              }
+            }
+            w_lease.Release(row_bytes);
+          };
           if (merged_part == nullptr) {
             ASSIGN_OR_RETURN(
                 DistinctInsertOutcome, res,
                 TryInsertDistinctRow(&merged_idx, &merged_rows, &row, spec,
-                                     kMaxSize, budget_bytes_, &merged_cache,
+                                     kMaxSize, cur_budget, &merged_cache,
                                      &merged_mem));
+            if (res == DistinctInsertOutcome::kOverflow &&
+                w.grant_cache.has_value() && w.grant_cache->CachedBytes() > 0) {
+              w.grant_cache->FlushUnusedCache();
+              ASSIGN_OR_RETURN(
+                  DistinctInsertOutcome, retry_res,
+                  TryInsertDistinctRow(&merged_idx, &merged_rows, &row, spec,
+                                       kMaxSize, cur_budget, &merged_cache,
+                                       &merged_mem));
+              res = retry_res;
+            }
             if (res != DistinctInsertOutcome::kOverflow) {
               if (res == DistinctInsertOutcome::kInserted) {
                 ObserveOocPeakMemory(merged_mem, &merged_peak);
               }
+              row = Row();
+              release_moved_row();
               continue;
             }
             FlushOocPeakMemory(merged_mem, &merged_peak);
@@ -3691,13 +3884,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
           }
           RETURN_IF_FAIL(merged_part->AddRow(std::move(row)));
           RETURN_IF_FAIL(key_st);
+          release_moved_row();
         }
-        FreeVec(w.unique_rows);
-        w.mem_bytes = 0;
       }
       if (merged_part == nullptr) {
         FlushOocPeakMemory(merged_mem, &merged_peak);
-        merged_idx.Reset();
+        ReleaseDistinctIndex(merged_idx, merged_mem, merged_cache,
+                             /*flush=*/true);
         return make_row_src(std::move(merged_rows), std::move(merged_cache));
       }
     }
@@ -3726,10 +3919,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
         }
         w.combined_leaves.reset();
       } else if (!w.spilled) {
+        SharedOpBudgetLease w_lease{&shared_mem_bytes_, &w.op_credit_bytes,
+                                    cur_budget, w.op_refill_bytes};
+        ReleaseIntSeen(w.int_seen, w.int_seen_bytes, w.int_null_seen,
+                       w.mem_bytes, w.grant_cache, &w_lease);
         RETURN_IF_FAIL(SpillRowsToPartitioner(ctx, merged_part.get(),
                                               w.unique_rows, key_st, iter));
         ClearDistinctMem(w.index, w.unique_rows, w.mem_bytes, w.grant_cache,
-                         true);
+                         /*reset=*/true, &w_lease);
       }
     }
   }
