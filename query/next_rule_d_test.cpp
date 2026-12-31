@@ -143,17 +143,33 @@ TEST_F(QueryTest, SharedGroupedUnionCtePushesToBranchZeroAndQualifiedCols) {
   EXPECT_EQ(qual_pushes, 1U) << qual_plan;
   ASSERT_EQ(qual_rows.size(), 1U);
   EXPECT_EQ(qual_rows[0], Row({Value(33), Value(22)}));
-  const auto count_substr = [](const std::string& hay,
-                               std::string_view needle) {
+  const auto count_substr = [](std::string_view hay, std::string_view needle) {
     size_t count = 0;
-    for (size_t pos = 0; (pos = hay.find(needle, pos)) != std::string::npos;
+    for (size_t pos = 0;
+         (pos = hay.find(needle, pos)) != std::string_view::npos;
          pos += needle.size()) {
       ++count;
     }
     return count;
   };
-  EXPECT_GE(count_substr(unq_plan, "2000"), 2U) << unq_plan;
-  EXPECT_GE(count_substr(qual_plan, "2000"), 2U) << qual_plan;
+  const auto plan_nodes_section =
+      [](const std::string& plan) -> std::string_view {
+    const size_t pos = plan.find("Plan nodes:");
+    return pos == std::string::npos ? std::string_view{}
+                                    : std::string_view(plan).substr(pos);
+  };
+  // EXPLAIN does not expand SharedCteScan producers or print predicates inside
+  // "Plan nodes:", so verify the pushed filter appears in both UNION branches
+  // across the two consumer copies in "Plan nodes:" (4 Selection est_rows=2
+  // lines; outer consumer filters are est_rows=1) and in HighIR (4 op=filter).
+  EXPECT_EQ(count_substr(plan_nodes_section(unq_plan), "Selection est_rows=2"),
+            4U)
+      << unq_plan;
+  EXPECT_EQ(count_substr(plan_nodes_section(qual_plan), "Selection est_rows=2"),
+            4U)
+      << qual_plan;
+  EXPECT_EQ(count_substr(unq_plan, "op=filter"), 4U) << unq_plan;
+  EXPECT_EQ(count_substr(qual_plan, "op=filter"), 4U) << qual_plan;
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
