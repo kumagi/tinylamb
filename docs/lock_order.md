@@ -68,6 +68,11 @@ waiting on an outer one.
     exclusively on `TlcsFile` close and by `HoldReclaimBridgeForTest`),
     `TlcsFile::stream_cache_shards_[i].mu`
     (64 cache-line-aligned shards, never nested across shards),
+    `TlcsFile::raw_extent_mu_`
+    (guards the bounded 1–4 MiB unmapped sequential raw-extent cache; never
+    nested with any other lock and never held across `PreadAllFd`, `TryReserve`,
+    or `RawExtentEntry::owner` destruction; acquired via `std::try_to_lock` in
+    `EvictDecodedCacheForReclaim`),
     `LSTableLazyColumnState::lazy_stripes[i]` (64 stripes guarding cached
     lazy blocks; a hit, a publication, and each CLOCK eviction step hold one
     stripe at a time, eviction only via `std::try_to_lock`, and evicted

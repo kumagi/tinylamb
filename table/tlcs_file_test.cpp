@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -11149,6 +11150,226 @@ TEST(TlcsFileTest,
   EXPECT_FALSE(ok_null);
   EXPECT_FALSE(ok_uns);
   EXPECT_FALSE(ok_canceled);
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before);
+}
+
+TEST(TlcsFileTest, PreadRetriesTransientErrorsAndStopsOnPermanentOrCancel) {
+  const std::string payload = "tlcs-s3-retry-payload-0123456789";
+  std::vector<uint8_t> out;
+  int transient_calls = 0;
+  int exhaust_calls = 0;
+  int permanent_calls = 0;
+  int eof_calls = 0;
+  int cancel_calls = 0;
+
+  const Status ok_after_retry = TlcsFile::PreadWithRetryForTest(
+      payload.size(), 64,
+      [&](void* dst, size_t cnt, uint64_t off, int* err) -> int64_t {
+        ++transient_calls;
+        if (transient_calls == 1) {
+          *err = EAGAIN;
+          return -1;
+        }
+        if (transient_calls == 2) {
+          const size_t part = std::min<size_t>(cnt, 8);
+          std::memcpy(dst, payload.data() + (off - 64), part);
+          return static_cast<int64_t>(part);
+        }
+        if (transient_calls == 3) {
+          *err = EIO;
+          return -1;
+        }
+        std::memcpy(dst, payload.data() + (off - 64), cnt);
+        return static_cast<int64_t>(cnt);
+      },
+      &out);
+  const std::string got(out.begin(), out.end());
+  const Status exhausted = TlcsFile::PreadWithRetryForTest(
+      16, 0,
+      [&](void*, size_t, uint64_t, int* err) -> int64_t {
+        ++exhaust_calls;
+        *err = ETIMEDOUT;
+        return -1;
+      },
+      &out);
+  const Status permanent = TlcsFile::PreadWithRetryForTest(
+      16, 0,
+      [&](void*, size_t, uint64_t, int* err) -> int64_t {
+        ++permanent_calls;
+        *err = EBADF;
+        return -1;
+      },
+      &out);
+  const Status eof = TlcsFile::PreadWithRetryForTest(
+      16, 0,
+      [&](void*, size_t, uint64_t, int*) -> int64_t {
+        ++eof_calls;
+        return 0;
+      },
+      &out);
+  std::atomic<bool> canceled{true};
+  Status canceled_st = Status::kSuccess;
+  {
+    const Transaction::ScopedThreadStatementDeadline deadline(0, &canceled);
+    canceled_st = TlcsFile::PreadWithRetryForTest(
+        16, 0,
+        [&](void*, size_t, uint64_t, int* err) -> int64_t {
+          ++cancel_calls;
+          *err = EIO;
+          return -1;
+        },
+        &out);
+  }
+
+  EXPECT_SUCCESS(ok_after_retry);
+  EXPECT_EQ(transient_calls, 4);
+  EXPECT_EQ(got, payload);
+  EXPECT_EQ(exhausted.GetCode(), StatusCode::kIOError);
+  EXPECT_EQ(exhaust_calls, 6);
+  EXPECT_EQ(permanent.GetCode(), StatusCode::kIOError);
+  EXPECT_EQ(permanent_calls, 1);
+  EXPECT_EQ(eof.GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(eof_calls, 1);
+  EXPECT_EQ(canceled_st.GetCode(), StatusCode::kQueryCanceled);
+  EXPECT_EQ(cancel_calls, 1);
+}
+
+TEST(TlcsFileTest, TryPinBlockForBpCoalescesHeaderDataAndNullsIntoSinglePread) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", "FOR_BP");
+  ScopedEnvVar adaptive("TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ", nullptr);
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  ScopedEnvVar no_stream("TINYLAMB_DISABLE_TLCS_STREAM_CACHE", "1");
+  const Schema schema("forbp_coal", {Column("i", ValueType::kInt64)});
+  const std::string prefix = "tlcs_forbp_coal_" + RandomString();
+  std::string path;
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  constexpr uint32_t kRows = 4096;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(ctx, schema));
+    path = prefix + ".forbp.tlcs";
+    uint32_t r = 0;
+    auto next = [&](Row& row) -> StatusOr<bool> {
+      if (r == kRows) {
+        return false;
+      }
+      row = Row({(r % 17U == 0U)
+                     ? Value()
+                     : Value(int64_t{50000} +
+                             static_cast<int64_t>((r * 37U) % 1000U))});
+      ++r;
+      return true;
+    };
+    ASSIGN_OR_ASSERT_FAIL(
+        PendingTlcsCommit, pending,
+        WriteTlcsTempFile(ctx.txn_, table, nullptr, path + ".tmp", next));
+    ASSERT_SUCCESS(FinalizeTlcsTempFile(pending, {table.FirstPageId()}, 1));
+    ASSERT_SUCCESS(RenameFinalizedTlcsTemp(pending, path));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const size_t columnar_before = budget.ColumnarUsed();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, schema));
+  ASSERT_FALSE(tlcs->HasResidentMmapForTest());
+  OocQueryMetrics metrics;
+  bool pinned = false;
+  uint32_t row_count = 0;
+  bool null_0 = false;
+  bool null_1 = true;
+
+  {
+    const OocQueryScope scope(&metrics);
+    ASSIGN_OR_ASSERT_FAIL(std::optional<TlcsFile::PinnedForBpBlock>, fb_opt,
+                          tlcs->TryPinBlockForBp(0, 0, schema));
+    pinned = fb_opt.has_value() && fb_opt->IsPinned();
+    if (pinned) {
+      row_count = fb_opt->RowCount();
+      ASSERT_NE(fb_opt->Nulls(), nullptr);
+      null_0 = fb_opt->Nulls()[0] != 0;
+      null_1 = fb_opt->Nulls()[1] != 0;
+    }
+  }
+  tlcs.reset();
+
+  const OocTelemetrySnapshot snap = metrics.Snapshot();
+  EXPECT_TRUE(pinned);
+  EXPECT_EQ(row_count, kRows);
+  EXPECT_TRUE(null_0);
+  EXPECT_FALSE(null_1);
+  EXPECT_EQ(snap.tlcs_pread_calls, 1U);
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before);
+}
+
+TEST(TlcsFileTest,
+     SequentialUnmappedScanCoalescesBlocksIntoRawExtentsAndReclaims) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  ScopedEnvVar no_stream("TINYLAMB_DISABLE_TLCS_STREAM_CACHE", "1");
+  ScopedEnvVar adaptive("TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ", nullptr);
+  const std::string prefix = "tlcs_ext_seq_" + RandomString();
+  constexpr uint32_t kBlocks = 16;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(
+      WritePinTestTlcs(prefix, int64_t{kBlocks} * kPinTestBlockRows, &path));
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  const size_t columnar_before = budget.ColumnarUsed();
+  const std::array<slot_t, 4> cols{0, 1, 2, 3};
+  OocQueryMetrics seq_metrics;
+  OocQueryMetrics disabled_metrics;
+  uint64_t mismatches = 0;
+  size_t extent_bytes_peak = 0;
+  size_t extent_bytes_after_evict = 1;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, PinTestSchema()));
+    ASSERT_EQ(tlcs->BlockCount(), kBlocks);
+    ASSERT_FALSE(tlcs->HasResidentMmapForTest());
+    const OocQueryScope scope(&seq_metrics);
+    TlcsFile::MmapReadContext ctx;
+    for (uint32_t bi = 0; bi < kBlocks; ++bi) {
+      std::array<TlcsFile::BufferPin, 4> pins;
+      ASSERT_SUCCESS(
+          tlcs->PinBlockColumns(bi, cols, PinTestSchema(), pins, &ctx));
+      for (slot_t c : cols) {
+        mismatches += CountPinTestMismatches(*pins[c].Chunk(), c, bi);
+      }
+      extent_bytes_peak =
+          std::max(extent_bytes_peak, tlcs->RawExtentCacheBytesForTest());
+    }
+    (void)tlcs->EvictDecodedCacheForTest(SIZE_MAX);
+    extent_bytes_after_evict = tlcs->RawExtentCacheBytesForTest();
+  }
+  {
+    ScopedEnvVar disable_adaptive("TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ", "1");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, PinTestSchema()));
+    const OocQueryScope scope(&disabled_metrics);
+    TlcsFile::MmapReadContext ctx;
+    for (uint32_t bi = 0; bi < kBlocks; ++bi) {
+      std::array<TlcsFile::BufferPin, 4> pins;
+      ASSERT_SUCCESS(
+          tlcs->PinBlockColumns(bi, cols, PinTestSchema(), pins, &ctx));
+    }
+  }
+
+  const OocTelemetrySnapshot seq = seq_metrics.Snapshot();
+  const OocTelemetrySnapshot dis = disabled_metrics.Snapshot();
+  EXPECT_EQ(mismatches, 0U);
+  EXPECT_GT(extent_bytes_peak, 0U);
+  EXPECT_EQ(extent_bytes_after_evict, 0U);
+  EXPECT_GT(seq.tlcs_pread_calls, 0U);
+  EXPECT_LT(seq.tlcs_pread_calls, kBlocks);
+  EXPECT_LT(seq.tlcs_pread_calls, dis.tlcs_pread_calls);
   EXPECT_EQ(budget.ColumnarUsed(), columnar_before);
 }
 

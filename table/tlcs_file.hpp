@@ -367,6 +367,13 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] size_t StreamCacheBytesForTest() const noexcept {
     return stream_cache_bytes_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] size_t RawExtentCacheBytesForTest() const noexcept {
+    return raw_extent_bytes_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] static Status PreadWithRetryForTest(
+      size_t len, uint64_t off,
+      const std::function<int64_t(void*, size_t, uint64_t, int*)>& pread_fn,
+      std::vector<uint8_t>* out);
   [[nodiscard]] uint64_t CachedEncodedBlocksForTest() const;
   size_t EvictDecodedCacheForTest(size_t target_bytes) const noexcept {
     return EvictDecodedCacheForReclaim(target_bytes);
@@ -424,6 +431,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     std::shared_ptr<const DirGroup> cached_dg;
     uint32_t cached_dg_idx{std::numeric_limits<uint32_t>::max()};
     bool mmap_checked{false};
+    // Tracks sequential block advancement on unmapped scans to ramp shared
+    // 1-4 MiB raw-extent read-ahead without penalizing point/random reads.
+    uint32_t readahead_last_block{std::numeric_limits<uint32_t>::max()};
+    uint8_t readahead_seq_hits{0};
   };
 
   [[nodiscard]] StatusOr<uint32_t> BlockRowCount(
@@ -840,11 +851,11 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   std::vector<ColumnSynopsis> col_synopses_;
   bool has_col_synopses_{false};
 
-  // The four mutexes below (resident_mu_, dir_cache_mu_, cache_mu_,
-  // varchar_bounds_mu_) plus cache_reclaim_bridge_->mu are independent leaf
-  // locks: each critical section is separate and sequential, never nested.
-  // Multiple lock sites in one function are not an ABBA hazard and need no
-  // combined std::scoped_lock — see table/AGENTS.md.
+  // The mutexes below (resident_mu_, dir_cache_mu_, cache_mu_,
+  // varchar_bounds_mu_, raw_extent_mu_) plus cache_reclaim_bridge_->mu are
+  // independent leaf locks: each critical section is separate and sequential,
+  // never nested. Multiple lock sites in one function are not an ABBA hazard
+  // and need no combined std::scoped_lock — see table/AGENTS.md.
   mutable std::shared_mutex resident_mu_;
   mutable std::shared_ptr<const platform::MemoryMap> resident_mmap_;
   // Set when tracked-budget reclaim dropped resident_mmap_; ResolveMmap
@@ -931,6 +942,20 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   };
   mutable std::array<StreamCacheShard, kStreamCacheShards> stream_cache_shards_;
   alignas(64) mutable std::atomic<size_t> stream_cache_bytes_{0};
+
+  // Bounded, reclaimable raw-extent cache shared across workers for unmapped
+  // sequential scans (coalesces tiny per-block preads into 1-4 MiB reads).
+  struct RawExtentEntry {
+    std::shared_ptr<const void> owner;
+    const uint8_t* data{nullptr};
+    uint64_t off{0};
+    uint32_t len{0};
+    uint64_t last_use{0};
+  };
+  mutable std::mutex raw_extent_mu_;
+  mutable std::vector<RawExtentEntry> raw_extents_;
+  mutable std::atomic<size_t> raw_extent_bytes_{0};
+  mutable uint64_t raw_extent_tick_{0};
 
  public:
   [[nodiscard]] static size_t StreamBlockCacheLimitBytesForTest() noexcept;

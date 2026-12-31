@@ -418,8 +418,154 @@ Status WriteAllFd(int fd, const void* d, size_t n) {
 Status PwriteAllFd(int fd, const void* d, size_t n, uint64_t off) {
   return IoAllFd(IoOp::kPwrite, fd, const_cast<void*>(d), n, off);
 }
+constexpr size_t kMinRawExtentBytes = size_t{1} << 20;  // 1 MiB
+constexpr size_t kMaxRawExtentBytes = size_t{4} << 20;  // 4 MiB
+constexpr size_t kMaxRawExtentEntries = 32;
+constexpr size_t kMaxRawExtentCacheBytes = size_t{32} << 20;  // 32 MiB
+
+size_t RawExtentCacheLimitBytes() noexcept {
+  if (Budget::Global().AlwaysSpillEnabled()) {
+    return 0;
+  }
+  const size_t cap =
+      std::min<size_t>(kMaxRawExtentCacheBytes, EffectiveColPoolMax() / 8);
+  return cap >= kMinRawExtentBytes ? cap : 0;
+}
+
+struct PinnedRawExtent {
+  std::shared_ptr<const void> owner;
+  const uint8_t* data{nullptr};
+  uint64_t off{0};
+  uint32_t len{0};
+
+  [[nodiscard]] bool Covers(uint64_t o, uint64_t sz) const noexcept {
+    return data != nullptr && o >= off && InWindow(o - off, sz, len);
+  }
+};
+
+size_t TargetRawExtentBytes(uint8_t seq_hits, uint64_t min_need,
+                            size_t cache_cap) noexcept {
+  if (seq_hits == 0 || cache_cap < kMinRawExtentBytes || min_need == 0 ||
+      min_need > kMaxRawExtentBytes) {
+    return 0;
+  }
+  const size_t ramp = kMinRawExtentBytes << std::min<uint8_t>(seq_hits - 1, 2);
+  const size_t want = std::max<size_t>(ramp, static_cast<size_t>(min_need));
+  return std::min<size_t>(want,
+                          std::min<size_t>(kMaxRawExtentBytes, cache_cap));
+}
+
+bool ComputeBlockSpan(const BlkDir& blk, uint64_t fsize, uint64_t* lo_out,
+                      uint64_t* hi_out) noexcept {
+  uint64_t lo = std::numeric_limits<uint64_t>::max();
+  uint64_t hi = 0;
+  for (const auto& cm : blk.columns) {
+    auto add = [&](uint64_t o, uint64_t sz) noexcept {
+      if (sz > 0 && InWindow(o, sz, fsize)) {
+        lo = std::min(lo, o);
+        hi = std::max(hi, o + sz);
+      }
+    };
+    if (cm.has_null) {
+      add(cm.nulls_offset, cm.nulls_size);
+    }
+    add(cm.data_offset, cm.data_size);
+    add(cm.aux_offset, cm.aux_size);
+  }
+  if (lo == std::numeric_limits<uint64_t>::max() || hi <= lo) {
+    return false;
+  }
+  *lo_out = lo;
+  *hi_out = hi;
+  return true;
+}
+
+bool IsTransientPreadErrno(int err) noexcept {
+  switch (err) {
+#ifdef EAGAIN
+    case EAGAIN:
+#endif
+#if defined(EWOULDBLOCK) && (!defined(EAGAIN) || EWOULDBLOCK != EAGAIN)
+    case EWOULDBLOCK:
+#endif
+#ifdef EBUSY
+    case EBUSY:
+#endif
+#ifdef ETIMEDOUT
+    case ETIMEDOUT:
+#endif
+#ifdef EIO
+    case EIO:
+#endif
+#ifdef ECONNRESET
+    case ECONNRESET:
+#endif
+      return true;
+    default:
+      return false;
+  }
+}
+
+Status SleepForRetryInterruptible(uint32_t total_ms) noexcept {
+  constexpr uint32_t kSliceMs = 5;
+  uint32_t rem = total_ms;
+  while (rem > 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    const uint32_t step = std::min(rem, kSliceMs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(step));
+    rem -= step;
+  }
+  return Transaction::CheckThreadStatementTimeout();
+}
+
+template <typename Fn>
+Status PreadAllWithFn(size_t len, uint64_t off, void* buf, Fn&& pread_fn) {
+  constexpr uint32_t kMaxTransientRetries = 5;
+  auto* p = static_cast<uint8_t*>(buf);
+  uint32_t transient_retries = 0;
+  for (size_t done = 0; done < len;) {
+    int err = 0;
+    const int64_t n = pread_fn(p + done, len - done, off + done, &err);
+    if (n < 0) {
+      if (err == EINTR) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        continue;
+      }
+      if (IsTransientPreadErrno(err) &&
+          transient_retries < kMaxTransientRetries) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        const uint32_t jitter = static_cast<uint32_t>(
+            SplitMix64Finalizer(off ^ done ^ transient_retries) & 3ULL);
+        const uint32_t backoff_ms = (2U << transient_retries) + jitter;
+        ++transient_retries;
+        RETURN_IF_FAIL(SleepForRetryInterruptible(backoff_ms));
+        continue;
+      }
+      return IoErr(std::string("tlcs pread failed: ") +
+                   ::tinylamb::platform::StrError(err));
+    }
+    if (n == 0) {
+      return Corrupt("unexpected EOF reading tlcs");
+    }
+    if (static_cast<uint64_t>(n) > len - done) {
+      return IoErr("tlcs pread returned more bytes than requested");
+    }
+    done += static_cast<size_t>(n);
+  }
+  return Status::kSuccess;
+}
+
 Status PreadAllFd(int fd, void* d, size_t n, uint64_t off) {
-  return IoAllFd(IoOp::kPread, fd, d, n, off);
+  return PreadAllWithFn(
+      n, off, d,
+      [fd](void* dst, size_t cnt, uint64_t o, int* err_out) -> int64_t {
+        const ssize_t r =
+            platform::Pread(fd, dst, cnt, static_cast<int64_t>(o));
+        if (r < 0) {
+          *err_out = errno;
+        }
+        return static_cast<int64_t>(r);
+      });
 }
 
 class BufferedSeqWriter {
@@ -1686,7 +1832,7 @@ struct StreamReader {
   uint64_t fsize{0};
   bool record_raw_read{false};
   std::vector<uint8_t>* scratch{nullptr};
-  static constexpr size_t kMaxBuffer = 2U << 20;
+  static constexpr size_t kMaxBuffer = 4U << 20;
   struct Span {
     uint64_t off, end;
     size_t last_column;
@@ -1813,6 +1959,69 @@ struct StreamReader {
     if (plan.count) windows.emplace(std::move(plan));
   }
 
+  void PlanSingleColumn(const Meta& m) {
+    constexpr size_t kMaxGap = 64U << 10;
+    std::array<Span, 3> raw{};
+    size_t n = 0;
+    auto push = [&](uint64_t o, uint64_t sz) noexcept {
+      if (sz > 0 && sz <= kMaxBuffer && InWindow(o, sz, fsize)) {
+        raw[n++] = {o, o + sz, 0};
+      }
+    };
+    if (m.has_null) {
+      push(m.nulls_offset, m.nulls_size);
+    }
+    push(m.data_offset, m.data_size);
+    push(m.aux_offset, m.aux_size);
+    if (n < 2) {
+      return;
+    }
+    std::sort(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(n),
+              [](const Span& a, const Span& b) { return a.off < b.off; });
+    ReadWindows plan;
+    size_t limit = kMaxBuffer;
+    const size_t metadata = n * sizeof(Span);
+    for (auto* scope = OocQueryScope::CurrentScope(); scope;
+         scope = scope->PrevScope()) {
+      if (auto* grant = scope->Grant(); grant && !grant->Unlimited()) {
+        plan.grant.emplace(grant, 0);
+        const size_t granted = grant->GrantedBytes();
+        const size_t available =
+            granted - std::min(granted, grant->UsedBytes());
+        if (available <= metadata) {
+          return;
+        }
+        limit = std::min(limit, available - metadata);
+        break;
+      }
+    }
+    if (!plan.Reserve(metadata)) {
+      return;
+    }
+    plan.spans.reset(new (std::nothrow) Span[n]);
+    if (!plan.spans) {
+      return;
+    }
+    for (size_t i = 0; i < n;) {
+      const size_t first = i;
+      Span window = std::move(raw[i++]);
+      while (i < n && raw[i].end - window.off <= limit &&
+             (raw[i].off <= window.end || raw[i].off - window.end <= kMaxGap)) {
+        window.end = std::max(window.end, raw[i++].end);
+      }
+      if (i != first + 1) {
+        plan.spans[plan.count++] = std::move(window);
+      }
+    }
+    if (plan.count > 0) {
+      windows.emplace(std::move(plan));
+    }
+  }
+
+  const uint8_t* extent_data{nullptr};
+  uint64_t extent_off{0};
+  uint32_t extent_len{0};
+
   Status Read(uint64_t off, uint64_t sz, slot_t col, std::vector<uint8_t>* alt,
               U8Span* out) const {
     if (sz == 0) {
@@ -1828,6 +2037,12 @@ struct StreamReader {
           Require(InWindow(off, sz, mmap->Size()), "tlcs mmap out of range"));
       *out = {mmap->Data() + off, static_cast<size_t>(sz)};
       if (record_raw_read) OocQueryScope::RecordTlcsRead(sz, 0, true);
+      return Status::kSuccess;
+    }
+    if (extent_data != nullptr && off >= extent_off &&
+        InWindow(off - extent_off, sz, extent_len)) {
+      *out = {extent_data + (off - extent_off), static_cast<size_t>(sz)};
+      if (record_raw_read) OocQueryScope::RecordTlcsRead(sz, 0, false);
       return Status::kSuccess;
     }
     if (windows) {
@@ -3413,6 +3628,167 @@ struct TlcsFile::Helper {
     }
   };
 
+  static uint8_t NoteSequentialBlock(MmapReadContext* ctx,
+                                     uint32_t block_idx) noexcept {
+    if (ctx == nullptr) {
+      return 0;
+    }
+    if (ctx->readahead_last_block == block_idx) {
+      return ctx->readahead_seq_hits;
+    }
+    constexpr uint32_t kMaxSeqStride = 4;
+    if (ctx->readahead_last_block != std::numeric_limits<uint32_t>::max() &&
+        block_idx > ctx->readahead_last_block &&
+        block_idx - ctx->readahead_last_block <= kMaxSeqStride) {
+      if (ctx->readahead_seq_hits < 3) {
+        ++ctx->readahead_seq_hits;
+      }
+    } else {
+      ctx->readahead_seq_hits = 0;
+    }
+    ctx->readahead_last_block = block_idx;
+    return ctx->readahead_seq_hits;
+  }
+
+  static PinnedRawExtent LookupRawExtent(const TlcsFile* f, uint64_t off,
+                                         uint64_t sz) noexcept {
+    if (sz == 0 || f->raw_extent_bytes_.load(std::memory_order_relaxed) == 0) {
+      return {};
+    }
+    std::scoped_lock lk(f->raw_extent_mu_);
+    for (auto& e : f->raw_extents_) {
+      if (off >= e.off && InWindow(off - e.off, sz, e.len)) {
+        e.last_use = ++f->raw_extent_tick_;
+        f->TouchCacheRecency();
+        return {e.owner, e.data, e.off, e.len};
+      }
+    }
+    return {};
+  }
+
+  static std::shared_ptr<ChargedByteBuffer> TryAllocSoftChargedBytes(
+      size_t bytes) noexcept {
+    if (bytes == 0 ||
+        !Budget::Global().TryReserve(MemoryPoolKind::kColumnar, bytes, true)) {
+      return nullptr;
+    }
+    size_t reserved = bytes;
+    const UnwindGuard release_reserved([&] {
+      if (reserved > 0) {
+        Budget::Global().Release(MemoryPoolKind::kColumnar, reserved);
+      }
+    });
+    std::shared_ptr<ChargedByteBuffer> buf;
+    try {
+      buf = std::make_shared<ChargedByteBuffer>();
+    } catch (const std::bad_alloc&) {
+      return nullptr;
+    }
+    buf->charged_bytes = std::exchange(reserved, 0);
+    // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+    buf->data.reset(new (std::nothrow) uint8_t[bytes]);
+    if (buf->data == nullptr) {
+      return nullptr;
+    }
+    return buf;
+  }
+
+  static StatusOr<PinnedRawExtent> FetchRawExtent(const TlcsFile* f,
+                                                  uint64_t off,
+                                                  uint64_t min_need,
+                                                  size_t target_len,
+                                                  size_t cache_cap) {
+    if (f->fd_ < 0 || off >= f->file_size_ || min_need == 0 ||
+        target_len < min_need || cache_cap < kMinRawExtentBytes) {
+      return PinnedRawExtent{};
+    }
+    const uint64_t avail_file = f->file_size_ - off;
+    if (avail_file < min_need) {
+      return PinnedRawExtent{};
+    }
+    const size_t extent_len =
+        static_cast<size_t>(std::min<uint64_t>(target_len, avail_file));
+    if (extent_len > cache_cap || extent_len > UINT32_MAX) {
+      return PinnedRawExtent{};
+    }
+    auto evict_locked = [&](std::array<std::shared_ptr<const void>,
+                                       kMaxRawExtentEntries>* dropped,
+                            size_t* dropped_n) noexcept {
+      while (!f->raw_extents_.empty() &&
+             (f->raw_extent_bytes_.load(std::memory_order_relaxed) >
+                  cache_cap - extent_len ||
+              f->raw_extents_.size() >= kMaxRawExtentEntries) &&
+             *dropped_n < dropped->size()) {
+        auto oldest = std::ranges::min_element(f->raw_extents_, {},
+                                               &RawExtentEntry::last_use);
+        const size_t elen = oldest->len;
+        f->raw_extent_bytes_.fetch_sub(elen, std::memory_order_relaxed);
+        f->SubReclaimableBytes(elen);
+        (*dropped)[(*dropped_n)++] = std::move(oldest->owner);
+        *oldest = std::move(f->raw_extents_.back());
+        f->raw_extents_.pop_back();
+      }
+    };
+    if (f->raw_extent_bytes_.load(std::memory_order_relaxed) >
+        cache_cap - extent_len) {
+      std::array<std::shared_ptr<const void>, kMaxRawExtentEntries> dropped;
+      size_t dropped_n = 0;
+      {
+        std::scoped_lock lk(f->raw_extent_mu_);
+        evict_locked(&dropped, &dropped_n);
+      }
+      for (size_t i = 0; i < dropped_n; ++i) {
+        dropped[i].reset();
+      }
+    }
+    auto buf = TryAllocSoftChargedBytes(extent_len);
+    if (buf == nullptr) {
+      return PinnedRawExtent{};
+    }
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    RETURN_IF_FAIL(PreadAllFd(f->fd_, buf->data.get(), extent_len, off));
+    OocQueryScope::RecordTlcsRead(0, extent_len, false);
+    PinnedRawExtent result{buf, buf->data.get(), off,
+                           static_cast<uint32_t>(extent_len)};
+    std::array<std::shared_ptr<const void>, kMaxRawExtentEntries> dropped;
+    size_t dropped_n = 0;
+    {
+      std::scoped_lock lk(f->raw_extent_mu_);
+      for (auto& e : f->raw_extents_) {
+        if (off >= e.off && InWindow(off - e.off, extent_len, e.len)) {
+          e.last_use = ++f->raw_extent_tick_;
+          f->TouchCacheRecency();
+          result = {e.owner, e.data, e.off, e.len};
+          break;
+        }
+      }
+      if (result.owner == buf) {
+        evict_locked(&dropped, &dropped_n);
+        if (f->raw_extent_bytes_.load(std::memory_order_relaxed) <=
+                cache_cap - extent_len &&
+            f->raw_extents_.size() < kMaxRawExtentEntries) {
+          try {
+            f->raw_extents_.push_back({.owner = result.owner,
+                                       .data = result.data,
+                                       .off = off,
+                                       .len = static_cast<uint32_t>(extent_len),
+                                       .last_use = ++f->raw_extent_tick_});
+            f->raw_extent_bytes_.fetch_add(extent_len,
+                                           std::memory_order_relaxed);
+            f->AddReclaimableBytes(extent_len);
+            f->TouchCacheRecency();
+          } catch (const std::bad_alloc&) {
+            // Best-effort cache install; caller still owns `result`.
+          }
+        }
+      }
+    }
+    for (size_t i = 0; i < dropped_n; ++i) {
+      dropped[i].reset();
+    }
+    return result;
+  }
+
   static std::shared_ptr<const Chunk> LookupStreamCache(const TlcsFile* f,
                                                         uint64_t k) {
     auto& sh = f->stream_cache_shards_[HashU64(k) & (kStreamCacheShards - 1)];
@@ -3735,6 +4111,8 @@ TlcsFile::~TlcsFile() {
     sh.bytes = 0;
   }
   stream_cache_bytes_.store(0, std::memory_order_relaxed);
+  raw_extents_.clear();
+  raw_extent_bytes_.store(0, std::memory_order_relaxed);
   const size_t rel_b = eager_dir_reserved_bytes_ + cache_bytes_ +
                        encoded_cache_bytes_ + dir_cache_bytes_ +
                        varchar_bounds_bytes_;
@@ -3777,6 +4155,16 @@ uint64_t TlcsFile::ComputeEagerResidentCapForTest(
     uint64_t effective_col_max, uint64_t col_used,
     std::optional<uint64_t> env_limit) noexcept {
   return ComputeEagerResidentCap(effective_col_max, col_used, env_limit);
+}
+Status TlcsFile::PreadWithRetryForTest(
+    size_t len, uint64_t off,
+    const std::function<int64_t(void*, size_t, uint64_t, int*)>& pread_fn,
+    std::vector<uint8_t>* out) {
+  if (out == nullptr || !pread_fn) {
+    return BadArg("invalid pread retry test arguments");
+  }
+  out->resize(len);
+  return PreadAllWithFn(len, off, out->data(), pread_fn);
 }
 uint64_t TlcsFile::CachedEncodedBlocksForTest() const {
   std::scoped_lock lk(cache_mu_);
@@ -3888,6 +4276,44 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
         freed += cf;
       }
     }
+  }
+  if (freed < target_bytes &&
+      raw_extent_bytes_.load(std::memory_order_relaxed) > 0) {
+    size_t actual_rf = 0;
+    while (freed + actual_rf < target_bytes) {
+      const size_t rel_before = Budget::ThreadColumnarReleasedBytes();
+      std::array<std::shared_ptr<const void>, kMaxRawExtentEntries> dropped;
+      size_t dropped_n = 0;
+      size_t drained = 0;
+      {
+        std::unique_lock lk(raw_extent_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) {
+          NoteContendedReclaimSkip();
+          break;
+        }
+        while (!raw_extents_.empty() &&
+               freed + actual_rf + drained < target_bytes &&
+               dropped_n < dropped.size()) {
+          auto oldest = std::ranges::min_element(raw_extents_, {},
+                                                 &RawExtentEntry::last_use);
+          const size_t elen = oldest->len;
+          drained += elen;
+          raw_extent_bytes_.fetch_sub(elen, std::memory_order_relaxed);
+          SubReclaimableBytes(elen);
+          dropped[dropped_n++] = std::move(oldest->owner);
+          *oldest = std::move(raw_extents_.back());
+          raw_extents_.pop_back();
+        }
+      }
+      for (size_t i = 0; i < dropped_n; ++i) {
+        dropped[i].reset();
+      }
+      actual_rf += Budget::ThreadColumnarReleasedBytes() - rel_before;
+      if (drained == 0) {
+        break;
+      }
+    }
+    freed += actual_rf;
   }
   if (freed < target_bytes) {
     std::vector<DirGrpPtr> dropped_eager, dropped_cached;
@@ -4671,6 +5097,78 @@ StatusOr<std::optional<TlcsFile::PinnedForBpBlock>> TlcsFile::TryPinBlockForBp(
       read_ctx != nullptr ? read_ctx->mmap_pin : std::move(local_mmap_pin);
 
   constexpr size_t kTailPadBytes = 64;
+  constexpr size_t kMaxSpeculativeForBpBytes = size_t{1} << 20;
+  constexpr size_t kCoalesceGapBytes = size_t{64} << 10;
+  const bool need_nulls = m.has_null && m.nulls_size > 0U;
+  PinnedRawExtent extent;
+  if (mmap == nullptr && (m.data_size > 0U || need_nulls)) {
+    if (fd_ < 0) {
+      return IoErr("tlcs file descriptor closed");
+    }
+    const bool adaptive_disabled =
+        (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ") !=
+         nullptr);
+    uint64_t need_lo = m.data_size > 0U ? m.data_offset : m.nulls_offset;
+    uint64_t need_hi = m.data_size > 0U ? (m.data_offset + m.data_size)
+                                        : (m.nulls_offset + m.nulls_size);
+    bool nulls_near = false;
+    if (m.data_size > 0U && need_nulls) {
+      const uint64_t lo = std::min(m.data_offset, m.nulls_offset);
+      const uint64_t hi =
+          std::max(m.data_offset + m.data_size, m.nulls_offset + m.nulls_size);
+      const uint64_t sum = m.data_size + m.nulls_size;
+      const uint64_t gap = (hi - lo) >= sum ? ((hi - lo) - sum) : 0;
+      if (gap <= kCoalesceGapBytes && (hi - lo) <= kMaxRawExtentBytes) {
+        need_lo = lo;
+        need_hi = hi;
+        nulls_near = true;
+      }
+    }
+    const uint64_t need_len = need_hi - need_lo;
+    if (!adaptive_disabled) {
+      extent = Helper::LookupRawExtent(this, need_lo, need_len);
+      if (extent.data == nullptr && m.data_size > 0U && nulls_near) {
+        extent = Helper::LookupRawExtent(this, m.data_offset, m.data_size);
+      }
+      const uint8_t seq_hits = Helper::NoteSequentialBlock(read_ctx, block_idx);
+      if (extent.data == nullptr && seq_hits > 0) {
+        const size_t ext_cap = RawExtentCacheLimitBytes();
+        uint64_t blk_lo = 0;
+        uint64_t blk_hi = 0;
+        if (ext_cap > 0 &&
+            ComputeBlockSpan(*blk_p, file_size_, &blk_lo, &blk_hi)) {
+          const uint64_t blk_span = blk_hi - blk_lo;
+          const uint64_t req_bytes =
+              m.data_size + (need_nulls ? m.nulls_size : 0U);
+          const size_t target =
+              TargetRawExtentBytes(seq_hits, need_len, ext_cap);
+          if (target >= need_len && blk_span <= target &&
+              (column_count_ <= 16 || req_bytes >= (blk_span + 3) / 4)) {
+            ASSIGN_OR_RETURN(PinnedRawExtent, fetched,
+                             Helper::FetchRawExtent(this, need_lo, need_len,
+                                                    target, ext_cap));
+            extent = std::move(fetched);
+          }
+        }
+      }
+      // Coalesce data + adjacent nulls into a single pread (eliminating both
+      // the 9B PAX header peek and a separate nulls syscall) when soft headroom
+      // is available.
+      if (extent.data == nullptr && m.data_size > 0U && nulls_near &&
+          (m.encoding != Enc::kPaxNativeNumeric ||
+           need_len <= kMaxSpeculativeForBpBytes)) {
+        const auto span_len = static_cast<size_t>(need_len);
+        if (auto combined = Helper::TryAllocSoftChargedBytes(span_len)) {
+          RETURN_IF_FAIL(
+              PreadAllFd(fd_, combined->data.get(), span_len, need_lo));
+          OocQueryScope::RecordTlcsRead(0, span_len, false);
+          extent = {combined, combined->data.get(), need_lo,
+                    static_cast<uint32_t>(span_len)};
+        }
+      }
+    }
+  }
+
   PinnedForBpBlock pin;
   if (m.data_size > 0U) {
     if (mmap != nullptr) {
@@ -4687,11 +5185,32 @@ StatusOr<std::optional<TlcsFile::PinnedForBpBlock>> TlcsFile::TryPinBlockForBp(
       pin.raw_ = {ptr, static_cast<size_t>(m.data_size)};
       pin.tail_padded_64_ =
           (mmap->Size() - m.data_offset - m.data_size) >= kTailPadBytes;
-    } else {
-      if (fd_ < 0) {
-        return IoErr("tlcs file descriptor closed");
-      }
+    } else if (extent.Covers(m.data_offset, m.data_size)) {
+      const auto payload_len = static_cast<size_t>(m.data_size);
+      const uint8_t* ptr = extent.data + (m.data_offset - extent.off);
       if (m.encoding == Enc::kPaxNativeNumeric) {
+        const auto s0 = static_cast<PaxChunk::Scheme>(ptr[8]);
+        if (s0 != PaxChunk::Scheme::kForBp &&
+            s0 != PaxChunk::Scheme::kBitWeave) {
+          return std::optional<PinnedForBpBlock>{std::nullopt};
+        }
+      }
+      ASSIGN_OR_RETURN(
+          std::shared_ptr<Helper::ChargedByteBuffer>, owned,
+          Helper::AllocChargedBytes(payload_len + kTailPadBytes,
+                                    "out of memory pinning tlcs forbp data"));
+      std::memcpy(owned->data.get(), ptr, payload_len);
+      std::memset(owned->data.get() + payload_len, 0, kTailPadBytes);
+      OocQueryScope::RecordTlcsRead(payload_len, 0, false);
+      pin.raw_ = {owned->data.get(), payload_len};
+      pin.owned_bytes_ = std::move(owned);
+      pin.tail_padded_64_ = true;
+    } else {
+      const auto payload_len = static_cast<size_t>(m.data_size);
+      // Only issue a separate 9-byte scheme peek for unusually large payloads;
+      // normal blocks read once and inspect hdr[8] in memory.
+      if (m.encoding == Enc::kPaxNativeNumeric &&
+          payload_len > kMaxSpeculativeForBpBytes) {
         std::array<uint8_t, 9> hdr{};
         RETURN_IF_FAIL(PreadAllFd(fd_, hdr.data(), hdr.size(), m.data_offset));
         const auto s0 = static_cast<PaxChunk::Scheme>(hdr[8]);
@@ -4700,15 +5219,22 @@ StatusOr<std::optional<TlcsFile::PinnedForBpBlock>> TlcsFile::TryPinBlockForBp(
           return std::optional<PinnedForBpBlock>{std::nullopt};
         }
       }
-      const auto payload_len = static_cast<size_t>(m.data_size);
       const size_t alloc_len = payload_len + kTailPadBytes;
       ASSIGN_OR_RETURN(std::shared_ptr<Helper::ChargedByteBuffer>, owned,
                        Helper::AllocChargedBytes(
                            alloc_len, "out of memory pinning tlcs forbp data"));
       RETURN_IF_FAIL(
           PreadAllFd(fd_, owned->data.get(), payload_len, m.data_offset));
-      std::memset(owned->data.get() + payload_len, 0, kTailPadBytes);
       OocQueryScope::RecordTlcsRead(payload_len, payload_len, false);
+      if (m.encoding == Enc::kPaxNativeNumeric &&
+          payload_len <= kMaxSpeculativeForBpBytes) {
+        const auto s0 = static_cast<PaxChunk::Scheme>(owned->data[8]);
+        if (s0 != PaxChunk::Scheme::kForBp &&
+            s0 != PaxChunk::Scheme::kBitWeave) {
+          return std::optional<PinnedForBpBlock>{std::nullopt};
+        }
+      }
+      std::memset(owned->data.get() + payload_len, 0, kTailPadBytes);
       pin.raw_ = {owned->data.get(), payload_len};
       pin.owned_bytes_ = std::move(owned);
       pin.tail_padded_64_ = true;
@@ -4762,6 +5288,10 @@ StatusOr<std::optional<TlcsFile::PinnedForBpBlock>> TlcsFile::TryPinBlockForBp(
                   "tlcs forbp nulls mmap out of range"));
       n_span = {mmap->Data() + m.nulls_offset,
                 static_cast<size_t>(m.nulls_size)};
+    } else if (extent.Covers(m.nulls_offset, m.nulls_size)) {
+      n_span = {extent.data + (m.nulls_offset - extent.off),
+                static_cast<size_t>(m.nulls_size)};
+      OocQueryScope::RecordTlcsRead(n_span.size(), 0, false);
     } else {
       if (fd_ < 0) {
         return IoErr("tlcs file descriptor closed");
@@ -4782,6 +5312,9 @@ StatusOr<std::optional<TlcsFile::PinnedForBpBlock>> TlcsFile::TryPinBlockForBp(
     } else {
       std::vector<uint8_t> decoded;
       RETURN_IF_FAIL(DecodeNullBitmap(n_span, n, &decoded));
+      extent = {};
+      raw_nulls.clear();
+      raw_nulls.shrink_to_fit();
       ASSIGN_OR_RETURN(std::shared_ptr<Helper::ChargedByteBuffer>, owned_nulls,
                        Helper::AllocChargedBytes(
                            n, "out of memory decoding tlcs forbp nulls"));
@@ -5352,11 +5885,58 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
   std::vector<uint8_t> local_scratch, alt_n, alt_a;
   StreamReader sr{fd_, mp, file_size_, true,
                   io_scratch != nullptr ? io_scratch : &local_scratch};
+  PinnedRawExtent extent_pin;
   if (mp == nullptr && !read_projected_streams_directly &&
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ") ==
           nullptr &&
-      misses.size() > 1) {
-    sr.PlanWindows(blk, column_ids, misses);
+      !misses.empty()) {
+    const uint8_t seq_hits = Helper::NoteSequentialBlock(read_ctx, block_idx);
+    uint64_t req_min = std::numeric_limits<uint64_t>::max();
+    uint64_t req_max = 0;
+    uint64_t req_bytes = 0;
+    for (size_t i : misses) {
+      const auto& cm = blk.columns[column_ids[i]];
+      auto add = [&](uint64_t o, uint64_t sz) noexcept {
+        if (sz > 0 && InWindow(o, sz, file_size_)) {
+          req_min = std::min(req_min, o);
+          req_max = std::max(req_max, o + sz);
+          req_bytes += sz;
+        }
+      };
+      if (cm.has_null) {
+        add(cm.nulls_offset, cm.nulls_size);
+      }
+      add(cm.data_offset, cm.data_size);
+      add(cm.aux_offset, cm.aux_size);
+    }
+    if (req_min < req_max) {
+      const uint64_t need_len = req_max - req_min;
+      extent_pin = Helper::LookupRawExtent(this, req_min, need_len);
+      if (extent_pin.data == nullptr && seq_hits > 0) {
+        const size_t ext_cap = RawExtentCacheLimitBytes();
+        uint64_t blk_lo = 0;
+        uint64_t blk_hi = 0;
+        if (ext_cap > 0 &&
+            ComputeBlockSpan(blk, file_size_, &blk_lo, &blk_hi)) {
+          const uint64_t blk_span = blk_hi - blk_lo;
+          const size_t target =
+              TargetRawExtentBytes(seq_hits, need_len, ext_cap);
+          if (target >= need_len && req_bytes >= (blk_span + 3) / 4) {
+            ASSIGN_OR_RETURN(PinnedRawExtent, fetched,
+                             Helper::FetchRawExtent(this, req_min, need_len,
+                                                    target, ext_cap));
+            extent_pin = std::move(fetched);
+          }
+        }
+      }
+    }
+    if (extent_pin.data != nullptr) {
+      sr.extent_data = extent_pin.data;
+      sr.extent_off = extent_pin.off;
+      sr.extent_len = extent_pin.len;
+    } else {
+      sr.PlanWindows(blk, column_ids, misses);
+    }
   }
 
   for (size_t idx : misses) {
@@ -6581,10 +7161,20 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
   }
   std::vector<uint8_t> scratch, alt_n, alt_a;
   StreamReader sr{fd_, pin.get(), file_size_, true, &scratch};
-  if (!DecodeIntoStoreBlock(sr, m, bm.row_count, col, &entry.dictionary, um,
-                            info.is_64, need_int_vec, &lazy->block, lazy.get(),
-                            nullptr, nullptr, &alt_n, &alt_a)
-           .ok()) {
+  if (!um && ::tinylamb::platform::GetEnv(
+                 "TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ") == nullptr) {
+    sr.PlanSingleColumn(m);
+  }
+  if (sr.windows && !sr.windows->BeginColumn(fd_, m).ok()) {
+    return false;
+  }
+  const Status dec_st = DecodeIntoStoreBlock(
+      sr, m, bm.row_count, col, &entry.dictionary, um, info.is_64, need_int_vec,
+      &lazy->block, lazy.get(), nullptr, nullptr, &alt_n, &alt_a);
+  if (sr.windows) {
+    sr.windows->EndColumn(0);
+  }
+  if (!dec_st.ok()) {
     return false;
   }
   if (!entry_pinned) {
