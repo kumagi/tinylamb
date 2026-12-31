@@ -5092,7 +5092,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         TryBuildReduceChainKeys(*ins.partition_chain, spec, input_slots,
                                 agg_in_schema, agg_schema,
                                 /*compound=*/false, &in_keys, &out_keys);
-    if (!want_chain && !group_key_exprs.empty()) {
+    if (!want_chain && !group_key_exprs.empty() && reduce->key_stages.empty()) {
       bool any_computed_gk = false;
       bool can_preproject = true;
       for (size_t gi = 0; gi < group_key_exprs.size(); ++gi) {
