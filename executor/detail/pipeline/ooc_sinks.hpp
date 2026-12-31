@@ -592,6 +592,12 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] bool CompactCapableForTest() const noexcept {
     return compact_capable_;
   }
+  struct SumTrimStats {
+    uint64_t trims{0};
+    uint64_t grant_returns{0};
+  };
+  // Summed over this sink and its live workers.
+  [[nodiscard]] SumTrimStats SumTrimStatsForTest() const noexcept;
   [[nodiscard]] bool CompactDenseActiveForTest(
       size_t worker_id = 0) const noexcept;
   [[nodiscard]] uint64_t SurrogateFastRows() const noexcept {
@@ -770,7 +776,12 @@ class OocGroupAggSink final : public PipelineSink {
   void ChargeMemBytes(size_t delta) noexcept;
   void ReleaseMemBytes(size_t delta) noexcept;
   void ResetAllMemBytes() noexcept;
-  size_t TrimUnusedSumStorage() noexcept;
+  // Returns charged-but-unused `kSumStorageBytes` slots to `grant_cache_`.
+  // `flush_cache` also hands the cache's headroom back to the shared grant;
+  // callers under genuine pressure flush, while shared-pressure trims leave
+  // the return to `LocalBatchCache::Release` so new groups do not round-trip
+  // the grant.
+  size_t TrimUnusedSumStorage(bool flush_cache = true) noexcept;
   bool SyncCompactSumStorage() noexcept;
   [[nodiscard]] bool HasPendingGroups() const noexcept;
   void ReleaseCompactMissBuf() noexcept;
@@ -943,6 +954,7 @@ class OocGroupAggSink final : public PipelineSink {
   // Number of `kSumStorageBytes` promotion slots currently charged in
   // `mem_bytes_` / `grant_cache_` for `compact_`.
   size_t charged_sum_slots_{0};
+  SumTrimStats sum_trim_stats_;
   std::vector<uint64_t> compact_hashes_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};

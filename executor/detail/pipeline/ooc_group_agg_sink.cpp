@@ -13401,7 +13401,7 @@ void OocGroupAggSink::ResetAllMemBytes() noexcept {
   partition_.Publish(0);
 }
 
-size_t OocGroupAggSink::TrimUnusedSumStorage() noexcept {
+size_t OocGroupAggSink::TrimUnusedSumStorage(bool flush_cache) noexcept {
   if (!compact_active_ || compact_ == nullptr) return 0;
   const size_t actual = compact_->sums.size() + compact_->wide_numerics.size();
   if (charged_sum_slots_ <= actual) return 0;
@@ -13415,11 +13415,27 @@ size_t OocGroupAggSink::TrimUnusedSumStorage() noexcept {
   const size_t exact_bytes = released_slots * kSumStorageBytes;
   charged_sum_slots_ -= released_slots;
   ReleaseMemBytes(exact_bytes);
+  ++sum_trim_stats_.trims;
   if (grant_cache_.has_value()) {
+    const size_t cached_before = grant_cache_->CachedBytes();
     grant_cache_->Release(exact_bytes);
-    grant_cache_->FlushUnusedCache();
+    if (flush_cache) grant_cache_->FlushUnusedCache();
+    if (grant_cache_->CachedBytes() < cached_before + exact_bytes) {
+      ++sum_trim_stats_.grant_returns;
+    }
   }
   return exact_bytes;
+}
+
+OocGroupAggSink::SumTrimStats OocGroupAggSink::SumTrimStatsForTest()
+    const noexcept {
+  SumTrimStats total = sum_trim_stats_;
+  for (const auto& w : workers_) {
+    if (w == nullptr) continue;
+    total.trims += w->sum_trim_stats_.trims;
+    total.grant_returns += w->sum_trim_stats_.grant_returns;
+  }
+  return total;
 }
 
 bool OocGroupAggSink::SyncCompactSumStorage() noexcept {
@@ -20633,13 +20649,22 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const size_t shared_trim_threshold =
       partition_.Shared() ? std::max<size_t>(size_t{4} << 10, budget_bytes_ / 2)
                           : SIZE_MAX;
+  // Shared pressure alone returns the unused sum slots to `grant_cache_`
+  // only; `LocalBatchCache::Release` hands its surplus back to the shared
+  // grant past twice the refill quantum. Flushing here on every new group
+  // made the next reserve refill from the shared grant, serializing workers
+  // on its lock. Refused reservations and budget overruns still trim and
+  // flush before the caller grows or spills.
   auto trim_if_needed = [&](size_t delta, bool* reserved) {
     if (sum_slots_per_group == 0 || compact_->Empty()) return;
-    const bool over_shared =
-        SaturatingAddBytes(mem_bytes_, delta) >= shared_trim_threshold;
     const bool over_budget =
         (reserved != nullptr && !*reserved) || would_exceed_with_delta(delta);
-    if (!over_shared && !over_budget) return;
+    if (!over_budget) {
+      if (SaturatingAddBytes(mem_bytes_, delta) >= shared_trim_threshold) {
+        (void)TrimUnusedSumStorage(/*flush_cache=*/false);
+      }
+      return;
+    }
     if (TrimUnusedSumStorage() == 0) return;
     if (reserved != nullptr && !*reserved && grant_cache_.has_value() &&
         delta > 0) {

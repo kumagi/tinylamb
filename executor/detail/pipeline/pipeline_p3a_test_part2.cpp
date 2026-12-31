@@ -9037,6 +9037,110 @@ TEST(PipelineP3aTest, CompactAggTrimsUnusedSumReservationsUnder8TPressure) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3aTest, SharedSumTrimAmortizesGrantTrafficAcrossNewGroups) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  constexpr size_t kWorkers = 2;
+  constexpr int64_t kGroups = 60000;
+  // Past half of the worker budget every new group trims its own sum slots;
+  // flushing the cache each time sent the next reserve back to the grant.
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(4U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+  OocGroupAggSink sink(schema, {ColumnValueExp("k")},
+                       std::vector<Expression>{AggregateExpressionExp(
+                           AggregationType::kSum, ColumnValueExp("v"))},
+                       schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+  ASSERT_EQ(sink.WorkerCount(), kWorkers);
+  DataChunk input(schema);
+  for (int64_t g = 0; g < kGroups; ++g) {
+    input.Append(Row({Value(g * 1000003), Value(1.0)}));
+    if (input.Size() >= 1000 || g + 1 == kGroups) {
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
+      input.Reset(schema, 1024);
+    }
+  }
+
+  const OocGroupAggSink::SumTrimStats stats = sink.SumTrimStatsForTest();
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(source->Open(&ctx));
+  TileArena arena = MakePipelineWireArena();
+  size_t seen = 0;
+  for (;;) {
+    TileView res;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextTile(&ctx, arena, &res, 256));
+    if (!got) break;
+    for (size_t r = 0; r < res.Size(); ++r) {
+      EXPECT_EQ(res.RowAt(r)[1], Value(1.0));
+    }
+    seen += res.Size();
+    arena.Reset();
+  }
+  source.reset();
+
+  EXPECT_EQ(seen, static_cast<size_t>(kGroups));
+  EXPECT_GT(stats.trims, static_cast<uint64_t>(kGroups) / 4);
+  EXPECT_LT(stats.grant_returns * 64, static_cast<uint64_t>(kGroups));
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3aTest, SumTrimReclaimsUnusedSlotsBeforeSpilling) {
+  std::vector<Column> cols = {Column("k", ValueType::kInt64)};
+  std::vector<Expression> aggs;
+  for (int i = 0; i < 7; ++i) {
+    const std::string name = "v" + std::to_string(i);
+    cols.emplace_back(name, ValueType::kDouble);
+    aggs.push_back(
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp(name)));
+  }
+  const Schema schema("t", std::move(cols));
+  constexpr int64_t kGroups = 16000;
+  // 16000 * 7 * 72 B = 8 MB of phantom SumStorage against a 2 MB grant: only
+  // trimming on the refused reservation keeps the inline state resident.
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(2U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  OocGroupAggSink sink(schema, {ColumnValueExp("k")}, aggs, schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  DataChunk input(schema);
+  for (int64_t g = 0; g < kGroups; ++g) {
+    std::vector<Value> vals(8, Value(1.0));
+    vals[0] = Value(g * 1000003);
+    input.Append(Row(vals));
+    if (input.Size() >= 1000 || g + 1 == kGroups) {
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
+      input.Reset(schema, 1024);
+    }
+  }
+
+  const OocGroupAggSink::SumTrimStats stats = sink.SumTrimStatsForTest();
+  const uint64_t spilled = ctx.spill_store.Stats().bytes_written;
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(source->Open(&ctx));
+  TileArena arena = MakePipelineWireArena();
+  size_t seen = 0;
+  for (;;) {
+    TileView res;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextTile(&ctx, arena, &res, 256));
+    if (!got) break;
+    seen += res.Size();
+    arena.Reset();
+  }
+  source.reset();
+
+  EXPECT_GT(stats.trims, 0U);
+  EXPECT_EQ(spilled, 0U);
+  EXPECT_EQ(seen, static_cast<size_t>(kGroups));
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 TEST(PipelineP3aTest,
      ScanTileWriterAndRuntimeFiltersPreserveHeterogeneousNullLogicalType) {
   TileArena arena = MakePipelineWireArena();
