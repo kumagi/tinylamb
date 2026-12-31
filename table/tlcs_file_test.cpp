@@ -9339,5 +9339,88 @@ TEST(TlcsFileTest, RssPressureAdvisesUnpinnedResidentMmapWithoutDroppingIt) {
 }
 #endif
 
+TEST(TlcsFileTest, PinBlockColumnsCoalescesUnmappedReadsAcrossColumns) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  const std::string prefix = "tlcs_pin_batch_" + RandomString();
+  constexpr slot_t kCols = 4;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(
+      WritePinTestTlcs(prefix, int64_t{2} * kPinTestBlockRows, &path));
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  const size_t columnar_before_open = budget.ColumnarUsed();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, PinTestSchema()));
+  ASSERT_FALSE(tlcs->HasResidentMmapForTest());
+  const std::array<slot_t, kCols> cols{0, 1, 2, 3};
+  std::array<uint64_t, kCols> single_mismatches{};
+  std::array<uint64_t, kCols> batch_mismatches{};
+  OocQueryMetrics single_metrics;
+  OocQueryMetrics batch_metrics;
+  size_t columnar_while_pinned = 0;
+  size_t columnar_after_unpin = 0;
+  std::array<TlcsFile::BufferPin, 2> short_out;
+  const std::array<slot_t, 1> bad_col{kCols};
+  std::array<TlcsFile::BufferPin, 1> bad_col_out;
+
+  {
+    const OocQueryScope scope(&single_metrics);
+    TlcsFile::MmapReadContext ctx;
+    for (slot_t col : cols) {
+      auto pin = tlcs->PinBlockColumn(0, col, PinTestSchema(), &ctx);
+      ASSERT_TRUE(pin.HasValue());
+      single_mismatches[col] =
+          CountPinTestMismatches(*pin.Value().Chunk(), col, 0);
+    }
+  }
+  {
+    const size_t columnar_before_pin = budget.ColumnarUsed();
+    std::array<TlcsFile::BufferPin, kCols> pins;
+    {
+      const OocQueryScope scope(&batch_metrics);
+      TlcsFile::MmapReadContext ctx;
+      ASSERT_SUCCESS(
+          tlcs->PinBlockColumns(1, cols, PinTestSchema(), pins, &ctx));
+    }
+    for (slot_t col : cols) {
+      ASSERT_TRUE(pins[col].IsPinned());
+      batch_mismatches[col] =
+          CountPinTestMismatches(*pins[col].Chunk(), col, 1);
+    }
+    columnar_while_pinned = budget.ColumnarUsed() - columnar_before_pin;
+    pins = {};
+    columnar_after_unpin = budget.ColumnarUsed() - columnar_before_pin;
+  }
+  for (TlcsFile::BufferPin* stale : {&short_out[0], &bad_col_out[0]}) {
+    auto pin = tlcs->PinBlockColumn(0, 0, PinTestSchema());
+    ASSERT_TRUE(pin.HasValue());
+    *stale = pin.MoveValue();
+  }
+  const Status short_out_status =
+      tlcs->PinBlockColumns(0, cols, PinTestSchema(), short_out);
+  const Status bad_col_status =
+      tlcs->PinBlockColumns(0, bad_col, PinTestSchema(), bad_col_out);
+  tlcs.reset();
+
+  const OocTelemetrySnapshot single = single_metrics.Snapshot();
+  const OocTelemetrySnapshot batch = batch_metrics.Snapshot();
+  EXPECT_EQ(single_mismatches, (std::array<uint64_t, kCols>{}));
+  EXPECT_EQ(batch_mismatches, (std::array<uint64_t, kCols>{}));
+  EXPECT_GE(single.tlcs_pread_calls, uint64_t{kCols});
+  EXPECT_GT(batch.tlcs_pread_calls, 0U);
+  EXPECT_LT(batch.tlcs_pread_calls, single.tlcs_pread_calls);
+  EXPECT_EQ(batch.tlcs_mapped_bytes, 0U);
+  EXPECT_GT(columnar_while_pinned, size_t{kCols} * kPinTestBlockRows);
+  EXPECT_EQ(columnar_after_unpin, 0U);
+  EXPECT_FALSE(short_out_status.ok());
+  EXPECT_FALSE(short_out[0].IsPinned());
+  EXPECT_FALSE(bad_col_status.ok());
+  EXPECT_FALSE(bad_col_out[0].IsPinned());
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before_open);
+}
+
 }  // namespace
 }  // namespace tinylamb

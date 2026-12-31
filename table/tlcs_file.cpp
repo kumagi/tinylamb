@@ -4229,8 +4229,28 @@ StatusOr<uint32_t> TlcsFile::BlockRowCount(uint32_t idx,
 StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
     uint32_t block_idx, slot_t col, const Schema& schema,
     MmapReadContext* read_ctx) const {
-  if (col >= column_count_) {
-    return BadArg("tlcs pin column out of range");
+  std::array<BufferPin, 1> pin;
+  const std::array<slot_t, 1> cols{col};
+  RETURN_IF_FAIL(PinBlockColumns(block_idx, cols, schema, pin, read_ctx));
+  return std::move(pin[0]);
+}
+
+Status TlcsFile::PinBlockColumns(uint32_t block_idx,
+                                 std::span<const slot_t> cols,
+                                 const Schema& schema, std::span<BufferPin> out,
+                                 MmapReadContext* read_ctx) const {
+  const auto unpin_all = [&] { std::ranges::fill(out, BufferPin{}); };
+  unpin_all();
+  if (out.size() != cols.size()) {
+    return BadArg("tlcs pin output size mismatch");
+  }
+  for (const slot_t col : cols) {
+    if (col >= column_count_) {
+      return BadArg("tlcs pin column out of range");
+    }
+  }
+  if (cols.empty()) {
+    return Status::kSuccess;
   }
   const BlkDir* blk_p = nullptr;
   ASSIGN_OR_RETURN(DirGrpPtr, dg,
@@ -4238,39 +4258,47 @@ StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
   (void)blk_p;
   MmapPtr mmap_pin;
   (void)ResolveMmap(read_ctx, &mmap_pin);
+  // One decode for every column: on an unmapped file its cache misses share
+  // coalesced StreamReader windows instead of one pread per stream.
   DecodedBlock blk;
-  const std::array<slot_t, 1> cols{col};
   RETURN_IF_FAIL(DecodeBlockColumnsWithOptions(
       block_idx, cols, schema, &blk, /*materialize_dict_ints=*/true,
       /*io_scratch=*/nullptr, {}, /*read_projected_streams_directly=*/false, {},
       /*allow_zero_copy_cache=*/true, read_ctx));
-  BufferPin pin;
-  pin.file_ = shared_from_this();
-  pin.mmap_ = std::move(mmap_pin);
-  pin.dir_group_ = std::move(dg);
-  if (!blk.cached_columns.empty() && blk.cached_columns[0] != nullptr) {
-    pin.chunk_ = std::move(blk.cached_columns[0]);
-  } else if (!blk.columns.empty()) {
-    std::shared_ptr<Helper::ChargedDecodedChunk> owner;
-    try {
-      owner = std::make_shared<Helper::ChargedDecodedChunk>(
-          std::move(blk.columns[0]));
-    } catch (const std::bad_alloc&) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "out of memory pinning tlcs block column");
-    }
-    const size_t cb = EstimateDecodedChunkBytes(owner->chunk);
-    Status reserve_st;
-    if (cb > 0 && !ReserveColumnarWithReclaim(cb, &reserve_st)) {
-      return reserve_st;
-    }
-    owner->charged_bytes = cb;
-    pin.chunk_ =
-        std::shared_ptr<const DecodedColumnChunk>(owner, &owner->chunk);
-  } else {
+  if (blk.columns.size() != cols.size() ||
+      blk.cached_columns.size() != cols.size()) {
     return StatusError(StatusCode::kCorrupt, "tlcs pin decoded empty block");
   }
-  return pin;
+  const std::shared_ptr<const TlcsFile> self = shared_from_this();
+  for (size_t i = 0; i < cols.size(); ++i) {
+    std::shared_ptr<const DecodedColumnChunk> chunk =
+        std::move(blk.cached_columns[i]);
+    if (chunk == nullptr) {
+      std::shared_ptr<Helper::ChargedDecodedChunk> owner;
+      try {
+        owner = std::make_shared<Helper::ChargedDecodedChunk>(
+            std::move(blk.columns[i]));
+      } catch (const std::bad_alloc&) {
+        unpin_all();
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "out of memory pinning tlcs block column");
+      }
+      const size_t cb = EstimateDecodedChunkBytes(owner->chunk);
+      Status reserve_st;
+      if (cb > 0 && !ReserveColumnarWithReclaim(cb, &reserve_st)) {
+        unpin_all();
+        return reserve_st;
+      }
+      owner->charged_bytes = cb;
+      chunk = std::shared_ptr<const DecodedColumnChunk>(owner, &owner->chunk);
+    }
+    BufferPin& pin = out[i];
+    pin.file_ = self;
+    pin.mmap_ = mmap_pin;
+    pin.dir_group_ = dg;
+    pin.chunk_ = std::move(chunk);
+  }
+  return Status::kSuccess;
 }
 
 std::optional<TlcsFile::ForBpSliceView> TlcsFile::PinnedForBpBlock::SliceAt(

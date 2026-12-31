@@ -420,9 +420,9 @@ and `lock-order` jobs.
   - Waiting for a contended latch happens on the reserving side, never in a
     hook: `TlcsFile` hooks count each skipped latch in a thread-local counter,
     and `ReserveColumnarWithReclaim` (`table/tlcs_file.cpp`, used for
-    `PinBlockColumn` and FOR/BP pin buffers, called with no `TlcsFile` lock
-    held) retries a failed `kColumnar` reservation only when its own pass
-    skipped a latch held by another thread, or when
+    `PinBlockColumns` / `PinBlockColumn` and FOR/BP pin buffers, called with
+    no `TlcsFile` lock held) retries a failed `kColumnar` reservation only
+    when its own pass skipped a latch held by another thread, or when
     `ReclaimableColumnarBytesEstimate()` still covers the request (a peer took
     the bytes the pass freed). It makes at most 64 retries with yield / ≤ 1 ms
     sleep backoff and stops on statement timeout or cancellation. It adds no

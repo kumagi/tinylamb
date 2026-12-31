@@ -13075,7 +13075,39 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             block_forbp_pins.assign(col_count, nullptr);
           },
           "tlcs block pins alloc failed"));
-      uint32_t block_rows = 0;
+      // Columns without a FOR/BP pin are pinned together, so an unmapped
+      // block reads their streams through coalesced windows.
+      constexpr size_t kPinBatch = 16;
+      std::array<slot_t, kPinBatch> batch_cols{};
+      std::array<size_t, kPinBatch> batch_ocs{};
+      std::array<TlcsFile::BufferPin, kPinBatch> batch_pins{};
+      size_t batch_n = 0;
+      const auto flush_pins = [&]() -> Status {
+        if (batch_n == 0) {
+          return Status::kSuccess;
+        }
+        RETURN_IF_FAIL(morsel_tlcs_->PinBlockColumns(
+            bi, std::span<const slot_t>(batch_cols.data(), batch_n),
+            table_->GetSchema(),
+            std::span<TlcsFile::BufferPin>(batch_pins.data(), batch_n),
+            &w.tlcs_read_ctx));
+        for (size_t j = 0; j < batch_n; ++j) {
+          TlcsFile::BufferPin& pin = batch_pins[j];
+          if (!pin.IsPinned() || pin.Chunk() == nullptr) {
+            return Status::kCorrupt;
+          }
+          std::shared_ptr<TlcsFile::BufferPin> shared_pin;
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() {
+                shared_pin =
+                    std::make_shared<TlcsFile::BufferPin>(std::move(pin));
+              },
+              "tlcs buffer pin alloc failed"));
+          block_pins[batch_ocs[j]] = std::move(shared_pin);
+        }
+        batch_n = 0;
+        return Status::kSuccess;
+      };
       for (size_t oc = 0; oc < col_count; ++oc) {
         const slot_t tc = TableColumnSlot(oc);
         const Column& sc = output_schema_.GetColumn(oc);
@@ -13086,12 +13118,6 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
                            morsel_tlcs_->TryPinBlockForBp(
                                bi, tc, table_->GetSchema(), &w.tlcs_read_ctx));
           if (forbp_opt.has_value() && forbp_opt->IsPinned()) {
-            const uint32_t rc = forbp_opt->RowCount();
-            if (oc == 0) {
-              block_rows = rc;
-            } else if (rc != block_rows) {
-              return Status::kCorrupt;
-            }
             std::shared_ptr<TlcsFile::PinnedForBpBlock> shared_forbp;
             RETURN_IF_FAIL(RunAllocSafe(
                 [&]() {
@@ -13103,25 +13129,23 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             continue;
           }
         }
-        ASSIGN_OR_RETURN(TlcsFile::BufferPin, pin,
-                         morsel_tlcs_->PinBlockColumn(
-                             bi, tc, table_->GetSchema(), &w.tlcs_read_ctx));
-        if (!pin.IsPinned() || pin.Chunk() == nullptr) {
-          return Status::kCorrupt;
+        batch_cols[batch_n] = tc;
+        batch_ocs[batch_n] = oc;
+        if (++batch_n == kPinBatch) {
+          RETURN_IF_FAIL(flush_pins());
         }
+      }
+      RETURN_IF_FAIL(flush_pins());
+      uint32_t block_rows = 0;
+      for (size_t oc = 0; oc < col_count; ++oc) {
+        const uint32_t rc = block_forbp_pins[oc] != nullptr
+                                ? block_forbp_pins[oc]->RowCount()
+                                : block_pins[oc]->Chunk()->row_count;
         if (oc == 0) {
-          block_rows = pin.Chunk()->row_count;
-        } else if (pin.Chunk()->row_count != block_rows) {
+          block_rows = rc;
+        } else if (rc != block_rows) {
           return Status::kCorrupt;
         }
-        std::shared_ptr<TlcsFile::BufferPin> shared_pin;
-        RETURN_IF_FAIL(RunAllocSafe(
-            [&]() {
-              shared_pin =
-                  std::make_shared<TlcsFile::BufferPin>(std::move(pin));
-            },
-            "tlcs buffer pin alloc failed"));
-        block_pins[oc] = std::move(shared_pin);
       }
       ++w.tlcs_block_next;
       if (block_rows == 0) {

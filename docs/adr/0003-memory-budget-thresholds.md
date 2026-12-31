@@ -125,7 +125,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
 
 回収フックは待たない。ラッチは `try_lock` で取り、取れなければその対象を諦める。
 待つのは予約側に限る: `TlcsFile` のフックはスキップしたラッチをスレッドローカルに数え、
-`ReserveColumnarWithReclaim`（`PinBlockColumn` と FOR/BP ピンバッファ用、`TlcsFile` のロック非保持で呼ぶ）は
+`ReserveColumnarWithReclaim`（`PinBlockColumns` / `PinBlockColumn` と FOR/BP ピンバッファ用、`TlcsFile` のロック非保持で呼ぶ）は
 失敗した `kColumnar` 予約を、自身の回収パスが他スレッド保持のラッチをスキップしたとき、
 または `ReclaimableColumnarBytesEstimate()` がまだ要求量以上のとき（解放した分を他スレッドに取られた）だけ再試行する
 （最大 64 回、yield / 最大 1 ms スリープのバックオフ、ステートメントタイムアウト・キャンセルで打ち切り）。

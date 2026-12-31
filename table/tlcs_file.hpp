@@ -466,6 +466,12 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] StatusOr<BufferPin> PinBlockColumn(
       uint32_t block_idx, slot_t col, const Schema& schema,
       MmapReadContext* read_ctx = nullptr) const;
+  // Pins `cols` of one block into `out` (same length, same order) with a
+  // single decode, so on an unmapped file the cache-miss columns share
+  // coalesced reads. On error `out` holds no pins.
+  [[nodiscard]] Status PinBlockColumns(
+      uint32_t block_idx, std::span<const slot_t> cols, const Schema& schema,
+      std::span<BufferPin> out, MmapReadContext* read_ctx = nullptr) const;
 
   // Borrowed zero-copy FOR+BitPacking slice inside a `PinnedForBpBlock`.
   // Logical value is `base + unpack(first_row + i) * stride` (mod 2^64).
