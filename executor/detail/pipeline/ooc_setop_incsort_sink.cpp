@@ -1238,7 +1238,8 @@ class OocSetOpOutputSource final : public PipelineSource {
         leaves_(std::move(leaves)),
         ready_rows_(std::move(ready_rows)),
         ready_store_(std::move(ready_store)),
-        budget_bytes_(std::max<size_t>(kMinBudget, budget_bytes)),
+        budget_bytes_(
+            budget_bytes > 0 ? std::max<size_t>(kMinBudget, budget_bytes) : 0),
         guard_(std::move(guard)),
         grant_cache_(std::move(grant_cache)),
         explain_srcs_(std::move(explain_srcs)) {}
@@ -1254,7 +1255,8 @@ class OocSetOpOutputSource final : public PipelineSource {
         width_(parent.width_),
         common_types_(parent.common_types_),
         store_(parent.store_),
-        budget_bytes_(std::max<size_t>(kMinBudget, lane_budget)),
+        budget_bytes_(
+            lane_budget > 0 ? std::max<size_t>(kMinBudget, lane_budget) : 0),
         parent_(&parent) {}
 
   ~OocSetOpOutputSource() override {
