@@ -361,5 +361,37 @@ TEST(IndexReadGuardTest,
   EXPECT_TRUE(writer_acquired.load(std::memory_order_acquire));
 }
 
+TEST(IndexReadGuardTest, CrossShardGuardOnSameThreadIsNotSoleOwner) {
+  TransactionManager tm(nullptr, nullptr, nullptr);
+  constexpr page_id_t kRootA = 42;
+  page_id_t root_b = kRootA + 1;
+  while (TransactionManager::IndexMutationShardIndex(root_b) ==
+         TransactionManager::IndexMutationShardIndex(kRootA)) {
+    ++root_b;
+  }
+  auto ga = tm.AcquireIndexReadGuard(kRootA);
+  ASSERT_TRUE(ga.IsSoleOwner());
+  ASSERT_TRUE(TransactionManager::ThreadHoldsIndexReadGuard());
+
+  auto gb = tm.AcquireIndexReadGuard(root_b);
+  ASSERT_TRUE(gb.HoldsLock());
+  const bool a_sole_with_b = ga.IsSoleOwner();
+  const bool b_sole_with_a = gb.IsSoleOwner();
+  bool other_thread_sees_guard = true;
+  std::thread observer([&] {
+    other_thread_sees_guard = TransactionManager::ThreadHoldsIndexReadGuard();
+  });
+  observer.join();
+  ga = TransactionManager::IndexReadGuard{};
+  const bool b_sole_alone = gb.IsSoleOwner();
+  gb = TransactionManager::IndexReadGuard{};
+
+  EXPECT_FALSE(a_sole_with_b);
+  EXPECT_FALSE(b_sole_with_a);
+  EXPECT_FALSE(other_thread_sees_guard);
+  EXPECT_TRUE(b_sole_alone);
+  EXPECT_FALSE(TransactionManager::ThreadHoldsIndexReadGuard());
+}
+
 }  // namespace
 }  // namespace tinylamb

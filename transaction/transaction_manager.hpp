@@ -384,6 +384,8 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
     [[nodiscard]] bool HoldsLock() const noexcept {
       return lock_owned_ || borrowed_;
     }
+    // True iff pausing this handle releases every L3 shard held by the
+    // calling thread (no nested guard on this shard or any other shard).
     [[nodiscard]] bool IsSoleOwner() const noexcept;
 
    private:
@@ -408,6 +410,8 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
     const auto& h = index_key_history_[IndexMutationShardIndex(root)];
     return {h.forgotten_through_ts, h.precise};
   }
+  // True iff the calling thread holds any IndexReadGuard (L3) on any shard.
+  [[nodiscard]] static bool ThreadHoldsIndexReadGuard() noexcept;
   [[nodiscard]] IndexReadGuard AcquireIndexReadGuard(
       page_id_t index_root) const {
     return IndexReadGuard(

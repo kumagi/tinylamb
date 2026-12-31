@@ -212,7 +212,7 @@ IndexScan::IndexScan(Transaction& txn, const Table& table, const Index& index,
                                   : std::nullopt),
       index_read_guard_(AcquireScanIndexReadGuard(txn, index, lock_rows,
                                                   std::move(index_read_guard))),
-      iter_(skip_prefix_cols > 0
+      iter_(skip_prefix_cols > 0 || MissingIndexReadGuard()
                 ? nullptr
                 : new IndexScanIterator(table, index, txn, begin_key, end_key,
                                         ascending, lock_rows,
@@ -222,6 +222,10 @@ IndexScan::IndexScan(Transaction& txn, const Table& table, const Index& index,
       prefetch_enabled_(prefetch) {
   was_stale_ = !lock_rows_ && txn_.IndexKeysMayBeStale(index_.Root());
   initial_mutation_epoch_ = txn_.IndexMutationEpoch(index_.Root());
+  if (MissingIndexReadGuard()) {
+    FailWith(Status::kConflicts);
+    return;
+  }
   if (skip_prefix_cols_ > 0) {
     // Compile peeks against a dummy-free path by compiling once directly.
     cond_conjuncts_ = SplitConjuncts(cond_);
@@ -267,6 +271,10 @@ IndexScan::IndexScan(
   was_stale_ = !lock_rows_ && txn_.IndexKeysMayBeStale(index_.Root());
   initial_mutation_epoch_ = txn_.IndexMutationEpoch(index_.Root());
   range_count_ = ranges.size();
+  if (MissingIndexReadGuard()) {
+    FailWith(Status::kConflicts);
+    return;
+  }
   if (!ranges.empty()) {
     if (!ascending_ && range_count_ > 1) {
       std::ranges::reverse(ranges);
@@ -471,14 +479,18 @@ void IndexScan::WarmPrefetchPages(std::span<const page_id_t> page_ids) {
   if (page_ids.empty() || !ok()) {
     return;
   }
+  if (txn_.HasTransactionManager() &&
+      (index_read_guard_.HoldsLock()
+           ? !index_read_guard_.IsSoleOwner()
+           : TransactionManager::ThreadHoldsIndexReadGuard())) {
+    // A nested/same-thread IndexReadGuard holds L3 on this or another shard,
+    // so pausing our handle cannot drop every L3 before latching a heap page
+    // (L2). Prefetch is best-effort, so skip warming rather than inverting
+    // lock order.
+    return;
+  }
   bool paused_guard = false;
   if (index_read_guard_.HoldsLock()) {
-    if (!index_read_guard_.IsSoleOwner() && txn_.HasTransactionManager()) {
-      // A nested/same-thread IndexReadGuard holds this shard (L3), so pausing
-      // our handle cannot drop L3 before latching a heap page (L2). Prefetch
-      // is best-effort, so skip warming rather than inverting lock order.
-      return;
-    }
     // Release L3 before latching heap pages (L2) to preserve docs/lock_order.md
     // (L2 Page::Latch before L3 IndexReadGuard).
     paused_guard = true;
@@ -489,6 +501,10 @@ void IndexScan::WarmPrefetchPages(std::span<const page_id_t> page_ids) {
       return;
     }
     index_read_guard_ = txn_.AcquireIndexReadGuard(index_.Root());
+    // lock_rows_ scans resolve live heads with the stable leaf cache disabled
+    // and never validate the epoch at batch boundaries (NextBatch takes no
+    // guard for them), so a range insert during this gap is already
+    // tolerated; only non-locking scans depend on a stable index snapshot.
     if ((!index_read_guard_.HoldsLock() && txn_.HasTransactionManager()) ||
         (!lock_rows_ &&
          (txn_.IndexMutationEpoch(index_.Root()) != initial_mutation_epoch_ ||
@@ -619,6 +635,15 @@ bool IndexScan::AdvanceSkipScanPrefix() {
                   skip_suffix_end_.end());
   OpenRange(full_beg, full_end);
   return true;
+}
+
+bool IndexScan::MissingIndexReadGuard() const {
+  // Non-locking scans must open their iterators under the scan-owned guard.
+  // If it could not be taken (TryLockShared under a higher shard), letting
+  // IndexScanIterator acquire its own L3 would leave a lock that neither
+  // ReleaseIndexReadGuard() nor WarmPrefetchPages() can drop before L2.
+  return !lock_rows_ && !index_read_guard_.HoldsLock() &&
+         txn_.HasTransactionManager();
 }
 
 void IndexScan::ReleaseIndexReadGuard() {

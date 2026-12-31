@@ -91,6 +91,7 @@ class IndexScan : public ExecutorBase {
   void WarmPrefetchPages(std::span<const page_id_t> page_ids);
   void StepIterators();
   bool AdvanceSkipScanPrefix();
+  [[nodiscard]] bool MissingIndexReadGuard() const;
   void ReleaseIndexReadGuard();
 
   Transaction& txn_;

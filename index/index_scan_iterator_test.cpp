@@ -1548,6 +1548,11 @@ TEST_F(IndexScanIteratorTest, EqualityDumpProjectionOverlapAndReverseStepping) {
                                 /*ascending=*/true);
   EXPECT_FALSE(empty_range.IsValid());
   EXPECT_EQ(empty_range.Position(), RowPosition());
+  // Drop the other iterators' L3 guards: a guard still held on another shard
+  // would make ret_scan's heap reads (L2) a cross-shard lock-order inversion.
+  b.Clear();
+  desc.Clear();
+  empty_range.Clear();
 
   const Index& ret_idx = table->GetIndex(1);
   IndexScanIterator ret_scan(*table, ret_idx, reader.txn_,

@@ -2338,8 +2338,20 @@ TransactionManager::IndexReadGuard::~IndexReadGuard() {
 }
 
 bool TransactionManager::IndexReadGuard::IsSoleOwner() const noexcept {
-  return HoldsLock() && tracked_gate_ != nullptr && owner_count_ != nullptr &&
-         owner_count_->load(kAcq) <= 1;
+  if (!HoldsLock() || tracked_gate_ == nullptr || owner_count_ == nullptr ||
+      owner_count_->load(kAcq) > 1) {
+    return false;
+  }
+  // Pausing this handle must leave the thread holding no L3 at all: a live
+  // guard on another shard would still be held while the caller latches L2.
+  return std::ranges::none_of(tls_read_gates, [&](const auto& e) {
+    return e.first != tracked_gate_ && e.second->load(kAcq) > 0;
+  });
+}
+
+bool TransactionManager::ThreadHoldsIndexReadGuard() noexcept {
+  return std::ranges::any_of(
+      tls_read_gates, [](const auto& e) { return e.second->load(kAcq) > 0; });
 }
 
 TransactionManager::IndexWriteGuard TransactionManager::AcquireIndexWriteGuard(
