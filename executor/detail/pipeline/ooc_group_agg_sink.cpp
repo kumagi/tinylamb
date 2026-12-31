@@ -7416,6 +7416,11 @@ struct OocGroupAggSink::CompactState {
     } else {
       ws = LoadWelford(rec, f);
       cnt = AggStateLayout::LoadI64(rec, f.count_offset);
+      if (ws == nullptr || cnt < 0) {
+        return Status::kCorrupt;
+      }
+      // WelfordState::AddRepeated leaves the count overflow check to callers.
+      RETURN_IF_FAIL(CheckAggregateCount(cnt, weight));
     }
     ws->AddRepeated(&cnt, weight, x);
     AggStateLayout::StoreI64(rec, f.count_offset, cnt);
@@ -9292,6 +9297,13 @@ struct OocGroupAggSink::CompactState {
       relational_detail::WelfordState* dst_ws = LoadWelford(dst_rec, df);
       if (dst_ws == nullptr) {
         return Status::kCorrupt;
+      }
+      // WelfordState::Merge leaves the count overflow check to callers.
+      if (src_cnt < 0 || dst_cnt < 0) {
+        return Status::kCorrupt;
+      }
+      if (dst_cnt > INT64_MAX - src_cnt) {
+        return StatusError(SC::kIsInfinity, "aggregate count overflow");
       }
       int64_t merged_cnt = dst_cnt;
       dst_ws->Merge(&merged_cnt, src_cnt, *src_ws);
