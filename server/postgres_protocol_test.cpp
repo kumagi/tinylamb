@@ -883,6 +883,25 @@ TEST(PostgresProtocolTest, TryRowDescriptionRejectsColumnCountAboveUint16Max) {
   EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
+TEST(PostgresProtocolTest,
+     TryParameterDescriptionAndAppendParameterStatusValidateBounds) {
+  const std::vector<uint32_t> ok_oids{20U, 25U};
+  std::vector<uint32_t> too_many(
+      static_cast<size_t>(std::numeric_limits<uint16_t>::max()) + 1, 20U);
+  std::string batch;
+
+  const StatusOr<std::string> ok = TryParameterDescription(ok_oids);
+  const StatusOr<std::string> bad = TryParameterDescription(too_many);
+  const Status ps = TryAppendParameterStatus(&batch, "TimeZone", "UTC");
+
+  ASSERT_TRUE(ok.HasValue());
+  EXPECT_EQ(ok.Value(), ParameterDescription(ok_oids));
+  EXPECT_FALSE(bad.HasValue());
+  EXPECT_EQ(bad.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(ps, Status::kSuccess);
+  EXPECT_EQ(batch, ParameterStatus("TimeZone", "UTC"));
+}
+
 TEST(
     PostgresProtocolTest,
     BoundSqlParametersAvoidsCommentPasteSupportsBinaryFloat4AndRejectsGarbage) {

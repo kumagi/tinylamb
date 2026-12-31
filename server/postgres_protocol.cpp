@@ -143,15 +143,23 @@ Status FinishFrame(std::string* out, size_t start, std::string_view err_msg) {
   WriteBe<uint32_t>(out->data() + start + 1, static_cast<uint32_t>(len));
   return Status::kSuccess;
 }
-std::string Message(char type, std::string_view payload) {
-  CHECK_MSG(payload.size() <= kMaxPgPayloadBytes,
-            "PostgreSQL wire message payload exceeds uint32 length");
+StatusOr<std::string> TryMessage(char type, std::string_view payload) {
+  if (payload.size() > kMaxPgPayloadBytes) {
+    return TooBig("PostgreSQL wire message payload exceeds uint32 length");
+  }
   std::string res;
   res.reserve(payload.size() + 5);
   res.push_back(type);
   AppendBe<uint32_t>(&res, static_cast<uint32_t>(payload.size() + 4));
   res.append(payload);
   return res;
+}
+std::string UnwrapOrCheck(StatusOr<std::string> res) {
+  CHECK_MSG(res.HasValue(), res.GetStatus().GetMessage());
+  return res.MoveValue();
+}
+std::string Message(char type, std::string_view payload) {
+  return UnwrapOrCheck(TryMessage(type, payload));
 }
 std::string AuthFrame(uint32_t code, std::string_view extra = {}) {
   std::string p;
@@ -1876,13 +1884,17 @@ std::string AuthenticationSASLContinue(std::string_view data) {
 std::string AuthenticationSASLFinal(std::string_view data) {
   return AuthFrame(12, data);
 }
-void AppendParameterStatus(std::string* output, std::string_view name,
-                           std::string_view value) {
+Status TryAppendParameterStatus(std::string* output, std::string_view name,
+                                std::string_view value) {
   const size_t start = BeginFrame(output, 'S');
   AppendSanitizedCString(output, name);
   AppendSanitizedCString(output, value);
-  const Status st = FinishFrame(
-      output, start, "PostgreSQL wire message payload exceeds uint32 length");
+  return FinishFrame(output, start,
+                     "PostgreSQL wire message payload exceeds uint32 length");
+}
+void AppendParameterStatus(std::string* output, std::string_view name,
+                           std::string_view value) {
+  const Status st = TryAppendParameterStatus(output, name, value);
   CHECK_MSG(st == Status::kSuccess, st.GetMessage());
 }
 std::string ParameterStatus(std::string_view name, std::string_view value) {
@@ -1942,13 +1954,22 @@ std::string DiagnosticMessage(char type, std::string_view msg,
                               std::optional<size_t> pos = std::nullopt) {
   std::string p;
   for (const auto& [k, v] :
-       {std::pair{'S', sev}, {'V', sev}, {'C', sqlstate}, {'M', msg}}) {
+       {std::pair{'S', sev}, {'V', sev}, {'C', sqlstate}}) {
     p.push_back(k);
     AppendSanitizedCString(&p, v);
   }
+  const std::string pos_str = pos.has_value() ? std::to_string(*pos) : "";
+  const size_t pos_bytes = pos.has_value() ? pos_str.size() + 2 : 0;
+  // Reserve space for 'M' (tag + NUL), optional 'P', and the trailing NUL so
+  // an oversized diagnostic truncates cleanly instead of aborting.
+  const size_t overhead = p.size() + 3 + pos_bytes;
+  const size_t max_msg =
+      overhead <= kMaxPgPayloadBytes ? kMaxPgPayloadBytes - overhead : 0;
+  p.push_back('M');
+  AppendSanitizedCString(&p, msg.substr(0, max_msg));
   if (pos.has_value()) {
     p.push_back('P');
-    AppendSanitizedCString(&p, std::to_string(*pos));
+    AppendSanitizedCString(&p, pos_str);
   }
   p.push_back('\0');
   return Message(type, p);
@@ -2028,16 +2049,21 @@ std::string CloseComplete() { return Message('3', {}); }
 std::string NoData() { return Message('n', {}); }
 std::string PortalSuspended() { return Message('s', {}); }
 
-std::string ParameterDescription(const std::vector<uint32_t>& param_oids) {
-  CHECK_MSG(param_oids.size() <= kMax<uint16_t>,
-            "too many parameters for PostgreSQL protocol");
+StatusOr<std::string> TryParameterDescription(
+    const std::vector<uint32_t>& param_oids) {
+  if (param_oids.size() > kMax<uint16_t>) {
+    return InvalidArg("too many parameters for PostgreSQL protocol");
+  }
   std::string p;
   p.reserve(2 + (param_oids.size() * 4));
   AppendBe<uint16_t>(&p, static_cast<uint16_t>(param_oids.size()));
   for (uint32_t oid : param_oids) {
     AppendBe<uint32_t>(&p, oid);
   }
-  return Message('t', p);
+  return TryMessage('t', p);
+}
+std::string ParameterDescription(const std::vector<uint32_t>& param_oids) {
+  return UnwrapOrCheck(TryParameterDescription(param_oids));
 }
 StatusOr<std::string> TryRowDescription(
     const std::vector<ColumnDescription>& columns,
@@ -2078,14 +2104,8 @@ StatusOr<std::string> TryRowDescription(
     AppendBe<uint32_t>(&p, std::bit_cast<uint32_t>(mod));
     AppendBe<uint16_t>(&p, ResolveColumnFormat(result_formats, i));
   }
-  return Message('T', p);
+  return TryMessage('T', p);
 }
-namespace {
-std::string UnwrapOrCheck(StatusOr<std::string> res) {
-  CHECK_MSG(res.HasValue(), res.GetStatus().GetMessage());
-  return res.MoveValue();
-}
-}  // namespace
 
 std::string RowDescription(const std::vector<ColumnDescription>& columns,
                            const std::vector<uint16_t>& result_formats) {

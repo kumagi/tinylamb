@@ -5208,6 +5208,34 @@ class PostgresServer::Impl {
     }
   }
 
+  bool EncodeRowDescriptionOrFail(
+      Client& c, const std::vector<pgwire::ColumnDescription>& columns,
+      const std::vector<uint16_t>& result_formats, std::string* wire_out) {
+    auto res = pgwire::TryRowDescription(columns, result_formats);
+    if (!res.HasValue()) {
+      const Status st = res.GetStatus();
+      FailExt(c, StatusMessage(st),
+              st.GetCode() == StatusCode::kTooBigData ? "54000" : "54001");
+      return false;
+    }
+    *wire_out = res.MoveValue();
+    return true;
+  }
+
+  bool EncodeParameterDescriptionOrFail(Client& c,
+                                        const std::vector<uint32_t>& param_oids,
+                                        std::string* wire_out) {
+    auto res = pgwire::TryParameterDescription(param_oids);
+    if (!res.HasValue()) {
+      const Status st = res.GetStatus();
+      FailExt(c, StatusMessage(st),
+              st.GetCode() == StatusCode::kTooBigData ? "54000" : "08P01");
+      return false;
+    }
+    *wire_out = res.MoveValue();
+    return true;
+  }
+
   bool ProbeDescribeRowDescription(
       Client& c, QueryResult& result, TxCtx& ctx, std::string_view metadata_sql,
       bool source_has_params, const std::vector<uint32_t>& param_col_oids,
@@ -5249,7 +5277,10 @@ class PostgresServer::Impl {
     std::vector<pgwire::ColumnDescription> col_descs =
         BuildColumnDescriptions(col_names, Row(), col_count, probed_types,
                                 probed_columns, param_col_oids);
-    *row_desc_wire_out = pgwire::RowDescription(col_descs, result_formats);
+    if (!EncodeRowDescriptionOrFail(c, col_descs, result_formats,
+                                    row_desc_wire_out)) {
+      return false;
+    }
     if (col_descs_out != nullptr) {
       *col_descs_out = std::move(col_descs);
     }
@@ -5283,17 +5314,25 @@ class PostgresServer::Impl {
         FailExt(c, "bind parameter index out of range", "08P01");
         return;
       }
+      std::string param_desc_wire;
+      if (!EncodeParameterDescriptionOrFail(c, param_oids, &param_desc_wire)) {
+        return;
+      }
       if (CanCacheDescribe(c) && it->second.cached_describe.has_value()) {
         const auto& cached = *it->second.cached_describe;
-        Queue(c, pgwire::ParameterDescription(param_oids));
-        Queue(c, cached.is_select ? pgwire::RowDescription(cached.columns, {})
-                                  : pgwire::NoData());
+        std::string row_desc_wire;
+        if (cached.is_select && !EncodeRowDescriptionOrFail(
+                                    c, cached.columns, {}, &row_desc_wire)) {
+          return;
+        }
+        Queue(c, param_desc_wire);
+        Queue(c, cached.is_select ? row_desc_wire : pgwire::NoData());
         return;
       }
       auto split = pgwire::SplitSqlStatementsWithPositions(it->second.query);
       if (!split.HasValue() || split.Value().empty() ||
           !IsSelectStatement(split.Value())) {
-        Queue(c, pgwire::ParameterDescription(param_oids));
+        Queue(c, param_desc_wire);
         Queue(c, pgwire::NoData());
         return;
       }
@@ -5335,7 +5374,7 @@ class PostgresServer::Impl {
                       is_select ? probed_types : std::vector<ValueType>{},
               };
             }
-            Queue(c, pgwire::ParameterDescription(param_oids));
+            Queue(c, param_desc_wire);
             if (!is_select) {
               Queue(c, pgwire::NoData());
               return true;
@@ -5352,7 +5391,7 @@ class PostgresServer::Impl {
                                                            : engine.LastError();
             if (param_count > 0 && has_untyped_param &&
                 !IsSchemaOrSyntaxError(st, error)) {
-              Queue(c, pgwire::ParameterDescription(param_oids));
+              Queue(c, param_desc_wire);
               Queue(c, pgwire::NoData());
               return false;
             }
@@ -5400,12 +5439,16 @@ class PostgresServer::Impl {
                     "08P01");
             return;
           }
+          std::string row_desc_wire;
+          if (!EncodeRowDescriptionOrFail(
+                  c, cached.columns, portal.result_formats, &row_desc_wire)) {
+            return;
+          }
           portal.described = true;
           portal.is_select = true;
           portal.result_column_types = cached.result_column_types;
           portal.result_column_types_epoch = cached.schema_epoch;
-          Queue(c,
-                pgwire::RowDescription(cached.columns, portal.result_formats));
+          Queue(c, row_desc_wire);
           return;
         }
       }

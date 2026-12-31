@@ -199,6 +199,8 @@ class ScramSha256Session {
 std::string ParameterStatus(std::string_view name, std::string_view value);
 // Appends one ParameterStatus frame directly into `output` (no temporary
 // string), so a batch of frames can be built in a single buffer.
+Status TryAppendParameterStatus(std::string* output, std::string_view name,
+                                std::string_view value);
 void AppendParameterStatus(std::string* output, std::string_view name,
                            std::string_view value);
 std::string BackendKeyData(uint32_t process_id, uint32_t secret_key);
@@ -233,6 +235,8 @@ std::string CloseComplete();
 std::string NoData();
 std::string PortalSuspended();
 std::string ParameterDescription(const std::vector<uint32_t>& param_oids);
+StatusOr<std::string> TryParameterDescription(
+    const std::vector<uint32_t>& param_oids);
 // Callers check that column and value counts fit uint16_t before encoding;
 // the encoder CHECK_MSGs as a last resort rather than desynchronize the wire.
 // `result_formats` follows PostgreSQL Bind semantics: empty = all text (0),
