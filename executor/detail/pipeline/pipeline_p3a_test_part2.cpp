@@ -14030,5 +14030,64 @@ TEST(PipelineP3aTest,
   }
 }
 
+TEST(PipelineP3aTest, SpilledGroupAggWorkersFlushBeforeGrantBoundedFinalize) {
+  const Schema schema("t", {Column("k", ValueType::kInt64),
+                            Column("pad", ValueType::kVarChar)});
+  const Schema output(
+      "g", {Column("k", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  const std::string pad(64, 'q');
+  constexpr size_t kWorkers = 4;
+  constexpr int64_t kGroups = 6000;
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{1} << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+  OocGroupAggSink sink(schema, {ColumnValueExp("k")},
+                       std::vector<Expression>{AggregateExpressionExp(
+                           AggregationType::kCount, ColumnValueExp("pad"))},
+                       output);
+  ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+  ASSERT_EQ(sink.WorkerCount(), kWorkers);
+  for (size_t worker = 0; worker < kWorkers; ++worker) {
+    DataChunk input(schema);
+    for (int64_t k = 0; k < kGroups; ++k) {
+      input.Append(Row({Value(k), Value(std::string(pad))}));
+      if (input.Size() == 1000) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, worker, input));
+        input.Reset(schema, 1000);
+      }
+    }
+    ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, worker));
+  }
+
+  // Every worker is spilled, so Combine flushes all staged tiles before any
+  // worker finalizes, then finalizes as many at once as the grant covers.
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(source->Open(&ctx));
+  std::vector<int64_t> counts(kGroups, 0);
+  for (;;) {
+    DataChunk result;
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          TestNextChunk(*source, &ctx, &result, 512));
+    if (!got) break;
+    for (size_t r = 0; r < result.Size(); ++r) {
+      const Row row = result.RowAt(r);
+      const int64_t k = row[0].AsInt64();
+      ASSERT_GE(k, 0);
+      ASSERT_LT(k, kGroups);
+      counts[static_cast<size_t>(k)] += row[1].AsInt64();
+    }
+  }
+  source.reset();
+
+  for (int64_t k = 0; k < kGroups; ++k) {
+    ASSERT_EQ(counts[static_cast<size_t>(k)], static_cast<int64_t>(kWorkers))
+        << k;
+  }
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

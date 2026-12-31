@@ -16471,30 +16471,71 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
       active_workers.push_back(wi);
     }
   }
-  if (active_workers.size() <= 1) {
+  if (active_workers.size() <= 1 || spilled_workers.empty()) {
     return Status::kSuccess;
   }
-  return RunParallelScoped(
-      ctx, active_workers.size(), [&](size_t idx) -> Status {
-        const size_t wi = active_workers[idx];
-        OocGroupAggSink* w = workers_[wi].get();
-        if (!w->partition_.Partitioned()) {
-          return Status::kSuccess;
-        }
+  // Flush every spilled worker's partial table, EXEC-02 staged tiles and
+  // cached grant credit before any worker finalizes: a split pass in one
+  // worker's Finalize must not compete with sibling partitioners' staged
+  // TileStage arenas on the shared grant.
+  const auto release_worker_cache = [](OocGroupAggSink* w) {
+    if (w->grant_cache_.has_value()) {
+      w->grant_cache_->ReleaseAll();
+    }
+  };
+  RETURN_IF_FAIL(
+      RunParallelScoped(ctx, spilled_workers.size(), [&](size_t idx) -> Status {
+        OocGroupAggSink* w = workers_[spilled_workers[idx]].get();
         Status st = w->FlushPartialTableToPartitioner();
         if (st.ok() && w->partitioner_ != nullptr) {
-          PartitionLeafSet leaves;
-          st = w->partitioner_->Finalize(&leaves);
-          if (st.ok()) {
-            w->partitioner_.reset();
-            combined_worker_leaves_[wi].emplace(std::move(leaves));
-          }
+          st = w->partitioner_->FlushStagedTiles();
         }
-        if (w->grant_cache_.has_value()) {
-          w->grant_cache_->ReleaseAll();
+        if (!st.ok()) {
+          release_worker_cache(w);
+        } else if (w->grant_cache_.has_value()) {
+          w->grant_cache_->FlushUnusedCache();
         }
         return st;
-      });
+      }));
+  // Each concurrent Finalize may split an oversized partition costing up to
+  // its partitioner's effective budget, so only run as many at once as the
+  // grant's free headroom covers (serially when it covers just one).
+  size_t lanes = spilled_workers.size();
+  if (!ctx->grant.Unlimited() && lanes > 1) {
+    const size_t grant_op = ctx->grant.OperatorBudgetBytes();
+    size_t split_bytes = 0;
+    for (const size_t wi : spilled_workers) {
+      size_t b = workers_[wi]->budget_bytes_;
+      if (b == 0 || grant_op < b) {
+        b = grant_op;
+      }
+      split_bytes = std::max(split_bytes, b);
+    }
+    const size_t granted = ctx->grant.GrantedBytes();
+    const size_t used = ctx->grant.UsedBytes();
+    const size_t headroom = granted > used ? granted - used : 0;
+    if (split_bytes > 0) {
+      lanes = std::clamp<size_t>(headroom / split_bytes, 1, lanes);
+    }
+  }
+  return RunParallelScoped(ctx, lanes, [&](size_t lane) -> Status {
+    for (size_t idx = lane; idx < spilled_workers.size(); idx += lanes) {
+      const size_t wi = spilled_workers[idx];
+      OocGroupAggSink* w = workers_[wi].get();
+      Status st = Status::kSuccess;
+      if (w->partitioner_ != nullptr) {
+        PartitionLeafSet leaves;
+        st = w->partitioner_->Finalize(&leaves);
+        if (st.ok()) {
+          w->partitioner_.reset();
+          combined_worker_leaves_[wi].emplace(std::move(leaves));
+        }
+      }
+      release_worker_cache(w);
+      RETURN_IF_FAIL(st);
+    }
+    return Status::kSuccess;
+  });
 }
 
 Status OocGroupAggSink::ExtractCanonicalGroupKeys(
