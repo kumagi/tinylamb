@@ -1084,10 +1084,46 @@ bool IsSupportedIntScalar(ValueType col_type, bool col_unsigned,
          (col_type == ValueType::kTime && c.type == ValueType::kTime);
 }
 
-bool IsFlatInt64TileCol(const TileColumnView& col, size_t n) noexcept {
-  return col.encoding == TileEncoding::kFlat &&
-         col.phys_type.kind == PhysTypeKind::kI64 &&
-         (n == 0 || col.data != nullptr);
+bool IsReadableInt64TileCol(const TileColumnView& col, size_t n) noexcept {
+  if (col.phys_type.kind != PhysTypeKind::kI64) {
+    return false;
+  }
+  switch (col.encoding) {
+    case TileEncoding::kFlat:
+      return n == 0 || col.data != nullptr;
+    case TileEncoding::kForBp:
+      return n == 0 || col.meta.for_bp.bit_width == 0U || col.data != nullptr;
+    case TileEncoding::kConst:
+      return col.const_is_null || col.data != nullptr;
+    case TileEncoding::kDict:
+      return (col.meta.dict.dict_size == 0U ||
+              col.meta.dict.values != nullptr) &&
+             (n == 0 || col.data != nullptr);
+    case TileEncoding::kRle:
+      return n == 0 || (col.data != nullptr && col.meta.rle.run_count > 0U &&
+                        col.meta.rle.run_ends != nullptr);
+    default:
+      return false;
+  }
+}
+
+int64_t ReadInt64TilePhysical(const TileColumnView& col,
+                              uint32_t phys_row) noexcept {
+  switch (col.encoding) {
+    case TileEncoding::kFlat:
+      return col.As<int64_t>()[phys_row];
+    case TileEncoding::kForBp:
+      return col.ForBpValueAt(phys_row);
+    case TileEncoding::kConst:
+      return *col.As<int64_t>();
+    case TileEncoding::kDict:
+      return static_cast<const int64_t*>(
+          col.meta.dict.values)[col.DictCodeAt(phys_row)];
+    case TileEncoding::kRle:
+      return col.As<int64_t>()[col.RleRunIndex(phys_row)];
+    default:
+      return 0;
+  }
 }
 
 bool IsFlatDoubleTileCol(const TileColumnView& col, size_t n) noexcept {
@@ -1696,18 +1732,19 @@ bool TryFilterTypedTileSimple(
         if (rcol.is_heterogeneous || rcol.is_json || rcol.phys_rows != n ||
             !IsSameIntType(col.logical_type, col.IsUnsigned(),
                            rcol.logical_type, rcol.IsUnsigned()) ||
-            !IsFlatInt64TileCol(col, n) || !IsFlatInt64TileCol(rcol, n)) {
+            !IsReadableInt64TileCol(col, n) ||
+            !IsReadableInt64TileCol(rcol, n)) {
           return false;
         }
       } else if (p.date_string_payload) {
         if (col.logical_type != ValueType::kDate ||
-            !IsFlatInt64TileCol(col, n)) {
+            !IsReadableInt64TileCol(col, n)) {
           return false;
         }
       } else if (p.int_payload) {
         if (!IsSupportedIntScalar(col.logical_type, col.IsUnsigned(),
                                   p.constant) ||
-            !IsFlatInt64TileCol(col, n)) {
+            !IsReadableInt64TileCol(col, n)) {
           return false;
         }
       } else if (p.double_payload) {
@@ -1741,7 +1778,7 @@ bool TryFilterTypedTileSimple(
         return false;
       }
       if (IsSupportedIntMembership(m, col.logical_type, col.IsUnsigned())) {
-        if (!IsFlatInt64TileCol(col, n)) {
+        if (!IsReadableInt64TileCol(col, n)) {
           return false;
         }
         continue;
@@ -1802,22 +1839,99 @@ bool TryFilterTypedTileSimple(
       if (p.column_payload) {
         const TileColumnView& rcol = tile.Col(p.right_column);
         const bool rnulls = rcol.HasNulls();
-        const auto* ld = col.As<int64_t>();
-        const auto* rd = rcol.As<int64_t>();
-        FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
-          const auto ru = static_cast<uint32_t>(r);
-          return (!lnulls || !col.IsNullPhysical(ru)) &&
-                 (!rnulls || !rcol.IsNullPhysical(ru)) &&
-                 relational_detail::ComparePositional(p.op, ld[r], rd[r]);
-        });
+        if (col.encoding == TileEncoding::kFlat &&
+            rcol.encoding == TileEncoding::kFlat) {
+          const auto* ld = col.As<int64_t>();
+          const auto* rd = rcol.As<int64_t>();
+          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+            const auto ru = static_cast<uint32_t>(r);
+            return (!lnulls || !col.IsNullPhysical(ru)) &&
+                   (!rnulls || !rcol.IsNullPhysical(ru)) &&
+                   relational_detail::ComparePositional(p.op, ld[r], rd[r]);
+          });
+        } else {
+          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+            const auto ru = static_cast<uint32_t>(r);
+            return (!lnulls || !col.IsNullPhysical(ru)) &&
+                   (!rnulls || !rcol.IsNullPhysical(ru)) &&
+                   relational_detail::ComparePositional(
+                       p.op, ReadInt64TilePhysical(col, ru),
+                       ReadInt64TilePhysical(rcol, ru));
+          });
+        }
       } else if (p.int_payload || p.date_string_payload) {
-        if (!DispatchSimpleCmp<int64_t>(
-                n, lnulls,
-                [&](size_t i) noexcept {
-                  return col.IsNullPhysical(static_cast<uint32_t>(i));
-                },
-                col.As<int64_t>(), p.op, p.int_constant, cur_first, cur_sel)) {
-          return false;
+        if (col.encoding == TileEncoding::kFlat) {
+          if (!DispatchSimpleCmp<int64_t>(
+                  n, lnulls,
+                  [&](size_t i) noexcept {
+                    return col.IsNullPhysical(static_cast<uint32_t>(i));
+                  },
+                  col.As<int64_t>(), p.op, p.int_constant, cur_first,
+                  cur_sel)) {
+            return false;
+          }
+        } else if (col.encoding == TileEncoding::kConst ||
+                   (col.encoding == TileEncoding::kForBp &&
+                    col.meta.for_bp.bit_width == 0U)) {
+          const bool is_all_null =
+              col.encoding == TileEncoding::kConst && col.const_is_null;
+          const int64_t cval = col.encoding == TileEncoding::kConst
+                                   ? (is_all_null ? 0 : *col.As<int64_t>())
+                                   : col.meta.for_bp.base;
+          if (is_all_null || !relational_detail::ComparePositional(
+                                 p.op, cval, p.int_constant)) {
+            cur_sel->clear();
+            cur_first = false;
+            return true;
+          }
+          if (lnulls) {
+            FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+              return !col.IsNullPhysical(static_cast<uint32_t>(r));
+            });
+          } else if (cur_first) {
+            continue;
+          }
+        } else if (col.encoding == TileEncoding::kForBp) {
+          bool unpacked_ok = false;
+          if (cur_first && col.meta.for_bp.fastlanes &&
+              col.meta.for_bp.bit_width >= 1U &&
+              col.meta.for_bp.bit_width <= 64U && n <= 1024U &&
+              col.data != nullptr) {
+            if (const auto unpack_codec = AcquireEncodedForBpUnpackCodec(ctx)) {
+              std::array<int64_t, 1024> unpacked{};
+              unpack_codec->UnpackFastLanesForI64(
+                  static_cast<const uint8_t*>(col.data),
+                  col.meta.for_bp.bit_width, col.meta.for_bp.first_row,
+                  static_cast<uint64_t>(col.meta.for_bp.base),
+                  col.meta.for_bp.stride, static_cast<uint32_t>(n),
+                  unpacked.data());
+              if (!DispatchSimpleCmp<int64_t>(
+                      n, lnulls,
+                      [&](size_t i) noexcept {
+                        return col.IsNullPhysical(static_cast<uint32_t>(i));
+                      },
+                      unpacked.data(), p.op, p.int_constant, cur_first,
+                      cur_sel)) {
+                return false;
+              }
+              unpacked_ok = true;
+            }
+          }
+          if (!unpacked_ok) {
+            FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+              const auto ru = static_cast<uint32_t>(r);
+              return (!lnulls || !col.IsNullPhysical(ru)) &&
+                     relational_detail::ComparePositional(
+                         p.op, col.ForBpValueAt(ru), p.int_constant);
+            });
+          }
+        } else {
+          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+            const auto ru = static_cast<uint32_t>(r);
+            return (!lnulls || !col.IsNullPhysical(ru)) &&
+                   relational_detail::ComparePositional(
+                       p.op, ReadInt64TilePhysical(col, ru), p.int_constant);
+          });
         }
       } else if (p.double_payload) {
         if (!DispatchSimpleCmp<double>(
@@ -1983,12 +2097,37 @@ bool TryFilterTypedTileSimple(
         }
         continue;
       }
-      ApplyIntMembershipFilter(
-          n, lnulls,
-          [&](size_t i) noexcept {
-            return col.IsNullPhysical(static_cast<uint32_t>(i));
-          },
-          col.As<int64_t>(), m, cur_first, cur_sel);
+      if (col.encoding == TileEncoding::kFlat) {
+        ApplyIntMembershipFilter(
+            n, lnulls,
+            [&](size_t i) noexcept {
+              return col.IsNullPhysical(static_cast<uint32_t>(i));
+            },
+            col.As<int64_t>(), m, cur_first, cur_sel);
+      } else {
+        std::array<int64_t, 1024> stack_vals{};
+        std::vector<int64_t> heap_vals;
+        int64_t* vals_ptr = stack_vals.data();
+        if (n > stack_vals.size()) {
+          heap_vals.resize(n);
+          vals_ptr = heap_vals.data();
+        }
+        if (cur_first) {
+          for (size_t i = 0; i < n; ++i) {
+            vals_ptr[i] = ReadInt64TilePhysical(col, static_cast<uint32_t>(i));
+          }
+        } else {
+          for (const uint32_t r : *cur_sel) {
+            vals_ptr[r] = ReadInt64TilePhysical(col, r);
+          }
+        }
+        ApplyIntMembershipFilter(
+            n, lnulls,
+            [&](size_t i) noexcept {
+              return col.IsNullPhysical(static_cast<uint32_t>(i));
+            },
+            vals_ptr, m, cur_first, cur_sel);
+      }
       cur_first = false;
       if (cur_sel->empty()) {
         return true;
@@ -17624,6 +17763,13 @@ struct TypedTileOutSpec {
           ((id == kUtf8Left || id == kUtf8Right) && !is_bytes)) {
         return TypedTileOutSpec{a0.type, TileColEncoding::kStringSlice};
       }
+    }
+    if (id == kTimestampTrunc && a0.encoding == TileColEncoding::kTimestamp &&
+        a0.type == ValueType::kTimestamp &&
+        a1.encoding == TileColEncoding::kStringSlice &&
+        a1.type == ValueType::kVarChar) {
+      return TypedTileOutSpec{ValueType::kTimestamp,
+                              TileColEncoding::kTimestamp};
     }
     return std::nullopt;
   }
