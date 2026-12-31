@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -85,7 +86,9 @@ class IndexScan : public ExecutorBase {
                     const std::vector<Value>& end_key);
   void OpenEncodedPrefetch(const std::string& raw_begin,
                            const std::string& raw_end);
+  void PrimePrefetch();
   void AdvancePrefetch();
+  void WarmPrefetchPages(std::span<const page_id_t> page_ids);
   void StepIterators();
   bool AdvanceSkipScanPrefix();
   void ReleaseIndexReadGuard();
@@ -113,6 +116,7 @@ class IndexScan : public ExecutorBase {
   // |kIndexScanPrefetchDistance| entries ahead of |iter_|; null when
   // prefetching is off (A/B hatch).
   std::unique_ptr<IndexScanIterator> prefetch_iter_;
+  std::optional<page_id_t> last_prefetched_page_id_;
   Expression cond_;
   // Top-level conjuncts of `cond_`; the filter follows commutative WHERE
   // semantics (executor/detail/scan_filter.hpp) so conjunct order is not

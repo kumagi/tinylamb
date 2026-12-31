@@ -130,47 +130,93 @@ SkipScanDistinct::SkipScanDistinct(
 
 Status SkipScanDistinct::ResolveCurrentRow() {
   current_row_.Clear();
-  const auto decode = [this](std::string_view image) -> Status {
-    try {
-      if (current_row_.DeserializeBounded(image.data(), image.size(),
-                                          table_.GetSchema()) != image.size()) {
-        current_row_.Clear();
-        return StatusError(StatusCode::kCorrupt, "trailing bytes in row image");
+  bool paused_guard = false;
+  bool reacquire_conflict = false;
+  Status read_status = Status::kSuccess;
+  {
+    // Release the owning index read guard (L3) before latching heap pages (L2)
+    // to preserve docs/lock_order.md (L2 Page::Latch before L3 IndexReadGuard).
+    if (index_read_guard_.HoldsLock()) {
+      if (!index_read_guard_.IsSoleOwner()) {
+        if (txn_.HasTransactionManager()) {
+          return Status::kConflicts;
+        }
+      } else {
+        paused_guard = true;
+        index_read_guard_ = TransactionManager::IndexReadGuard{};
       }
-    } catch (const std::runtime_error& error) {
-      current_row_.Clear();
-      return StatusError(StatusCode::kCorrupt, error.what());
-    } catch (...) {
-      current_row_.Clear();
-      return StatusFromCurrentException("could not decode DISTINCT row");
     }
-    return Status::kSuccess;
-  };
-  ASSIGN_OR_RETURN(PageRef, ref,
-                   txn_.GetPageManager()->GetPage(current_pos_.page_id, true));
-  if (!ref.IsValid()) {
-    return Status::kSuccess;
+    const ScopeExit reacquire([&] {
+      if (!paused_guard) {
+        return;
+      }
+      index_read_guard_ = txn_.AcquireIndexReadGuard(index_.Root());
+      if ((!index_read_guard_.HoldsLock() && txn_.HasTransactionManager()) ||
+          txn_.IndexMutationEpoch(index_.Root()) != initial_mutation_epoch_ ||
+          (!was_stale_ && txn_.IndexKeysMayBeStale(index_.Root()))) {
+        reacquire_conflict = true;
+      }
+    });
+    // Keep PageRef in an inner scope so L2 is released before `reacquire`
+    // takes L3 again.
+    read_status = [&]() -> Status {
+      const auto decode = [this](std::string_view image) -> Status {
+        try {
+          if (current_row_.DeserializeBounded(image.data(), image.size(),
+                                              table_.GetSchema()) !=
+              image.size()) {
+            current_row_.Clear();
+            return StatusError(StatusCode::kCorrupt,
+                               "trailing bytes in row image");
+          }
+        } catch (const std::runtime_error& error) {
+          current_row_.Clear();
+          return StatusError(StatusCode::kCorrupt, error.what());
+        } catch (...) {
+          current_row_.Clear();
+          return StatusFromCurrentException("could not decode DISTINCT row");
+        }
+        return Status::kSuccess;
+      };
+      ASSIGN_OR_RETURN(
+          PageRef, ref,
+          txn_.GetPageManager()->GetPage(current_pos_.page_id, true));
+      if (!ref.IsValid()) {
+        return Status::kSuccess;
+      }
+      if (ref->Type() != PageType::kRowPage) {
+        return StatusError(StatusCode::kCorrupt,
+                           "DISTINCT index entry points to a non-row page");
+      }
+      if (ref->body.row_page.IsColumnarStub()) {
+        ref.PageUnlock();
+        std::string stub_image;
+        if (const Status ds =
+                table_.ReadEncodedFromStub(current_pos_, &stub_image);
+            ds != Status::kSuccess) {
+          return IgnoreNotExists(ds);
+        }
+        const StatusOr<std::string_view> visible = txn_.ReadVersion(
+            current_pos_, std::string_view(stub_image), /*resolve_head=*/false);
+        return visible.HasValue() ? decode(visible.Value())
+                                  : IgnoreNotExists(visible.GetStatus());
+      }
+      StatusOr<std::string_view> row =
+          ref->Read(txn_, current_pos_.slot, /*resolve_head=*/false);
+      return row.HasValue() ? decode(row.Value())
+                            : IgnoreNotExists(row.GetStatus());
+    }();
   }
-  if (ref->Type() != PageType::kRowPage) {
-    return StatusError(StatusCode::kCorrupt,
-                       "DISTINCT index entry points to a non-row page");
+  if (read_status.GetCode() == StatusCode::kQueryCanceled ||
+      read_status.GetCode() == StatusCode::kMemoryLimitExceeded) {
+    current_row_.Clear();
+    return read_status;
   }
-  if (ref->body.row_page.IsColumnarStub()) {
-    ref.PageUnlock();
-    std::string stub_image;
-    if (const Status ds = table_.ReadEncodedFromStub(current_pos_, &stub_image);
-        ds != Status::kSuccess) {
-      return IgnoreNotExists(ds);
-    }
-    const StatusOr<std::string_view> visible = txn_.ReadVersion(
-        current_pos_, std::string_view(stub_image), /*resolve_head=*/false);
-    return visible.HasValue() ? decode(visible.Value())
-                              : IgnoreNotExists(visible.GetStatus());
+  if (reacquire_conflict) {
+    current_row_.Clear();
+    return Status::kConflicts;
   }
-  StatusOr<std::string_view> row =
-      ref->Read(txn_, current_pos_.slot, /*resolve_head=*/false);
-  return row.HasValue() ? decode(row.Value())
-                        : IgnoreNotExists(row.GetStatus());
+  return read_status;
 }
 
 void SkipScanDistinct::SeekNextDistinct(const std::string& prev_encoded_key,

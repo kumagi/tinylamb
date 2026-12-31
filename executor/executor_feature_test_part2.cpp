@@ -1,12 +1,18 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <limits>
+#include <thread>
 
 #include "common/serdes.hpp"
 #include "common/test_util.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/executor_feature_test.hpp"
+#include "page/page_manager.hpp"
+#include "page/page_ref.hpp"
+#include "table/iterator.hpp"
 
 namespace tinylamb {
 // ===========================================================================
@@ -669,6 +675,99 @@ TEST_F(SkipScanDistinctTest,
   EXPECT_EQ(out[0][0], Value(int64_t{0}));
   EXPECT_EQ(out[0][1], Value(-1.5));
   ASSERT_EQ(t0.Abort(), Status::kSuccess);
+}
+
+TEST_F(SkipScanDistinctTest, ReleasesReadGuardBeforeLatchingHeapPage) {
+  for (const bool mark_stale : {false, true}) {
+    const std::string tname = mark_stale ? "ssd_l2l3_stale" : "ssd_l2l3_clean";
+    const Schema schema(tname, {Column("k", ValueType::kInt64),
+                                Column("v", ValueType::kInt64)});
+    SetupTable(schema,
+               IndexSchema(tname + "_idx", {0}, {}, IndexMode::kNonUnique),
+               {Row({Value(int64_t{1}), Value(int64_t{10})}),
+                Row({Value(int64_t{1}), Value(int64_t{11})}),
+                Row({Value(int64_t{2}), Value(int64_t{20})})});
+
+    TransactionContext reader = database_->BeginContext();
+    TransactionContext writer = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, meta_tbl, database_->GetTable(reader, tname));
+    const page_id_t root = meta_tbl.GetIndex(0).Root();
+    page_id_t target_pid = 0;
+    {
+      Iterator it = meta_tbl.BeginFullScan(reader.txn_);
+      ASSERT_TRUE(it.IsValid());
+      target_pid = it.Position().page_id;
+    }
+    std::atomic<bool> l2_held{false};
+    std::atomic<bool> reader_entering{false};
+    bool writer_acquired_l3 = false;
+    Status scan_status = Status::kSuccess;
+    size_t row_count = 0;
+
+    std::thread writer_thread([&] {
+      auto page_or = writer.txn_.GetPageManager()->GetPage(target_pid, false);
+      ASSERT_TRUE(page_or.HasValue());
+      l2_held.store(true, std::memory_order_release);
+      while (!reader_entering.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      {
+        auto wg = writer.txn_.AcquireIndexWriteGuard(root);
+        writer_acquired_l3 = wg.owns_lock();
+        if (mark_stale) {
+          writer.txn_.MarkIndexKeysChanged(root, "stale");
+        }
+      }
+      page_or.Value().PageUnlock();
+    });
+    std::thread reader_thread([&] {
+      while (!l2_held.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->GetTable(reader, tname));
+      SkipScanDistinct scan(reader.txn_, tbl, tbl.GetIndex(0),
+                            std::vector<Value>{}, std::vector<Value>{}, true,
+                            nullptr, schema);
+      reader_entering.store(true, std::memory_order_release);
+      row_count = Drain(&scan).size();
+      scan_status = scan.GetStatus();
+    });
+    reader_thread.join();
+    writer_thread.join();
+
+    EXPECT_TRUE(writer_acquired_l3) << "mark_stale=" << mark_stale;
+    if (mark_stale) {
+      EXPECT_EQ(scan_status, Status::kConflicts);
+      EXPECT_EQ(row_count, 0U);
+    } else {
+      EXPECT_EQ(scan_status, Status::kSuccess);
+      EXPECT_EQ(row_count, 2U);
+    }
+    ASSERT_EQ(writer.Abort(), Status::kSuccess);
+    ASSERT_EQ(reader.Abort(), Status::kSuccess);
+  }
+}
+
+TEST_F(SkipScanDistinctTest, RejectsNestedSharedIndexReadGuardWithConflict) {
+  const Schema schema("ssd_nested", {Column("k", ValueType::kInt64),
+                                     Column("v", ValueType::kInt64)});
+  SetupTable(schema,
+             IndexSchema("ssd_nested_idx", {0}, {}, IndexMode::kNonUnique),
+             {Row({Value(int64_t{1}), Value(int64_t{10})})});
+  TransactionContext reader = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->GetTable(reader, "ssd_nested"));
+  auto outer_guard = reader.txn_.AcquireIndexReadGuard(tbl.GetIndex(0).Root());
+  ASSERT_TRUE(outer_guard.IsSoleOwner());
+
+  SkipScanDistinct scan(reader.txn_, tbl, tbl.GetIndex(0), std::vector<Value>{},
+                        std::vector<Value>{}, true, nullptr, schema);
+  const std::vector<Row> out = Drain(&scan);
+
+  EXPECT_TRUE(out.empty());
+  EXPECT_EQ(scan.GetStatus(), Status::kConflicts);
+  outer_guard = TransactionManager::IndexReadGuard{};
+  ASSERT_EQ(reader.Abort(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

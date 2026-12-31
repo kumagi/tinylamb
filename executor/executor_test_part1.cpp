@@ -18,6 +18,9 @@
 #include "common/test_util.hpp"
 #include "executor/executor_test.hpp"
 #include "expression/jit.hpp"
+#include "page/page_manager.hpp"
+#include "page/page_ref.hpp"
+#include "table/iterator.hpp"
 
 namespace tinylamb {
 TEST_F(ExecutorTest, Construct) {
@@ -622,6 +625,128 @@ TEST_F(ExecutorTest, IndexScanPrefetchesHeapPagesAhead) {
     EXPECT_GT(warmed, 0U);
   }
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
+TEST_F(ExecutorTest, IndexScanPrefetchReleasesReadGuardBeforeLatchingHeapPage) {
+  for (const bool mark_stale : {false, true}) {
+    const std::string tname =
+        mark_stale ? "PrefetchLockOrderStale" : "PrefetchLockOrderClean";
+    {
+      TransactionContext seed = rs_->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, tbl,
+          rs_->CreateTable(seed,
+                           Schema(tname, {Column("k", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)})));
+      for (int64_t i = 0; i < 32; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(seed.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+      }
+      ASSERT_SUCCESS(rs_->CreateIndex(seed, tname, IndexSchema("idx", {0})));
+      ASSERT_SUCCESS(seed.PreCommit());
+    }
+    TransactionContext reader = rs_->BeginContext();
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, meta_tbl, rs_->GetTable(reader, tname));
+    const page_id_t root = meta_tbl.GetIndex(0).Root();
+    page_id_t target_pid = 0;
+    {
+      Iterator it = meta_tbl.BeginFullScan(reader.txn_);
+      ASSERT_TRUE(it.IsValid());
+      target_pid = it.Position().page_id;
+    }
+    std::atomic<bool> l2_held{false};
+    std::atomic<bool> reader_entering{false};
+    bool writer_acquired_l3 = false;
+    Status scan_status = Status::kSuccess;
+    size_t row_count = 0;
+
+    std::thread writer_thread([&] {
+      auto page_or = writer.txn_.GetPageManager()->GetPage(target_pid, false);
+      ASSERT_TRUE(page_or.HasValue());
+      l2_held.store(true, std::memory_order_release);
+      while (!reader_entering.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      {
+        auto wg = writer.txn_.AcquireIndexWriteGuard(root);
+        writer_acquired_l3 = wg.owns_lock();
+        if (mark_stale) {
+          writer.txn_.MarkIndexKeysChanged(root, "stale");
+        }
+      }
+      page_or.Value().PageUnlock();
+    });
+    std::thread reader_thread([&] {
+      while (!l2_held.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(reader, tname));
+      reader_entering.store(true, std::memory_order_release);
+      IndexScan scan(reader.txn_, tbl, tbl.GetIndex(0), Value(int64_t{0}),
+                     Value(int64_t{31}), true, Expression(), tbl.GetSchema(),
+                     /*lock_rows=*/false, /*wait_for_write_intent=*/true, {},
+                     /*prefetch=*/true);
+      Row row;
+      while (scan.Next(&row, nullptr)) {
+        ++row_count;
+      }
+      scan_status = scan.GetStatus();
+    });
+    reader_thread.join();
+    writer_thread.join();
+
+    EXPECT_TRUE(writer_acquired_l3) << "mark_stale=" << mark_stale;
+    if (mark_stale) {
+      EXPECT_EQ(scan_status, Status::kConflicts);
+      EXPECT_EQ(row_count, 0U);
+    } else {
+      EXPECT_EQ(scan_status, Status::kSuccess);
+      EXPECT_EQ(row_count, 32U);
+    }
+    ASSERT_SUCCESS(writer.Abort());
+    ASSERT_SUCCESS(reader.Abort());
+  }
+}
+
+TEST_F(ExecutorTest, IndexScanPrefetchSkipsWarmUnderNestedReadGuard) {
+  const std::string tname = "PrefetchNestedGuard";
+  {
+    TransactionContext seed = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(seed,
+                         Schema(tname, {Column("k", ValueType::kInt64),
+                                        Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 8; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(seed.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(rs_->CreateIndex(seed, tname, IndexSchema("idx", {0})));
+    ASSERT_SUCCESS(seed.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, tname));
+  auto outer_guard = ctx.txn_.AcquireIndexReadGuard(tbl.GetIndex(0).Root());
+  ASSERT_TRUE(outer_guard.IsSoleOwner());
+  const uint64_t warm_before =
+      rs_->TransactionStats().index_scan_prefetch_pages;
+
+  IndexScan scan(ctx.txn_, tbl, tbl.GetIndex(0), Value(int64_t{0}),
+                 Value(int64_t{7}), true, Expression(), tbl.GetSchema(),
+                 /*lock_rows=*/false, /*wait_for_write_intent=*/true, {},
+                 /*prefetch=*/true);
+  const uint64_t warm_after_ctor =
+      rs_->TransactionStats().index_scan_prefetch_pages;
+  Row row;
+  const bool got = scan.Next(&row, nullptr);
+
+  EXPECT_EQ(warm_after_ctor, warm_before);
+  EXPECT_FALSE(got);
+  EXPECT_EQ(scan.GetStatus(), Status::kConflicts);
+  outer_guard = TransactionManager::IndexReadGuard{};
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 TEST_F(ExecutorTest, Projection) {

@@ -9,6 +9,7 @@
 #include <iterator>
 #include <memory>
 #include <ostream>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -369,21 +370,20 @@ void IndexScan::OpenEncodedRange(const std::string& raw_begin,
 void IndexScan::OpenPrefetch(const std::vector<Value>& begin_key,
                              const std::vector<Value>& end_key) {
   prefetch_iter_.reset();
+  last_prefetched_page_id_.reset();
   if (!prefetch_enabled_ || IndexScanPrefetchDisabled()) {
     return;
   }
   prefetch_iter_ = std::make_unique<IndexScanIterator>(
       table_, index_, txn_, begin_key, end_key, ascending_, lock_rows_,
       &index_read_guard_);
-  for (size_t i = 0;
-       i < kIndexScanPrefetchDistance && prefetch_iter_->IsValid(); ++i) {
-    AdvancePrefetch();
-  }
+  PrimePrefetch();
 }
 
 void IndexScan::OpenEncodedPrefetch(const std::string& raw_begin,
                                     const std::string& raw_end) {
   prefetch_iter_.reset();
+  last_prefetched_page_id_.reset();
   if (!prefetch_enabled_ || IndexScanPrefetchDisabled()) {
     return;
   }
@@ -420,10 +420,34 @@ void IndexScan::OpenEncodedPrefetch(const std::string& raw_begin,
     prefetch_iter_->iter_.DisableStableLeafCache();
   }
   prefetch_iter_->UpdateIteratorState();
+  PrimePrefetch();
+}
+
+void IndexScan::PrimePrefetch() {
+  if (prefetch_iter_ == nullptr || !prefetch_iter_->IsValid()) {
+    return;
+  }
+  std::array<page_id_t, kIndexScanPrefetchDistance> pages{};
+  size_t count = 0;
   for (size_t i = 0;
        i < kIndexScanPrefetchDistance && prefetch_iter_->IsValid(); ++i) {
-    AdvancePrefetch();
+    ++(*prefetch_iter_);
+    if (!prefetch_iter_->IsValid()) {
+      break;
+    }
+    const RowPosition ahead = prefetch_iter_->Position();
+    if (!ahead.IsValid() || last_prefetched_page_id_ == ahead.page_id) {
+      continue;
+    }
+    const bool already_queued = std::any_of(
+        pages.begin(), pages.begin() + static_cast<std::ptrdiff_t>(count),
+        [&](page_id_t pid) { return pid == ahead.page_id; });
+    last_prefetched_page_id_ = ahead.page_id;
+    if (!already_queued) {
+      pages[count++] = ahead.page_id;
+    }
   }
+  WarmPrefetchPages(std::span<const page_id_t>(pages.data(), count));
 }
 
 void IndexScan::AdvancePrefetch() {
@@ -435,16 +459,52 @@ void IndexScan::AdvancePrefetch() {
     return;
   }
   const RowPosition ahead = prefetch_iter_->Position();
-  if (!ahead.IsValid()) {
+  if (!ahead.IsValid() || last_prefetched_page_id_ == ahead.page_id) {
     return;
   }
-  // Best-effort warm: fetch and immediately release the row page so the main
-  // iterator's own fetch becomes a buffer-pool hit.  A failed warm is
-  // ignored; the main path re-fetches and surfaces the error with its own
-  // status.
-  StatusOr<PageRef> warm = txn_.GetPageManager()->GetPage(ahead.page_id, true);
-  if (warm.HasValue()) {
-    txn_.RecordIndexScanPrefetch();
+  last_prefetched_page_id_ = ahead.page_id;
+  const std::array<page_id_t, 1> pages{ahead.page_id};
+  WarmPrefetchPages(pages);
+}
+
+void IndexScan::WarmPrefetchPages(std::span<const page_id_t> page_ids) {
+  if (page_ids.empty() || !ok()) {
+    return;
+  }
+  bool paused_guard = false;
+  if (index_read_guard_.HoldsLock()) {
+    if (!index_read_guard_.IsSoleOwner() && txn_.HasTransactionManager()) {
+      // A nested/same-thread IndexReadGuard holds this shard (L3), so pausing
+      // our handle cannot drop L3 before latching a heap page (L2). Prefetch
+      // is best-effort, so skip warming rather than inverting lock order.
+      return;
+    }
+    // Release L3 before latching heap pages (L2) to preserve docs/lock_order.md
+    // (L2 Page::Latch before L3 IndexReadGuard).
+    paused_guard = true;
+    index_read_guard_ = TransactionManager::IndexReadGuard{};
+  }
+  const ScopeExit reacquire([&] {
+    if (!paused_guard) {
+      return;
+    }
+    index_read_guard_ = txn_.AcquireIndexReadGuard(index_.Root());
+    if ((!index_read_guard_.HoldsLock() && txn_.HasTransactionManager()) ||
+        (!lock_rows_ &&
+         (txn_.IndexMutationEpoch(index_.Root()) != initial_mutation_epoch_ ||
+          (!was_stale_ && txn_.IndexKeysMayBeStale(index_.Root()))))) {
+      FailWith(Status::kConflicts);
+    }
+  });
+  // Best-effort warm: fetch and immediately release each row page so the main
+  // iterator's own fetch becomes a buffer-pool hit, while ensuring L2 is always
+  // released before `reacquire` takes L3. A failed warm is ignored; the main
+  // path re-fetches and surfaces the error with its own status.
+  for (const page_id_t pid : page_ids) {
+    StatusOr<PageRef> warm = txn_.GetPageManager()->GetPage(pid, true);
+    if (warm.HasValue()) {
+      txn_.RecordIndexScanPrefetch();
+    }
   }
 }
 
@@ -745,6 +805,10 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
           ReleaseIndexReadGuard();
           return destination->Size();
         }
+        if (!ok()) {
+          destination->Reset();
+          return abort_scan(GetStatus());
+        }
         continue;
       }
       if (pending_offset_ == pending_.size()) {
@@ -753,6 +817,10 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
       }
       auto range = std::move(pending_[pending_offset_++]);
       OpenRange(range.first, range.second);
+      if (!ok()) {
+        destination->Reset();
+        return abort_scan(GetStatus());
+      }
     }
     const RowPosition pointed_row = iter_->Position();
     const bool already_reserved = lock_rows_ && txn_.HasWriteSet(pointed_row);
@@ -776,6 +844,11 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
       return abort_scan(iter_->GetStatus());
     }
     StepIterators();
+    if (!ok()) {
+      release_intent();
+      destination->Reset();
+      return abort_scan(GetStatus());
+    }
     if (!dst.IsValid()) {
       ++rows_skipped_invalid_;
       release_intent();
