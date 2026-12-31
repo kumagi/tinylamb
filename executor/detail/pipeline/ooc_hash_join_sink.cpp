@@ -8839,6 +8839,11 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
       bool charged_scratch = false;
       if (extract_workers > 1 && ctx != nullptr && !ctx->grant.Unlimited()) {
         if (max_scratch != SIZE_MAX) {
+          // Return the resident cache's unused refill credit first so it
+          // neither hides headroom nor forces a needless TryGrow.
+          if (jc.resident_grant_cache != nullptr) {
+            jc.resident_grant_cache->FlushUnusedCache();
+          }
           const size_t granted = ctx->grant.GrantedBytes();
           const size_t used = ctx->grant.UsedBytes();
           const size_t avail = granted > used ? (granted - used) : 0;
