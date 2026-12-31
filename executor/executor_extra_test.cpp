@@ -2942,7 +2942,7 @@ TEST(PaxCodecExecWireTest, C5AllVisibleSummaryPrunesNonNullBlockOnly) {
     auto mut = CloneLSTableStore(*base);
     LSTableColumnBlock& cb = mut->blocks[0].columns[1];
     std::vector<int64_t> sentinel_cells = pax_vals;
-    sentinel_cells[0] = 150;
+    sentinel_cells[0] = 40;
     mut->integer_columns.push_back(std::move(sentinel_cells));
     cb.int_cells = mut->integer_columns.back();
     cb.has_min_max = false;
@@ -2977,7 +2977,7 @@ TEST(PaxCodecExecWireTest, C5AllVisibleSummaryPrunesNonNullBlockOnly) {
       if (!more) break;
       rows_out += batch.Size();
     }
-    EXPECT_EQ(rows_out, has_null ? kRows : 0U) << "has_null=" << has_null;
+    EXPECT_EQ(rows_out, has_null ? 2U : 0U) << "has_null=" << has_null;
     ASSERT_SUCCESS(r.Abort());
   }
 }
