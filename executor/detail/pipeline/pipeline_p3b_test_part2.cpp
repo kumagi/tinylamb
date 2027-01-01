@@ -38370,5 +38370,450 @@ TEST(PipelineP3bTest, GroupAggExec06NonCompactDisjointAndNoDoubleChargeSpill) {
   }
 }
 
+TEST(PipelineP3bTest, FreeJoinParallelLargeTrieAndSubLevelBuild) {
+  const Schema edge_schema("ep_par", {Column("src", ValueType::kInt64),
+                                      Column("dst", ValueType::kInt64),
+                                      Column("w", ValueType::kInt64)});
+  Schema out_schema;
+  const OocFreeJoinSpec spec =
+      MakeTriangleFreeJoinSpec(edge_schema, &out_schema);
+
+  // 1. Large atoms (20,000 rows >= kFjParallelTableThreshold) with 1,000
+  //    sub-level buckets of size 20 (> kFjLinearThreshold) and NULL keys.
+  {
+    constexpr int64_t kGroups = 1000;
+    constexpr int64_t kPerGroup = 20;
+    constexpr size_t kWorkers = 4;
+    std::vector<std::vector<Row>> atom_rows(3);
+    for (int64_t x = 0; x < kGroups; ++x) {
+      atom_rows[2].push_back(Row({Value(x), Value(x), Value(x * 3)}));
+      for (int64_t k = 0; k < kPerGroup; ++k) {
+        const int64_t y = x * kPerGroup + k;
+        atom_rows[0].push_back(Row({Value(x), Value(y), Value(x + k)}));
+        atom_rows[1].push_back(Row({Value(y), Value(x), Value(y)}));
+        if (k + 1 < kPerGroup) {
+          atom_rows[2].push_back(
+              Row({Value(x + (k + 1) * 50000), Value(x), Value(int64_t{-1})}));
+        }
+      }
+    }
+    for (size_t a = 0; a < 3; ++a) {
+      for (size_t w = 0; w < kWorkers; ++w) {
+        atom_rows[a].push_back(
+            Row({Value(), Value(int64_t{0}), Value(static_cast<int64_t>(w))}));
+        atom_rows[a].push_back(
+            Row({Value(int64_t{0}), Value(), Value(static_cast<int64_t>(w))}));
+      }
+    }
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{64} << 20, size_t{64} << 20, 50));
+    PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+
+    for (size_t a = 0; a < 3; ++a) {
+      OocFreeJoinAtomSink sink(state, a);
+      ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+      ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+        std::vector<Row> slice;
+        for (size_t r = wid; r < atom_rows[a].size(); r += kWorkers) {
+          slice.push_back(atom_rows[a][r]);
+        }
+        RowVectorSource src(slice);
+        RETURN_IF_FAIL(src.Open(&ctx));
+        TileArena arena(nullptr);
+        TileView tile;
+        while (true) {
+          arena.Reset();
+          ASSIGN_OR_RETURN(bool, got, src.NextTile(&ctx, arena, &tile, 256));
+          if (!got) break;
+          RETURN_IF_FAIL(sink.ConsumeTile(&ctx, wid, tile));
+        }
+        return Status::kSuccess;
+      }));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+    OocFreeJoinSource src(state, "FreeJoinLargePar");
+    EXPECT_FALSE(src.CanReset());
+    ASSERT_TRUE(src.SupportsParallelPull());
+    ASSERT_SUCCESS(src.OpenParallel(&ctx, kWorkers));
+    EXPECT_FALSE(src.SupportsParallelPull());
+    EXPECT_EQ(src.OpenParallel(&ctx, 2).GetCode(),
+              StatusCode::kInvalidArgument);
+    EXPECT_EQ(src.Open(&ctx).GetCode(), StatusCode::kInvalidArgument);
+    std::atomic<uint64_t> total_rows{0};
+    std::atomic<uint64_t> sum_a{0};
+    std::atomic<uint64_t> sum_b{0};
+    std::atomic<uint64_t> sum_c{0};
+    std::atomic<uint64_t> sum_w2{0};
+    ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+      TileArena arena(nullptr);
+      TileView tile;
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got,
+                         src.NextTileParallel(&ctx, wid, arena, &tile, 512));
+        if (!got) break;
+        total_rows.fetch_add(tile.Size(), std::memory_order_relaxed);
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          sum_a.fetch_add(static_cast<uint64_t>(tile.ValueAt(0, r).AsInt64()),
+                          std::memory_order_relaxed);
+          sum_b.fetch_add(static_cast<uint64_t>(tile.ValueAt(1, r).AsInt64()),
+                          std::memory_order_relaxed);
+          sum_c.fetch_add(static_cast<uint64_t>(tile.ValueAt(2, r).AsInt64()),
+                          std::memory_order_relaxed);
+          sum_w2.fetch_add(static_cast<uint64_t>(tile.ValueAt(5, r).AsInt64()),
+                           std::memory_order_relaxed);
+        }
+      }
+      return Status::kSuccess;
+    }));
+
+    const uint64_t expected_rows = static_cast<uint64_t>(kGroups * kPerGroup);
+    const uint64_t expected_a =
+        static_cast<uint64_t>(kPerGroup) * (kGroups * (kGroups - 1) / 2);
+    const uint64_t expected_b = expected_rows * (expected_rows - 1) / 2;
+    EXPECT_FALSE(state->used_fallback.load());
+    EXPECT_EQ(total_rows.load(), expected_rows);
+    EXPECT_EQ(sum_a.load(), expected_a);
+    EXPECT_EQ(sum_b.load(), expected_b);
+    EXPECT_EQ(sum_c.load(), expected_a);
+    EXPECT_EQ(sum_w2.load(), expected_a * 3);
+    EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 2. Multiple medium atoms (< kFjParallelTableThreshold each, total >= 4096)
+  //    build concurrently across atoms.
+  {
+    constexpr int64_t kRows = 2000;
+    constexpr size_t kWorkers = 4;
+    std::vector<std::vector<Row>> atom_rows(3);
+    for (int64_t i = 0; i < kRows; ++i) {
+      atom_rows[0].push_back(Row({Value(i), Value(i + 1), Value(i)}));
+      atom_rows[1].push_back(Row({Value(i + 1), Value(i + 2), Value(i * 2)}));
+      atom_rows[2].push_back(Row({Value(i + 2), Value(i), Value(i * 3)}));
+    }
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, kWorkers);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+
+    for (size_t a = 0; a < 3; ++a) {
+      OocFreeJoinAtomSink sink(state, a);
+      ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+      ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+        std::vector<Row> slice;
+        for (size_t r = wid; r < atom_rows[a].size(); r += kWorkers) {
+          slice.push_back(atom_rows[a][r]);
+        }
+        RowVectorSource src(slice);
+        RETURN_IF_FAIL(src.Open(&ctx));
+        TileArena arena(nullptr);
+        TileView tile;
+        while (true) {
+          arena.Reset();
+          ASSIGN_OR_RETURN(bool, got, src.NextTile(&ctx, arena, &tile, 128));
+          if (!got) break;
+          RETURN_IF_FAIL(sink.ConsumeTile(&ctx, wid, tile));
+        }
+        return Status::kSuccess;
+      }));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+    OocFreeJoinSource src(state, "FreeJoinSmallAtomsPar");
+    ASSERT_SUCCESS(src.OpenParallel(&ctx, kWorkers));
+    std::atomic<uint64_t> total_rows{0};
+    ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+      TileArena arena(nullptr);
+      TileView tile;
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got,
+                         src.NextTileParallel(&ctx, wid, arena, &tile, 256));
+        if (!got) break;
+        total_rows.fetch_add(tile.Size(), std::memory_order_relaxed);
+      }
+      return Status::kSuccess;
+    }));
+
+    EXPECT_FALSE(state->used_fallback.load());
+    EXPECT_EQ(total_rows.load(), static_cast<uint64_t>(kRows));
+    EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest, FreeJoinParallelSpillFallbackAndLifecycleContracts) {
+  const Schema edge_schema("ep_fb", {Column("src", ValueType::kInt64),
+                                     Column("dst", ValueType::kInt64),
+                                     Column("w", ValueType::kInt64)});
+  Schema out_schema;
+  const OocFreeJoinSpec spec =
+      MakeTriangleFreeJoinSpec(edge_schema, &out_schema);
+
+  // 1. Forced parallel spill across 4 worker shards with duplicates and NULLs.
+  {
+    const TestKnobsGuard knobs(size_t{256} << 10, /*force_spill=*/true);
+    constexpr int64_t kTris = 128;
+    constexpr size_t kWorkers = 4;
+    std::vector<std::vector<Row>> atom_rows(3);
+    for (int64_t i = 0; i < kTris; ++i) {
+      for (int dup = 0; dup < 2; ++dup) {
+        atom_rows[0].push_back(Row({Value(i), Value(i + 1), Value(i)}));
+      }
+      atom_rows[1].push_back(Row({Value(i + 1), Value(i + 2), Value(i * 10)}));
+      atom_rows[2].push_back(Row({Value(i + 2), Value(i), Value(i * 100)}));
+    }
+    for (size_t a = 0; a < 3; ++a) {
+      atom_rows[a].push_back(
+          Row({Value(), Value(int64_t{1}), Value(int64_t{9})}));
+    }
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{8} << 20, size_t{8} << 20, 50));
+    PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+
+    for (size_t a = 0; a < 3; ++a) {
+      OocFreeJoinAtomSink sink(state, a);
+      ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+      ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+        std::vector<Row> slice;
+        for (size_t r = wid; r < atom_rows[a].size(); r += kWorkers) {
+          slice.push_back(atom_rows[a][r]);
+        }
+        RowVectorSource src(slice);
+        RETURN_IF_FAIL(src.Open(&ctx));
+        TileArena arena(nullptr);
+        TileView tile;
+        while (true) {
+          arena.Reset();
+          ASSIGN_OR_RETURN(bool, got, src.NextTile(&ctx, arena, &tile, 16));
+          if (!got) break;
+          RETURN_IF_FAIL(sink.ConsumeTile(&ctx, wid, tile));
+        }
+        return Status::kSuccess;
+      }));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+    OocFreeJoinSource src(state, "FreeJoinSpillPar");
+    TileArena pre_arena(nullptr);
+    TileView pre_tile;
+    EXPECT_EQ(src.NextTileParallel(&ctx, 0, pre_arena, &pre_tile, 16)
+                  .GetStatus()
+                  .GetCode(),
+              StatusCode::kInvalidArgument);
+    ASSERT_SUCCESS(src.OpenParallel(&ctx, kWorkers));
+    EXPECT_EQ(src.OpenParallel(&ctx, kWorkers).GetCode(),
+              StatusCode::kInvalidArgument);
+    std::atomic<uint64_t> total_rows{0};
+    std::atomic<uint64_t> sum_w0{0};
+    ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+      TileArena arena(nullptr);
+      TileView tile;
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got,
+                         src.NextTileParallel(&ctx, wid, arena, &tile, 32));
+        if (!got) break;
+        total_rows.fetch_add(tile.Size(), std::memory_order_relaxed);
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          sum_w0.fetch_add(static_cast<uint64_t>(tile.ValueAt(3, r).AsInt64()),
+                           std::memory_order_relaxed);
+        }
+      }
+      return Status::kSuccess;
+    }));
+
+    EXPECT_TRUE(state->used_fallback.load());
+    EXPECT_EQ(total_rows.load(), static_cast<uint64_t>(kTris * 2));
+    EXPECT_EQ(sum_w0.load(), static_cast<uint64_t>(kTris * (kTris - 1)));
+    EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  }
+
+  // 2. Partial worker spill: only worker 0 of atom 0 spills mid-ingest while
+  //    siblings and other atoms stay resident. Also verifies idempotent
+  //    early-stop ReleaseParallelWorker.
+  for (const bool partial_spill : {false, true}) {
+    constexpr int64_t kTris = 64;
+    constexpr size_t kWorkers = 4;
+    std::vector<std::vector<Row>> atom_rows(3);
+    for (int64_t i = 0; i < kTris; ++i) {
+      atom_rows[0].push_back(Row({Value(i), Value(i + 1), Value(i)}));
+      atom_rows[1].push_back(Row({Value(i + 1), Value(i + 2), Value(i * 10)}));
+      atom_rows[2].push_back(Row({Value(i + 2), Value(i), Value(i * 100)}));
+    }
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{4} << 20, size_t{4} << 20, 50));
+    PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+
+    for (size_t a = 0; a < 3; ++a) {
+      OocFreeJoinAtomSink sink(state, a);
+      ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+      ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+        std::vector<Row> slice;
+        for (size_t r = wid; r < atom_rows[a].size(); r += kWorkers) {
+          slice.push_back(atom_rows[a][r]);
+        }
+        RowVectorSource src(slice);
+        RETURN_IF_FAIL(src.Open(&ctx));
+        TileArena arena(nullptr);
+        TileView tile;
+        bool spilled_once = false;
+        while (true) {
+          arena.Reset();
+          ASSIGN_OR_RETURN(bool, got, src.NextTile(&ctx, arena, &tile, 4));
+          if (!got) break;
+          RETURN_IF_FAIL(sink.ConsumeTile(&ctx, wid, tile));
+          if (partial_spill && a == 0 && wid == 0 && !spilled_once) {
+            spilled_once = true;
+            RETURN_IF_FAIL(sink.OnSpillRequested(&ctx, wid));
+          }
+        }
+        return Status::kSuccess;
+      }));
+      if (a == 0) {
+        DataChunk bad_chunk(edge_schema, 1);
+        bad_chunk.Append(
+            Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})}));
+        EXPECT_EQ(TestConsumeChunk(sink, &ctx, kWorkers, bad_chunk).GetCode(),
+                  StatusCode::kInvalidArgument);
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+    OocFreeJoinSource src(state, "FreeJoinEarlyStop");
+    ASSERT_SUCCESS(src.OpenParallel(&ctx, kWorkers));
+    TileArena arena(nullptr);
+    TileView tile;
+    ASSIGN_OR_ASSERT_FAIL(bool, got_first,
+                          src.NextTileParallel(&ctx, 0, arena, &tile, 4));
+    EXPECT_TRUE(got_first);
+    for (size_t w = 0; w < kWorkers; ++w) {
+      src.ReleaseParallelWorker(w);
+      src.ReleaseParallelWorker(w);
+    }
+    src.ReleaseParallelWorker(99);
+    ASSIGN_OR_ASSERT_FAIL(bool, got_after,
+                          src.NextTileParallel(&ctx, 0, arena, &tile, 4));
+
+    EXPECT_EQ(state->used_fallback.load(), partial_spill);
+    EXPECT_FALSE(got_after);
+    EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  }
+
+  // 2b. Full drain after partial worker spill preserves every row across both
+  //     the spilled worker's SpillableStore and sibling TupleDataCollections.
+  {
+    constexpr int64_t kTris = 96;
+    constexpr size_t kWorkers = 4;
+    std::vector<std::vector<Row>> atom_rows(3);
+    for (int64_t i = 0; i < kTris; ++i) {
+      atom_rows[0].push_back(Row({Value(i), Value(i + 1), Value(i)}));
+      atom_rows[1].push_back(Row({Value(i + 1), Value(i + 2), Value(i * 10)}));
+      atom_rows[2].push_back(Row({Value(i + 2), Value(i), Value(i * 100)}));
+    }
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{4} << 20, size_t{4} << 20, 50));
+    PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+
+    for (size_t a = 0; a < 3; ++a) {
+      OocFreeJoinAtomSink sink(state, a);
+      ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+      ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+        std::vector<Row> slice;
+        for (size_t r = wid; r < atom_rows[a].size(); r += kWorkers) {
+          slice.push_back(atom_rows[a][r]);
+        }
+        RowVectorSource src(slice);
+        RETURN_IF_FAIL(src.Open(&ctx));
+        TileArena arena(nullptr);
+        TileView tile;
+        bool spilled_once = false;
+        while (true) {
+          arena.Reset();
+          ASSIGN_OR_RETURN(bool, got, src.NextTile(&ctx, arena, &tile, 4));
+          if (!got) break;
+          RETURN_IF_FAIL(sink.ConsumeTile(&ctx, wid, tile));
+          if (a == 0 && wid == 0 && !spilled_once) {
+            spilled_once = true;
+            RETURN_IF_FAIL(sink.OnSpillRequested(&ctx, wid));
+          }
+        }
+        return Status::kSuccess;
+      }));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+    OocFreeJoinSource src(state, "FreeJoinPartialDrain");
+    ASSERT_SUCCESS(src.OpenParallel(&ctx, kWorkers));
+    std::atomic<uint64_t> total_rows{0};
+    std::atomic<uint64_t> sum_w0{0};
+    ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+      TileArena arena(nullptr);
+      TileView tile;
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got,
+                         src.NextTileParallel(&ctx, wid, arena, &tile, 8));
+        if (!got) break;
+        total_rows.fetch_add(tile.Size(), std::memory_order_relaxed);
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          sum_w0.fetch_add(static_cast<uint64_t>(tile.ValueAt(3, r).AsInt64()),
+                           std::memory_order_relaxed);
+        }
+      }
+      return Status::kSuccess;
+    }));
+
+    EXPECT_TRUE(state->used_fallback.load());
+    EXPECT_EQ(total_rows.load(), static_cast<uint64_t>(kTris));
+    EXPECT_EQ(sum_w0.load(), static_cast<uint64_t>(kTris * (kTris - 1) / 2));
+    EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  }
+
+  // 3. Sink destroyed before Combine/Finalize releases all worker memory and
+  //    spill segments cleanly.
+  {
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{2} << 20, size_t{2} << 20, 50));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    DataChunk chunk(edge_schema, 16);
+    for (int64_t i = 0; i < 16; ++i) {
+      chunk.Append(Row({Value(i), Value(i + 1), Value(i)}));
+    }
+
+    {
+      auto state = std::make_shared<OocFreeJoinState>(spec);
+      OocFreeJoinAtomSink sink(state, 0);
+      ASSERT_SUCCESS(sink.Init(&ctx, 2));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 1, chunk));
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+    }
+
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

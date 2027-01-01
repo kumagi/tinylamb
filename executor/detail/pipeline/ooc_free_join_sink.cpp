@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -38,6 +39,9 @@ namespace {
 
 constexpr uint32_t kFjNil = UINT32_MAX;
 constexpr size_t kFjLinearThreshold = 8;
+constexpr size_t kFjParallelTableThreshold = 16384;
+constexpr size_t kFjParallelAtomsTotalThreshold = 4096;
+constexpr size_t kFjParallelSubTablesThreshold = 16;
 constexpr size_t kFjWorkerShardRollBytes = size_t{16} << 20;
 constexpr size_t kFjSingleWorkerShardRollBytes = size_t{4} << 20;
 
@@ -1435,19 +1439,19 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
       }
     }
 
-    auto build_table = [&](OocFreeJoinState::AtomData& atom, size_t group_idx,
-                           uint32_t begin, uint32_t end,
-                           uint32_t* out_table_id) -> StatusOr<bool> {
-      const uint32_t len = end - begin;
+    const size_t team = std::max<size_t>(
+        1, ParallelWorkerCount(std::max<size_t>(1, worker_count)));
+
+    auto estimate_serial_bytes = [](uint32_t len, size_t* out_nbuckets,
+                                    size_t* out_bytes) noexcept -> bool {
       if (len == 0) return false;
-      const auto& grp = atom.groups[group_idx];
       constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
       if (static_cast<size_t>(len) > (kMaxSize >> 2)) return false;
       const size_t nbuckets =
           NextPow2(std::max<size_t>(8, static_cast<size_t>(len) * 2));
       constexpr size_t kPerRowBytes =
-          sizeof(OocFreeJoinState::AtomTrieTable::Entry) + sizeof(uint32_t) +
-          sizeof(const uint8_t*);
+          2 * sizeof(OocFreeJoinState::AtomTrieTable::Entry) +
+          3 * sizeof(uint32_t) + sizeof(const uint8_t*);
       if (nbuckets > kMaxSize / sizeof(uint32_t) ||
           static_cast<size_t>(len) > kMaxSize / kPerRowBytes) {
         return false;
@@ -1455,10 +1459,28 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
       const size_t bucket_bytes = nbuckets * sizeof(uint32_t);
       const size_t row_bytes = static_cast<size_t>(len) * kPerRowBytes;
       if (bucket_bytes > kMaxSize - row_bytes) return false;
-      const size_t est_bytes = bucket_bytes + row_bytes;
-      if (!atom.trie_cache->Reserve(est_bytes)) {
-        return false;
-      }
+      *out_nbuckets = nbuckets;
+      *out_bytes = bucket_bytes + row_bytes;
+      return true;
+    };
+
+    auto kept_table_bytes =
+        [](const OocFreeJoinState::AtomTrieTable& tbl) noexcept -> size_t {
+      return tbl.heads.capacity() * sizeof(uint32_t) +
+             tbl.entries.capacity() *
+                 sizeof(OocFreeJoinState::AtomTrieTable::Entry);
+    };
+
+    // Builds one hash-trie table over the slice `ptrs[begin, end)` without
+    // touching `atom.tables` or `atom.trie_cache`, so disjoint slices may run
+    // concurrently across worker threads.
+    auto build_table_serial_into =
+        [&](const ooc::TupleRowLayout& layout,
+            const OocFreeJoinState::AtomTrieGroup& grp, const uint8_t** ptrs,
+            uint32_t begin, uint32_t end, size_t nbuckets,
+            const std::atomic<bool>* stop,
+            OocFreeJoinState::AtomTrieTable* out_tbl) -> StatusOr<bool> {
+      const uint32_t len = end - begin;
       OocFreeJoinState::AtomTrieTable tbl;
       std::vector<uint32_t> counts;
       std::vector<uint32_t> row_entry;
@@ -1473,23 +1495,27 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
         return Status::kSuccess;
       }));
       for (uint32_t i = 0; i < len; ++i) {
-        RETURN_IF_FAIL(PollFjCancel(ctx, i));
-        const uint8_t* rptr = atom.ptrs[begin + i];
+        if ((i & 1023U) == 0) {
+          if (stop != nullptr && stop->load(std::memory_order_acquire)) {
+            return false;
+          }
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        const uint8_t* rptr = ptrs[begin + i];
         const uint64_t h =
-            HashGroupKey(atom.layout, rptr, grp.key_slots, grp.single_i64);
+            HashGroupKey(layout, rptr, grp.key_slots, grp.single_i64);
         const size_t b = h & tbl.mask;
         uint32_t e = tbl.heads[b];
         while (e != kFjNil) {
           if (tbl.entries[e].hash == h &&
-              GroupKeyEqual(atom.layout, tbl.entries[e].key_ptr, grp.key_slots,
-                            atom.layout, rptr, grp.key_slots, grp.single_i64)) {
+              GroupKeyEqual(layout, tbl.entries[e].key_ptr, grp.key_slots,
+                            layout, rptr, grp.key_slots, grp.single_i64)) {
             break;
           }
           e = tbl.entries[e].next;
         }
         if (e == kFjNil) {
           if (tbl.entries.size() >= static_cast<size_t>(kFjNil)) {
-            atom.trie_cache->Release(est_bytes);
             return false;
           }
           e = static_cast<uint32_t>(tbl.entries.size());
@@ -1510,7 +1536,11 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
         ++counts[e];
       }
       uint32_t cursor = begin;
-      std::vector<uint32_t> write_pos(tbl.entries.size());
+      std::vector<uint32_t> write_pos;
+      RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+        write_pos.resize(tbl.entries.size());
+        return Status::kSuccess;
+      }));
       for (size_t e = 0; e < tbl.entries.size(); ++e) {
         tbl.entries[e].begin = cursor;
         write_pos[e] = cursor - begin;
@@ -1518,26 +1548,335 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
         tbl.entries[e].end = cursor;
       }
       for (uint32_t i = 0; i < len; ++i) {
-        RETURN_IF_FAIL(PollFjCancel(ctx, i));
+        if ((i & 1023U) == 0) {
+          if (stop != nullptr && stop->load(std::memory_order_acquire)) {
+            return false;
+          }
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
         const uint32_t e = row_entry[i];
-        reordered[write_pos[e]++] = atom.ptrs[begin + i];
+        reordered[write_pos[e]++] = ptrs[begin + i];
       }
-      std::memcpy(atom.ptrs.data() + begin, reordered.data(),
-                  len * sizeof(const uint8_t*));
-      if (atom.tables.size() >= static_cast<size_t>(kFjNil)) {
-        atom.trie_cache->Release(est_bytes);
+      std::memcpy(ptrs + begin, reordered.data(), len * sizeof(const uint8_t*));
+      *out_tbl = std::move(tbl);
+      return true;
+    };
+
+    // Parallel radix-partitioned hash-trie build for large slices. Partitions
+    // by the high bits of `(h & mask)` so each partition owns a contiguous,
+    // cache-line-aligned slice of `tbl.heads` and a disjoint range of `ptrs`.
+    // Returns `false` (without mutating `ptrs`) when scratch does not fit in
+    // `atom.trie_cache`, allowing a lower-memory serial build.
+    auto build_table_parallel_into =
+        [&](OocFreeJoinState::AtomData& atom,
+            const OocFreeJoinState::AtomTrieGroup& grp, uint32_t begin,
+            uint32_t end, size_t local_team,
+            OocFreeJoinState::AtomTrieTable* out_tbl,
+            size_t* out_kept_bytes) -> StatusOr<bool> {
+      const uint32_t len = end - begin;
+      if (len < kFjParallelTableThreshold || local_team <= 1) return false;
+      const size_t parts = std::bit_ceil(std::min<size_t>(local_team * 2, 128));
+      constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+      if (static_cast<size_t>(len) > (kMaxSize >> 2)) return false;
+      const size_t nbuckets = std::max<size_t>(
+          parts, NextPow2(std::max<size_t>(8, static_cast<size_t>(len) * 2)));
+      const size_t bpp = nbuckets / parts;
+      const unsigned bucket_shift =
+          static_cast<unsigned>(std::countr_zero(bpp));
+      const size_t mask = nbuckets - 1;
+      constexpr size_t kParPerRowBytes =
+          3 * sizeof(OocFreeJoinState::AtomTrieTable::Entry) +
+          2 * sizeof(uint64_t) + sizeof(const uint8_t*) + 3 * sizeof(uint32_t);
+      const size_t hist_elems = local_team * parts * 2;
+      if (nbuckets > kMaxSize / sizeof(uint32_t) ||
+          static_cast<size_t>(len) > kMaxSize / kParPerRowBytes ||
+          hist_elems > kMaxSize / sizeof(uint32_t)) {
         return false;
       }
+      const size_t bucket_bytes = nbuckets * sizeof(uint32_t);
+      const size_t row_bytes = static_cast<size_t>(len) * kParPerRowBytes;
+      const size_t hist_bytes = hist_elems * sizeof(uint32_t);
+      if (bucket_bytes > kMaxSize - row_bytes ||
+          bucket_bytes + row_bytes > kMaxSize - hist_bytes) {
+        return false;
+      }
+      const size_t peak_bytes = bucket_bytes + row_bytes + hist_bytes;
+      if (!atom.trie_cache->Reserve(peak_bytes)) {
+        return false;
+      }
+      size_t reserved = peak_bytes;
+      // Declared before all buffers so early-exit destruction frees memory
+      // strictly before returning `reserved` to `atom.trie_cache`.
+      ScopeExit release_reserved([&]() noexcept {
+        if (reserved > 0) atom.trie_cache->Release(reserved);
+      });
+
+      OocFreeJoinState::AtomTrieTable tbl;
+      std::vector<uint64_t> hashes;
+      std::vector<uint32_t> local_counts;
+      std::vector<uint32_t> scatter_pos;
+      std::vector<const uint8_t*> part_ptrs;
+      std::vector<uint64_t> part_hashes;
+      std::vector<std::vector<OocFreeJoinState::AtomTrieTable::Entry>>
+          part_entries;
+      std::vector<uint32_t> part_begin;
+      std::vector<uint32_t> part_len;
+      std::vector<uint32_t> entry_base;
+      RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+        tbl.heads.assign(nbuckets, kFjNil);
+        tbl.mask = mask;
+        hashes.resize(len);
+        local_counts.assign(local_team * parts, 0);
+        scatter_pos.assign(local_team * parts, 0);
+        part_ptrs.resize(len);
+        part_hashes.resize(len);
+        part_entries.resize(parts);
+        part_begin.assign(parts, 0);
+        part_len.assign(parts, 0);
+        entry_base.assign(parts, 0);
+        return Status::kSuccess;
+      }));
+
+      const auto& layout = atom.layout;
+      const uint8_t** ptrs = atom.ptrs.data();
+      auto run_phase = [&](size_t count,
+                           const std::function<Status(size_t)>& fn) -> Status {
+        std::vector<Status> statuses(count, Status::kSuccess);
+        std::atomic<bool> stop{false};
+        RETURN_IF_FAIL(RunParallelTasks(count, [&](size_t idx) {
+          if (stop.load(std::memory_order_acquire)) return;
+          const Status st =
+              RunExceptionSafe([&]() -> Status { return fn(idx); },
+                               "FreeJoin parallel trie build failed");
+          if (!st.ok()) {
+            statuses[idx] = st;
+            stop.store(true, std::memory_order_release);
+          }
+        }));
+        for (const Status& st : statuses) {
+          RETURN_IF_FAIL(st);
+        }
+        return Status::kSuccess;
+      };
+
+      // Phase 1: hash rows and compute per-worker partition histograms.
+      RETURN_IF_FAIL(run_phase(local_team, [&](size_t wt) -> Status {
+        const uint32_t sb =
+            static_cast<uint32_t>((static_cast<size_t>(len) * wt) / local_team);
+        const uint32_t se = static_cast<uint32_t>(
+            (static_cast<size_t>(len) * (wt + 1)) / local_team);
+        uint32_t* cnt = local_counts.data() + wt * parts;
+        for (uint32_t i = sb; i < se; ++i) {
+          RETURN_IF_FAIL(PollFjCancel(ctx, i - sb));
+          const uint64_t h = HashGroupKey(layout, ptrs[begin + i],
+                                          grp.key_slots, grp.single_i64);
+          hashes[i] = h;
+          ++cnt[(h & mask) >> bucket_shift];
+        }
+        return Status::kSuccess;
+      }));
+
+      uint32_t running = 0;
+      for (size_t p = 0; p < parts; ++p) {
+        part_begin[p] = running;
+        for (size_t wt = 0; wt < local_team; ++wt) {
+          scatter_pos[wt * parts + p] = running;
+          running += local_counts[wt * parts + p];
+        }
+        part_len[p] = running - part_begin[p];
+      }
+
+      // Phase 2: scatter row pointers and hashes into contiguous partitions.
+      RETURN_IF_FAIL(run_phase(local_team, [&](size_t wt) -> Status {
+        const uint32_t sb =
+            static_cast<uint32_t>((static_cast<size_t>(len) * wt) / local_team);
+        const uint32_t se = static_cast<uint32_t>(
+            (static_cast<size_t>(len) * (wt + 1)) / local_team);
+        uint32_t* pos = scatter_pos.data() + wt * parts;
+        for (uint32_t i = sb; i < se; ++i) {
+          RETURN_IF_FAIL(PollFjCancel(ctx, i - sb));
+          const uint64_t h = hashes[i];
+          const uint32_t dst = pos[(h & mask) >> bucket_shift]++;
+          part_ptrs[dst] = ptrs[begin + i];
+          part_hashes[dst] = h;
+        }
+        return Status::kSuccess;
+      }));
+      FreeContainer(hashes);
+      FreeContainer(local_counts);
+      FreeContainer(scatter_pos);
+
+      // Phase 3: build per-partition chains directly into disjoint slices of
+      // `tbl.heads` and scatter grouped row pointers into disjoint `ptrs`.
+      RETURN_IF_FAIL(run_phase(parts, [&](size_t p) -> Status {
+        const uint32_t pb = part_begin[p];
+        const uint32_t plen = part_len[p];
+        if (plen == 0) return Status::kSuccess;
+        auto& entries = part_entries[p];
+        std::vector<uint32_t> counts;
+        std::vector<uint32_t> row_entry;
+        entries.reserve(std::min<size_t>(plen, 1024));
+        counts.reserve(std::min<size_t>(plen, 1024));
+        row_entry.resize(plen);
+        for (uint32_t i = 0; i < plen; ++i) {
+          RETURN_IF_FAIL(PollFjCancel(ctx, i));
+          const uint8_t* rptr = part_ptrs[pb + i];
+          const uint64_t h = part_hashes[pb + i];
+          const size_t b = h & mask;
+          uint32_t e = tbl.heads[b];
+          while (e != kFjNil) {
+            if (entries[e].hash == h &&
+                GroupKeyEqual(layout, entries[e].key_ptr, grp.key_slots, layout,
+                              rptr, grp.key_slots, grp.single_i64)) {
+              break;
+            }
+            e = entries[e].next;
+          }
+          if (e == kFjNil) {
+            e = static_cast<uint32_t>(entries.size());
+            entries.push_back(
+                OocFreeJoinState::AtomTrieTable::Entry{.hash = h,
+                                                       .key_ptr = rptr,
+                                                       .begin = 0,
+                                                       .end = 0,
+                                                       .next = tbl.heads[b],
+                                                       .child_table = kFjNil});
+            counts.push_back(0);
+            tbl.heads[b] = e;
+          }
+          row_entry[i] = e;
+          ++counts[e];
+        }
+        std::vector<uint32_t> write_pos(entries.size());
+        uint32_t cur = begin + pb;
+        for (size_t e = 0; e < entries.size(); ++e) {
+          entries[e].begin = cur;
+          write_pos[e] = cur;
+          cur += counts[e];
+          entries[e].end = cur;
+        }
+        for (uint32_t i = 0; i < plen; ++i) {
+          RETURN_IF_FAIL(PollFjCancel(ctx, i));
+          ptrs[write_pos[row_entry[i]]++] = part_ptrs[pb + i];
+        }
+        return Status::kSuccess;
+      }));
+      FreeContainer(part_ptrs);
+      FreeContainer(part_hashes);
+
+      size_t total_entries = 0;
+      for (size_t p = 0; p < parts; ++p) {
+        if (total_entries >= static_cast<size_t>(kFjNil) ||
+            part_entries[p].size() >=
+                static_cast<size_t>(kFjNil) - total_entries) {
+          return false;
+        }
+        entry_base[p] = static_cast<uint32_t>(total_entries);
+        total_entries += part_entries[p].size();
+      }
+      RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+        tbl.entries.resize(total_entries);
+        return Status::kSuccess;
+      }));
+
+      // Phase 4: relocate partition-local entry indices into `tbl.entries`.
+      RETURN_IF_FAIL(run_phase(parts, [&](size_t p) -> Status {
+        const auto& src = part_entries[p];
+        if (src.empty()) return Status::kSuccess;
+        const uint32_t base = entry_base[p];
+        if (base != 0) {
+          const size_t hb = p * bpp;
+          const size_t he = hb + bpp;
+          for (size_t b = hb; b < he; ++b) {
+            if (tbl.heads[b] != kFjNil) tbl.heads[b] += base;
+          }
+        }
+        auto* dst = tbl.entries.data() + base;
+        for (size_t i = 0; i < src.size(); ++i) {
+          dst[i] = src[i];
+          if (dst[i].next != kFjNil) dst[i].next += base;
+        }
+        FreeContainer(part_entries[p]);
+        return Status::kSuccess;
+      }));
+      FreeContainer(part_entries);
+      FreeContainer(part_begin);
+      FreeContainer(part_len);
+      FreeContainer(entry_base);
+
+      *out_tbl = std::move(tbl);
+      const size_t kept = std::min(reserved, kept_table_bytes(*out_tbl));
+      const size_t excess = reserved - kept;
+      reserved = 0;
+      if (excess > 0) {
+        atom.trie_cache->Release(excess);
+      }
+      *out_kept_bytes = kept;
+      return true;
+    };
+
+    auto build_table_one = [&](OocFreeJoinState::AtomData& atom,
+                               size_t group_idx, uint32_t begin, uint32_t end,
+                               size_t local_team,
+                               uint32_t* out_table_id) -> StatusOr<bool> {
+      const uint32_t len = end - begin;
+      if (len == 0 || atom.tables.size() >= static_cast<size_t>(kFjNil)) {
+        return false;
+      }
+      const auto& grp = atom.groups[group_idx];
+      if (len >= kFjParallelTableThreshold && local_team > 1) {
+        OocFreeJoinState::AtomTrieTable tbl;
+        size_t kept = 0;
+        ASSIGN_OR_RETURN(bool, par_ok,
+                         build_table_parallel_into(atom, grp, begin, end,
+                                                   local_team, &tbl, &kept));
+        if (par_ok) {
+          *out_table_id = static_cast<uint32_t>(atom.tables.size());
+          const Status pst = RunAllocSafe([&]() -> Status {
+            atom.tables.push_back(std::move(tbl));
+            return Status::kSuccess;
+          });
+          if (!pst.ok()) {
+            FreeContainer(tbl.heads);
+            FreeContainer(tbl.entries);
+            if (kept > 0) atom.trie_cache->Release(kept);
+            return pst;
+          }
+          return true;
+        }
+      }
+      size_t nbuckets = 0;
+      size_t est_bytes = 0;
+      if (!estimate_serial_bytes(len, &nbuckets, &est_bytes)) return false;
+      if (!atom.trie_cache->Reserve(est_bytes)) return false;
+      size_t reserved = est_bytes;
+      ScopeExit release_reserved([&]() noexcept {
+        if (reserved > 0) atom.trie_cache->Release(reserved);
+      });
+      OocFreeJoinState::AtomTrieTable tbl;
+      ASSIGN_OR_RETURN(
+          bool, built_ok,
+          build_table_serial_into(atom.layout, grp, atom.ptrs.data(), begin,
+                                  end, nbuckets, nullptr, &tbl));
+      if (!built_ok) return false;
       *out_table_id = static_cast<uint32_t>(atom.tables.size());
       RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
         atom.tables.push_back(std::move(tbl));
         return Status::kSuccess;
       }));
+      const size_t kept =
+          std::min(reserved, kept_table_bytes(atom.tables[*out_table_id]));
+      const size_t excess = reserved - kept;
+      reserved = 0;
+      if (excess > 0) {
+        atom.trie_cache->Release(excess);
+      }
       return true;
     };
 
-    for (size_t a = 0; a < num_atoms; ++a) {
-      auto& atom = *state_->atoms[a];
+    auto build_atom = [&](OocFreeJoinState::AtomData& atom, size_t local_team,
+                          bool* atom_ok) -> Status {
+      *atom_ok = false;
       if (atom.groups.empty()) return Status::kSuccess;
       const size_t n = atom.tuples->RowCount();
       if (n == 0 || n >= static_cast<size_t>(kFjNil) ||
@@ -1545,41 +1884,257 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
         return Status::kSuccess;
       }
       const size_t ptr_bytes = n * sizeof(const uint8_t*);
-      if (!atom.trie_cache.has_value()) {
-        atom.trie_cache.emplace(
-            &ctx->grant,
-            ComputeOocGrantRefillBytes(ctx->OperatorBudgetBytes(), 4096));
-      }
       if (!atom.trie_cache->Reserve(ptr_bytes)) return Status::kSuccess;
-      RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
-        atom.tuples->BuildRowIndex(&atom.ptrs);
-        return Status::kSuccess;
-      }));
-      ASSIGN_OR_RETURN(
-          bool, root_ok,
-          build_table(atom, 0, 0, static_cast<uint32_t>(n), &atom.root_table));
+      const size_t nblocks = atom.tuples->BlockCount();
+      if (local_team > 1 && nblocks > 1 && n >= kFjParallelTableThreshold) {
+        std::vector<size_t> offsets;
+        RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+          atom.ptrs.resize(n);
+          offsets.resize(nblocks);
+          size_t cur = 0;
+          for (size_t b = 0; b < nblocks; ++b) {
+            offsets[b] = cur;
+            cur += atom.tuples->RowsInBlock(b);
+          }
+          return Status::kSuccess;
+        }));
+        const size_t tasks = std::min(local_team, nblocks);
+        const size_t rw = atom.tuples->Layout().RowWidth();
+        std::vector<Status> statuses(tasks, Status::kSuccess);
+        std::atomic<bool> stop{false};
+        RETURN_IF_FAIL(RunParallelTasks(tasks, [&](size_t ti) {
+          const size_t b0 = (nblocks * ti) / tasks;
+          const size_t b1 = (nblocks * (ti + 1)) / tasks;
+          for (size_t b = b0; b < b1; ++b) {
+            if (stop.load(std::memory_order_acquire)) return;
+            const Status cst = CheckOocCancel(ctx);
+            if (!cst.ok()) {
+              statuses[ti] = cst;
+              stop.store(true, std::memory_order_release);
+              return;
+            }
+            const uint8_t* base = atom.tuples->BlockData(b);
+            const size_t cnt = atom.tuples->RowsInBlock(b);
+            const uint8_t** dst = atom.ptrs.data() + offsets[b];
+            for (size_t i = 0; i < cnt; ++i) {
+              dst[i] = base + i * rw;
+            }
+          }
+        }));
+        for (const Status& st : statuses) {
+          RETURN_IF_FAIL(st);
+        }
+      } else {
+        RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+          atom.tuples->BuildRowIndex(&atom.ptrs);
+          return Status::kSuccess;
+        }));
+      }
+      ASSIGN_OR_RETURN(bool, root_ok,
+                       build_table_one(atom, 0, 0, static_cast<uint32_t>(n),
+                                       local_team, &atom.root_table));
       if (!root_ok) return Status::kSuccess;
+
+      struct SubTask {
+        uint32_t parent_tid;
+        size_t parent_entry;
+        uint32_t begin;
+        uint32_t end;
+      };
       // Build sub-level hash tables only for buckets larger than
       // kFjLinearThreshold (core Free Join optimization).
       std::vector<uint32_t> cur_tables = {atom.root_table};
       for (size_t g = 1; g < atom.groups.size(); ++g) {
-        std::vector<uint32_t> next_tables;
+        std::vector<SubTask> large_tasks;
+        std::vector<SubTask> small_tasks;
         for (uint32_t tid : cur_tables) {
-          const size_t entry_count = atom.tables[tid].entries.size();
-          for (size_t e = 0; e < entry_count; ++e) {
+          const auto& entries = atom.tables[tid].entries;
+          for (size_t e = 0; e < entries.size(); ++e) {
             RETURN_IF_FAIL(PollFjCancel(ctx, e));
-            const uint32_t eb = atom.tables[tid].entries[e].begin;
-            const uint32_t ee = atom.tables[tid].entries[e].end;
+            const uint32_t eb = entries[e].begin;
+            const uint32_t ee = entries[e].end;
             if (ee - eb <= kFjLinearThreshold) continue;
+            const SubTask st{
+                .parent_tid = tid, .parent_entry = e, .begin = eb, .end = ee};
+            if (local_team > 1 && ee - eb >= kFjParallelTableThreshold) {
+              large_tasks.push_back(st);
+            } else {
+              small_tasks.push_back(st);
+            }
+          }
+        }
+        std::vector<uint32_t> next_tables;
+        for (const SubTask& st : large_tasks) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+          uint32_t child_id = kFjNil;
+          ASSIGN_OR_RETURN(bool, child_ok,
+                           build_table_one(atom, g, st.begin, st.end,
+                                           local_team, &child_id));
+          if (!child_ok) return Status::kSuccess;
+          atom.tables[st.parent_tid].entries[st.parent_entry].child_table =
+              child_id;
+          next_tables.push_back(child_id);
+        }
+        bool small_done = false;
+        if (local_team > 1 &&
+            small_tasks.size() >= kFjParallelSubTablesThreshold) {
+          const size_t scount = small_tasks.size();
+          std::vector<size_t> nbuckets(scount, 0);
+          size_t total_est = 0;
+          bool est_ok = true;
+          constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+          for (size_t i = 0; i < scount; ++i) {
+            size_t nb = 0;
+            size_t eb = 0;
+            if (!estimate_serial_bytes(
+                    small_tasks[i].end - small_tasks[i].begin, &nb, &eb) ||
+                eb > kMaxSize - total_est) {
+              est_ok = false;
+              break;
+            }
+            nbuckets[i] = nb;
+            total_est += eb;
+          }
+          if (est_ok && scount <= static_cast<size_t>(kFjNil) &&
+              atom.tables.size() <= static_cast<size_t>(kFjNil) - scount &&
+              atom.trie_cache->Reserve(total_est)) {
+            size_t reserved = total_est;
+            ScopeExit release_reserved([&]() noexcept {
+              if (reserved > 0) atom.trie_cache->Release(reserved);
+            });
+            std::vector<OocFreeJoinState::AtomTrieTable> built(scount);
+            std::vector<Status> statuses(scount, Status::kSuccess);
+            std::vector<uint8_t> ok_flags(scount, 0);
+            std::atomic<bool> stop{false};
+            const auto& grp = atom.groups[g];
+            uint8_t const** ptrs = atom.ptrs.data();
+            RETURN_IF_FAIL(RunParallelTasks(scount, [&](size_t ti) {
+              if (stop.load(std::memory_order_acquire)) return;
+              const SubTask& st = small_tasks[ti];
+              const Status s = RunExceptionSafe(
+                  [&]() -> Status {
+                    ASSIGN_OR_RETURN(
+                        bool, ok_i,
+                        build_table_serial_into(atom.layout, grp, ptrs,
+                                                st.begin, st.end, nbuckets[ti],
+                                                &stop, &built[ti]));
+                    ok_flags[ti] = ok_i ? 1 : 0;
+                    return Status::kSuccess;
+                  },
+                  "FreeJoin parallel sub-trie build failed");
+              if (!s.ok()) {
+                statuses[ti] = s;
+                stop.store(true, std::memory_order_release);
+              }
+            }));
+            for (const Status& s : statuses) {
+              RETURN_IF_FAIL(s);
+            }
+            bool all_ok = true;
+            for (uint8_t f : ok_flags) {
+              if (f == 0) {
+                all_ok = false;
+                break;
+              }
+            }
+            if (!all_ok) return Status::kSuccess;
+            ReserveGeometric(atom.tables, scount);
+            ReserveGeometric(next_tables, scount);
+            size_t kept_total = 0;
+            for (size_t i = 0; i < scount; ++i) {
+              const SubTask& st = small_tasks[i];
+              const uint32_t child_id =
+                  static_cast<uint32_t>(atom.tables.size());
+              atom.tables.push_back(std::move(built[i]));
+              const size_t kb = kept_table_bytes(atom.tables[child_id]);
+              kept_total =
+                  kb > kMaxSize - kept_total ? kMaxSize : kept_total + kb;
+              atom.tables[st.parent_tid].entries[st.parent_entry].child_table =
+                  child_id;
+              next_tables.push_back(child_id);
+            }
+            FreeContainer(built);
+            const size_t kept = std::min(reserved, kept_total);
+            const size_t excess = reserved - kept;
+            reserved = 0;
+            if (excess > 0) {
+              atom.trie_cache->Release(excess);
+            }
+            small_done = true;
+          }
+        }
+        if (!small_done) {
+          for (const SubTask& st : small_tasks) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
             uint32_t child_id = kFjNil;
-            ASSIGN_OR_RETURN(bool, child_ok,
-                             build_table(atom, g, eb, ee, &child_id));
+            ASSIGN_OR_RETURN(
+                bool, child_ok,
+                build_table_one(atom, g, st.begin, st.end, 1, &child_id));
             if (!child_ok) return Status::kSuccess;
-            atom.tables[tid].entries[e].child_table = child_id;
+            atom.tables[st.parent_tid].entries[st.parent_entry].child_table =
+                child_id;
             next_tables.push_back(child_id);
           }
         }
         cur_tables = std::move(next_tables);
+      }
+      *atom_ok = true;
+      return Status::kSuccess;
+    };
+
+    const size_t trie_refill =
+        ComputeOocGrantRefillBytes(ctx->OperatorBudgetBytes(), 4096);
+    size_t max_atom_rows = 0;
+    size_t total_atom_rows = 0;
+    for (size_t a = 0; a < num_atoms; ++a) {
+      auto& atom = *state_->atoms[a];
+      if (!atom.trie_cache.has_value()) {
+        atom.trie_cache.emplace(&ctx->grant, trie_refill);
+      }
+      const size_t rc = atom.tuples->RowCount();
+      max_atom_rows = std::max(max_atom_rows, rc);
+      total_atom_rows =
+          rc > std::numeric_limits<size_t>::max() - total_atom_rows
+              ? std::numeric_limits<size_t>::max()
+              : total_atom_rows + rc;
+    }
+    if (num_atoms > 1 && team > 1 &&
+        max_atom_rows < kFjParallelTableThreshold &&
+        total_atom_rows >= kFjParallelAtomsTotalThreshold) {
+      std::vector<Status> statuses(num_atoms, Status::kSuccess);
+      std::vector<uint8_t> ok_flags(num_atoms, 0);
+      std::atomic<bool> stop{false};
+      RETURN_IF_FAIL(RunParallelTasks(num_atoms, [&](size_t a) {
+        if (stop.load(std::memory_order_acquire)) return;
+        const Status st = RunExceptionSafe(
+            [&]() -> Status {
+              bool aok = false;
+              RETURN_IF_FAIL(build_atom(*state_->atoms[a], 1, &aok));
+              ok_flags[a] = aok ? 1 : 0;
+              return Status::kSuccess;
+            },
+            "FreeJoin parallel atom trie build failed");
+        if (!st.ok()) {
+          statuses[a] = st;
+          stop.store(true, std::memory_order_release);
+        }
+      }));
+      for (const Status& st : statuses) {
+        RETURN_IF_FAIL(st);
+      }
+      for (uint8_t f : ok_flags) {
+        if (f == 0) return Status::kSuccess;
+      }
+    } else {
+      for (size_t a = 0; a < num_atoms; ++a) {
+        bool aok = false;
+        RETURN_IF_FAIL(build_atom(*state_->atoms[a], team, &aok));
+        if (!aok) return Status::kSuccess;
+      }
+    }
+    for (size_t a = 0; a < num_atoms; ++a) {
+      if (state_->atoms[a]->trie_cache.has_value()) {
+        state_->atoms[a]->trie_cache->FlushUnusedCache();
       }
     }
 
