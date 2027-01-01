@@ -16952,4 +16952,211 @@ TEST(PipelineP3bTest,
 }
 
 }  // namespace
+
+std::shared_ptr<PipelineSource> MakeTileSegmentReaderSourceForTest(
+    SpillStore* store, SpillSegmentId seg_id, uint64_t row_count,
+    uint64_t est_bytes, size_t io_buf);
+Status WriteFramedChainTileForTest(SpillSegmentWriter* writer,
+                                   const TileView& tile,
+                                   uint32_t* framed_bytes_out);
+
+namespace {
+
+TEST(PipelineP3bTest,
+     Exec01TileSegmentReaderEnsurePendingFrameRewindsOnFailure) {
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+
+  std::vector<Row> frame0_rows;
+  std::vector<Row> frame1_rows;
+  for (int64_t i = 0; i < 24; ++i) {
+    frame0_rows.push_back(
+        Row({Value(i), Value("frame0_payload_" + std::to_string(i))}));
+  }
+  for (int64_t i = 100; i < 124; ++i) {
+    frame1_rows.push_back(
+        Row({Value(i), Value("frame1_payload_" + std::to_string(i))}));
+  }
+  std::vector<Row> expected_rows = frame0_rows;
+  expected_rows.insert(expected_rows.end(), frame1_rows.begin(),
+                       frame1_rows.end());
+  const std::vector<std::string> expected = Exec01SortedStrings(expected_rows);
+
+  uint32_t frame0_bytes = 0;
+  uint32_t frame1_bytes = 0;
+  SpillSegmentId seg_id = kInvalidSpillSegmentId;
+  {
+    SpillSegmentWriter writer(&ctx.spill_store, SpillStore::kBlockSize);
+    TileArena enc_arena = MakePipelineWireArena();
+    auto write_rows = [&](const std::vector<Row>& rows, uint32_t* bytes_out) {
+      DataChunk chunk;
+      for (const Row& r : rows) chunk.Append(r);
+      TileView tv;
+      ASSERT_SUCCESS(TileViewFromDataChunk(chunk, enc_arena, &tv));
+      ASSERT_SUCCESS(WriteFramedChainTileForTest(&writer, tv, bytes_out));
+      tv.Reset();
+      enc_arena.Reset();
+    };
+    write_rows(frame0_rows, &frame0_bytes);
+    write_rows(frame1_rows, &frame1_bytes);
+    ASSIGN_OR_ASSERT_FAIL(SpillSegmentId, finished, writer.Finish());
+    seg_id = finished;
+    enc_arena.ReleaseAll();
+  }
+  ASSERT_NE(seg_id, kInvalidSpillSegmentId);
+  ASSERT_GT(frame0_bytes, sizeof(uint32_t));
+  ASSERT_GT(frame1_bytes, sizeof(uint32_t));
+
+  auto drain_remaining = [&](PipelineSource* src, size_t max_rows,
+                             std::vector<Row>* out_rows) {
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    for (;;) {
+      tile.Reset();
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got,
+                            src->NextTile(&ctx, arena, &tile, max_rows));
+      if (!got) break;
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        out_rows->push_back(tile.RowAt(r));
+      }
+    }
+    tile.Reset();
+    arena.ReleaseAll();
+  };
+
+  // Subtest A: Direct-read boundary (`io_buf = 4`). ReadPod succeeds via read
+  // #1 (advancing cursor 0 -> 4), then ReadExact fails via read #2
+  // (`kIOError`). ScopeExit must rewind cursor to 0 so retry recovers all
+  // frames cleanly.
+  {
+    auto src = MakeTileSegmentReaderSourceForTest(
+        &ctx.spill_store, seg_id, expected_rows.size(),
+        frame0_bytes + frame1_bytes, /*io_buf=*/sizeof(uint32_t));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    auto& mb = ProcessMemoryBudget::Global();
+    const ScopeExit clear_io([&] { mb.SetTestSpillIoFailCountdown(0); });
+    mb.SetTestSpillIoFailCountdown(2);
+
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    const StatusOr<bool> failed =
+        src->NextTile(&ctx, arena, &tile, kDefaultVectorSize);
+    EXPECT_FALSE(failed.HasValue());
+    EXPECT_EQ(failed.GetStatus().GetCode(), StatusCode::kIOError);
+    tile.Reset();
+    arena.ReleaseAll();
+
+    std::vector<Row> got;
+    drain_remaining(src.get(), kDefaultVectorSize, &got);
+    EXPECT_EQ(Exec01SortedStrings(got), expected);
+  }
+
+  // Subtest B: Buffered-header boundary (`io_buf = frame0_bytes + 4`). Pulling
+  // frame 0 caches frame 1's 4-byte length prefix in `SpillSegmentReader`.
+  // On frame 1, ReadPod advances cursor from buffer without I/O, then ReadExact
+  // fails with injected I/O error; ScopeExit must rewind to `frame0_bytes`.
+  {
+    auto src = MakeTileSegmentReaderSourceForTest(
+        &ctx.spill_store, seg_id, expected_rows.size(),
+        frame0_bytes + frame1_bytes,
+        /*io_buf=*/static_cast<size_t>(frame0_bytes) + sizeof(uint32_t));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<Row> got;
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, first, src->NextTile(&ctx, arena, &tile, kDefaultVectorSize));
+    ASSERT_TRUE(first);
+    for (uint32_t r = 0; r < tile.Size(); ++r) got.push_back(tile.RowAt(r));
+    tile.Reset();
+    arena.Reset();
+
+    auto& mb = ProcessMemoryBudget::Global();
+    const ScopeExit clear_io([&] { mb.SetTestSpillIoFailCountdown(0); });
+    mb.SetTestSpillIoFailCountdown(1);
+    const StatusOr<bool> failed =
+        src->NextTile(&ctx, arena, &tile, kDefaultVectorSize);
+    EXPECT_FALSE(failed.HasValue());
+    EXPECT_EQ(failed.GetStatus().GetCode(), StatusCode::kIOError);
+    tile.Reset();
+    arena.ReleaseAll();
+
+    drain_remaining(src.get(), kDefaultVectorSize, &got);
+    EXPECT_EQ(Exec01SortedStrings(got), expected);
+  }
+
+  // Subtest C: Retryable `kMemoryLimitExceeded` during `DecodeTile` and
+  // `leftover_` `SliceInPlace` (plus `Reset()`) preserves pending frames and
+  // leftovers losslessly across retries.
+  {
+    auto src = MakeTileSegmentReaderSourceForTest(
+        &ctx.spill_store, seg_id, expected_rows.size(),
+        frame0_bytes + frame1_bytes, /*io_buf=*/4096);
+    ASSERT_TRUE(src->CanReset());
+    ASSERT_SUCCESS(src->Open(&ctx));
+
+    {
+      TestKnobsGuard tiny_guard(128, /*always_spill=*/false);
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, tight_grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(128, 128));
+      ASSERT_TRUE(tight_grant.TryConsume(tight_grant.GrantedBytes()));
+      const ScopeExit release_tight(
+          [&] { tight_grant.ReleaseConsumed(tight_grant.UsedBytes()); });
+      TileArena tight_arena(&tight_grant, TileArenaBilling::kGrantOrGlobal, 64);
+      TileView tile;
+      const StatusOr<bool> oom =
+          src->NextTile(&ctx, tight_arena, &tile, kDefaultVectorSize);
+      EXPECT_FALSE(oom.HasValue());
+      EXPECT_EQ(oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+      tile.Reset();
+      tight_arena.ReleaseAll();
+    }
+
+    std::vector<Row> got_full;
+    drain_remaining(src.get(), kDefaultVectorSize, &got_full);
+    EXPECT_EQ(Exec01SortedStrings(got_full), expected);
+
+    // Reset and verify `leftover_` `SliceInPlace` OOM replay on sub-vector
+    // pull.
+    ASSERT_SUCCESS(src->Reset(&ctx));
+    std::vector<Row> got_small;
+    {
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      ASSIGN_OR_ASSERT_FAIL(bool, first, src->NextTile(&ctx, arena, &tile, 8));
+      ASSERT_TRUE(first);
+      ASSERT_EQ(tile.Size(), 8U);
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got_small.push_back(tile.RowAt(r));
+      }
+      tile.Reset();
+      arena.ReleaseAll();
+    }
+    {
+      TestKnobsGuard tiny_guard(128, /*always_spill=*/false);
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, tight_grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(128, 128));
+      ASSERT_TRUE(tight_grant.TryConsume(tight_grant.GrantedBytes()));
+      const ScopeExit release_tight(
+          [&] { tight_grant.ReleaseConsumed(tight_grant.UsedBytes()); });
+      TileArena tight_arena(&tight_grant, TileArenaBilling::kGrantOrGlobal, 64);
+      TileView tile;
+      const StatusOr<bool> oom = src->NextTile(&ctx, tight_arena, &tile, 8);
+      EXPECT_FALSE(oom.HasValue());
+      EXPECT_EQ(oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+      tile.Reset();
+      tight_arena.ReleaseAll();
+    }
+    drain_remaining(src.get(), 8, &got_small);
+    EXPECT_EQ(Exec01SortedStrings(got_small), expected);
+  }
+
+  ctx.spill_store.DropSegment(seg_id);
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
+}
+
+}  // namespace
 }  // namespace tinylamb

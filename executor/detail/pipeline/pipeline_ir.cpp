@@ -5432,8 +5432,18 @@ class TileSegmentReaderSource final : public PipelineSource {
     if (!leftover_.Empty()) {
       const uint32_t take = static_cast<uint32_t>(
           std::min<size_t>(max_rows, leftover_.Size() - leftover_pos_));
-      *out = leftover_;
-      RETURN_IF_FAIL(out->SliceInPlace(leftover_pos_, take, arena));
+      const TileArena::Watermark mark = arena.Mark();
+      const Status slice_st = RunAllocSafe(
+          [&]() -> Status {
+            *out = leftover_;
+            return out->SliceInPlace(leftover_pos_, take, arena);
+          },
+          "TileSegmentReaderSource leftover slice out of memory");
+      if (!slice_st.ok()) {
+        out->Reset();
+        arena.Rewind(mark);
+        return slice_st;
+      }
       leftover_pos_ += take;
       if (leftover_pos_ >= leftover_.Size()) {
         leftover_.Reset();
@@ -5483,8 +5493,12 @@ class TileSegmentReaderSource final : public PipelineSource {
           return pin_st;
         }
         const uint32_t take = static_cast<uint32_t>(max_rows);
-        *out = cloned;
-        const Status slice_st = out->SliceInPlace(0, take, arena);
+        const Status slice_st = RunAllocSafe(
+            [&]() -> Status {
+              *out = cloned;
+              return out->SliceInPlace(0, take, arena);
+            },
+            "TileSegmentReaderSource slice out of memory");
         if (!slice_st.ok()) {
           out->Reset();
           arena.Rewind(mark);
@@ -5524,7 +5538,20 @@ class TileSegmentReaderSource final : public PipelineSource {
         tmp.ReleaseAll();
         return pin_or.GetStatus();
       }
-      if (pin_or.Value()) decoded.AddPin(std::move(pin_or.Value()));
+      if (pin_or.Value()) {
+        const Status add_pin_st = RunAllocSafe(
+            [&]() -> Status {
+              decoded.AddPin(std::move(pin_or.Value()));
+              return Status::kSuccess;
+            },
+            "TileSegmentReaderSource attach pin out of memory");
+        if (!add_pin_st.ok()) {
+          decoded.Reset();
+          pin_or.Value().Reset();
+          tmp.ReleaseAll();
+          return add_pin_st;
+        }
+      }
       if (decoded.Size() <= max_rows) {
         *out = std::move(decoded);
         has_pending_frame_ = false;
@@ -5532,8 +5559,12 @@ class TileSegmentReaderSource final : public PipelineSource {
       }
       const uint32_t take = static_cast<uint32_t>(max_rows);
       const TileArena::Watermark mark = arena.Mark();
-      *out = decoded;
-      const Status slice_st = out->SliceInPlace(0, take, arena);
+      const Status slice_st = RunAllocSafe(
+          [&]() -> Status {
+            *out = decoded;
+            return out->SliceInPlace(0, take, arena);
+          },
+          "TileSegmentReaderSource slice out of memory");
       if (!slice_st.ok()) {
         out->Reset();
         arena.Rewind(mark);
@@ -5570,6 +5601,13 @@ class TileSegmentReaderSource final : public PipelineSource {
       std::string().swap(scratch_);
       return false;
     }
+    const uint64_t frame_start = reader_->Offset();
+    ScopeExit rewind_on_error([&]() noexcept {
+      if (reader_) {
+        (void)reader_->Seek(frame_start);
+      }
+      std::string().swap(scratch_);
+    });
     uint32_t frame_bytes = 0;
     RETURN_IF_FAIL(reader_->ReadPod(&frame_bytes));
     if (frame_bytes == 0) {
@@ -5587,6 +5625,7 @@ class TileSegmentReaderSource final : public PipelineSource {
         },
         "TileSegmentReaderSource out of memory", StatusCode::kTooBigData));
     RETURN_IF_FAIL(reader_->ReadExact(scratch_.data(), frame_bytes));
+    rewind_on_error.Release();
     has_pending_frame_ = true;
     return true;
   }
@@ -8197,6 +8236,25 @@ bool IsPartitionChainSource(const PipelineSource* source) noexcept {
 }
 
 }  // namespace
+
+std::shared_ptr<PipelineSource> MakeTileSegmentReaderSourceForTest(
+    SpillStore* store, SpillSegmentId seg_id, uint64_t row_count,
+    uint64_t est_bytes, size_t io_buf) {
+  return std::make_shared<TileSegmentReaderSource>(store, seg_id, row_count,
+                                                   est_bytes, io_buf);
+}
+
+Status WriteFramedChainTileForTest(SpillSegmentWriter* writer,
+                                   const TileView& tile,
+                                   uint32_t* framed_bytes_out) {
+  std::string scratch;
+  RETURN_IF_FAIL(EncodeFramedChainTile(tile, &scratch));
+  RETURN_IF_FAIL(writer->Write(scratch.data(), scratch.size()));
+  if (framed_bytes_out != nullptr) {
+    *framed_bytes_out = static_cast<uint32_t>(scratch.size());
+  }
+  return Status::kSuccess;
+}
 
 std::optional<PartitionChainParticipant>
 PipelineSink::DescribePartitionChainParticipant(
