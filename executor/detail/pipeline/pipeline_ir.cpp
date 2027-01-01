@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -18,6 +19,7 @@
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
 #include "database/transaction_context.hpp"
@@ -4005,6 +4007,418 @@ namespace {
   return std::nullopt;
 }
 
+constexpr size_t kMinChainWorkerBudgetBytes = size_t{128} << 10;
+constexpr size_t kMinPartitionWorkerBudgetBytes = size_t{256} << 10;
+constexpr size_t kMinParallelPartitionRows = 4096;
+constexpr size_t kMinJoinChainParts = 4;
+constexpr size_t kMaxJoinChainParts = 256;
+constexpr uint32_t kChainStageMaxRows =
+    static_cast<uint32_t>(kDefaultVectorSize);
+constexpr uint32_t kChainStageFlushMinRows = 512;
+constexpr size_t kChainStageMaxChunks = 32;
+constexpr size_t kChainStageMinWorkerBucketBytes = size_t{4} << 10;
+constexpr size_t kChainStageMinSharedBucketBytes = size_t{2} << 10;
+constexpr size_t kChainStageMaxBucketBytes = size_t{64} << 10;
+
+[[nodiscard]] size_t ChainSatAdd(size_t a, size_t b) noexcept {
+  return a > std::numeric_limits<size_t>::max() - b
+             ? std::numeric_limits<size_t>::max()
+             : a + b;
+}
+
+[[nodiscard]] size_t ChainSatMul(size_t a, size_t b) noexcept {
+  if (a == 0 || b == 0) return 0;
+  return a > std::numeric_limits<size_t>::max() / b
+             ? std::numeric_limits<size_t>::max()
+             : a * b;
+}
+
+[[nodiscard]] bool AllChainOpsParallelSafe(
+    std::span<const std::shared_ptr<PipelineOperator>> ops) noexcept {
+  return std::ranges::all_of(ops, [](const auto& op) {
+    return op != nullptr && op->IsParallelSafe() &&
+           !op->MaxInputDemand().has_value();
+  });
+}
+
+[[nodiscard]] bool ChainHasFilterOp(
+    std::span<const std::shared_ptr<PipelineOperator>> ops) noexcept {
+  return std::ranges::any_of(ops, [](const auto& op) {
+    return dynamic_cast<const FilterOp*>(op.get()) != nullptr;
+  });
+}
+
+[[nodiscard]] size_t ComputeChainStreamPartitionDop(
+    PipelineContext* ctx, PipelineSource* src,
+    std::span<const std::shared_ptr<PipelineOperator>> ops, size_t requested) {
+  if (!ctx || !src || requested <= 1 || !src->SupportsParallelPull() ||
+      !AllChainOpsParallelSafe(ops)) {
+    return 1;
+  }
+  if (const auto srows = src->EstimatedRowCount();
+      srows.has_value() && *srows < kMinParallelPartitionRows) {
+    return 1;
+  }
+  size_t dop = ParallelWorkerCount(requested);
+  if (const auto smax = src->MaxParallelWorkers(ctx); smax.has_value()) {
+    dop = std::min(dop, std::max<size_t>(1, *smax));
+  }
+  const size_t op_budget = ctx->OperatorBudgetBytes();
+  if (!ctx->grant.Unlimited() && op_budget > 0) {
+    dop = std::min(dop, QueryMemoryGrant::ComputeEffectiveDop(
+                            dop, op_budget, size_t{64} << 10));
+  }
+  return std::max<size_t>(1, dop);
+}
+
+[[nodiscard]] uint32_t ComputePartitionWiseFanoutBits(size_t budget,
+                                                      size_t workers,
+                                                      size_t est_ws) noexcept {
+  constexpr uint32_t kMinBits = 2;
+  constexpr uint32_t kMaxBits = 8;
+  const size_t w = std::max<size_t>(1, workers);
+  size_t max_fanout = size_t{1} << kMaxBits;
+  if (budget > 0) {
+    const size_t io_pool = budget / 2;
+    const size_t denom = ChainSatMul(w, size_t{4} << 10);
+    max_fanout =
+        std::clamp<size_t>(std::bit_floor(std::max<size_t>(
+                               size_t{1} << kMinBits, io_pool / denom)),
+                           size_t{1} << kMinBits, size_t{1} << kMaxBits);
+  }
+  const size_t min_for_balance =
+      std::min(max_fanout, std::bit_ceil(std::max<size_t>(4, w * 2)));
+  size_t desired = min_for_balance;
+  if (budget > 0 && est_ws > 0) {
+    const size_t per_worker = std::max<size_t>(size_t{32} << 10, budget / w);
+    const size_t target_part =
+        std::max<size_t>(size_t{64} << 10, per_worker / 2);
+    const size_t needed = 1 + (est_ws - 1) / target_part;
+    desired = std::max(desired, needed);
+  } else if (budget == 0 || budget >= (size_t{8} << 20)) {
+    desired = std::max<size_t>(desired, 16);
+  }
+  const size_t clamped =
+      std::clamp<size_t>(desired, size_t{1} << kMinBits, max_fanout);
+  const uint32_t bits = static_cast<uint32_t>(std::bit_width(clamped - 1));
+  return std::clamp(bits, kMinBits, kMaxBits);
+}
+
+void ComputeJoinChainPartitionLayout(size_t op_budget, size_t est_build_bytes,
+                                     size_t est_ws_bytes, size_t exec_workers,
+                                     size_t* num_parts_out,
+                                     size_t* write_io_buf_out,
+                                     size_t* read_io_buf_out) noexcept {
+  const size_t w = std::clamp<size_t>(exec_workers, 1, kMaxJoinChainParts);
+  const size_t target_ws = std::max(est_build_bytes, est_ws_bytes);
+  constexpr size_t kBlock = SpillStore::kBlockSize;
+  if (op_budget == 0) {
+    size_t desired =
+        std::max<size_t>(16, std::bit_ceil(std::max<size_t>(4, w * 2)));
+    const size_t parts =
+        std::clamp<size_t>(desired, kMinJoinChainParts, kMaxJoinChainParts);
+    *num_parts_out = std::bit_ceil(parts);
+    *write_io_buf_out = kBlock;
+    *read_io_buf_out = kBlock;
+    return;
+  }
+  if (op_budget < (size_t{64} << 10)) {
+    *num_parts_out = kMinJoinChainParts;
+    *write_io_buf_out = size_t{2} << 10;
+    *read_io_buf_out = size_t{2} << 10;
+    return;
+  }
+  const size_t min_io = (op_budget >= (size_t{4} << 20)) ? (size_t{16} << 10)
+                        : (op_budget >= (size_t{512} << 10))
+                            ? (size_t{8} << 10)
+                            : (size_t{4} << 10);
+  const size_t io_pool =
+      (op_budget >= (size_t{4} << 20)) ? (op_budget / 2) : (op_budget / 4);
+  const size_t max_parts = std::clamp<size_t>(
+      std::bit_floor(std::max<size_t>(kMinJoinChainParts, io_pool / min_io)),
+      kMinJoinChainParts, kMaxJoinChainParts);
+  const size_t base_parts = (op_budget >= (size_t{4} << 20))     ? 16
+                            : (op_budget >= (size_t{512} << 10)) ? 8
+                                                                 : 4;
+  size_t desired = std::max(
+      base_parts, std::bit_ceil(std::max<size_t>(kMinJoinChainParts, w * 2)));
+  if (target_ws > 0) {
+    const size_t per_worker = std::max<size_t>(size_t{32} << 10, op_budget / w);
+    const size_t target_part =
+        std::max<size_t>(size_t{64} << 10, per_worker / 2);
+    const size_t needed = 1 + (target_ws - 1) / target_part;
+    desired = std::max(desired, std::bit_ceil(std::min(needed, max_parts)));
+  }
+  const size_t num_parts =
+      std::clamp<size_t>(std::bit_floor(std::max(kMinJoinChainParts, desired)),
+                         kMinJoinChainParts, max_parts);
+  const size_t write_io = std::clamp<size_t>(
+      std::bit_floor(std::max<size_t>(min_io, io_pool / num_parts)), min_io,
+      kBlock);
+  const size_t read_io = std::clamp<size_t>(
+      std::bit_floor(std::max<size_t>(min_io, (op_budget / 4) / w)), min_io,
+      kBlock);
+  *num_parts_out = num_parts;
+  *write_io_buf_out = write_io;
+  *read_io_buf_out = read_io;
+}
+
+[[nodiscard]] bool AllowsJoinChainProbeRf(
+    const OocHashJoinSpec& spec) noexcept {
+  if (spec.bypass_optional_rf || !spec.dynamic_filter ||
+      spec.left_cols.empty() ||
+      spec.left_cols.size() != spec.right_cols.size()) {
+    return false;
+  }
+  if (std::ranges::any_of(spec.key_null_safe,
+                          [](bool ns) noexcept { return ns; })) {
+    return false;
+  }
+  return spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi ||
+         (spec.kind == JoinKind::kAnti && spec.build_left) ||
+         (spec.kind == JoinKind::kRightOuter && !spec.build_left) ||
+         (spec.kind == JoinKind::kLeftOuter && spec.build_left);
+}
+
+[[nodiscard]] bool IsJoinChainIntRfType(ValueType vt) noexcept {
+  return vt == ValueType::kInt64 || vt == ValueType::kDate ||
+         vt == ValueType::kTime;
+}
+
+// Returns 0 if no NULL keys are possible, 2 if every row has a NULL key, or 1
+// when a per-row NULL check is required.
+[[nodiscard]] uint8_t ClassifyChainKeyNulls(
+    const TileView& tile, std::span<const PartitionKeyColumn> spec) noexcept {
+  bool per_row = tile.HasSelection();
+  for (const auto& key : spec) {
+    const TileColumnView& col = tile.Col(key.slot);
+    if ((col.logical_type == ValueType::kNull && !col.is_heterogeneous) ||
+        col.phys_type.kind == PhysTypeKind::kNull ||
+        (col.encoding == TileEncoding::kConst && col.const_is_null)) {
+      return 2;
+    }
+    if (col.HasNulls()) per_row = true;
+  }
+  return per_row ? 1 : 0;
+}
+
+[[nodiscard]] bool ChainRowHasNullKey(const TileView& tile,
+                                      std::span<const PartitionKeyColumn> spec,
+                                      uint32_t logical_row,
+                                      const uint32_t* sel) noexcept {
+  const uint32_t pr = sel != nullptr ? sel[logical_row] : logical_row;
+  if (pr == kNullRowIndex) return true;
+  for (const auto& key : spec) {
+    const TileColumnView& col = tile.Col(key.slot);
+    if (col.HasNulls() && col.IsNullPhysical(pr)) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] Status EncodeFramedChainTile(const TileView& tile,
+                                           std::string* buf) {
+  if (buf == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "null buffer in EncodeFramedChainTile");
+  }
+  if (!tile.Valid()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid TileView in EncodeFramedChainTile");
+  }
+  for (const TileColumnView& col : tile.Columns()) {
+    if (col.encoding == TileEncoding::kRowRef ||
+        col.phys_type.kind == PhysTypeKind::kRowRef ||
+        col.phys_type.kind == PhysTypeKind::kToken) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unresolved kRowRef/kToken column in "
+                         "EncodeFramedChainTile");
+    }
+  }
+  return RunAllocSafe(
+      [&]() -> Status {
+        buf->clear();
+        buf->resize(sizeof(uint32_t));
+        RETURN_IF_FAIL(EncodeTile(tile, buf));
+        const size_t payload_bytes = buf->size() - sizeof(uint32_t);
+        if (payload_bytes == 0 ||
+            payload_bytes > std::numeric_limits<uint32_t>::max()) {
+          return StatusError(StatusCode::kTooBigData,
+                             "DataChunk spill frame exceeds uint32_t");
+        }
+        const auto frame_len = static_cast<uint32_t>(payload_bytes);
+        std::memcpy(buf->data(), &frame_len, sizeof(uint32_t));
+        return Status::kSuccess;
+      },
+      "EncodeFramedChainTile out of memory", StatusCode::kTooBigData);
+}
+
+struct ChainStagedSlice {
+  TileView tile;
+  size_t est_bytes{0};
+};
+
+// Grant-accounted per-bucket columnar staging buffer used to coalesce tiny
+// scattered slices into 512..1024-row spill frames. `arena` is declared before
+// `chunks` so TileViews are destroyed before their backing slabs.
+struct ChainBucketStage {
+  std::optional<TileArena> arena;
+  std::vector<ChainStagedSlice> chunks;
+  size_t col_count{0};
+  uint32_t rows{0};
+  size_t est_bytes{0};
+  size_t charged_bytes{0};
+
+  [[nodiscard]] bool Empty() const noexcept { return chunks.empty(); }
+  [[nodiscard]] bool ShouldFlush(size_t per_bucket_cap) const noexcept {
+    return rows >= kChainStageMaxRows ||
+           (rows >= kChainStageFlushMinRows &&
+            est_bytes >= per_bucket_cap / 2) ||
+           est_bytes >= per_bucket_cap || chunks.size() >= kChainStageMaxChunks;
+  }
+
+  void Clear() noexcept {
+    std::vector<ChainStagedSlice>().swap(chunks);
+    if (arena.has_value()) {
+      arena->ReleaseAll();
+      arena.reset();
+    }
+    col_count = 0;
+    rows = 0;
+    est_bytes = 0;
+    charged_bytes = 0;
+  }
+
+  void ResetForReuse(size_t retain_cap) noexcept {
+    chunks.clear();
+    rows = 0;
+    est_bytes = 0;
+    col_count = 0;
+    if (!arena.has_value() || retain_cap == 0 ||
+        arena->CapacityBytes() > retain_cap) {
+      if (arena.has_value()) {
+        arena->ReleaseAll();
+        arena.reset();
+      }
+      charged_bytes = 0;
+      return;
+    }
+    arena->Reset();
+    charged_bytes = arena->CapacityBytes();
+  }
+};
+
+[[nodiscard]] bool TryAppendChainSlice(ChainBucketStage* stage,
+                                       QueryMemoryGrant* grant,
+                                       const TileView& raw_tile,
+                                       std::span<const uint32_t> phys_rows,
+                                       size_t est_bytes,
+                                       size_t per_bucket_cap) noexcept {
+  if (!stage || per_bucket_cap == 0 || phys_rows.empty() ||
+      (grant != nullptr && grant->SpillRequested())) {
+    return false;
+  }
+  if (!stage->arena.has_value()) {
+    const size_t init_slab = std::clamp<size_t>(
+        std::max<size_t>(est_bytes, std::min<size_t>(4096, per_bucket_cap)),
+        kTileAlignBytes, per_bucket_cap);
+    stage->arena.emplace(grant, TileArenaBilling::kGrantOrGlobal, init_slab);
+  }
+  const TileArena::Watermark mark = stage->arena->Mark();
+  TileBuilder tb;
+  TileView chunk;
+  const Status st = RunAllocSafe(
+      [&]() -> Status {
+        tb.ResetFromColumns(*stage->arena, raw_tile.Columns(),
+                            static_cast<uint32_t>(phys_rows.size()),
+                            /*keep_positions=*/raw_tile.HasPositions(),
+                            /*exact_capacity=*/true);
+        RETURN_IF_FAIL(tb.AppendGather(raw_tile, phys_rows, std::nullopt,
+                                       /*copy_strings=*/true));
+        RETURN_IF_FAIL(tb.Finish(&chunk));
+        ReserveGeometric(stage->chunks, 1);
+        stage->chunks.push_back(ChainStagedSlice{
+            .tile = std::move(chunk),
+            .est_bytes = est_bytes,
+        });
+        return Status::kSuccess;
+      },
+      "JoinPartitionChainSource tile stage append failed",
+      StatusCode::kMemoryLimitExceeded);
+  if (!st.ok()) {
+    tb.Abort();
+    stage->arena->Rewind(mark);
+    if (stage->Empty()) {
+      stage->Clear();
+    } else {
+      stage->charged_bytes = stage->arena->CapacityBytes();
+    }
+    return false;
+  }
+  stage->col_count = raw_tile.ColumnCount();
+  stage->rows += static_cast<uint32_t>(phys_rows.size());
+  stage->est_bytes += est_bytes;
+  stage->charged_bytes = stage->arena->CapacityBytes();
+  return true;
+}
+
+template <typename EmitFn>
+[[nodiscard]] Status EmitCoalescedChainStage(ChainBucketStage* stage,
+                                             QueryMemoryGrant* grant,
+                                             size_t max_frame_bytes,
+                                             EmitFn&& emit_tile) {
+  if (!stage || stage->Empty()) return Status::kSuccess;
+  if (stage->chunks.size() == 1) {
+    return emit_tile(stage->chunks[0].tile, stage->chunks[0].est_bytes);
+  }
+  std::array<uint32_t, kDefaultVectorSize> identity{};
+  for (uint32_t i = 0; i < stage->rows && i < kDefaultVectorSize; ++i) {
+    identity[i] = i;
+  }
+  if (stage->rows <= kDefaultVectorSize) {
+    const size_t init_slab = std::clamp<size_t>(
+        std::max<size_t>(stage->est_bytes, kTileAlignBytes), kTileAlignBytes,
+        std::min<size_t>(std::max<size_t>(max_frame_bytes, kTileAlignBytes),
+                         TileArena::kMaxGrowthSlabBytes));
+    bool keep_pos = false;
+    for (const auto& c : stage->chunks) {
+      if (c.tile.HasPositions()) {
+        keep_pos = true;
+        break;
+      }
+    }
+    TileArena flush_arena(grant, TileArenaBilling::kGrantOrGlobal, init_slab);
+    TileBuilder tb;
+    TileView dense;
+    const Status coalesce_st = RunAllocSafe(
+        [&]() -> Status {
+          tb.ResetFromColumns(flush_arena, stage->chunks[0].tile.Columns(),
+                              stage->rows, keep_pos, /*exact_capacity=*/true);
+          for (const auto& c : stage->chunks) {
+            RETURN_IF_FAIL(tb.AppendGather(
+                c.tile,
+                std::span<const uint32_t>(identity.data(), c.tile.Size()),
+                std::nullopt, /*copy_strings=*/false));
+          }
+          return tb.Finish(&dense);
+        },
+        "JoinPartitionChainSource tile stage coalesce failed",
+        StatusCode::kMemoryLimitExceeded);
+    if (coalesce_st.ok()) {
+      const Status emit_st = emit_tile(dense, stage->est_bytes);
+      dense.Reset();
+      flush_arena.ReleaseAll();
+      return emit_st;
+    }
+    tb.Abort();
+    dense.Reset();
+    flush_arena.ReleaseAll();
+  }
+  for (const auto& c : stage->chunks) {
+    RETURN_IF_FAIL(emit_tile(c.tile, c.est_bytes));
+  }
+  return Status::kSuccess;
+}
+
 [[nodiscard]] bool IsAllowedChainStageOp(const PipelineOperator* op) noexcept {
   if (op == nullptr) return false;
   if (op->IsPassThrough()) return true;
@@ -4033,9 +4447,10 @@ namespace {
 }
 
 // L12 PartitionWiseStageChain runtime source. Seals the partitioned input
-// stream via RecursivePartitioner (with recursive skew splitting and fallback)
-// before running each non-empty partition through every chained stage in
-// sequence and releasing partition p via R10 before opening partition p + 1.
+// stream via RecursivePartitioner (with parallel per-worker partitioning,
+// recursive skew splitting, and fallback) before running non-empty partitions
+// concurrently across lanes via dynamic work-stealing and releasing each
+// partition's state via R10 before claiming the next partition.
 class PartitionWiseChainSource final : public PipelineSource {
  public:
   PartitionWiseChainSource(
@@ -4047,14 +4462,101 @@ class PartitionWiseChainSource final : public PipelineSource {
       : chain_(std::move(chain)),
         input_source_(std::move(input_source)),
         input_ops_(std::move(ops)),
-        stage_ops_(std::move(stage_ops)) {}
+        stage_ops_(std::move(stage_ops)),
+        estimated_rows_(input_source_ ? input_source_->EstimatedRowCount()
+                                      : std::nullopt) {
+    stage_ops_parallel_safe_ = std::ranges::all_of(
+        stage_ops_,
+        [](const auto& sops) { return AllChainOpsParallelSafe(sops); });
+  }
 
   ~PartitionWiseChainSource() override { ReleaseAll(); }
 
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return chain_ != nullptr && !chain_->requires_global_order &&
+           stage_ops_parallel_safe_;
+  }
+
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return SupportsParallelPull();
+  }
+
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return estimated_rows_;
+  }
+
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* ctx) override {
+    if (!SupportsParallelPull()) return size_t{1};
+    if (opened_) return std::max<size_t>(1, groups_.size());
+    if (chain_->partition_budget_bytes > 0 &&
+        chain_->partition_budget_bytes < kMinPartitionWorkerBudgetBytes) {
+      return size_t{1};
+    }
+    const size_t op_budget = ctx ? ctx->OperatorBudgetBytes() : 0;
+    const size_t budget = chain_->partition_budget_bytes > 0
+                              ? chain_->partition_budget_bytes
+                              : op_budget;
+    size_t cap = kMaxJoinChainParts;
+    if (ctx && !ctx->grant.Unlimited() && budget > 0) {
+      cap = std::min(cap,
+                     std::max<size_t>(1, budget / kMinChainWorkerBudgetBytes));
+    }
+    return std::max<size_t>(1, ParallelWorkerCount(cap));
+  }
+
   Status Open(PipelineContext* ctx) override {
+    return OpenWithWorkers(ctx, 1, /*parallel=*/false);
+  }
+
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override {
+    if (!SupportsParallelPull()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PartitionWiseChainSource cannot pull in parallel");
+    }
+    return OpenWithWorkers(ctx, std::max<size_t>(1, worker_count),
+                           /*parallel=*/true);
+  }
+
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    if (worker_id >= lanes_.size() || !lanes_[worker_id]) return;
+    WorkerLane& lane = *lanes_[worker_id];
+    if (lane.released.exchange(1, std::memory_order_acq_rel) != 0) return;
+    ReleaseLanePartition(lane);
+    for (auto& ops : lane.stage_ops) {
+      for (auto& op : ops) {
+        if (op) op->ReleaseScratch();
+      }
+    }
+    lane.stage_ops.clear();
+  }
+
+ private:
+  struct PartitionGroup {
+    size_t partition_id{0};
+    std::vector<size_t> leaf_indices;
+    uint64_t total_bytes{0};
+    bool skew_fallback{false};
+  };
+
+  struct alignas(64) WorkerLane {
+    std::shared_ptr<PipelineSource> active_source;
+    std::vector<OpVec> stage_ops;
+    bool has_live_partition{false};
+    std::atomic<uint8_t> released{0};
+  };
+
+  Status OpenWithWorkers(PipelineContext* ctx, size_t worker_count,
+                         bool parallel) {
     if (!fatal_error_.ok()) return fatal_error_;
-    if (opened_) return Status::kSuccess;
-    const Status st = OpenImpl(ctx);
+    if (opened_) {
+      if (parallel_opened_ == parallel) return Status::kSuccess;
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PartitionWiseChainSource already opened in another "
+                         "mode");
+    }
+    const Status st = OpenImpl(ctx, worker_count, parallel);
     if (!st.ok()) {
       fatal_error_ = st;
       ReleaseAll();
@@ -4062,8 +4564,7 @@ class PartitionWiseChainSource final : public PipelineSource {
     return st;
   }
 
- private:
-  Status OpenImpl(PipelineContext* ctx) {
+  Status OpenImpl(PipelineContext* ctx, size_t worker_count, bool parallel) {
     if (!chain_ || !ctx || !input_source_) {
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid PartitionWiseChainSource state");
@@ -4077,149 +4578,379 @@ class PartitionWiseChainSource final : public PipelineSource {
                          "L12 partition chain cannot satisfy global order");
     }
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    const size_t op_budget = ctx->OperatorBudgetBytes();
-    const size_t budget =
-        chain_->partition_budget_bytes > 0
-            ? chain_->partition_budget_bytes
-            : (op_budget > 0 ? op_budget : (size_t{64} << 10));
-    RecursivePartitioner::Options opts{
-        .spill_store = &ctx->spill_store,
-        .memory_budget_bytes = budget,
-        .grant = &ctx->grant,
-        .max_depth = chain_->max_depth,
-        .force_spill = chain_->force_spill,
-    };
-    const auto& key_spec = chain_->key_spec;
-    RecursivePartitioner partitioner(
-        opts, RecursivePartitioner::TileHashFn(
-                  [&key_spec](const TileView& tile, uint64_t* out_hashes) {
-                    HashPartitionKeyTile(tile, key_spec, out_hashes);
-                  }));
-
-    RETURN_IF_FAIL(input_source_->Open(ctx));
-    for (const auto& op : input_ops_) {
-      RETURN_IF_FAIL(op->Open(ctx));
-    }
     for (const auto& ops : stage_ops_) {
       for (const auto& op : ops) {
         if (!IsAllowedChainStageOp(op.get())) {
           return StatusError(StatusCode::kInvalidArgument,
                              "L12 partition chain disallowed stage operator");
         }
-        RETURN_IF_FAIL(op->Open(ctx));
-        op->MarkObservedStarted();
       }
     }
-    auto add_tile = [&](const TileView& tile) -> Status {
+
+    const size_t op_budget = ctx->OperatorBudgetBytes();
+    const size_t budget =
+        chain_->partition_budget_bytes > 0
+            ? chain_->partition_budget_bytes
+            : (op_budget > 0 ? op_budget : (size_t{64} << 10));
+    const size_t requested_part_dop =
+        std::max<size_t>(worker_count, ctx->permitted_dop);
+    size_t part_dop = 1;
+    if (chain_->partition_budget_bytes == 0 ||
+        chain_->partition_budget_bytes >= kMinPartitionWorkerBudgetBytes) {
+      part_dop = ComputeChainStreamPartitionDop(ctx, input_source_.get(),
+                                                input_ops_, requested_part_dop);
+      if (budget > 0 && !ctx->grant.Unlimited()) {
+        part_dop = std::min(
+            part_dop,
+            std::max<size_t>(1, budget / kMinPartitionWorkerBudgetBytes));
+      }
+    }
+
+    const auto& key_spec = chain_->key_spec;
+    auto validate_keys = [&](const TileView& tile) -> Status {
       for (const auto& key : key_spec) {
         if (key.slot >= tile.ColumnCount()) {
           return StatusError(StatusCode::kInvalidArgument,
                              "L12 partition key slot out of range");
         }
       }
-      return partitioner.AddTile(tile);
+      return Status::kSuccess;
     };
-    TileArena pull_arena = MakePipelineWireArena();
-    TileView batch;
-    TileView scratch;
-    bool exhausted = false;
-    input_source_->MarkObservedStarted();
-    for (const auto& op : input_ops_) op->MarkObservedStarted();
-    while (!exhausted) {
-      RETURN_IF_FAIL(ctx->CheckCancelled());
-      batch.Reset();
-      scratch.Reset();
-      pull_arena.Reset();
-      ASSIGN_OR_RETURN(
-          bool, more,
-          input_source_->NextTile(ctx, pull_arena, &batch, kDefaultVectorSize));
-      if (!more) break;
-      input_source_->RecordObservedRows(batch.Size());
-      if (batch.Empty()) continue;
-      if (input_ops_.empty()) {
-        RETURN_IF_FAIL(add_tile(batch));
-        continue;
-      }
-      const TileView* cur = &batch;
-      RETURN_IF_FAIL(ApplyChainStageOps(ctx, input_ops_, pull_arena, &batch,
-                                        &scratch, &cur, &exhausted));
-      if (!cur->Empty()) RETURN_IF_FAIL(add_tile(*cur));
-    }
-    if (!exhausted) {
-      input_source_->MarkObservedComplete();
-      for (const auto& op : input_ops_) op->MarkObservedComplete();
-    }
-    batch.Reset();
-    scratch.Reset();
-    pull_arena.ReleaseAll();
-    for (const auto& op : input_ops_) op->ReleaseScratch();
-    input_ops_.clear();
-    input_source_.reset();
 
     leaves_ = PartitionLeafSet(&ctx->spill_store);
-    const Status fin_st = partitioner.Finalize(&leaves_);
-    if (!fin_st.ok()) {
-      leaves_.DropAll();
-      return fin_st;
-    }
-    if (chain_->telemetry) {
-      uint64_t splits = 0;
-      for (const auto& leaf : leaves_.leaves) {
-        if (leaf.depth > 0) ++splits;
+    groups_.clear();
+    uint64_t total_input_rows = 0;
+
+    if (part_dop > 1) {
+      const uint32_t fanout_bits = ComputePartitionWiseFanoutBits(
+          budget, part_dop, chain_->estimated_working_set_bytes);
+      const size_t fanout = size_t{1} << fanout_bits;
+      const size_t worker_budget =
+          budget > 0 ? std::max<size_t>(size_t{64} << 10, budget / part_dop)
+                     : 0;
+      RETURN_IF_FAIL(input_source_->OpenParallel(ctx, part_dop));
+      const auto release_in_fn = [&]() noexcept {
+        if (input_source_) {
+          for (size_t w = 0; w < part_dop; ++w) {
+            input_source_->ReleaseParallelWorker(w);
+          }
+        }
+      };
+      ScopeExit release_in(release_in_fn);
+      ASSIGN_OR_RETURN(std::vector<OpVec>, worker_ops,
+                       BuildWorkerOpChains(ctx, input_ops_, part_dop));
+      const auto release_wops_fn = [&]() noexcept {
+        for (auto& v : worker_ops) {
+          for (auto& op : v) {
+            if (op) op->ReleaseScratch();
+          }
+        }
+      };
+      ScopeExit release_wops(release_wops_fn);
+      input_source_->MarkObservedStarted();
+      for (const auto& op : input_ops_) op->MarkObservedStarted();
+
+      std::vector<PartitionLeafSet> worker_leaves(part_dop);
+      std::vector<uint64_t> worker_fallbacks(part_dop, 0);
+      std::vector<uint32_t> worker_max_depth(part_dop, 0);
+      std::atomic<bool> any_exhausted{false};
+      std::atomic<uint64_t> observed_rows{0};
+
+      const Status par_st = RunScopedParallelBranches(
+          ctx, part_dop, "PartitionWiseChainSource partition worker failed",
+          [&](size_t w) -> Status {
+            RecursivePartitioner::Options opts{
+                .spill_store = &ctx->spill_store,
+                .memory_budget_bytes = worker_budget,
+                .grant = &ctx->grant,
+                .max_depth = chain_->max_depth,
+                .force_spill = true,
+                .fixed_root_fanout_bits = fanout_bits,
+                .initial_bit_offset = 0,
+                .producer_id = static_cast<uint32_t>(w),
+            };
+            RecursivePartitioner partitioner(
+                opts,
+                RecursivePartitioner::TileHashFn(
+                    [&key_spec](const TileView& tile, uint64_t* out_hashes) {
+                      HashPartitionKeyTile(tile, key_spec, out_hashes);
+                    }));
+            TileArena pull_arena = MakePipelineWireArena();
+            TileView batch;
+            TileView scratch;
+            bool exhausted = false;
+            Status st = Status::kSuccess;
+            while (!exhausted) {
+              st = ctx->CheckCancelled();
+              if (!st.ok()) break;
+              batch.Reset();
+              scratch.Reset();
+              pull_arena.Reset();
+              StatusOr<bool> more = input_source_->NextTileParallel(
+                  ctx, w, pull_arena, &batch, kDefaultVectorSize);
+              if (!more.HasValue()) {
+                st = more.GetStatus();
+                break;
+              }
+              if (!more.Value()) break;
+              input_source_->RecordObservedRows(batch.Size());
+              if (batch.Empty()) continue;
+              const TileView* cur = &batch;
+              if (!worker_ops[w].empty()) {
+                st = ApplyChainStageOps(ctx, worker_ops[w], pull_arena, &batch,
+                                        &scratch, &cur, &exhausted);
+                if (!st.ok()) break;
+              }
+              if (!cur->Empty()) {
+                st = validate_keys(*cur);
+                if (!st.ok()) break;
+                observed_rows.fetch_add(cur->Size(), std::memory_order_relaxed);
+                st = partitioner.AddTile(*cur);
+                if (!st.ok()) break;
+              }
+            }
+            if (exhausted) {
+              any_exhausted.store(true, std::memory_order_relaxed);
+            }
+            batch.Reset();
+            scratch.Reset();
+            pull_arena.ReleaseAll();
+            for (auto& op : worker_ops[w]) {
+              if (op) op->ReleaseScratch();
+            }
+            RETURN_IF_FAIL(st);
+            RETURN_IF_FAIL(partitioner.FlushStagedTiles());
+            worker_leaves[w] = PartitionLeafSet(&ctx->spill_store);
+            const Status fin_st = partitioner.Finalize(&worker_leaves[w]);
+            if (!fin_st.ok()) {
+              worker_leaves[w].DropAll();
+              return fin_st;
+            }
+            worker_fallbacks[w] = partitioner.SkewFallbackCount();
+            worker_max_depth[w] = partitioner.MaxObservedDepth();
+            return Status::kSuccess;
+          });
+      if (!par_st.ok()) {
+        for (auto& wl : worker_leaves) wl.DropAll();
+        return par_st;
       }
-      chain_->telemetry->skew_splits.fetch_add(splits,
-                                               std::memory_order_relaxed);
-      chain_->telemetry->skew_fallbacks.fetch_add(
-          partitioner.SkewFallbackCount(), std::memory_order_relaxed);
-      UpdateMax(chain_->telemetry->max_depth_observed,
-                static_cast<uint64_t>(partitioner.MaxObservedDepth()));
+      if (!any_exhausted.load(std::memory_order_relaxed)) {
+        input_source_->MarkObservedComplete();
+        for (const auto& op : input_ops_) op->MarkObservedComplete();
+      }
+      release_wops.Release();
+      release_wops_fn();
+      release_in.Release();
+      release_in_fn();
+      for (const auto& op : input_ops_) op->ReleaseScratch();
+      input_ops_.clear();
+      input_source_.reset();
+      total_input_rows = observed_rows.load(std::memory_order_relaxed);
+
+      uint64_t total_fallbacks = 0;
+      uint32_t max_depth = 0;
+      for (size_t w = 0; w < part_dop; ++w) {
+        total_fallbacks += worker_fallbacks[w];
+        max_depth = std::max(max_depth, worker_max_depth[w]);
+        RETURN_IF_FAIL(leaves_.AdoptFrom(std::move(worker_leaves[w])));
+      }
+      if (chain_->telemetry) {
+        uint64_t splits = 0;
+        for (const auto& leaf : leaves_.leaves) {
+          if (leaf.depth > 0) ++splits;
+        }
+        chain_->telemetry->skew_splits.fetch_add(splits,
+                                                 std::memory_order_relaxed);
+        chain_->telemetry->skew_fallbacks.fetch_add(total_fallbacks,
+                                                    std::memory_order_relaxed);
+        UpdateMax(chain_->telemetry->max_depth_observed,
+                  static_cast<uint64_t>(max_depth));
+      }
+      std::vector<PartitionGroup> buckets(fanout);
+      for (size_t b = 0; b < fanout; ++b) buckets[b].partition_id = b;
+      for (size_t i = 0; i < leaves_.leaves.size(); ++i) {
+        const auto& leaf = leaves_.leaves[i];
+        if (leaf.row_count == 0) {
+          leaves_.DropLeaf(i);
+          continue;
+        }
+        if (!leaf.has_root_bucket || leaf.root_bucket >= fanout) {
+          leaves_.DropAll();
+          return StatusError(StatusCode::kRuntimeError,
+                             "L12 parallel partition leaf missing root bucket");
+        }
+        PartitionGroup& g = buckets[leaf.root_bucket];
+        g.leaf_indices.push_back(i);
+        g.total_bytes += leaf.estimated_bytes;
+        g.skew_fallback = g.skew_fallback || leaf.skew_fallback;
+      }
+      for (auto& g : buckets) {
+        if (!g.leaf_indices.empty()) {
+          groups_.push_back(std::move(g));
+        }
+      }
+      std::sort(groups_.begin(), groups_.end(),
+                [](const PartitionGroup& a, const PartitionGroup& b) noexcept {
+                  return a.total_bytes > b.total_bytes;
+                });
+    } else {
+      uint32_t fixed_bits = 0;
+      if (chain_->partition_budget_bytes == 0 && budget >= (size_t{16} << 20) &&
+          chain_->estimated_working_set_bytes > ChainSatMul(budget / 2, 64)) {
+        fixed_bits = ComputePartitionWiseFanoutBits(
+            budget, 1, chain_->estimated_working_set_bytes);
+      }
+      RecursivePartitioner::Options opts{
+          .spill_store = &ctx->spill_store,
+          .memory_budget_bytes = budget,
+          .grant = &ctx->grant,
+          .max_depth = chain_->max_depth,
+          .force_spill = chain_->force_spill,
+          .fixed_root_fanout_bits = fixed_bits,
+      };
+      RecursivePartitioner partitioner(
+          opts, RecursivePartitioner::TileHashFn(
+                    [&key_spec](const TileView& tile, uint64_t* out_hashes) {
+                      HashPartitionKeyTile(tile, key_spec, out_hashes);
+                    }));
+
+      RETURN_IF_FAIL(input_source_->Open(ctx));
+      for (const auto& op : input_ops_) {
+        RETURN_IF_FAIL(op->Open(ctx));
+      }
+      TileArena pull_arena = MakePipelineWireArena();
+      TileView batch;
+      TileView scratch;
+      bool exhausted = false;
+      input_source_->MarkObservedStarted();
+      for (const auto& op : input_ops_) op->MarkObservedStarted();
+      while (!exhausted) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+        batch.Reset();
+        scratch.Reset();
+        pull_arena.Reset();
+        ASSIGN_OR_RETURN(bool, more,
+                         input_source_->NextTile(ctx, pull_arena, &batch,
+                                                 kDefaultVectorSize));
+        if (!more) break;
+        input_source_->RecordObservedRows(batch.Size());
+        if (batch.Empty()) continue;
+        const TileView* cur = &batch;
+        if (!input_ops_.empty()) {
+          RETURN_IF_FAIL(ApplyChainStageOps(ctx, input_ops_, pull_arena, &batch,
+                                            &scratch, &cur, &exhausted));
+        }
+        if (!cur->Empty()) {
+          RETURN_IF_FAIL(validate_keys(*cur));
+          total_input_rows += cur->Size();
+          RETURN_IF_FAIL(partitioner.AddTile(*cur));
+        }
+      }
+      if (!exhausted) {
+        input_source_->MarkObservedComplete();
+        for (const auto& op : input_ops_) op->MarkObservedComplete();
+      }
+      batch.Reset();
+      scratch.Reset();
+      pull_arena.ReleaseAll();
+      for (const auto& op : input_ops_) op->ReleaseScratch();
+      input_ops_.clear();
+      input_source_.reset();
+
+      const Status fin_st = partitioner.Finalize(&leaves_);
+      if (!fin_st.ok()) {
+        leaves_.DropAll();
+        return fin_st;
+      }
+      if (chain_->telemetry) {
+        uint64_t splits = 0;
+        for (const auto& leaf : leaves_.leaves) {
+          if (leaf.depth > 0) ++splits;
+        }
+        chain_->telemetry->skew_splits.fetch_add(splits,
+                                                 std::memory_order_relaxed);
+        chain_->telemetry->skew_fallbacks.fetch_add(
+            partitioner.SkewFallbackCount(), std::memory_order_relaxed);
+        UpdateMax(chain_->telemetry->max_depth_observed,
+                  static_cast<uint64_t>(partitioner.MaxObservedDepth()));
+      }
+      groups_.reserve(leaves_.leaves.size());
+      for (size_t i = 0; i < leaves_.leaves.size(); ++i) {
+        const auto& leaf = leaves_.leaves[i];
+        if (leaf.row_count == 0) {
+          leaves_.DropLeaf(i);
+          continue;
+        }
+        groups_.push_back(PartitionGroup{
+            .partition_id = i,
+            .leaf_indices = {i},
+            .total_bytes = leaf.estimated_bytes,
+            .skew_fallback = leaf.skew_fallback,
+        });
+      }
     }
+
+    estimated_rows_ = total_input_rows;
+    const size_t max_w = MaxParallelWorkers(ctx).value_or(worker_count);
+    size_t lane_count =
+        parallel
+            ? std::clamp<size_t>(worker_count, 1, std::max<size_t>(1, max_w))
+            : 1;
+    lane_count = std::min(lane_count, std::max<size_t>(1, groups_.size()));
+    lanes_.clear();
+    lanes_.reserve(lane_count);
+    for (size_t w = 0; w < lane_count; ++w) {
+      auto lane = std::make_unique<WorkerLane>();
+      lane->stage_ops.resize(stage_ops_.size());
+      lanes_.push_back(std::move(lane));
+    }
+    if (lane_count == 1) {
+      for (size_t s = 0; s < stage_ops_.size(); ++s) {
+        for (const auto& op : stage_ops_[s]) {
+          RETURN_IF_FAIL(op->Open(ctx));
+          op->MarkObservedStarted();
+        }
+        lanes_[0]->stage_ops[s] = std::move(stage_ops_[s]);
+      }
+    } else {
+      for (size_t s = 0; s < stage_ops_.size(); ++s) {
+        for (const auto& op : stage_ops_[s]) {
+          op->MarkObservedStarted();
+        }
+        ASSIGN_OR_RETURN(std::vector<OpVec>, cloned,
+                         BuildWorkerOpChains(ctx, stage_ops_[s], lane_count));
+        for (size_t w = 0; w < lane_count; ++w) {
+          lanes_[w]->stage_ops[s] = std::move(cloned[w]);
+        }
+      }
+    }
+    stage_ops_.clear();
+    if (parallel) {
+      retry_groups_.reserve(groups_.size());
+    }
+    next_group_.store(0, std::memory_order_release);
+    failed_.store(false, std::memory_order_release);
     opened_ = true;
+    parallel_opened_ = parallel;
     return Status::kSuccess;
   }
 
  public:
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
-    if (!fatal_error_.ok()) {
+    return NextTileForLane(ctx, 0, arena, out, max_rows, /*is_parallel=*/false);
+  }
+
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override {
+    if (!parallel_opened_) {
       out->Reset();
-      return fatal_error_;
-    }
-    if (!opened_) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "PartitionWiseChainSource used before Open");
+                         "PartitionWiseChainSource parallel pull is not open");
     }
-    out->Reset();
-    for (;;) {
-      if (!active_source_) {
-        const Status open_st = OpenNextPartition(ctx);
-        if (!open_st.ok()) {
-          fatal_error_ = open_st;
-          ReleaseAll();
-          out->Reset();
-          return open_st;
-        }
-        if (!active_source_) return false;
-      }
-      if (const Status cancel_st = ctx->CheckCancelled(); !cancel_st.ok()) {
-        fatal_error_ = cancel_st;
-        ReleaseAll();
-        out->Reset();
-        return cancel_st;
-      }
-      StatusOr<bool> more = active_source_->NextTile(ctx, arena, out, max_rows);
-      if (!more.HasValue()) {
-        fatal_error_ = more.GetStatus();
-        ReleaseAll();
-        out->Reset();
-        return fatal_error_;
-      }
-      if (!more.Value()) {
-        ReleaseActivePartition();
-        continue;
-      }
-      if (!out->Empty()) return true;
-    }
+    return NextTileForLane(ctx, worker_id, arena, out, max_rows,
+                           /*is_parallel=*/true);
   }
 
   [[nodiscard]] std::string Describe() const override {
@@ -4252,10 +4983,47 @@ class PartitionWiseChainSource final : public PipelineSource {
     }
   }
 
-  void ReleaseActivePartition() noexcept {
-    if (!active_source_) return;
-    active_source_.reset();
-    if (live_partitions_ > 0) --live_partitions_;
+  void DropGroupLeaves(const PartitionGroup& group, bool is_parallel) noexcept {
+    if (is_parallel) {
+      std::lock_guard<std::mutex> lock(leaves_mu_);
+      for (size_t idx : group.leaf_indices) {
+        leaves_.DropLeaf(idx);
+      }
+    } else {
+      for (size_t idx : group.leaf_indices) {
+        leaves_.DropLeaf(idx);
+      }
+    }
+  }
+
+  std::optional<size_t> ClaimNextGroup(bool is_parallel) {
+    if (is_parallel) {
+      std::lock_guard<std::mutex> lock(retry_mu_);
+      if (!retry_groups_.empty()) {
+        const size_t g = retry_groups_.back();
+        retry_groups_.pop_back();
+        return g;
+      }
+    }
+    const size_t g = next_group_.fetch_add(1, std::memory_order_acq_rel);
+    if (g >= groups_.size()) return std::nullopt;
+    return g;
+  }
+
+  void RequeueGroup(size_t g_idx) noexcept {
+    try {
+      std::lock_guard<std::mutex> lock(retry_mu_);
+      retry_groups_.push_back(g_idx);
+    } catch (...) {
+      failed_.store(true, std::memory_order_release);
+    }
+  }
+
+  void ReleaseLanePartition(WorkerLane& lane) noexcept {
+    lane.active_source.reset();
+    if (!lane.has_live_partition) return;
+    lane.has_live_partition = false;
+    live_partitions_.fetch_sub(1, std::memory_order_relaxed);
     if (chain_ && chain_->telemetry) {
       chain_->telemetry->partitions_released.fetch_add(
           1, std::memory_order_relaxed);
@@ -4263,8 +5031,13 @@ class PartitionWiseChainSource final : public PipelineSource {
   }
 
   void ReleaseAll() noexcept {
-    ReleaseActivePartition();
-    live_partitions_ = 0;
+    for (size_t w = 0; w < lanes_.size(); ++w) {
+      ReleaseParallelWorker(w);
+    }
+    lanes_.clear();
+    live_partitions_.store(0, std::memory_order_relaxed);
+    groups_.clear();
+    retry_groups_.clear();
     leaves_.DropAll();
     input_ops_.clear();
     for (auto& ops : stage_ops_) {
@@ -4276,88 +5049,200 @@ class PartitionWiseChainSource final : public PipelineSource {
     input_source_.reset();
   }
 
-  Status OpenNextPartition(PipelineContext* ctx) {
-    while (next_leaf_ < leaves_.leaves.size()) {
-      RETURN_IF_FAIL(ctx->CheckCancelled());
-      const size_t leaf_idx = next_leaf_++;
-      const uint64_t leaf_rows = leaves_.leaves[leaf_idx].row_count;
-      const uint64_t leaf_bytes = leaves_.leaves[leaf_idx].estimated_bytes;
-      const bool skew_fallback = leaves_.leaves[leaf_idx].skew_fallback;
-      if (leaf_rows == 0) {
-        leaves_.DropLeaf(leaf_idx);
+  StatusOr<bool> NextTileForLane(PipelineContext* ctx, size_t worker_id,
+                                 TileArena& arena, TileView* out,
+                                 size_t max_rows, bool is_parallel) {
+    out->Reset();
+    if (!opened_) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PartitionWiseChainSource used before Open");
+    }
+    if (!is_parallel && !fatal_error_.ok()) {
+      return fatal_error_;
+    }
+    if (worker_id >= lanes_.size() || !lanes_[worker_id]) {
+      return false;
+    }
+    if (is_parallel && failed_.load(std::memory_order_acquire)) {
+      ReleaseParallelWorker(worker_id);
+      return false;
+    }
+    WorkerLane& lane = *lanes_[worker_id];
+    if (lane.released.load(std::memory_order_acquire) != 0) {
+      return false;
+    }
+    std::optional<PipelineEvaluationContext> eval_ctx;
+    std::optional<ScopedThreadEvaluationContext> eval_guard;
+    if (is_parallel && ctx != nullptr && ctx->subquery_executor &&
+        ActiveThreadEvaluationContext() == nullptr) {
+      eval_ctx.emplace(ctx);
+      eval_guard.emplace(&*eval_ctx);
+    }
+    for (;;) {
+      if (!lane.active_source) {
+        if (is_parallel && failed_.load(std::memory_order_acquire)) {
+          ReleaseParallelWorker(worker_id);
+          return false;
+        }
+        const Status open_st = OpenNextPartition(ctx, lane, is_parallel);
+        if (!open_st.ok()) {
+          out->Reset();
+          if (is_parallel) {
+            if (open_st.GetCode() != StatusCode::kMemoryLimitExceeded) {
+              failed_.store(true, std::memory_order_release);
+              ReleaseParallelWorker(worker_id);
+            }
+            return open_st;
+          }
+          fatal_error_ = open_st;
+          ReleaseAll();
+          return open_st;
+        }
+        if (!lane.active_source) {
+          if (is_parallel && max_rows > 0) ReleaseParallelWorker(worker_id);
+          return false;
+        }
+      }
+      if (const Status cancel_st = ctx->CheckCancelled(); !cancel_st.ok()) {
+        out->Reset();
+        if (is_parallel) {
+          failed_.store(true, std::memory_order_release);
+          ReleaseParallelWorker(worker_id);
+          return cancel_st;
+        }
+        fatal_error_ = cancel_st;
+        ReleaseAll();
+        return cancel_st;
+      }
+      StatusOr<bool> more =
+          lane.active_source->NextTile(ctx, arena, out, max_rows);
+      if (!more.HasValue()) {
+        out->Reset();
+        if (is_parallel) {
+          if (more.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+            failed_.store(true, std::memory_order_release);
+            ReleaseParallelWorker(worker_id);
+          }
+          return more.GetStatus();
+        }
+        fatal_error_ = more.GetStatus();
+        ReleaseAll();
+        return fatal_error_;
+      }
+      if (!more.Value()) {
+        ReleaseLanePartition(lane);
         continue;
       }
+      if (!out->Empty()) return true;
+    }
+  }
+
+  Status OpenNextPartition(PipelineContext* ctx, WorkerLane& lane,
+                           bool is_parallel) {
+    while (const std::optional<size_t> g_opt = ClaimNextGroup(is_parallel)) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      const size_t g_idx = *g_opt;
+      const PartitionGroup& group = groups_[g_idx];
+      if (group.leaf_indices.empty()) continue;
+      const uint64_t live =
+          live_partitions_.fetch_add(1, std::memory_order_relaxed) + 1;
       if (chain_->telemetry) {
         chain_->telemetry->partitions_executed.fetch_add(
             1, std::memory_order_relaxed);
-        ++live_partitions_;
-        UpdateMax(chain_->telemetry->peak_live_partitions, live_partitions_);
-        UpdateMax(chain_->telemetry->peak_partition_bytes, leaf_bytes);
+        UpdateMax(chain_->telemetry->peak_live_partitions, live);
+        UpdateMax(chain_->telemetry->peak_partition_bytes, group.total_bytes);
       }
+      lane.has_live_partition = true;
       ctx->partition_chain_partitions.fetch_add(1, std::memory_order_relaxed);
 
+      Status part_st = Status::kSuccess;
       const size_t num_stages = chain_->stage_sinks.size();
       std::shared_ptr<PipelineSource> stage_src;
       for (size_t s = 0; s < num_stages; ++s) {
-        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSink>, sink,
-                         chain_->stage_sinks[s](ctx, leaf_idx, skew_fallback));
-        if (!sink) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "L12 stage sink factory returned null");
+        StatusOr<std::shared_ptr<PipelineSink>> sink_or(nullptr);
+        if (is_parallel) {
+          std::lock_guard<std::mutex> lock(factory_mu_);
+          sink_or = chain_->stage_sinks[s](ctx, group.partition_id,
+                                           group.skew_fallback);
+        } else {
+          sink_or = chain_->stage_sinks[s](ctx, group.partition_id,
+                                           group.skew_fallback);
         }
-        RETURN_IF_FAIL(sink->Init(ctx, 1));
-        if (skew_fallback) {
-          RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+        if (!sink_or.HasValue()) {
+          part_st = sink_or.GetStatus();
+          break;
+        }
+        std::shared_ptr<PipelineSink> sink = std::move(sink_or.Value());
+        if (!sink) {
+          part_st = StatusError(StatusCode::kInvalidArgument,
+                                "L12 stage sink factory returned null");
+          break;
+        }
+        part_st = sink->Init(ctx, 1);
+        if (!part_st.ok()) break;
+        if (group.skew_fallback) {
+          part_st = sink->OnSpillRequested(ctx);
+          if (!part_st.ok()) break;
         }
         if (s == 0) {
-          const Status feed_st = RecursivePartitioner::ReadLeafTiles(
-              &ctx->spill_store, leaves_.leaves[leaf_idx],
-              [&](TileView&& tile) -> Status {
-                RETURN_IF_FAIL(ctx->CheckCancelled());
-                if (tile.Empty()) return Status::kSuccess;
-                RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, tile));
-                if (ctx->grant.SpillRequested()) {
-                  tile.Reset();
-                  RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
-                }
-                return Status::kSuccess;
-              },
-              SpillStore::kBlockSize, &ctx->grant);
-          // R10: drop input leaf p immediately after stage 0 consumes it.
-          leaves_.DropLeaf(leaf_idx);
-          if (!feed_st.ok()) {
-            return feed_st;
+          for (size_t leaf_idx : group.leaf_indices) {
+            part_st = RecursivePartitioner::ReadLeafTiles(
+                &ctx->spill_store, leaves_.leaves[leaf_idx],
+                [&](TileView&& tile) -> Status {
+                  RETURN_IF_FAIL(ctx->CheckCancelled());
+                  if (tile.Empty()) return Status::kSuccess;
+                  RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, tile));
+                  if (ctx->grant.SpillRequested()) {
+                    tile.Reset();
+                    RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+                  }
+                  return Status::kSuccess;
+                },
+                SpillStore::kBlockSize, &ctx->grant);
+            if (!is_parallel) {
+              // R10: drop input leaf p immediately after stage 0 consumes it.
+              leaves_.DropLeaf(leaf_idx);
+            }
+            if (!part_st.ok()) break;
           }
+          if (!part_st.ok()) break;
         } else {
           TileArena feed_arena = MakePipelineWireArena();
           TileView batch;
           TileView scratch;
           std::span<const std::shared_ptr<PipelineOperator>> ops;
-          if (s < stage_ops_.size()) ops = stage_ops_[s];
+          if (s < lane.stage_ops.size()) ops = lane.stage_ops[s];
           bool exhausted = false;
           while (!exhausted) {
-            RETURN_IF_FAIL(ctx->CheckCancelled());
+            part_st = ctx->CheckCancelled();
+            if (!part_st.ok()) break;
             batch.Reset();
             scratch.Reset();
             feed_arena.Reset();
-            ASSIGN_OR_RETURN(bool, more,
-                             stage_src->NextTile(ctx, feed_arena, &batch,
-                                                 kDefaultVectorSize));
-            if (!more) break;
+            StatusOr<bool> more = stage_src->NextTile(ctx, feed_arena, &batch,
+                                                      kDefaultVectorSize);
+            if (!more.HasValue()) {
+              part_st = more.GetStatus();
+              break;
+            }
+            if (!more.Value()) break;
             if (batch.Empty()) continue;
             const TileView* cur = &batch;
             if (!ops.empty()) {
-              RETURN_IF_FAIL(ApplyChainStageOps(ctx, ops, feed_arena, &batch,
-                                                &scratch, &cur, &exhausted));
+              part_st = ApplyChainStageOps(ctx, ops, feed_arena, &batch,
+                                           &scratch, &cur, &exhausted);
+              if (!part_st.ok()) break;
             }
             if (!cur->Empty()) {
-              RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, *cur));
+              part_st = sink->ConsumeTile(ctx, 0, *cur);
+              if (!part_st.ok()) break;
             }
             if (ctx->grant.SpillRequested()) {
               batch.Reset();
               scratch.Reset();
               feed_arena.ReleaseAll();
-              RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+              part_st = sink->OnSpillRequested(ctx);
+              if (!part_st.ok()) break;
             }
           }
           batch.Reset();
@@ -4366,24 +5251,49 @@ class PartitionWiseChainSource final : public PipelineSource {
           for (const auto& op : ops) op->ReleaseScratch();
           // R10: release stage s - 1's finalized source before combining s.
           stage_src.reset();
+          if (!part_st.ok()) break;
         }
-        RETURN_IF_FAIL(sink->Combine(ctx));
-        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, next_src,
-                         sink->Finalize(ctx));
+        part_st = sink->Combine(ctx);
+        if (!part_st.ok()) break;
+        StatusOr<std::shared_ptr<PipelineSource>> next_src_or =
+            sink->Finalize(ctx);
         // R10: destroy sink immediately once Finalize returns its source.
         sink.reset();
-        if (!next_src) {
-          return StatusError(StatusCode::kRuntimeError,
-                             "L12 chained stage Finalize returned null source");
+        if (!next_src_or.HasValue()) {
+          part_st = next_src_or.GetStatus();
+          break;
         }
-        RETURN_IF_FAIL(next_src->Open(ctx));
+        std::shared_ptr<PipelineSource> next_src =
+            std::move(next_src_or.Value());
+        if (!next_src) {
+          part_st = StatusError(StatusCode::kRuntimeError,
+                                "L12 chained stage Finalize returned null "
+                                "source");
+          break;
+        }
+        part_st = next_src->Open(ctx);
+        if (!part_st.ok()) break;
         if (s + 1 < num_stages) {
           stage_src = std::move(next_src);
         } else {
-          active_source_ = std::move(next_src);
+          if (is_parallel) {
+            DropGroupLeaves(group, /*is_parallel=*/true);
+          }
+          lane.active_source = std::move(next_src);
           return Status::kSuccess;
         }
       }
+      stage_src.reset();
+      ReleaseLanePartition(lane);
+      if (is_parallel &&
+          part_st.GetCode() == StatusCode::kMemoryLimitExceeded) {
+        // Keep spilled leaves intact so a post-reclaim retry can re-run
+        // `g_idx`.
+        RequeueGroup(g_idx);
+      } else {
+        DropGroupLeaves(group, is_parallel);
+      }
+      return part_st;
     }
     return Status::kSuccess;
   }
@@ -4392,12 +5302,21 @@ class PartitionWiseChainSource final : public PipelineSource {
   std::shared_ptr<PipelineSource> input_source_;
   std::vector<std::shared_ptr<PipelineOperator>> input_ops_;
   std::vector<std::vector<std::shared_ptr<PipelineOperator>>> stage_ops_;
+  bool stage_ops_parallel_safe_{true};
+  std::optional<uint64_t> estimated_rows_;
   PartitionLeafSet leaves_;
-  size_t next_leaf_{0};
+  std::vector<PartitionGroup> groups_;
+  std::mutex leaves_mu_;
+  std::mutex factory_mu_;
+  std::mutex retry_mu_;
+  std::vector<size_t> retry_groups_;
+  std::atomic<size_t> next_group_{0};
+  std::atomic<uint64_t> live_partitions_{0};
+  std::atomic<bool> failed_{false};
   bool opened_{false};
+  bool parallel_opened_{false};
   Status fatal_error_{Status::kSuccess};
-  uint64_t live_partitions_{0};
-  std::shared_ptr<PipelineSource> active_source_;
+  std::vector<std::unique_ptr<WorkerLane>> lanes_;
 };
 
 // Reads a single columnar spill segment (L23) tile-by-tile, honoring arbitrary
@@ -4529,9 +5448,12 @@ class TileSegmentReaderSource final : public PipelineSource {
 // A4 (L12): Co-partitioned HashJoin -> ... -> HashJoin ->
 // [GroupAgg/Distinct/Window] chain source (or root HashJoin -> ... -> HashJoin
 // when `sink_factory` is null). Partitions every build stream and the leaf
-// probe stream once via L8b 64B SWC radix scatter into L23 columnar spill
-// segments, then executes each partition p completely inside L2/LLC cache and
-// releases partition p's segments and state (R10) before opening p + 1.
+// probe stream in parallel via SWC radix scatter with grant-accounted
+// per-bucket tile staging into dynamically sized L23 columnar spill segments,
+// preserves dynamic/runtime filter pushdown (and partition-hash bloom pruning)
+// before scanning/spilling the probe stream, and executes partitions across
+// parallel work-stealing lanes while releasing each partition's segments and
+// state (R10) before claiming the next.
 class JoinPartitionChainSource final : public PipelineSource {
  public:
   struct JoinStep {
@@ -4545,6 +5467,9 @@ class JoinPartitionChainSource final : public PipelineSource {
     std::vector<std::shared_ptr<PipelineOperator>> probe_ops;
     std::vector<PartitionKeyColumn> build_key_spec;
     size_t build_stage_id{0};
+    bool has_throwing_build_ops{false};
+    bool has_throwing_probe_ops{false};
+    bool has_throwing_residual{false};
     std::vector<SpillSegmentId> build_segs;
     std::vector<uint64_t> build_counts;
     std::vector<uint64_t> build_bytes;
@@ -4555,109 +5480,109 @@ class JoinPartitionChainSource final : public PipelineSource {
       std::vector<std::shared_ptr<PipelineOperator>> post_join_ops,
       std::vector<PartitionKeyColumn> probe_key_spec,
       PipelinePartitionChain::SinkFactory sink_factory, size_t probe_stage_id,
-      std::shared_ptr<PipelinePartitionChain::Telemetry> telemetry)
+      std::shared_ptr<PipelinePartitionChain::Telemetry> telemetry,
+      size_t estimated_build_bytes = 0, size_t estimated_ws_bytes = 0)
       : steps_(std::move(steps)),
         probe_source_(std::move(probe_source)),
         post_join_ops_(std::move(post_join_ops)),
         probe_key_spec_(std::move(probe_key_spec)),
         sink_factory_(std::move(sink_factory)),
         probe_stage_id_(probe_stage_id),
-        telemetry_(std::move(telemetry)) {}
+        telemetry_(std::move(telemetry)),
+        estimated_build_bytes_(estimated_build_bytes),
+        estimated_ws_bytes_(estimated_ws_bytes) {
+    exec_ops_parallel_safe_ = AllChainOpsParallelSafe(post_join_ops_);
+    for (size_t i = 1; i < steps_.size(); ++i) {
+      exec_ops_parallel_safe_ = exec_ops_parallel_safe_ &&
+                                AllChainOpsParallelSafe(steps_[i].probe_ops);
+    }
+    std::optional<uint64_t> max_rows =
+        probe_source_ ? probe_source_->EstimatedRowCount() : std::nullopt;
+    for (const auto& step : steps_) {
+      if (step.build_source) {
+        if (const auto br = step.build_source->EstimatedRowCount();
+            br.has_value()) {
+          max_rows = max_rows.has_value() ? std::max(*max_rows, *br) : *br;
+        }
+      }
+    }
+    estimated_rows_ = max_rows;
+  }
 
   ~JoinPartitionChainSource() override { ReleaseAll(); }
 
-  Status Open(PipelineContext* ctx) override {
-    if (!fatal_error_.ok()) return fatal_error_;
-    if (opened_) return Status::kSuccess;
-    const Status st = OpenImpl(ctx);
-    if (!st.ok()) {
-      fatal_error_ = st;
-      ReleaseAll();
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return !steps_.empty() && exec_ops_parallel_safe_;
+  }
+
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return SupportsParallelPull();
+  }
+
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return estimated_rows_;
+  }
+
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* ctx) override {
+    if (!SupportsParallelPull()) return size_t{1};
+    size_t cap = opened_ ? std::max<size_t>(1, num_parts_) : kMaxJoinChainParts;
+    const size_t op_budget = ctx ? ctx->OperatorBudgetBytes() : 0;
+    if (ctx && !ctx->grant.Unlimited() && op_budget > 0) {
+      const size_t per_worker_min = (steps_.size() > 1 || sink_factory_)
+                                        ? kMinChainWorkerBudgetBytes
+                                        : (size_t{64} << 10);
+      cap = std::min(cap, std::max<size_t>(1, op_budget / per_worker_min));
     }
-    return st;
+    return std::max<size_t>(1, ParallelWorkerCount(cap));
+  }
+
+  Status Open(PipelineContext* ctx) override {
+    return OpenWithWorkers(ctx, 1, /*parallel=*/false);
+  }
+
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override {
+    if (!SupportsParallelPull()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "JoinPartitionChainSource cannot pull in parallel");
+    }
+    return OpenWithWorkers(ctx, std::max<size_t>(1, worker_count),
+                           /*parallel=*/true);
+  }
+
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    if (worker_id >= lanes_.size() || !lanes_[worker_id]) return;
+    WorkerLane& lane = *lanes_[worker_id];
+    if (lane.released.exchange(1, std::memory_order_acq_rel) != 0) return;
+    ReleaseLanePartition(lane);
+    for (auto& ops : lane.step_probe_ops) {
+      for (auto& op : ops) {
+        if (op) op->ReleaseScratch();
+      }
+    }
+    lane.step_probe_ops.clear();
+    for (auto& op : lane.post_join_ops) {
+      if (op) op->ReleaseScratch();
+    }
+    lane.post_join_ops.clear();
   }
 
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
-    if (!fatal_error_.ok()) {
+    return NextTileForLane(ctx, 0, arena, out, max_rows, /*is_parallel=*/false);
+  }
+
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override {
+    if (!parallel_opened_) {
       out->Reset();
-      return fatal_error_;
-    }
-    if (!opened_) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "JoinPartitionChainSource used before Open");
+                         "JoinPartitionChainSource parallel pull is not open");
     }
-    out->Reset();
-    for (;;) {
-      if (!active_source_) {
-        const Status open_st = OpenNextPartition(ctx);
-        if (!open_st.ok()) {
-          fatal_error_ = open_st;
-          ReleaseAll();
-          out->Reset();
-          return open_st;
-        }
-        if (!active_source_) return false;
-      }
-      if (const Status cancel_st = ctx->CheckCancelled(); !cancel_st.ok()) {
-        fatal_error_ = cancel_st;
-        ReleaseAll();
-        out->Reset();
-        return cancel_st;
-      }
-      if (!sink_factory_ && !post_join_ops_.empty()) {
-        TileView batch;
-        TileView scratch;
-        StatusOr<bool> more =
-            active_source_->NextTile(ctx, arena, &batch, max_rows);
-        if (!more.HasValue()) {
-          fatal_error_ = more.GetStatus();
-          ReleaseAll();
-          out->Reset();
-          return fatal_error_;
-        }
-        if (!more.Value()) {
-          ReleaseActivePartition();
-          continue;
-        }
-        if (batch.Empty()) continue;
-        const TileView* cur = &batch;
-        bool exhausted = false;
-        const Status op_st = ApplyChainStageOps(
-            ctx, post_join_ops_, arena, &batch, &scratch, &cur, &exhausted);
-        if (!op_st.ok()) {
-          fatal_error_ = op_st;
-          ReleaseAll();
-          out->Reset();
-          return op_st;
-        }
-        if (exhausted) {
-          ReleaseActivePartition();
-          if (cur->Empty()) continue;
-        }
-        if (!cur->Empty()) {
-          *out = *cur;
-          RecordObservedRows(out->Size());
-          return true;
-        }
-        continue;
-      }
-      StatusOr<bool> more = active_source_->NextTile(ctx, arena, out, max_rows);
-      if (!more.HasValue()) {
-        fatal_error_ = more.GetStatus();
-        ReleaseAll();
-        out->Reset();
-        return fatal_error_;
-      }
-      if (!more.Value()) {
-        ReleaseActivePartition();
-        continue;
-      }
-      if (!out->Empty()) {
-        RecordObservedRows(out->Size());
-        return true;
-      }
-    }
+    return NextTileForLane(ctx, worker_id, arena, out, max_rows,
+                           /*is_parallel=*/true);
   }
 
   [[nodiscard]] std::string Describe() const override {
@@ -4679,6 +5604,95 @@ class JoinPartitionChainSource final : public PipelineSource {
   }
 
  private:
+  struct alignas(64) WorkerLane {
+    std::shared_ptr<PipelineSource> active_source;
+    std::vector<std::shared_ptr<OocHashJoinContext>> active_local_jcs;
+    std::optional<size_t> active_probe_part;
+    // Indexed by step i (only i >= 1 populated).
+    std::vector<OpVec> step_probe_ops;
+    OpVec post_join_ops;
+    bool has_live_partition{false};
+    std::atomic<uint8_t> released{0};
+  };
+
+  struct KeyRfTarget {
+    std::shared_ptr<PipelineSource> target;
+    slot_t probe_col{0};
+    ValueType probe_type{ValueType::kNull};
+    bool is_primary{false};
+    bool allow_attach{true};
+  };
+
+  struct KeyRfSpec {
+    size_t key_index{0};
+    slot_t build_col{0};
+    ValueType type{ValueType::kNull};
+    bool is_unsigned{false};
+    size_t small_key_cap{0};
+    size_t bloom_expected_keys{0};
+    size_t bloom_per_worker_bytes{0};
+    std::vector<KeyRfTarget> targets;
+  };
+
+  struct WorkerKeyRfState {
+    bool has_minmax{false};
+    int64_t lo{0};
+    int64_t hi{0};
+    uint64_t non_null_count{0};
+    bool saw_null{false};
+    bool overflowed{false};
+    bool bloom_failed{false};
+    bool incompatible{false};
+    std::vector<int64_t> small_keys;
+    std::unique_ptr<BlockedBloomRuntimeFilter> bloom;
+  };
+
+  struct StepRfCollector {
+    std::vector<KeyRfSpec> keys;
+    bool collect_partition_bloom{false};
+    size_t part_bloom_expected_keys{0};
+    size_t part_bloom_per_worker_bytes{0};
+    uint64_t join_resource_id{0};
+    std::vector<std::vector<WorkerKeyRfState>> worker_keys;
+    std::vector<std::unique_ptr<BlockedBloomRuntimeFilter>> worker_part_blooms;
+    std::vector<uint8_t> worker_part_bloom_failed;
+    std::vector<uint64_t> worker_non_null_part_rows;
+
+    void InitWorkers(size_t dop) {
+      worker_keys.clear();
+      worker_keys.resize(dop);
+      for (size_t w = 0; w < dop; ++w) {
+        worker_keys[w].resize(keys.size());
+      }
+      worker_part_blooms.clear();
+      worker_part_blooms.resize(dop);
+      worker_part_bloom_failed.assign(dop, 0);
+      worker_non_null_part_rows.assign(dop, 0);
+    }
+
+    void ReleaseAll() noexcept {
+      for (auto& wk : worker_keys) {
+        for (auto& ks : wk) {
+          std::vector<int64_t>().swap(ks.small_keys);
+          ks.bloom.reset();
+        }
+      }
+      worker_keys.clear();
+      worker_part_blooms.clear();
+      worker_part_bloom_failed.clear();
+      worker_non_null_part_rows.clear();
+    }
+  };
+
+  struct alignas(64) BucketOutput {
+    std::mutex mu;
+    std::unique_ptr<SpillSegmentWriter> writer;
+    std::unique_ptr<ChainBucketStage> stage;
+    uint64_t rows{0};
+    uint64_t bytes{0};
+    bool unreserved{false};
+  };
+
   static void UpdateMax(std::atomic<uint64_t>& target,
                         uint64_t value) noexcept {
     uint64_t cur = target.load(std::memory_order_relaxed);
@@ -4688,135 +5702,980 @@ class JoinPartitionChainSource final : public PipelineSource {
     }
   }
 
+  Status OpenWithWorkers(PipelineContext* ctx, size_t worker_count,
+                         bool parallel) {
+    if (!fatal_error_.ok()) return fatal_error_;
+    if (opened_) {
+      if (parallel_opened_ == parallel) return Status::kSuccess;
+      return StatusError(StatusCode::kInvalidArgument,
+                         "JoinPartitionChainSource already opened in another "
+                         "mode");
+    }
+    const Status st = OpenImpl(ctx, worker_count, parallel);
+    if (!st.ok()) {
+      fatal_error_ = st;
+      ReleaseAll();
+    }
+    return st;
+  }
+
+  static void ObserveStepRfTile(PipelineContext* ctx, size_t worker_id,
+                                const TileView& tile,
+                                std::span<const PartitionKeyColumn> key_spec,
+                                std::span<const uint64_t> hashes,
+                                const uint32_t* base_sel, uint8_t null_class,
+                                StepRfCollector* collector) noexcept {
+    const uint32_t n = tile.Size();
+    if (n == 0 || collector == nullptr) return;
+    if (collector->collect_partition_bloom && null_class != 2) {
+      auto& pb = collector->worker_part_blooms[worker_id];
+      auto& failed = collector->worker_part_bloom_failed[worker_id];
+      auto ensure_pb = [&]() noexcept -> bool {
+        if (pb != nullptr) return true;
+        if (failed != 0 || collector->part_bloom_per_worker_bytes < 64) {
+          failed = 1;
+          return false;
+        }
+        pb = BlockedBloomRuntimeFilter::CreateBudgeted(
+            collector->part_bloom_expected_keys,
+            collector->part_bloom_per_worker_bytes,
+            ctx != nullptr ? &ctx->grant : nullptr, /*split_block=*/false);
+        if (!pb) {
+          failed = 1;
+          return false;
+        }
+        return true;
+      };
+      if (null_class == 0) {
+        collector->worker_non_null_part_rows[worker_id] += n;
+        if (ensure_pb()) {
+          for (uint32_t r = 0; r < n; ++r) {
+            pb->InsertHash(hashes[r]);
+          }
+        }
+      } else {
+        uint64_t kept = 0;
+        for (uint32_t r = 0; r < n; ++r) {
+          if (ChainRowHasNullKey(tile, key_spec, r, base_sel)) continue;
+          ++kept;
+          if (ensure_pb()) pb->InsertHash(hashes[r]);
+        }
+        collector->worker_non_null_part_rows[worker_id] += kept;
+      }
+    }
+    for (size_t ki = 0; ki < collector->keys.size(); ++ki) {
+      const KeyRfSpec& ks = collector->keys[ki];
+      WorkerKeyRfState& ws = collector->worker_keys[worker_id][ki];
+      if (ws.incompatible) continue;
+      if (ks.build_col >= tile.ColumnCount()) {
+        ws.incompatible = true;
+        continue;
+      }
+      const TileColumnView& col = tile.Col(ks.build_col);
+      const bool all_null =
+          (col.logical_type == ValueType::kNull && !col.is_heterogeneous) ||
+          col.phys_type.kind == PhysTypeKind::kNull ||
+          (col.encoding == TileEncoding::kConst && col.const_is_null);
+      if (all_null) {
+        ws.saw_null = true;
+        continue;
+      }
+      const bool has_nulls = col.HasNulls();
+      const bool boxed = col.is_heterogeneous || col.has_mixed_collation ||
+                         col.is_json ||
+                         col.phys_type.kind == PhysTypeKind::kBoxedValue;
+      if (IsJoinChainIntRfType(ks.type)) {
+        auto observe_int = [&](int64_t v) noexcept {
+          ++ws.non_null_count;
+          if (!ws.has_minmax) {
+            ws.has_minmax = true;
+            ws.lo = v;
+            ws.hi = v;
+          } else {
+            ws.lo = std::min(ws.lo, v);
+            ws.hi = std::max(ws.hi, v);
+          }
+          if (!ks.is_unsigned && !ws.overflowed) {
+            if (ws.small_keys.size() < ks.small_key_cap) {
+              try {
+                ws.small_keys.push_back(v);
+                return;
+              } catch (...) {
+              }
+            }
+            ws.overflowed = true;
+            if (ks.bloom_per_worker_bytes >= 64) {
+              ws.bloom = BlockedBloomRuntimeFilter::CreateBudgeted(
+                  ks.bloom_expected_keys, ks.bloom_per_worker_bytes,
+                  ctx != nullptr ? &ctx->grant : nullptr,
+                  /*split_block=*/false);
+              if (!ws.bloom) {
+                ws.bloom_failed = true;
+              } else {
+                for (int64_t prev : ws.small_keys) ws.bloom->Insert(prev);
+                ws.bloom->Insert(v);
+              }
+            } else {
+              ws.bloom_failed = true;
+            }
+            std::vector<int64_t>().swap(ws.small_keys);
+            return;
+          }
+          if (ks.is_unsigned && !ws.overflowed) {
+            ws.overflowed = true;
+            if (ks.bloom_per_worker_bytes >= 64) {
+              ws.bloom = BlockedBloomRuntimeFilter::CreateBudgeted(
+                  ks.bloom_expected_keys, ks.bloom_per_worker_bytes,
+                  ctx != nullptr ? &ctx->grant : nullptr,
+                  /*split_block=*/false);
+              if (!ws.bloom) ws.bloom_failed = true;
+            } else {
+              ws.bloom_failed = true;
+            }
+          }
+          if (ws.bloom && !ws.bloom_failed) {
+            ws.bloom->Insert(v);
+          }
+        };
+        if (boxed) {
+          for (uint32_t r = 0; r < n; ++r) {
+            const uint32_t pr = base_sel != nullptr ? base_sel[r] : r;
+            if (pr == kNullRowIndex || (has_nulls && col.IsNullPhysical(pr))) {
+              ws.saw_null = true;
+              continue;
+            }
+            const Value val = col.ValueAtPhysical(pr);
+            if (val.IsNull()) {
+              ws.saw_null = true;
+              continue;
+            }
+            if (val.type != ks.type || (ks.type == ValueType::kInt64 &&
+                                        val.IsUnsigned() != ks.is_unsigned)) {
+              ws.incompatible = true;
+              break;
+            }
+            observe_int(val.value.int_value);
+          }
+        } else if (col.logical_type != ks.type ||
+                   (ks.type == ValueType::kInt64 &&
+                    col.IsUnsigned() != ks.is_unsigned)) {
+          ws.incompatible = true;
+        } else {
+          for (uint32_t r = 0; r < n; ++r) {
+            const uint32_t pr = base_sel != nullptr ? base_sel[r] : r;
+            if (pr == kNullRowIndex || (has_nulls && col.IsNullPhysical(pr))) {
+              ws.saw_null = true;
+              continue;
+            }
+            observe_int(tile_detail::ReadIntPhysical(col, pr));
+          }
+        }
+      } else if (ks.type == ValueType::kVarChar) {
+        auto observe_str = [&](std::string_view sv) noexcept {
+          ++ws.non_null_count;
+          if (!ws.bloom && !ws.bloom_failed) {
+            if (ks.bloom_per_worker_bytes >=
+                BlockedBloomRuntimeFilter::kSplitBlockBytes) {
+              ws.bloom = BlockedBloomRuntimeFilter::CreateBudgeted(
+                  ks.bloom_expected_keys, ks.bloom_per_worker_bytes,
+                  ctx != nullptr ? &ctx->grant : nullptr,
+                  /*split_block=*/true);
+            }
+            if (!ws.bloom) ws.bloom_failed = true;
+          }
+          if (ws.bloom && !ws.bloom_failed) {
+            ws.bloom->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+                sv, /*case_insensitive=*/true));
+          }
+        };
+        if (boxed) {
+          for (uint32_t r = 0; r < n; ++r) {
+            const uint32_t pr = base_sel != nullptr ? base_sel[r] : r;
+            if (pr == kNullRowIndex || (has_nulls && col.IsNullPhysical(pr))) {
+              ws.saw_null = true;
+              continue;
+            }
+            const Value val = col.ValueAtPhysical(pr);
+            if (val.IsNull()) {
+              ws.saw_null = true;
+              continue;
+            }
+            if (val.type != ValueType::kVarChar) {
+              ws.incompatible = true;
+              break;
+            }
+            observe_str(val.AsStringView());
+          }
+        } else if (col.logical_type != ValueType::kVarChar) {
+          ws.incompatible = true;
+        } else {
+          for (uint32_t r = 0; r < n; ++r) {
+            const uint32_t pr = base_sel != nullptr ? base_sel[r] : r;
+            if (pr == kNullRowIndex || (has_nulls && col.IsNullPhysical(pr))) {
+              ws.saw_null = true;
+              continue;
+            }
+            observe_str(tile_detail::ReadSlicePhysical(col, pr).View());
+          }
+        }
+      }
+    }
+  }
+
+  void FinalizeAndPublishStepRf(PipelineContext* ctx,
+                                StepRfCollector* collector,
+                                bool* reject_all_probe_out) noexcept {
+    if (collector == nullptr) return;
+    ScopeExit cleanup([&]() noexcept { collector->ReleaseAll(); });
+    const size_t dop = collector->worker_part_blooms.size();
+    if (collector->collect_partition_bloom) {
+      uint64_t total_nn = 0;
+      bool any_failed = false;
+      std::unique_ptr<BlockedBloomRuntimeFilter> merged;
+      for (size_t w = 0; w < dop; ++w) {
+        total_nn += collector->worker_non_null_part_rows[w];
+        if (collector->worker_part_bloom_failed[w] != 0) any_failed = true;
+        if (collector->worker_part_blooms[w] != nullptr) {
+          if (!any_failed) {
+            if (!merged) {
+              merged = std::move(collector->worker_part_blooms[w]);
+            } else if (!merged->MergeOr(*collector->worker_part_blooms[w])) {
+              any_failed = true;
+              merged.reset();
+            }
+          }
+          collector->worker_part_blooms[w].reset();
+        }
+      }
+      if (total_nn == 0) {
+        merged.reset();
+        if (reject_all_probe_out != nullptr) *reject_all_probe_out = true;
+      } else if (!any_failed && merged != nullptr &&
+                 merged->FinalizeOrDisable(
+                     BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+        try {
+          probe_blooms_.push_back(std::move(merged));
+        } catch (...) {
+          merged.reset();
+        }
+      }
+    }
+
+    const bool enable_dynamic_bypass =
+        !platform::EnvTruthy("TINYLAMB_DISABLE_RPT_DYNAMIC");
+    for (size_t ki = 0; ki < collector->keys.size(); ++ki) {
+      const KeyRfSpec& ks = collector->keys[ki];
+      bool incompatible = false;
+      bool has_minmax = false;
+      int64_t lo = 0;
+      int64_t hi = 0;
+      uint64_t total_nn = 0;
+      bool any_overflow = false;
+      bool any_bloom_failed = false;
+      size_t total_small = 0;
+      std::unique_ptr<BlockedBloomRuntimeFilter> merged_bloom;
+      for (size_t w = 0; w < collector->worker_keys.size(); ++w) {
+        WorkerKeyRfState& ws = collector->worker_keys[w][ki];
+        incompatible = incompatible || ws.incompatible;
+        total_nn += ws.non_null_count;
+        any_overflow = any_overflow || ws.overflowed;
+        any_bloom_failed = any_bloom_failed || ws.bloom_failed;
+        total_small = ChainSatAdd(total_small, ws.small_keys.size());
+        if (ws.has_minmax) {
+          if (!has_minmax) {
+            has_minmax = true;
+            lo = ws.lo;
+            hi = ws.hi;
+          } else {
+            lo = std::min(lo, ws.lo);
+            hi = std::max(hi, ws.hi);
+          }
+        }
+        if (ws.bloom != nullptr) {
+          if (!incompatible && !any_bloom_failed) {
+            if (!merged_bloom) {
+              merged_bloom = std::move(ws.bloom);
+            } else if (!merged_bloom->MergeOr(*ws.bloom)) {
+              any_bloom_failed = true;
+              merged_bloom.reset();
+            }
+          }
+          ws.bloom.reset();
+        }
+      }
+      if (incompatible) continue;
+
+      std::shared_ptr<const RuntimeFilterGroup> rf;
+      try {
+        if (total_nn == 0) {
+          std::vector<std::unique_ptr<RuntimeFilter>> parts;
+          parts.push_back(std::make_unique<RejectAllRuntimeFilter>());
+          rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
+        } else if (IsJoinChainIntRfType(ks.type)) {
+          if (!ks.is_unsigned && !any_overflow &&
+              total_small <= RuntimeFilterBuilder::kMaxExactKeys) {
+            RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxExactKeys);
+            builder.Reserve(total_small);
+            for (size_t w = 0; w < collector->worker_keys.size(); ++w) {
+              const auto& sk = collector->worker_keys[w][ki].small_keys;
+              if (!sk.empty()) builder.Observe(sk);
+            }
+            rf = builder.Build(/*allow_reject_all=*/false);
+          } else {
+            if (!any_bloom_failed && merged_bloom == nullptr && !any_overflow &&
+                ks.bloom_per_worker_bytes >= 64) {
+              merged_bloom = BlockedBloomRuntimeFilter::CreateBudgeted(
+                  total_small, ks.bloom_per_worker_bytes,
+                  ctx != nullptr ? &ctx->grant : nullptr,
+                  /*split_block=*/false);
+            }
+            if (!any_bloom_failed && merged_bloom != nullptr) {
+              for (size_t w = 0; w < collector->worker_keys.size(); ++w) {
+                for (int64_t v : collector->worker_keys[w][ki].small_keys) {
+                  merged_bloom->Insert(v);
+                }
+              }
+            }
+            std::vector<std::unique_ptr<RuntimeFilter>> parts;
+            if (!ks.is_unsigned && has_minmax) {
+              parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
+                  lo, hi, static_cast<size_t>(total_nn)));
+            }
+            if (!any_bloom_failed && merged_bloom != nullptr &&
+                merged_bloom->FinalizeOrDisable(
+                    BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+              parts.push_back(std::move(merged_bloom));
+            }
+            if (!parts.empty()) {
+              rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
+            }
+          }
+        } else if (ks.type == ValueType::kVarChar) {
+          if (!any_bloom_failed && merged_bloom != nullptr &&
+              merged_bloom->FinalizeOrDisable(
+                  BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+            rf = RuntimeFilterGroup::FromBlockedBloomString(
+                std::move(merged_bloom), /*case_insensitive=*/true,
+                static_cast<size_t>(total_nn));
+          }
+        }
+      } catch (...) {
+        rf.reset();
+      }
+      if (!rf || rf->empty()) continue;
+      if (IsJoinChainIntRfType(ks.type) && !rf->RejectsAll() &&
+          enable_dynamic_bypass) {
+        rf->EnableDynamicBypass();
+      }
+      for (const KeyRfTarget& t : ks.targets) {
+        if (!t.allow_attach || !t.target) continue;
+        if (!t.is_primary && !rf->RejectsAll() && t.probe_type != ks.type) {
+          continue;
+        }
+        if (t.target->AttachRuntimeFilter(rf, t.probe_col, ks.type)) {
+          t.target->AttributeRuntimeFilterWriter(collector->join_resource_id);
+        }
+      }
+    }
+  }
+
   Status PartitionStreamToSegments(
       PipelineContext* ctx, std::shared_ptr<PipelineSource>& src,
       std::vector<std::shared_ptr<PipelineOperator>>& ops,
-      std::span<const PartitionKeyColumn> key_spec,
-      std::vector<SpillSegmentId>* segs_out, std::vector<uint64_t>* counts_out,
-      std::vector<uint64_t>* bytes_out, uint64_t* total_rows_out) {
+      std::span<const PartitionKeyColumn> key_spec, size_t requested_part_dop,
+      StepRfCollector* rf_collector,
+      std::span<const std::unique_ptr<BlockedBloomRuntimeFilter>> probe_blooms,
+      bool drop_null_probe, std::vector<SpillSegmentId>* segs_out,
+      std::vector<uint64_t>* counts_out, std::vector<uint64_t>* bytes_out,
+      uint64_t* total_rows_out) {
     segs_out->assign(num_parts_, kInvalidSpillSegmentId);
     counts_out->assign(num_parts_, 0);
     bytes_out->assign(num_parts_, 0);
     *total_rows_out = 0;
 
-    RETURN_IF_FAIL(src->Open(ctx));
-    for (const auto& op : ops) {
-      RETURN_IF_FAIL(op->Open(ctx));
+    const size_t op_budget = ctx->OperatorBudgetBytes();
+    const bool pressure_or_forced =
+        ctx->grant.SpillRequested() ||
+        ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    const size_t part_dop = ComputeChainStreamPartitionDop(
+        ctx, src.get(), ops, std::max<size_t>(1, requested_part_dop));
+
+    if (rf_collector != nullptr) {
+      rf_collector->InitWorkers(part_dop);
     }
-    src->MarkObservedStarted();
-    for (const auto& op : ops) op->MarkObservedStarted();
 
-    std::vector<std::unique_ptr<SpillSegmentWriter>> writers(num_parts_);
-    std::vector<uint64_t> hashes;
-    std::vector<uint32_t> bucket_ids;
-    std::vector<uint32_t> phys_rows;
-    std::vector<uint32_t> scattered;
-    std::vector<size_t> counts(num_parts_ + 1, 0);
-    std::vector<size_t> cursors(num_parts_ + 1, 0);
-    std::string write_scratch;
+    // Determine staging budget: prefer lock-free per-worker staging when the
+    // budget holds >= 4 KiB per (worker, bucket), otherwise fall back to
+    // shared per-bucket staging (>= 2 KiB per bucket) to coalesce tiny slices
+    // without multiplying memory by `part_dop`.
+    const size_t total_stage_budget =
+        pressure_or_forced
+            ? 0
+            : (op_budget > 0 ? (op_budget / 4) : (size_t{16} << 20));
+    const size_t worker_stage_denom = ChainSatMul(part_dop, num_parts_);
+    const size_t worker_bucket_cap =
+        (total_stage_budget > 0 && worker_stage_denom > 0)
+            ? std::min(kChainStageMaxBucketBytes,
+                       total_stage_budget / worker_stage_denom)
+            : 0;
+    const bool use_worker_stage =
+        worker_bucket_cap >= kChainStageMinWorkerBucketBytes;
+    const size_t shared_bucket_cap =
+        (!use_worker_stage && total_stage_budget > 0)
+            ? std::min(kChainStageMaxBucketBytes,
+                       total_stage_budget / num_parts_)
+            : 0;
+    const bool use_shared_stage =
+        !use_worker_stage &&
+        shared_bucket_cap >= kChainStageMinSharedBucketBytes;
+    const size_t worker_total_stage_cap =
+        use_worker_stage ? ChainSatMul(num_parts_, worker_bucket_cap) : 0;
+    const size_t max_frame_bytes =
+        std::max<size_t>(write_io_buf_, size_t{4} << 10);
+
+    // Declared before `buckets` so SpillSegmentWriters free heap buffers
+    // before `writer_cache` releases its grant reservation.
+    std::optional<QueryMemoryGrant::LocalBatchCache> writer_cache;
+    if (!ctx->grant.Unlimited() && op_budget > 0) {
+      writer_cache.emplace(&ctx->grant, /*refill_bytes=*/0);
+    }
+    std::mutex writer_cache_mu;
+    std::unique_ptr<BucketOutput[]> buckets;
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          buckets = std::make_unique<BucketOutput[]>(num_parts_);
+          return Status::kSuccess;
+        },
+        "JoinPartitionChainSource bucket allocation failed"));
+    std::atomic<size_t> shared_staged_bytes{0};
+    const bool use_locks = part_dop > 1;
     const uint64_t mask = num_parts_ - 1;
+    const size_t scratch_trim_cap =
+        std::max<size_t>(size_t{256} << 10, ChainSatMul(write_io_buf_, 4));
 
-    TileArena pull_arena = MakePipelineWireArena();
-    TileView batch;
-    TileView scratch;
-    bool exhausted = false;
-    Status st = Status::kSuccess;
-    while (!exhausted) {
-      st = ctx->CheckCancelled();
-      if (!st.ok()) break;
-      batch.Reset();
-      scratch.Reset();
-      pull_arena.Reset();
-      StatusOr<bool> more =
-          src->NextTile(ctx, pull_arena, &batch, kDefaultVectorSize);
-      if (!more.HasValue()) {
-        st = more.GetStatus();
-        break;
+    auto ensure_writer_locked = [&](BucketOutput& bucket) -> Status {
+      if (bucket.writer != nullptr) return Status::kSuccess;
+      bool reserved = false;
+      if (writer_cache.has_value()) {
+        std::lock_guard<std::mutex> clock(writer_cache_mu);
+        reserved = writer_cache->Reserve(write_io_buf_);
       }
-      if (!more.Value()) break;
-      src->RecordObservedRows(batch.Size());
-      if (batch.Empty()) continue;
-      const TileView* cur = &batch;
-      if (!ops.empty()) {
-        st = ApplyChainStageOps(ctx, ops, pull_arena, &batch, &scratch, &cur,
-                                &exhausted);
+      auto w = std::make_unique<SpillSegmentWriter>(&ctx->spill_store,
+                                                    write_io_buf_);
+      const Status open_st = w->EnsureOpen();
+      if (!open_st.ok()) {
+        w.reset();
+        if (reserved && writer_cache.has_value()) {
+          std::lock_guard<std::mutex> clock(writer_cache_mu);
+          writer_cache->Release(write_io_buf_);
+        }
+        return open_st;
+      }
+      bucket.unreserved = writer_cache.has_value() && !reserved;
+      bucket.writer = std::move(w);
+      return Status::kSuccess;
+    };
+
+    auto trim_scratch = [&](std::string* scratch) noexcept {
+      scratch->clear();
+      if (scratch->capacity() > scratch_trim_cap) {
+        std::string().swap(*scratch);
+      }
+    };
+
+    auto write_tile_to_bucket = [&](size_t b, const TileView& tile,
+                                    uint64_t est_bytes,
+                                    std::string* scratch) -> Status {
+      if (tile.Empty()) return Status::kSuccess;
+      BucketOutput& bucket = buckets[b];
+      if (!use_locks || tile.Size() > kDefaultVectorSize) {
+        std::unique_lock<std::mutex> lock(bucket.mu, std::defer_lock);
+        if (use_locks) lock.lock();
+        RETURN_IF_FAIL(ensure_writer_locked(bucket));
+        const Status wt = WriteTile(bucket.writer.get(), tile, scratch);
+        trim_scratch(scratch);
+        RETURN_IF_FAIL(wt);
+        if (bucket.unreserved) RETURN_IF_FAIL(bucket.writer->Flush());
+        bucket.rows += tile.Size();
+        bucket.bytes += est_bytes;
+        return Status::kSuccess;
+      }
+      // Encode lock-free into the worker's scratch buffer, then acquire
+      // `bucket.mu` solely for the sequential writer append.
+      const Status enc_st = EncodeFramedChainTile(tile, scratch);
+      if (!enc_st.ok()) {
+        trim_scratch(scratch);
+        return enc_st;
+      }
+      Status wst = Status::kSuccess;
+      {
+        std::lock_guard<std::mutex> lock(bucket.mu);
+        wst = ensure_writer_locked(bucket);
+        if (wst.ok()) {
+          wst = bucket.writer->Write(scratch->data(), scratch->size());
+        }
+        if (wst.ok() && bucket.unreserved) {
+          wst = bucket.writer->Flush();
+        }
+        if (wst.ok()) {
+          bucket.rows += tile.Size();
+          bucket.bytes += est_bytes;
+        }
+      }
+      trim_scratch(scratch);
+      return wst;
+    };
+
+    auto flush_stage_to_bucket = [&](size_t b, ChainBucketStage* stage,
+                                     std::string* scratch) -> Status {
+      return EmitCoalescedChainStage(
+          stage, &ctx->grant, max_frame_bytes,
+          [&](const TileView& t, size_t est) -> Status {
+            return write_tile_to_bucket(b, t, static_cast<uint64_t>(est),
+                                        scratch);
+          });
+    };
+
+    auto sync_shared_delta = [&](size_t before, size_t after) noexcept {
+      if (after > before) {
+        shared_staged_bytes.fetch_add(after - before,
+                                      std::memory_order_relaxed);
+      } else if (before > after) {
+        shared_staged_bytes.fetch_sub(before - after,
+                                      std::memory_order_relaxed);
+      }
+    };
+
+    const bool has_probe_blooms = !probe_blooms.empty();
+
+    auto run_worker =
+        [&](size_t w, std::span<const std::shared_ptr<PipelineOperator>> w_ops,
+            bool parallel_pull, bool* exhausted_out) -> Status {
+      std::vector<uint64_t> hashes;
+      std::vector<uint32_t> bucket_ids;
+      std::vector<uint32_t> phys_rows;
+      std::vector<uint32_t> scattered;
+      std::vector<size_t> counts(num_parts_ + 1, 0);
+      std::vector<size_t> cursors(num_parts_ + 1, 0);
+      std::string write_scratch;
+      std::vector<std::unique_ptr<ChainBucketStage>> worker_stages;
+      if (use_worker_stage) {
+        worker_stages.resize(num_parts_);
+      }
+      size_t worker_staged_bytes = 0;
+
+      auto sync_worker_stage = [&](size_t b, size_t before) noexcept {
+        const size_t after =
+            worker_stages[b] ? worker_stages[b]->charged_bytes : 0;
+        if (after > before) {
+          worker_staged_bytes += (after - before);
+        } else if (before > after) {
+          worker_staged_bytes = worker_staged_bytes > (before - after)
+                                    ? (worker_staged_bytes - (before - after))
+                                    : 0;
+        }
+      };
+
+      auto flush_worker_bucket = [&](size_t b, bool retain_arena) -> Status {
+        if (!worker_stages[b] || worker_stages[b]->Empty()) {
+          if (!retain_arena && worker_stages[b]) {
+            const size_t before = worker_stages[b]->charged_bytes;
+            worker_stages[b]->Clear();
+            worker_stages[b].reset();
+            sync_worker_stage(b, before);
+          }
+          return Status::kSuccess;
+        }
+        const size_t before = worker_stages[b]->charged_bytes;
+        const Status fst =
+            flush_stage_to_bucket(b, worker_stages[b].get(), &write_scratch);
+        if (retain_arena && fst.ok() && !ctx->grant.SpillRequested()) {
+          worker_stages[b]->ResetForReuse(worker_bucket_cap);
+        } else {
+          worker_stages[b]->Clear();
+          worker_stages[b].reset();
+        }
+        sync_worker_stage(b, before);
+        return fst;
+      };
+
+      auto flush_all_worker_buckets = [&]() -> Status {
+        for (size_t b = 0; b < num_parts_; ++b) {
+          RETURN_IF_FAIL(flush_worker_bucket(b, /*retain_arena=*/false));
+        }
+        return Status::kSuccess;
+      };
+
+      ScopeExit clear_worker_stages([&]() noexcept {
+        for (auto& st : worker_stages) {
+          if (st) st->Clear();
+        }
+        worker_stages.clear();
+      });
+
+      TileArena pull_arena = MakePipelineWireArena();
+      TileView batch;
+      TileView scratch;
+      bool exhausted = false;
+      Status st = Status::kSuccess;
+      while (!exhausted) {
+        st = ctx->CheckCancelled();
         if (!st.ok()) break;
-      }
-      if (cur->Empty()) continue;
-      const uint32_t n = cur->Size();
-      for (const auto& key : key_spec) {
-        if (key.slot >= cur->ColumnCount()) {
-          st = StatusError(StatusCode::kInvalidArgument,
-                           "L12 join partition key slot out of range");
+        batch.Reset();
+        scratch.Reset();
+        pull_arena.Reset();
+        StatusOr<bool> more =
+            parallel_pull
+                ? src->NextTileParallel(ctx, w, pull_arena, &batch,
+                                        kDefaultVectorSize)
+                : src->NextTile(ctx, pull_arena, &batch, kDefaultVectorSize);
+        if (!more.HasValue()) {
+          st = more.GetStatus();
           break;
         }
-      }
-      if (!st.ok()) break;
-      hashes.resize(n);
-      bucket_ids.resize(n);
-      phys_rows.resize(n);
-      scattered.resize(n);
-      HashPartitionKeyTile(*cur, key_spec, hashes.data());
-      const uint32_t* base_sel = cur->SelectionData();
-      for (uint32_t r = 0; r < n; ++r) {
-        bucket_ids[r] = static_cast<uint32_t>(hashes[r] & mask);
-        phys_rows[r] = base_sel != nullptr ? base_sel[r] : r;
-      }
-      (void)ooc::ScatterRowIndicesWithSwc(num_parts_, bucket_ids, phys_rows,
-                                          &ctx->grant, counts.data(),
-                                          cursors.data(), scattered.data());
-      const uint64_t tile_bytes =
-          std::max<uint64_t>(EstimateTileMemoryBytes(*cur), uint64_t{n} * 16U);
-      for (size_t b = 0; b < num_parts_; ++b) {
-        const size_t start = counts[b];
-        const size_t len = counts[b + 1] - start;
-        if (len == 0) continue;
-        if (!writers[b]) {
-          auto w =
-              std::make_unique<SpillSegmentWriter>(&ctx->spill_store, io_buf_);
-          st = w->EnsureOpen();
+        if (!more.Value()) break;
+        src->RecordObservedRows(batch.Size());
+        if (batch.Empty()) continue;
+        const TileView* cur = &batch;
+        if (!w_ops.empty()) {
+          st = ApplyChainStageOps(ctx, w_ops, pull_arena, &batch, &scratch,
+                                  &cur, &exhausted);
           if (!st.ok()) break;
-          writers[b] = std::move(w);
         }
-        if (len == n) {
-          st = WriteTile(writers[b].get(), *cur, &write_scratch);
-        } else {
-          TileView sub = *cur;
-          sub.SetSelection(scattered.data() + start,
-                           static_cast<uint32_t>(len));
-          st = WriteTile(writers[b].get(), sub, &write_scratch);
+        if (cur->Empty()) continue;
+        const uint32_t n = cur->Size();
+        for (const auto& key : key_spec) {
+          if (key.slot >= cur->ColumnCount()) {
+            st = StatusError(StatusCode::kInvalidArgument,
+                             "L12 join partition key slot out of range");
+            break;
+          }
         }
         if (!st.ok()) break;
-        (*counts_out)[b] += len;
-        (*bytes_out)[b] += std::max<uint64_t>(1, (tile_bytes * len) / n);
-      }
-      if (!st.ok()) break;
-      *total_rows_out += n;
-    }
+        const uint8_t null_class = (rf_collector != nullptr || drop_null_probe)
+                                       ? ClassifyChainKeyNulls(*cur, key_spec)
+                                       : uint8_t{0};
+        if (drop_null_probe && null_class == 2) continue;
 
-    batch.Reset();
-    scratch.Reset();
-    pull_arena.ReleaseAll();
-    if (st.ok() && !exhausted) {
-      src->MarkObservedComplete();
-      for (const auto& op : ops) op->MarkObservedComplete();
+        hashes.resize(n);
+        bucket_ids.resize(n);
+        phys_rows.resize(n);
+        scattered.resize(n);
+        HashPartitionKeyTile(*cur, key_spec, hashes.data());
+        const uint32_t* base_sel = cur->SelectionData();
+
+        if (rf_collector != nullptr) {
+          ObserveStepRfTile(ctx, w, *cur, key_spec, hashes, base_sel,
+                            null_class, rf_collector);
+        }
+
+        if (drop_null_probe || has_probe_blooms) {
+          for (uint32_t r = 0; r < n; ++r) {
+            if (drop_null_probe && null_class == 1 &&
+                ChainRowHasNullKey(*cur, key_spec, r, base_sel)) {
+              bucket_ids[r] = ooc::kSwcSkipBucket;
+              continue;
+            }
+            bool rejected = false;
+            if (has_probe_blooms) {
+              const uint64_t h = hashes[r];
+              for (const auto& pb : probe_blooms) {
+                if (pb->RejectHash(h)) {
+                  rejected = true;
+                  break;
+                }
+              }
+            }
+            if (rejected) {
+              bucket_ids[r] = ooc::kSwcSkipBucket;
+              continue;
+            }
+            bucket_ids[r] = static_cast<uint32_t>(hashes[r] & mask);
+            phys_rows[r] = base_sel != nullptr ? base_sel[r] : r;
+          }
+        } else {
+          for (uint32_t r = 0; r < n; ++r) {
+            bucket_ids[r] = static_cast<uint32_t>(hashes[r] & mask);
+            phys_rows[r] = base_sel != nullptr ? base_sel[r] : r;
+          }
+        }
+        const size_t kept = ooc::ScatterRowIndicesWithSwc(
+            num_parts_, bucket_ids, phys_rows, &ctx->grant, counts.data(),
+            cursors.data(), scattered.data());
+        if (kept == 0) continue;
+
+        const uint64_t tile_bytes = std::max<uint64_t>(
+            EstimateTileMemoryBytes(*cur), uint64_t{n} * 16U);
+        TileView raw_cur = *cur;
+        raw_cur.ClearSelection();
+        const bool spill_now =
+            ctx->grant.SpillRequested() ||
+            ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+
+        for (size_t b = 0; b < num_parts_; ++b) {
+          const size_t start = counts[b];
+          const size_t len = counts[b + 1] - start;
+          if (len == 0) continue;
+          const uint64_t est = std::max<uint64_t>(1, (tile_bytes * len) / n);
+          const std::span<const uint32_t> slice_rows(scattered.data() + start,
+                                                     len);
+          auto write_direct = [&]() -> Status {
+            if (len == n) {
+              return write_tile_to_bucket(b, *cur, est, &write_scratch);
+            }
+            TileView sub = *cur;
+            sub.SetSelection(slice_rows.data(), static_cast<uint32_t>(len));
+            return write_tile_to_bucket(b, sub, est, &write_scratch);
+          };
+
+          if (spill_now || len >= kChainStageMaxRows ||
+              (!use_worker_stage && !use_shared_stage)) {
+            if (use_worker_stage && worker_stages[b] &&
+                !worker_stages[b]->Empty()) {
+              st = flush_worker_bucket(b, /*retain_arena=*/!spill_now);
+              if (!st.ok()) break;
+            } else if (spill_now && use_shared_stage) {
+              std::unique_ptr<ChainBucketStage> drained;
+              {
+                std::unique_lock<std::mutex> lock(buckets[b].mu,
+                                                  std::defer_lock);
+                if (use_locks) lock.lock();
+                if (buckets[b].stage) drained = std::move(buckets[b].stage);
+              }
+              if (drained) {
+                const size_t before = drained->charged_bytes;
+                st = flush_stage_to_bucket(b, drained.get(), &write_scratch);
+                drained->Clear();
+                sync_shared_delta(before, 0);
+                drained.reset();
+                if (!st.ok()) break;
+              }
+            }
+            st = write_direct();
+            if (!st.ok()) break;
+            continue;
+          }
+
+          if (use_worker_stage) {
+            if (est >= worker_bucket_cap) {
+              st = flush_worker_bucket(b, /*retain_arena=*/true);
+              if (st.ok()) st = write_direct();
+              if (!st.ok()) break;
+              continue;
+            }
+            if (worker_stages[b] && !worker_stages[b]->Empty() &&
+                (worker_stages[b]->rows + len > kChainStageMaxRows ||
+                 worker_stages[b]->col_count != cur->ColumnCount())) {
+              st = flush_worker_bucket(b, /*retain_arena=*/true);
+              if (!st.ok()) break;
+            }
+            while (worker_staged_bytes + est > worker_total_stage_cap) {
+              size_t victim = num_parts_;
+              size_t victim_bytes = 0;
+              for (size_t v = 0; v < num_parts_; ++v) {
+                const size_t cb =
+                    worker_stages[v] ? worker_stages[v]->charged_bytes : 0;
+                if (cb > victim_bytes) {
+                  victim_bytes = cb;
+                  victim = v;
+                }
+              }
+              if (victim == num_parts_) break;
+              st = flush_worker_bucket(victim, /*retain_arena=*/false);
+              if (!st.ok()) break;
+            }
+            if (!st.ok()) break;
+            if (!worker_stages[b]) {
+              worker_stages[b] = std::make_unique<ChainBucketStage>();
+            }
+            const size_t before = worker_stages[b]->charged_bytes;
+            if (!TryAppendChainSlice(
+                    worker_stages[b].get(), &ctx->grant, raw_cur, slice_rows,
+                    static_cast<size_t>(est), worker_bucket_cap)) {
+              sync_worker_stage(b, before);
+              st = flush_all_worker_buckets();
+              if (st.ok()) st = write_direct();
+              if (!st.ok()) break;
+              continue;
+            }
+            sync_worker_stage(b, before);
+            if (worker_stages[b]->ShouldFlush(worker_bucket_cap)) {
+              st = flush_worker_bucket(b, /*retain_arena=*/true);
+              if (!st.ok()) break;
+            }
+            continue;
+          }
+
+          // Shared per-bucket staging: lock briefly to append, move out when
+          // ready, and encode/write outside `bucket.mu`.
+          if (est >= shared_bucket_cap || len >= kChainStageFlushMinRows) {
+            st = write_direct();
+            if (!st.ok()) break;
+            continue;
+          }
+          std::unique_ptr<ChainBucketStage> to_flush;
+          bool direct_now = false;
+          {
+            std::unique_lock<std::mutex> lock(buckets[b].mu, std::defer_lock);
+            if (use_locks) lock.lock();
+            if (buckets[b].stage && !buckets[b].stage->Empty() &&
+                (buckets[b].stage->rows + len > kChainStageMaxRows ||
+                 buckets[b].stage->col_count != cur->ColumnCount())) {
+              to_flush = std::move(buckets[b].stage);
+            }
+            if (shared_staged_bytes.load(std::memory_order_relaxed) +
+                    static_cast<size_t>(est) >
+                total_stage_budget) {
+              if (!to_flush && buckets[b].stage && !buckets[b].stage->Empty()) {
+                to_flush = std::move(buckets[b].stage);
+              }
+              direct_now = true;
+            } else {
+              if (!buckets[b].stage) {
+                buckets[b].stage = std::make_unique<ChainBucketStage>();
+              }
+              const size_t before = buckets[b].stage->charged_bytes;
+              if (!TryAppendChainSlice(
+                      buckets[b].stage.get(), &ctx->grant, raw_cur, slice_rows,
+                      static_cast<size_t>(est), shared_bucket_cap)) {
+                sync_shared_delta(before, buckets[b].stage->charged_bytes);
+                if (buckets[b].stage->Empty()) {
+                  buckets[b].stage.reset();
+                } else if (!to_flush) {
+                  to_flush = std::move(buckets[b].stage);
+                }
+                direct_now = true;
+              } else {
+                sync_shared_delta(before, buckets[b].stage->charged_bytes);
+                if (buckets[b].stage->ShouldFlush(shared_bucket_cap) &&
+                    !to_flush) {
+                  to_flush = std::move(buckets[b].stage);
+                }
+              }
+            }
+          }
+          if (to_flush) {
+            const size_t before = to_flush->charged_bytes;
+            st = flush_stage_to_bucket(b, to_flush.get(), &write_scratch);
+            to_flush->Clear();
+            sync_shared_delta(before, 0);
+            to_flush.reset();
+            if (!st.ok()) break;
+          }
+          if (direct_now) {
+            st = write_direct();
+            if (!st.ok()) break;
+          }
+        }
+        if (!st.ok()) break;
+      }
+
+      batch.Reset();
+      scratch.Reset();
+      pull_arena.ReleaseAll();
+      if (exhausted_out != nullptr && exhausted) *exhausted_out = true;
+      if (st.ok() && use_worker_stage) {
+        st = flush_all_worker_buckets();
+      }
+      for (auto& op : w_ops) {
+        if (op) op->ReleaseScratch();
+      }
+      return st;
+    };
+
+    Status st = Status::kSuccess;
+    std::atomic<bool> any_exhausted{false};
+    if (part_dop > 1) {
+      RETURN_IF_FAIL(src->OpenParallel(ctx, part_dop));
+      const auto release_src_fn = [&]() noexcept {
+        if (src) {
+          for (size_t w = 0; w < part_dop; ++w) {
+            src->ReleaseParallelWorker(w);
+          }
+        }
+      };
+      ScopeExit release_src(release_src_fn);
+      ASSIGN_OR_RETURN(std::vector<OpVec>, worker_ops,
+                       BuildWorkerOpChains(ctx, ops, part_dop));
+      const auto release_wops_fn = [&]() noexcept {
+        for (auto& v : worker_ops) {
+          for (auto& op : v) {
+            if (op) op->ReleaseScratch();
+          }
+        }
+      };
+      ScopeExit release_wops(release_wops_fn);
+      src->MarkObservedStarted();
+      for (const auto& op : ops) op->MarkObservedStarted();
+      st = RunScopedParallelBranches(
+          ctx, part_dop, "JoinPartitionChainSource partition worker failed",
+          [&](size_t w) -> Status {
+            bool ex = false;
+            const Status wst =
+                run_worker(w, worker_ops[w], /*parallel_pull=*/true, &ex);
+            if (ex) any_exhausted.store(true, std::memory_order_relaxed);
+            return wst;
+          });
+      if (st.ok() && !any_exhausted.load(std::memory_order_relaxed)) {
+        src->MarkObservedComplete();
+        for (const auto& op : ops) op->MarkObservedComplete();
+      }
+      release_wops.Release();
+      release_wops_fn();
+      release_src.Release();
+      release_src_fn();
+    } else {
+      RETURN_IF_FAIL(src->Open(ctx));
+      for (const auto& op : ops) {
+        RETURN_IF_FAIL(op->Open(ctx));
+      }
+      src->MarkObservedStarted();
+      for (const auto& op : ops) op->MarkObservedStarted();
+      bool ex = false;
+      st = run_worker(0, ops, /*parallel_pull=*/false, &ex);
+      if (st.ok() && !ex) {
+        src->MarkObservedComplete();
+        for (const auto& op : ops) op->MarkObservedComplete();
+      }
     }
     for (const auto& op : ops) op->ReleaseScratch();
     ops.clear();
     src.reset();
 
+    // Flush any remaining shared staged tiles (single-threaded, all workers
+    // have joined), then finish and release every bucket writer.
+    std::string tail_scratch;
+    uint64_t total_rows = 0;
     for (size_t b = 0; b < num_parts_; ++b) {
-      if (!writers[b]) continue;
-      if (st.ok()) {
-        StatusOr<SpillSegmentId> seg = writers[b]->Finish();
-        if (!seg.HasValue()) {
-          st = seg.GetStatus();
-        } else {
-          (*segs_out)[b] = seg.Value();
+      BucketOutput& bucket = buckets[b];
+      if (bucket.stage) {
+        if (st.ok() && !bucket.stage->Empty()) {
+          st = flush_stage_to_bucket(b, bucket.stage.get(), &tail_scratch);
+        }
+        bucket.stage->Clear();
+        bucket.stage.reset();
+      }
+      if (bucket.writer != nullptr) {
+        const bool was_reserved =
+            writer_cache.has_value() && !bucket.unreserved;
+        if (st.ok()) {
+          StatusOr<SpillSegmentId> seg = bucket.writer->Finish();
+          if (!seg.HasValue()) {
+            st = seg.GetStatus();
+          } else {
+            (*segs_out)[b] = seg.Value();
+          }
+        }
+        bucket.writer.reset();
+        if (was_reserved) {
+          writer_cache->Release(write_io_buf_);
         }
       }
-      writers[b].reset();
+      (*counts_out)[b] = bucket.rows;
+      (*bytes_out)[b] = bucket.bytes;
+      total_rows += bucket.rows;
     }
+    *total_rows_out = total_rows;
     return st;
   }
 
@@ -4836,12 +6695,15 @@ class JoinPartitionChainSource final : public PipelineSource {
             return true;
           }
         }
+      } else if (!op->IsPassThrough() &&
+                 dynamic_cast<const RenameOp*>(op.get()) == nullptr) {
+        return true;
       }
     }
     return false;
   }
 
-  Status OpenImpl(PipelineContext* ctx) {
+  Status OpenImpl(PipelineContext* ctx, size_t worker_count, bool parallel) {
     if (!ctx || steps_.empty() || !probe_source_ ||
         (!sink_factory_ && steps_.size() < 2)) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -4857,38 +6719,214 @@ class JoinPartitionChainSource final : public PipelineSource {
     spill_store_ = &ctx->spill_store;
     spill_store_alive_ = ctx->spill_store.LifetimeToken();
 
-    const size_t op_budget = ctx->OperatorBudgetBytes();
-    if (op_budget >= (size_t{4} << 20)) {
-      num_parts_ = 16;
-      io_buf_ = size_t{16} << 10;
-    } else if (op_budget >= (size_t{512} << 10)) {
-      num_parts_ = 8;
-      io_buf_ = size_t{8} << 10;
-    } else if (op_budget >= (size_t{64} << 10)) {
-      num_parts_ = 4;
-      io_buf_ = size_t{4} << 10;
-    } else {
-      num_parts_ = 4;
-      io_buf_ = size_t{2} << 10;
+    for (auto& step : steps_) {
+      step.has_throwing_build_ops = HasPotentiallyThrowingOp(step.build_ops);
+      step.has_throwing_probe_ops = HasPotentiallyThrowingOp(step.probe_ops);
+      step.has_throwing_residual = step.orig_spec.residual_predicate &&
+                                   !SafeToReduceEvaluationCountWithSchema(
+                                       step.orig_spec.residual_predicate,
+                                       step.orig_spec.residual_schema);
     }
 
-    for (size_t i = 0; i < steps_.size(); ++i) {
+    const size_t op_budget = ctx->OperatorBudgetBytes();
+    const size_t layout_budget =
+        ctx->grant.Unlimited() ? 0 : std::max<size_t>(1, op_budget);
+    const size_t max_w = MaxParallelWorkers(ctx).value_or(worker_count);
+    const size_t exec_workers =
+        parallel
+            ? std::clamp<size_t>(worker_count, 1, std::max<size_t>(1, max_w))
+            : 1;
+    const size_t requested_part_dop =
+        std::max<size_t>(exec_workers, ctx->permitted_dop);
+    ComputeJoinChainPartitionLayout(layout_budget, estimated_build_bytes_,
+                                    estimated_ws_bytes_, exec_workers,
+                                    &num_parts_, &write_io_buf_, &read_io_buf_);
+
+    // Partition build sides in topological `build_stage_id` order so dynamic
+    // filters published by earlier builds reach later builds before they open.
+    std::vector<size_t> build_order(steps_.size());
+    std::iota(build_order.begin(), build_order.end(), size_t{0});
+    std::stable_sort(build_order.begin(), build_order.end(),
+                     [&](size_t a, size_t b) noexcept {
+                       return steps_[a].build_stage_id <
+                              steps_[b].build_stage_id;
+                     });
+
+    auto has_throwing_probe_range =
+        [&](size_t first, size_t last_inclusive) noexcept -> bool {
+      for (size_t j = first; j <= last_inclusive && j < steps_.size(); ++j) {
+        if (steps_[j].has_throwing_probe_ops) return true;
+      }
+      return false;
+    };
+    auto has_throwing_residual_range =
+        [&](size_t first, size_t last_exclusive) noexcept -> bool {
+      for (size_t j = first; j < last_exclusive && j < steps_.size(); ++j) {
+        if (steps_[j].has_throwing_residual) return true;
+      }
+      return false;
+    };
+
+    bool reject_all_probe = false;
+    bool drop_null_probe = false;
+    const size_t total_bloom_budget =
+        op_budget > 0 ? std::min<size_t>(op_budget / 64, size_t{16} << 20)
+                      : (size_t{1} << 20);
+
+    for (size_t ord = 0; ord < build_order.size(); ++ord) {
+      const size_t i = build_order[ord];
       JoinStep& step = steps_[i];
+      const OocHashJoinSpec& spec = step.orig_spec;
+      std::optional<StepRfCollector> rf_collector;
+      if (AllowsJoinChainProbeRf(spec)) {
+        const auto& build_cols =
+            spec.build_left ? spec.left_cols : spec.right_cols;
+        const Schema& build_schema =
+            spec.build_left ? spec.left_schema : spec.right_schema;
+        const size_t est_part_dop = ComputeChainStreamPartitionDop(
+            ctx, step.build_source.get(), step.build_ops, requested_part_dop);
+        const size_t est_keys = std::max<size_t>(
+            1, step.build_source->EstimatedRowCount().value_or(
+                   std::max<size_t>(1, spec.estimated_build_bytes / 64)));
+        const bool can_prune_probe =
+            !has_throwing_probe_range(/*first=*/1, /*last_inclusive=*/i) &&
+            !has_throwing_residual_range(/*first=*/0, /*last_exclusive=*/i);
+        const bool has_throwing_remaining_build = [&]() noexcept {
+          for (size_t k = ord + 1; k < build_order.size(); ++k) {
+            if (steps_[build_order[k]].has_throwing_build_ops) return true;
+          }
+          return false;
+        }();
+        auto can_attach_target =
+            [&](const std::shared_ptr<PipelineSource>& target) noexcept
+            -> bool {
+          if (!target) return false;
+          if (target.get() == probe_source_.get()) {
+            return !has_throwing_probe_range(0, i) &&
+                   !has_throwing_residual_range(0, i);
+          }
+          for (size_t j = 0; j < steps_.size(); ++j) {
+            if (steps_[j].build_source &&
+                target.get() == steps_[j].build_source.get()) {
+              return !steps_[j].has_throwing_build_ops &&
+                     (j >= i || (!has_throwing_probe_range(j + 1, i) &&
+                                 !has_throwing_residual_range(j, i)));
+            }
+          }
+          return !has_throwing_probe_range(0, i) &&
+                 !has_throwing_residual_range(0, i) &&
+                 !has_throwing_remaining_build;
+        };
+
+        StepRfCollector collector;
+        collector.join_resource_id = spec.join_resource_id;
+        auto add_target =
+            [&](size_t key_index, const std::shared_ptr<PipelineSource>& target,
+                slot_t probe_col, ValueType probe_type, bool is_primary) {
+              if (!target || key_index >= build_cols.size()) return;
+              const slot_t bcol = build_cols[key_index];
+              if (bcol >= build_schema.ColumnCount()) return;
+              const Column& col = build_schema.GetColumn(bcol);
+              if (!IsJoinChainIntRfType(col.Type()) &&
+                  col.Type() != ValueType::kVarChar) {
+                return;
+              }
+              KeyRfSpec* existing = nullptr;
+              for (auto& ks : collector.keys) {
+                if (ks.key_index == key_index) {
+                  existing = &ks;
+                  break;
+                }
+              }
+              if (existing == nullptr) {
+                collector.keys.push_back(KeyRfSpec{
+                    .key_index = key_index,
+                    .build_col = bcol,
+                    .type = col.Type(),
+                    .is_unsigned = col.IsUnsigned(),
+                    .small_key_cap = 0,
+                    .bloom_expected_keys = 0,
+                    .bloom_per_worker_bytes = 0,
+                    .targets = {},
+                });
+                existing = &collector.keys.back();
+              }
+              for (const auto& t : existing->targets) {
+                if (t.target == target && t.probe_col == probe_col) return;
+              }
+              existing->targets.push_back(KeyRfTarget{
+                  .target = target,
+                  .probe_col = probe_col,
+                  .probe_type = probe_type,
+                  .is_primary = is_primary,
+                  .allow_attach = can_attach_target(target),
+              });
+            };
+        if (spec.runtime_filter_probe_target &&
+            spec.runtime_filter_probe_col.has_value()) {
+          add_target(0, spec.runtime_filter_probe_target,
+                     *spec.runtime_filter_probe_col,
+                     spec.runtime_filter_probe_type, /*is_primary=*/true);
+        }
+        for (const auto& b : spec.runtime_filter_bindings) {
+          const auto target = b.probe_target ? b.probe_target
+                                             : spec.runtime_filter_probe_target;
+          add_target(b.key_index, target, b.probe_leaf_col, b.probe_type,
+                     /*is_primary=*/false);
+        }
+        if (can_prune_probe) {
+          drop_null_probe = true;
+          collector.collect_partition_bloom = true;
+        }
+        const size_t total_blooms =
+            collector.keys.size() +
+            (collector.collect_partition_bloom ? size_t{1} : size_t{0});
+        const size_t per_worker_bloom =
+            total_blooms > 0
+                ? std::bit_floor(total_bloom_budget /
+                                 ChainSatMul(total_blooms, est_part_dop))
+                : 0;
+        const size_t small_cap =
+            op_budget > 0
+                ? std::min<size_t>(
+                      RuntimeFilterBuilder::kMaxExactKeys,
+                      std::max<size_t>(
+                          64, (op_budget / 64) /
+                                  ChainSatMul(est_part_dop, sizeof(int64_t))))
+                : RuntimeFilterBuilder::kMaxExactKeys;
+        collector.part_bloom_expected_keys = est_keys;
+        collector.part_bloom_per_worker_bytes = per_worker_bloom;
+        for (auto& ks : collector.keys) {
+          ks.small_key_cap = small_cap;
+          ks.bloom_expected_keys = est_keys;
+          ks.bloom_per_worker_bytes = per_worker_bloom;
+        }
+        if (collector.collect_partition_bloom || !collector.keys.empty()) {
+          rf_collector.emplace(std::move(collector));
+        }
+      }
+
       uint64_t total_build_rows = 0;
-      RETURN_IF_FAIL(PartitionStreamToSegments(
+      const Status part_st = PartitionStreamToSegments(
           ctx, step.build_source, step.build_ops, step.build_key_spec,
-          &step.build_segs, &step.build_counts, &step.build_bytes,
-          &total_build_rows));
+          requested_part_dop, rf_collector ? &*rf_collector : nullptr,
+          /*probe_blooms=*/{}, /*drop_null_probe=*/false, &step.build_segs,
+          &step.build_counts, &step.build_bytes, &total_build_rows);
+      if (!part_st.ok()) {
+        if (rf_collector) rf_collector->ReleaseAll();
+        return part_st;
+      }
       if (total_build_rows == 0 && (step.orig_spec.kind == JoinKind::kInner ||
                                     step.orig_spec.kind == JoinKind::kSemi)) {
-        bool has_throwing_op = HasPotentiallyThrowingOp(steps_[0].probe_ops);
-        for (size_t j = i + 1; !has_throwing_op && j < steps_.size(); ++j) {
-          has_throwing_op = HasPotentiallyThrowingOp(steps_[j].build_ops);
-        }
-        for (size_t j = 1; !has_throwing_op && j <= i; ++j) {
-          has_throwing_op = HasPotentiallyThrowingOp(steps_[j].probe_ops);
+        bool has_throwing_op =
+            has_throwing_probe_range(0, i) || has_throwing_residual_range(0, i);
+        for (size_t k = ord + 1; !has_throwing_op && k < build_order.size();
+             ++k) {
+          has_throwing_op = steps_[build_order[k]].has_throwing_build_ops;
         }
         if (!has_throwing_op) {
+          if (rf_collector) rf_collector->ReleaseAll();
+          probe_blooms_.clear();
           for (size_t j = 0; j < steps_.size(); ++j) {
             for (size_t p = 0; p < steps_[j].build_segs.size(); ++p) {
               SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
@@ -4906,33 +6944,145 @@ class JoinPartitionChainSource final : public PipelineSource {
           probe_segs_.assign(num_parts_, kInvalidSpillSegmentId);
           probe_counts_.assign(num_parts_, 0);
           probe_bytes_.assign(num_parts_, 0);
-          next_part_ = num_parts_;
+          part_order_.clear();
+          lanes_.clear();
+          next_part_.store(num_parts_, std::memory_order_release);
           opened_ = true;
+          parallel_opened_ = parallel;
           return Status::kSuccess;
         }
       }
+      if (rf_collector) {
+        FinalizeAndPublishStepRf(ctx, &*rf_collector, &reject_all_probe);
+      }
     }
 
-    uint64_t total_probe_rows = 0;
-    RETURN_IF_FAIL(PartitionStreamToSegments(
-        ctx, probe_source_, steps_[0].probe_ops, probe_key_spec_, &probe_segs_,
-        &probe_counts_, &probe_bytes_, &total_probe_rows));
+    if (reject_all_probe && !steps_[0].has_throwing_probe_ops) {
+      probe_segs_.assign(num_parts_, kInvalidSpillSegmentId);
+      probe_counts_.assign(num_parts_, 0);
+      probe_bytes_.assign(num_parts_, 0);
+      steps_[0].probe_ops.clear();
+      probe_source_.reset();
+    } else if (reject_all_probe) {
+      // Throwing ops on step 0's probe input must still execute on every row
+      // even though no non-NULL build key can match.
+      probe_segs_.assign(num_parts_, kInvalidSpillSegmentId);
+      probe_counts_.assign(num_parts_, 0);
+      probe_bytes_.assign(num_parts_, 0);
+      RETURN_IF_FAIL(probe_source_->Open(ctx));
+      for (const auto& op : steps_[0].probe_ops) {
+        RETURN_IF_FAIL(op->Open(ctx));
+      }
+      TileArena pull_arena = MakePipelineWireArena();
+      TileView batch;
+      TileView scratch;
+      bool exhausted = false;
+      while (!exhausted) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+        batch.Reset();
+        scratch.Reset();
+        pull_arena.Reset();
+        ASSIGN_OR_RETURN(bool, more,
+                         probe_source_->NextTile(ctx, pull_arena, &batch,
+                                                 kDefaultVectorSize));
+        if (!more) break;
+        probe_source_->RecordObservedRows(batch.Size());
+        if (batch.Empty()) continue;
+        const TileView* cur = &batch;
+        RETURN_IF_FAIL(ApplyChainStageOps(ctx, steps_[0].probe_ops, pull_arena,
+                                          &batch, &scratch, &cur, &exhausted));
+      }
+      batch.Reset();
+      scratch.Reset();
+      pull_arena.ReleaseAll();
+      for (const auto& op : steps_[0].probe_ops) op->ReleaseScratch();
+      steps_[0].probe_ops.clear();
+      probe_source_.reset();
+    } else {
+      uint64_t total_probe_rows = 0;
+      const Status probe_part_st = PartitionStreamToSegments(
+          ctx, probe_source_, steps_[0].probe_ops, probe_key_spec_,
+          requested_part_dop, /*rf_collector=*/nullptr, probe_blooms_,
+          drop_null_probe, &probe_segs_, &probe_counts_, &probe_bytes_,
+          &total_probe_rows);
+      probe_blooms_.clear();
+      RETURN_IF_FAIL(probe_part_st);
+    }
+    probe_blooms_.clear();
 
-    for (size_t i = 1; i < steps_.size(); ++i) {
-      for (const auto& op : steps_[i].probe_ops) {
+    part_order_.resize(num_parts_);
+    std::iota(part_order_.begin(), part_order_.end(), size_t{0});
+    if (parallel && num_parts_ > 1) {
+      std::vector<uint64_t> part_weight(num_parts_, 0);
+      for (size_t p = 0; p < num_parts_; ++p) {
+        uint64_t w = probe_bytes_[p];
+        for (const auto& step : steps_) {
+          if (p < step.build_bytes.size()) w += step.build_bytes[p];
+        }
+        part_weight[p] = w;
+      }
+      std::stable_sort(part_order_.begin(), part_order_.end(),
+                       [&](size_t a, size_t b) noexcept {
+                         return part_weight[a] > part_weight[b];
+                       });
+    }
+
+    const size_t lane_count = std::min(exec_workers, num_parts_);
+    lanes_.clear();
+    lanes_.reserve(lane_count);
+    for (size_t w = 0; w < lane_count; ++w) {
+      auto lane = std::make_unique<WorkerLane>();
+      lane->step_probe_ops.resize(steps_.size());
+      lanes_.push_back(std::move(lane));
+    }
+    if (lane_count == 1) {
+      for (size_t i = 1; i < steps_.size(); ++i) {
+        for (const auto& op : steps_[i].probe_ops) {
+          RETURN_IF_FAIL(op->Open(ctx));
+          op->MarkObservedStarted();
+        }
+        lanes_[0]->step_probe_ops[i] = std::move(steps_[i].probe_ops);
+      }
+      for (const auto& op : post_join_ops_) {
         RETURN_IF_FAIL(op->Open(ctx));
         op->MarkObservedStarted();
       }
+      lanes_[0]->post_join_ops = std::move(post_join_ops_);
+    } else {
+      for (size_t i = 1; i < steps_.size(); ++i) {
+        for (const auto& op : steps_[i].probe_ops) {
+          op->MarkObservedStarted();
+        }
+        ASSIGN_OR_RETURN(
+            std::vector<OpVec>, cloned,
+            BuildWorkerOpChains(ctx, steps_[i].probe_ops, lane_count));
+        for (size_t w = 0; w < lane_count; ++w) {
+          lanes_[w]->step_probe_ops[i] = std::move(cloned[w]);
+        }
+        steps_[i].probe_ops.clear();
+      }
+      for (const auto& op : post_join_ops_) {
+        op->MarkObservedStarted();
+      }
+      ASSIGN_OR_RETURN(std::vector<OpVec>, cloned_post,
+                       BuildWorkerOpChains(ctx, post_join_ops_, lane_count));
+      for (size_t w = 0; w < lane_count; ++w) {
+        lanes_[w]->post_join_ops = std::move(cloned_post[w]);
+      }
+      post_join_ops_.clear();
     }
-    for (const auto& op : post_join_ops_) {
-      RETURN_IF_FAIL(op->Open(ctx));
-      op->MarkObservedStarted();
+
+    if (parallel) {
+      retry_parts_.reserve(num_parts_);
     }
+    next_part_.store(0, std::memory_order_release);
+    failed_.store(false, std::memory_order_release);
     opened_ = true;
+    parallel_opened_ = parallel;
     return Status::kSuccess;
   }
 
-  void DropPartitionSegments(size_t p) noexcept {
+  void DropBuildSegments(size_t p) noexcept {
     for (auto& step : steps_) {
       if (p < step.build_segs.size() &&
           step.build_segs[p] != kInvalidSpillSegmentId) {
@@ -4941,6 +7091,9 @@ class JoinPartitionChainSource final : public PipelineSource {
         step.build_segs[p] = kInvalidSpillSegmentId;
       }
     }
+  }
+
+  void DropProbeSegment(size_t p) noexcept {
     if (p < probe_segs_.size() && probe_segs_[p] != kInvalidSpillSegmentId) {
       SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
                                      probe_segs_[p]);
@@ -4948,44 +7101,73 @@ class JoinPartitionChainSource final : public PipelineSource {
     }
   }
 
-  void ReleaseActivePartition() noexcept {
-    if (!active_source_ && active_local_jcs_.empty() &&
-        !active_probe_part_.has_value()) {
+  void DropPartitionSegments(size_t p) noexcept {
+    DropBuildSegments(p);
+    DropProbeSegment(p);
+  }
+
+  std::optional<size_t> ClaimNextPartition(bool is_parallel) {
+    if (is_parallel) {
+      std::lock_guard<std::mutex> lock(retry_mu_);
+      if (!retry_parts_.empty()) {
+        const size_t p = retry_parts_.back();
+        retry_parts_.pop_back();
+        return p;
+      }
+    }
+    const size_t pos = next_part_.fetch_add(1, std::memory_order_acq_rel);
+    if (pos >= part_order_.size()) return std::nullopt;
+    return part_order_[pos];
+  }
+
+  void RequeuePartition(size_t p) noexcept {
+    try {
+      std::lock_guard<std::mutex> lock(retry_mu_);
+      retry_parts_.push_back(p);
+    } catch (...) {
+      failed_.store(true, std::memory_order_release);
+    }
+  }
+
+  void ReleaseLanePartition(WorkerLane& lane) noexcept {
+    if (!lane.active_source && lane.active_local_jcs.empty() &&
+        !lane.active_probe_part.has_value() && !lane.has_live_partition) {
       return;
     }
-    active_source_.reset();
-    for (auto& jc : active_local_jcs_) {
-      if (jc) jc->ReleaseResidentMemory();
-    }
-    active_local_jcs_.clear();
-    if (active_probe_part_.has_value()) {
-      const size_t p = *active_probe_part_;
-      if (p < probe_segs_.size() && probe_segs_[p] != kInvalidSpillSegmentId) {
-        SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
-                                       probe_segs_[p]);
-        probe_segs_[p] = kInvalidSpillSegmentId;
-      }
-      active_probe_part_.reset();
+    lane.active_source.reset();
+    ReleaseLocalJcs(lane.active_local_jcs);
+    if (lane.active_probe_part.has_value()) {
+      DropProbeSegment(*lane.active_probe_part);
+      lane.active_probe_part.reset();
     }
     if (!sink_factory_) {
-      for (size_t i = 1; i < steps_.size(); ++i) {
-        for (auto& op : steps_[i].probe_ops) {
+      for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
+        for (auto& op : lane.step_probe_ops[i]) {
           if (op) op->ReleaseScratch();
         }
       }
-      for (auto& op : post_join_ops_) {
+      for (auto& op : lane.post_join_ops) {
         if (op) op->ReleaseScratch();
       }
     }
-    if (live_partitions_ > 0) --live_partitions_;
-    if (telemetry_) {
-      telemetry_->partitions_released.fetch_add(1, std::memory_order_relaxed);
+    if (lane.has_live_partition) {
+      lane.has_live_partition = false;
+      live_partitions_.fetch_sub(1, std::memory_order_relaxed);
+      if (telemetry_) {
+        telemetry_->partitions_released.fetch_add(1, std::memory_order_relaxed);
+      }
     }
   }
 
   void ReleaseAll() noexcept {
-    ReleaseActivePartition();
-    live_partitions_ = 0;
+    for (size_t w = 0; w < lanes_.size(); ++w) {
+      ReleaseParallelWorker(w);
+    }
+    lanes_.clear();
+    live_partitions_.store(0, std::memory_order_relaxed);
+    probe_blooms_.clear();
+    retry_parts_.clear();
+    part_order_.clear();
     for (size_t p = 0; p < num_parts_; ++p) {
       DropPartitionSegments(p);
     }
@@ -5017,10 +7199,119 @@ class JoinPartitionChainSource final : public PipelineSource {
     jcs.clear();
   }
 
-  Status OpenNextPartition(PipelineContext* ctx) {
-    while (next_part_ < num_parts_) {
+  StatusOr<bool> NextTileForLane(PipelineContext* ctx, size_t worker_id,
+                                 TileArena& arena, TileView* out,
+                                 size_t max_rows, bool is_parallel) {
+    out->Reset();
+    if (!opened_) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "JoinPartitionChainSource used before Open");
+    }
+    if (!is_parallel && !fatal_error_.ok()) {
+      return fatal_error_;
+    }
+    if (worker_id >= lanes_.size() || !lanes_[worker_id]) {
+      return false;
+    }
+    if (is_parallel && failed_.load(std::memory_order_acquire)) {
+      ReleaseParallelWorker(worker_id);
+      return false;
+    }
+    WorkerLane& lane = *lanes_[worker_id];
+    if (lane.released.load(std::memory_order_acquire) != 0) {
+      return false;
+    }
+    std::optional<PipelineEvaluationContext> eval_ctx;
+    std::optional<ScopedThreadEvaluationContext> eval_guard;
+    if (is_parallel && ctx != nullptr && ctx->subquery_executor &&
+        ActiveThreadEvaluationContext() == nullptr) {
+      eval_ctx.emplace(ctx);
+      eval_guard.emplace(&*eval_ctx);
+    }
+    auto handle_error = [&](const Status& st) -> StatusOr<bool> {
+      out->Reset();
+      if (is_parallel) {
+        if (st.GetCode() != StatusCode::kMemoryLimitExceeded) {
+          failed_.store(true, std::memory_order_release);
+          ReleaseParallelWorker(worker_id);
+        }
+        return st;
+      }
+      fatal_error_ = st;
+      ReleaseAll();
+      return st;
+    };
+    for (;;) {
+      if (!lane.active_source) {
+        if (is_parallel && failed_.load(std::memory_order_acquire)) {
+          ReleaseParallelWorker(worker_id);
+          return false;
+        }
+        const Status open_st = OpenNextPartition(ctx, lane, is_parallel);
+        if (!open_st.ok()) return handle_error(open_st);
+        if (!lane.active_source) {
+          if (is_parallel && max_rows > 0) ReleaseParallelWorker(worker_id);
+          return false;
+        }
+      }
+      if (const Status cancel_st = ctx->CheckCancelled(); !cancel_st.ok()) {
+        out->Reset();
+        if (is_parallel) {
+          failed_.store(true, std::memory_order_release);
+          ReleaseParallelWorker(worker_id);
+          return cancel_st;
+        }
+        fatal_error_ = cancel_st;
+        ReleaseAll();
+        return cancel_st;
+      }
+      if (!sink_factory_ && !lane.post_join_ops.empty()) {
+        TileView batch;
+        TileView scratch;
+        StatusOr<bool> more =
+            lane.active_source->NextTile(ctx, arena, &batch, max_rows);
+        if (!more.HasValue()) return handle_error(more.GetStatus());
+        if (!more.Value()) {
+          ReleaseLanePartition(lane);
+          continue;
+        }
+        if (batch.Empty()) continue;
+        const TileView* cur = &batch;
+        bool exhausted = false;
+        const Status op_st = ApplyChainStageOps(
+            ctx, lane.post_join_ops, arena, &batch, &scratch, &cur, &exhausted);
+        if (!op_st.ok()) return handle_error(op_st);
+        if (exhausted) {
+          ReleaseLanePartition(lane);
+          if (cur->Empty()) continue;
+        }
+        if (!cur->Empty()) {
+          *out = *cur;
+          RecordObservedRows(out->Size());
+          return true;
+        }
+        continue;
+      }
+      StatusOr<bool> more =
+          lane.active_source->NextTile(ctx, arena, out, max_rows);
+      if (!more.HasValue()) return handle_error(more.GetStatus());
+      if (!more.Value()) {
+        ReleaseLanePartition(lane);
+        continue;
+      }
+      if (!out->Empty()) {
+        RecordObservedRows(out->Size());
+        return true;
+      }
+    }
+  }
+
+  Status OpenNextPartition(PipelineContext* ctx, WorkerLane& lane,
+                           bool is_parallel) {
+    while (const std::optional<size_t> p_opt =
+               ClaimNextPartition(is_parallel)) {
       RETURN_IF_FAIL(ctx->CheckCancelled());
-      const size_t p = next_part_++;
+      const size_t p = *p_opt;
       const uint64_t p_cnt = probe_counts_[p];
       bool all_empty = (p_cnt == 0);
       bool empty_inner_semi_seen = false;
@@ -5042,7 +7333,13 @@ class JoinPartitionChainSource final : public PipelineSource {
           if (!empty_inner_semi_seen) {
             empty_inner_semi_seen = true;
             for (size_t j = 1; j <= i; ++j) {
-              if (HasPotentiallyThrowingOp(steps_[j].probe_ops)) {
+              if (steps_[j].has_throwing_probe_ops) {
+                has_throwing_step_probe = true;
+                break;
+              }
+            }
+            for (size_t j = 0; !has_throwing_step_probe && j < i; ++j) {
+              if (steps_[j].has_throwing_residual) {
                 has_throwing_step_probe = true;
                 break;
               }
@@ -5064,20 +7361,37 @@ class JoinPartitionChainSource final : public PipelineSource {
         continue;
       }
 
+      const uint64_t live =
+          live_partitions_.fetch_add(1, std::memory_order_relaxed) + 1;
       ctx->partition_chain_partitions.fetch_add(1, std::memory_order_relaxed);
       if (telemetry_) {
         telemetry_->partitions_executed.fetch_add(1, std::memory_order_relaxed);
-        ++live_partitions_;
-        UpdateMax(telemetry_->peak_live_partitions, live_partitions_);
+        UpdateMax(telemetry_->peak_live_partitions, live);
         UpdateMax(telemetry_->peak_partition_bytes,
                   total_build_bytes + probe_bytes_[p]);
       }
+      lane.has_live_partition = true;
+
+      auto fail_partition = [&](Status st) -> Status {
+        ReleaseLanePartition(lane);
+        if (is_parallel && st.GetCode() == StatusCode::kMemoryLimitExceeded) {
+          // Retain partition spill segments so a post-reclaim retry can rerun
+          // `p` without losing rows.
+          RequeuePartition(p);
+        } else {
+          DropPartitionSegments(p);
+        }
+        return st;
+      };
 
       std::vector<std::shared_ptr<OocHashJoinContext>> local_jcs;
       local_jcs.reserve(steps_.size());
       for (size_t i = 0; i < steps_.size(); ++i) {
         JoinStep& step = steps_[i];
         OocHashJoinSpec local_spec = step.orig_spec;
+        // Full-build dynamic filters were already published to scan targets
+        // and applied via `probe_blooms_` before partitioning the probe stream;
+        // per-partition builds read already-spilled partition segments.
         local_spec.dynamic_filter = false;
         local_spec.runtime_filter_probe_target.reset();
         local_spec.runtime_filter_probe_col.reset();
@@ -5108,7 +7422,7 @@ class JoinPartitionChainSource final : public PipelineSource {
           build_st = local_build.Init(ctx, 1);
           if (build_st.ok() && step.build_segs[p] != kInvalidSpillSegmentId) {
             auto brdr = std::make_unique<SpillSegmentReader>(
-                &ctx->spill_store, step.build_segs[p], io_buf_);
+                &ctx->spill_store, step.build_segs[p], read_io_buf_);
             build_st = brdr->Open();
             if (build_st.ok()) {
               TileArena build_arena = MakePipelineWireArena();
@@ -5140,10 +7454,13 @@ class JoinPartitionChainSource final : public PipelineSource {
               build_arena.ReleaseAll();
             }
             brdr.reset();
-            // R10: drop build segment p immediately after feeding local build.
-            SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
-                                           step.build_segs[p]);
-            step.build_segs[p] = kInvalidSpillSegmentId;
+            if (!is_parallel) {
+              // R10: drop build segment p immediately after feeding local
+              // build.
+              SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                             step.build_segs[p]);
+              step.build_segs[p] = kInvalidSpillSegmentId;
+            }
           }
           if (build_st.ok()) {
             build_st = local_build.Combine(ctx);
@@ -5159,8 +7476,7 @@ class JoinPartitionChainSource final : public PipelineSource {
         if (!build_st.ok()) {
           local_jc->ReleaseResidentMemory();
           ReleaseLocalJcs(local_jcs);
-          DropPartitionSegments(p);
-          return build_st;
+          return fail_partition(std::move(build_st));
         }
         local_jcs.push_back(std::move(local_jc));
       }
@@ -5170,14 +7486,14 @@ class JoinPartitionChainSource final : public PipelineSource {
               ? std::shared_ptr<PipelineSource>(
                     std::make_shared<TileSegmentReaderSource>(
                         &ctx->spill_store, probe_segs_[p], p_cnt,
-                        probe_bytes_[p], io_buf_))
+                        probe_bytes_[p], read_io_buf_))
               : std::shared_ptr<PipelineSource>(
                     std::make_shared<EmptyPipelineSource>());
       for (size_t i = 0; i < steps_.size(); ++i) {
         probe_cur = std::make_shared<OocAdaptiveHashProbeSource>(
             local_jcs[i], std::move(probe_cur),
             i == 0 ? std::vector<std::shared_ptr<PipelineOperator>>{}
-                   : steps_[i].probe_ops,
+                   : lane.step_probe_ops[i],
             "JoinChainProbe");
       }
 
@@ -5186,40 +7502,43 @@ class JoinPartitionChainSource final : public PipelineSource {
         if (!probe_st.ok()) {
           probe_cur.reset();
           ReleaseLocalJcs(local_jcs);
-          DropPartitionSegments(p);
-          for (size_t i = 1; i < steps_.size(); ++i) {
-            for (const auto& op : steps_[i].probe_ops) op->ReleaseScratch();
+          for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
+            for (const auto& op : lane.step_probe_ops[i]) op->ReleaseScratch();
           }
-          return probe_st;
+          return fail_partition(probe_st);
         }
-        active_local_jcs_ = std::move(local_jcs);
-        active_probe_part_ = p;
-        active_source_ = std::move(probe_cur);
+        if (is_parallel) DropBuildSegments(p);
+        lane.active_local_jcs = std::move(local_jcs);
+        lane.active_probe_part = p;
+        lane.active_source = std::move(probe_cur);
         return Status::kSuccess;
       }
 
-      StatusOr<std::shared_ptr<PipelineSink>> sink_or =
-          sink_factory_(ctx, p, /*skew_fallback=*/false);
+      StatusOr<std::shared_ptr<PipelineSink>> sink_or(nullptr);
+      if (is_parallel) {
+        std::lock_guard<std::mutex> lock(factory_mu_);
+        sink_or = sink_factory_(ctx, p, /*skew_fallback=*/false);
+      } else {
+        sink_or = sink_factory_(ctx, p, /*skew_fallback=*/false);
+      }
       if (!sink_or.HasValue()) {
         probe_cur.reset();
         ReleaseLocalJcs(local_jcs);
-        DropPartitionSegments(p);
-        return sink_or.GetStatus();
+        return fail_partition(sink_or.GetStatus());
       }
       std::shared_ptr<PipelineSink> sink = std::move(sink_or.Value());
       if (!sink) {
         probe_cur.reset();
         ReleaseLocalJcs(local_jcs);
-        DropPartitionSegments(p);
-        return StatusError(StatusCode::kInvalidArgument,
-                           "L12 join chain sink factory returned null");
+        return fail_partition(
+            StatusError(StatusCode::kInvalidArgument,
+                        "L12 join chain sink factory returned null"));
       }
       Status init_st = sink->Init(ctx, 1);
       if (!init_st.ok()) {
         probe_cur.reset();
         ReleaseLocalJcs(local_jcs);
-        DropPartitionSegments(p);
-        return init_st;
+        return fail_partition(std::move(init_st));
       }
       {
         Status probe_st = probe_cur->Open(ctx);
@@ -5243,8 +7562,8 @@ class JoinPartitionChainSource final : public PipelineSource {
             if (!more.Value()) break;
             if (batch.Empty()) continue;
             const TileView* cur = &batch;
-            if (!post_join_ops_.empty()) {
-              probe_st = ApplyChainStageOps(ctx, post_join_ops_, feed_arena,
+            if (!lane.post_join_ops.empty()) {
+              probe_st = ApplyChainStageOps(ctx, lane.post_join_ops, feed_arena,
                                             &batch, &scratch, &cur, &exhausted);
               if (!probe_st.ok()) break;
             }
@@ -5263,39 +7582,56 @@ class JoinPartitionChainSource final : public PipelineSource {
           batch.Reset();
           scratch.Reset();
           feed_arena.ReleaseAll();
-          for (const auto& op : post_join_ops_) op->ReleaseScratch();
-          for (size_t i = 1; i < steps_.size(); ++i) {
-            for (const auto& op : steps_[i].probe_ops) op->ReleaseScratch();
+          for (const auto& op : lane.post_join_ops) op->ReleaseScratch();
+          for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
+            for (const auto& op : lane.step_probe_ops[i]) op->ReleaseScratch();
           }
         }
-        // R10: release local probes, hash tables, and probe segment p before
-        // finalizing the downstream sink.
+        // R10: release local probes and hash tables before finalizing the
+        // downstream sink.
         probe_cur.reset();
         ReleaseLocalJcs(local_jcs);
-        if (probe_segs_[p] != kInvalidSpillSegmentId) {
-          SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
-                                         probe_segs_[p]);
-          probe_segs_[p] = kInvalidSpillSegmentId;
+        if (!is_parallel) DropProbeSegment(p);
+        if (!probe_st.ok()) {
+          sink.reset();
+          return fail_partition(std::move(probe_st));
         }
-        RETURN_IF_FAIL(probe_st);
       }
 
-      RETURN_IF_FAIL(sink->Combine(ctx));
-      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, out_src,
-                       sink->Finalize(ctx));
-      sink.reset();
-      if (!out_src) {
-        return StatusError(StatusCode::kRuntimeError,
-                           "L12 join chain Finalize returned null source");
+      Status comb_st = sink->Combine(ctx);
+      if (!comb_st.ok()) {
+        sink.reset();
+        return fail_partition(std::move(comb_st));
       }
-      RETURN_IF_FAIL(out_src->Open(ctx));
-      active_source_ = std::move(out_src);
+      StatusOr<std::shared_ptr<PipelineSource>> out_src_or =
+          sink->Finalize(ctx);
+      sink.reset();
+      if (!out_src_or.HasValue()) {
+        return fail_partition(out_src_or.GetStatus());
+      }
+      std::shared_ptr<PipelineSource> out_src = std::move(out_src_or.Value());
+      if (!out_src) {
+        return fail_partition(
+            StatusError(StatusCode::kRuntimeError,
+                        "L12 join chain Finalize returned null source"));
+      }
+      Status open_out_st = out_src->Open(ctx);
+      if (!open_out_st.ok()) {
+        out_src.reset();
+        return fail_partition(std::move(open_out_st));
+      }
+      if (is_parallel) DropPartitionSegments(p);
+      lane.active_source = std::move(out_src);
       return Status::kSuccess;
     }
-    for (size_t i = 1; i < steps_.size(); ++i) {
-      for (const auto& op : steps_[i].probe_ops) op->MarkObservedComplete();
+    if (!is_parallel) {
+      for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
+        for (const auto& op : lane.step_probe_ops[i]) {
+          op->MarkObservedComplete();
+        }
+      }
+      for (const auto& op : lane.post_join_ops) op->MarkObservedComplete();
     }
-    for (const auto& op : post_join_ops_) op->MarkObservedComplete();
     return Status::kSuccess;
   }
 
@@ -5306,20 +7642,30 @@ class JoinPartitionChainSource final : public PipelineSource {
   PipelinePartitionChain::SinkFactory sink_factory_;
   size_t probe_stage_id_{0};
   std::shared_ptr<PipelinePartitionChain::Telemetry> telemetry_;
+  size_t estimated_build_bytes_{0};
+  size_t estimated_ws_bytes_{0};
+  bool exec_ops_parallel_safe_{true};
+  std::optional<uint64_t> estimated_rows_;
   SpillStore* spill_store_{nullptr};
   SpillStore::LifetimeTokenHandle spill_store_alive_;
   size_t num_parts_{0};
-  size_t io_buf_{4096};
+  size_t write_io_buf_{4096};
+  size_t read_io_buf_{4096};
+  std::vector<std::unique_ptr<BlockedBloomRuntimeFilter>> probe_blooms_;
   std::vector<SpillSegmentId> probe_segs_;
   std::vector<uint64_t> probe_counts_;
   std::vector<uint64_t> probe_bytes_;
-  std::vector<std::shared_ptr<OocHashJoinContext>> active_local_jcs_;
-  std::optional<size_t> active_probe_part_;
-  size_t next_part_{0};
-  uint64_t live_partitions_{0};
+  std::vector<size_t> part_order_;
+  std::mutex factory_mu_;
+  std::mutex retry_mu_;
+  std::vector<size_t> retry_parts_;
+  std::atomic<size_t> next_part_{0};
+  std::atomic<uint64_t> live_partitions_{0};
+  std::atomic<bool> failed_{false};
   bool opened_{false};
+  bool parallel_opened_{false};
   Status fatal_error_{Status::kSuccess};
-  std::shared_ptr<PipelineSource> active_source_;
+  std::vector<std::unique_ptr<WorkerLane>> lanes_;
 };
 
 [[nodiscard]] bool MapPartitionKeysBackwardThroughOps(
@@ -6042,9 +8388,17 @@ Status PipelineRunner::Initialize() {
                                   &fused_root_filter_, &root_ops_rewritten);
     }
   }
-  const size_t root_dop = (handled_root_by_chain || root.sink)
-                              ? 1
-                              : ComputeStageDop(ctx_.get(), root);
+  size_t root_dop = 1;
+  if (handled_root_by_chain && root_source_->SupportsParallelPull() &&
+      root_source_->SupportsParallelRoot()) {
+    PipelineStageState chain_root;
+    chain_root.layout = root.layout;
+    chain_root.ordinal = root.ordinal;
+    chain_root.source = root_source_;
+    root_dop = ComputeStageDop(ctx_.get(), chain_root);
+  } else if (!handled_root_by_chain && !root.sink) {
+    root_dop = ComputeStageDop(ctx_.get(), root);
+  }
   if (root_dop > 1) {
     RETURN_IF_FAIL(root_source_->OpenParallel(ctx_.get(), root_dop));
     ASSIGN_OR_RETURN(std::vector<OpVec>, wops,
@@ -6678,6 +9032,7 @@ Status PipelineRunner::AutoWirePartitionChains(
     std::vector<std::vector<PartitionKeyColumn>> build_keys;
     std::vector<PartitionKeyColumn> probe_keys;
     std::optional<PartitionChainParticipant> down_part;
+    size_t est_build_bytes{0};
     size_t est_ws{0};
   };
   auto try_build_join_chain_plan =
@@ -6893,26 +9248,50 @@ Status PipelineRunner::AutoWirePartitionChains(
       }
     }
 
-    size_t est_ws = 0;
+    size_t est_build_bytes = 0;
     for (size_t i = 0; i < len; ++i) {
       const size_t b = build_stages[i];
-      const size_t b_obs = stages_[b].source->ObservedStateBytes().value_or(
-          stages_[b].source->EstimatedRowCount().value_or(0) * size_t{64});
-      const size_t b_bytes =
-          std::max(cand[i]->State()->spec.estimated_build_bytes, b_obs);
-      est_ws = sat_add_bytes(est_ws, b_bytes);
+      const auto* b_scan =
+          dynamic_cast<const ParallelTableScanSource*>(stages_[b].source.get());
+      const bool b_filtered = (b_scan != nullptr && b_scan->HasRowFilter()) ||
+                              ChainHasFilterOp(stages_[b].operators);
+      const size_t spec_b = cand[i]->State()->spec.estimated_build_bytes;
+      size_t b_bytes = 0;
+      if (b_filtered && spec_b > 0) {
+        // Respect the optimizer's post-filter estimate instead of inflating it
+        // with the unfiltered scan's raw row count.
+        b_bytes = spec_b;
+      } else if (const auto obs = stages_[b].source->ObservedStateBytes();
+                 obs.has_value()) {
+        b_bytes = std::max(spec_b, static_cast<size_t>(*obs));
+      } else if (spec_b > 0) {
+        b_bytes = spec_b;
+      } else {
+        b_bytes =
+            ChainSatMul(static_cast<size_t>(
+                            stages_[b].source->EstimatedRowCount().value_or(0)),
+                        size_t{64});
+      }
+      est_build_bytes = sat_add_bytes(est_build_bytes, b_bytes);
     }
     // A root join chain streams its probe input rather than buffering it; only
-    // count probe rows toward working-set pressure when a downstream blocking
-    // sink is absorbed.
-    const size_t outer_probe_est =
-        cand.back()->State()->spec.estimated_probe_rows * size_t{32};
-    const size_t p_bytes =
-        down_part.has_value()
-            ? std::max<size_t>(down_part->estimated_working_set_bytes,
-                               outer_probe_est)
-            : 0;
-    est_ws = sat_add_bytes(est_ws, p_bytes);
+    // count downstream working-set pressure when a blocking sink is absorbed.
+    // For GroupAgg, prefer its group-cardinality working-set estimate when
+    // available rather than charging every raw probe row.
+    size_t p_bytes = 0;
+    if (down_part.has_value()) {
+      const bool is_group_agg = dynamic_cast<const OocGroupAggSink*>(
+                                    stages_[p].sink.get()) != nullptr;
+      if (is_group_agg && down_part->estimated_working_set_bytes > 0) {
+        p_bytes = down_part->estimated_working_set_bytes;
+      } else {
+        const size_t outer_probe_est = ChainSatMul(
+            cand.back()->State()->spec.estimated_probe_rows, size_t{32});
+        p_bytes = std::max<size_t>(down_part->estimated_working_set_bytes,
+                                   outer_probe_est);
+      }
+    }
+    const size_t est_ws = sat_add_bytes(est_build_bytes, p_bytes);
 
     return JoinChainPlan{
         .probes =
@@ -6921,6 +9300,7 @@ Status PipelineRunner::AutoWirePartitionChains(
         .build_keys = std::move(build_keys),
         .probe_keys = std::move(probe_keys),
         .down_part = down_part,
+        .est_build_bytes = est_build_bytes,
         .est_ws = est_ws,
     };
   };
@@ -6996,6 +9376,12 @@ Status PipelineRunner::AutoWirePartitionChains(
           .probe_ops = best_plan->probes[i]->ProbeOps(),
           .build_key_spec = std::move(best_plan->build_keys[i]),
           .build_stage_id = b,
+          .has_throwing_build_ops = false,
+          .has_throwing_probe_ops = false,
+          .has_throwing_residual = false,
+          .build_segs = {},
+          .build_counts = {},
+          .build_bytes = {},
       });
     }
     auto tel = std::make_shared<PipelinePartitionChain::Telemetry>();
@@ -7006,7 +9392,8 @@ Status PipelineRunner::AutoWirePartitionChains(
     auto chain_src = std::make_shared<JoinPartitionChainSource>(
         std::move(steps), best_plan->probes[0]->ProbeSourcePtr(),
         stages_[p].operators, std::move(best_plan->probe_keys),
-        std::move(sink_factory), p, std::move(tel));
+        std::move(sink_factory), p, std::move(tel), best_plan->est_build_bytes,
+        best_plan->est_ws);
     stages_[p].source = chain_src;
     if (p + 1 < stages_.size()) {
       RETURN_IF_FAIL(stages_[p].output_binding->Bind(
