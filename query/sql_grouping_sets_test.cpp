@@ -1957,4 +1957,274 @@ TEST_F(SqlGroupingSetsTest,
                std::runtime_error);
 }
 
+TEST_F(SqlGroupingSetsTest,
+       RollupWithWindowsRespectsFromPrecedenceOverShadowedSelectAlias) {
+  Run("CREATE TABLE sh_alias (a INT64, v INT64)");
+  Run("INSERT INTO sh_alias VALUES (1, 10), (3, 20)");
+
+  // GROUP BY resolves FROM column `a` before SELECT alias `MOD(a, 2) AS a`,
+  // keeping (1, 10) and (3, 20) as distinct groups in both non-windowed and
+  // windowed ROLLUP (and single-set GROUPING SETS).
+  const auto plain =
+      Run("SELECT MOD(a, 2) AS a, SUM(v) AS s FROM sh_alias "
+          "GROUP BY ROLLUP(a) ORDER BY s");
+  const auto windowed =
+      Run("SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM sh_alias GROUP BY ROLLUP(a) ORDER BY s");
+  const auto windowed_distinct =
+      Run("SELECT MOD(a, 2) AS a, COUNT(DISTINCT v) AS c, "
+          "RANK() OVER (ORDER BY COUNT(DISTINCT v) DESC) AS r "
+          "FROM sh_alias GROUP BY ROLLUP(a) ORDER BY c, r");
+  const auto windowed_single =
+      Run("SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM sh_alias GROUP BY GROUPING SETS ((a)) ORDER BY s");
+  const auto windowed_ord_base =
+      Run("SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY a) AS r "
+          "FROM sh_alias GROUP BY ROLLUP(a) ORDER BY s");
+  const auto windowed_derived =
+      Run("SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM (SELECT a, v FROM sh_alias) d GROUP BY ROLLUP(a) ORDER BY s");
+  const auto windowed_cte =
+      Run("WITH c AS (SELECT a, v FROM sh_alias) "
+          "SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM c GROUP BY ROLLUP(a) ORDER BY s");
+  const auto windowed_self_cte =
+      Run("WITH sh_alias AS (SELECT * FROM sh_alias) "
+          "SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM sh_alias GROUP BY ROLLUP(a) ORDER BY s");
+  const auto windowed_having =
+      Run("SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM sh_alias GROUP BY ROLLUP(a) HAVING a = 1");
+  const auto windowed_coalesce =
+      Run("SELECT COALESCE(a, 99) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM sh_alias GROUP BY ROLLUP(a) ORDER BY s");
+  const auto windowed_unnest_off =
+      Run("SELECT MOD(off, 2) AS off, COUNT(*) AS c, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM UNNEST([1, 3, 5]) AS u WITH OFFSET AS off "
+          "GROUP BY ROLLUP(off) ORDER BY c, off NULLS LAST");
+
+  ASSERT_EQ(plain.size(), 3U);
+  EXPECT_EQ(plain[0], Row({Value(int64_t{1}), Value(int64_t{10})}));
+  EXPECT_EQ(plain[1], Row({Value(int64_t{1}), Value(int64_t{20})}));
+  EXPECT_TRUE(plain[2][0].IsNull());
+  EXPECT_EQ(plain[2][1], Value(int64_t{30}));
+
+  const auto expect_shadowed_win = [](const std::vector<Row>& rows) {
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0],
+              Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{3})}));
+    EXPECT_EQ(rows[1],
+              Row({Value(int64_t{1}), Value(int64_t{20}), Value(int64_t{2})}));
+    EXPECT_TRUE(rows[2][0].IsNull());
+    EXPECT_EQ(rows[2][1], Value(int64_t{30}));
+    EXPECT_EQ(rows[2][2], Value(int64_t{1}));
+  };
+  expect_shadowed_win(windowed);
+  expect_shadowed_win(windowed_derived);
+  expect_shadowed_win(windowed_cte);
+  expect_shadowed_win(windowed_self_cte);
+
+  ASSERT_EQ(windowed_having.size(), 1U);
+  EXPECT_EQ(windowed_having[0],
+            Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{1})}));
+
+  ASSERT_EQ(windowed_coalesce.size(), 3U);
+  EXPECT_EQ(windowed_coalesce[0],
+            Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{3})}));
+  EXPECT_EQ(windowed_coalesce[1],
+            Row({Value(int64_t{3}), Value(int64_t{20}), Value(int64_t{2})}));
+  EXPECT_EQ(windowed_coalesce[2],
+            Row({Value(int64_t{99}), Value(int64_t{30}), Value(int64_t{1})}));
+
+  ASSERT_EQ(windowed_distinct.size(), 3U);
+  EXPECT_EQ(windowed_distinct[0],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_EQ(windowed_distinct[1],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(windowed_distinct[2][0].IsNull());
+  EXPECT_EQ(windowed_distinct[2][1], Value(int64_t{2}));
+  EXPECT_EQ(windowed_distinct[2][2], Value(int64_t{1}));
+
+  ASSERT_EQ(windowed_single.size(), 2U);
+  EXPECT_EQ(windowed_single[0],
+            Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{2})}));
+  EXPECT_EQ(windowed_single[1],
+            Row({Value(int64_t{1}), Value(int64_t{20}), Value(int64_t{1})}));
+
+  // Window ORDER BY `a` resolves base `sh_alias.a` (NULL -> 1, 1 -> 2, 3 -> 3).
+  ASSERT_EQ(windowed_ord_base.size(), 3U);
+  EXPECT_EQ(windowed_ord_base[0],
+            Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{2})}));
+  EXPECT_EQ(windowed_ord_base[1],
+            Row({Value(int64_t{1}), Value(int64_t{20}), Value(int64_t{3})}));
+  EXPECT_TRUE(windowed_ord_base[2][0].IsNull());
+  EXPECT_EQ(windowed_ord_base[2][1], Value(int64_t{30}));
+  EXPECT_EQ(windowed_ord_base[2][2], Value(int64_t{1}));
+
+  ASSERT_EQ(windowed_unnest_off.size(), 4U);
+  EXPECT_EQ(windowed_unnest_off[3][1], Value(int64_t{3}));
+  EXPECT_EQ(windowed_unnest_off[3][2], Value(int64_t{1}));
+
+  // Non-shadowed SELECT alias `k` (absent from FROM) still groups by the alias
+  // expression in both windowed and non-windowed ROLLUP / single-set queries.
+  const auto alias_plain =
+      Run("SELECT MOD(a, 2) AS k, SUM(v) AS s FROM sh_alias "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  const auto alias_win =
+      Run("SELECT MOD(a, 2) AS k, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM sh_alias GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  const auto alias_win_single =
+      Run("SELECT MOD(a, 2) AS k, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM sh_alias GROUP BY GROUPING SETS ((k))");
+
+  ASSERT_EQ(alias_plain.size(), 2U);
+  EXPECT_EQ(alias_plain[0], Row({Value(int64_t{1}), Value(int64_t{30})}));
+  EXPECT_TRUE(alias_plain[1][0].IsNull());
+  EXPECT_EQ(alias_plain[1][1], Value(int64_t{30}));
+
+  ASSERT_EQ(alias_win.size(), 2U);
+  EXPECT_EQ(alias_win[0],
+            Row({Value(int64_t{1}), Value(int64_t{30}), Value(int64_t{1})}));
+  EXPECT_TRUE(alias_win[1][0].IsNull());
+  EXPECT_EQ(alias_win[1][1], Value(int64_t{30}));
+  EXPECT_EQ(alias_win[1][2], Value(int64_t{1}));
+
+  ASSERT_EQ(alias_win_single.size(), 1U);
+  EXPECT_EQ(alias_win_single[0],
+            Row({Value(int64_t{1}), Value(int64_t{30}), Value(int64_t{1})}));
+
+  // Later sibling CTE shadowing base table `sh_alias` must NOT hide base-table
+  // columns from earlier CTEs (neither inside the earlier CTE nor via outer
+  // `SELECT *` expansion or derived-table local WITH scopes).
+  const auto fwd_cte_inner =
+      Run("WITH c1 AS ("
+          "  SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "  RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "  FROM sh_alias GROUP BY ROLLUP(a)), "
+          "sh_alias AS (SELECT 100 AS z) "
+          "SELECT a, s, r FROM c1 ORDER BY s");
+  const auto fwd_cte_star =
+      Run("WITH c1 AS (SELECT * FROM sh_alias), "
+          "sh_alias AS (SELECT 100 AS z) "
+          "SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM c1 GROUP BY ROLLUP(a) ORDER BY s");
+  const auto fwd_cte_derived =
+      Run("SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM (WITH c1 AS (SELECT * FROM sh_alias), "
+          "      sh_alias AS (SELECT 100 AS z) SELECT * FROM c1) d "
+          "GROUP BY ROLLUP(a) ORDER BY s");
+  const auto outer_cte_vs_inner_with =
+      Run("WITH outer_c AS (SELECT * FROM sh_alias) "
+          "SELECT a, s, r FROM ("
+          "  WITH sh_alias AS (SELECT 100 AS z) "
+          "  SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "  RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "  FROM outer_c GROUP BY ROLLUP(a)) d ORDER BY s");
+  expect_shadowed_win(fwd_cte_inner);
+  expect_shadowed_win(fwd_cte_star);
+  expect_shadowed_win(fwd_cte_derived);
+  expect_shadowed_win(outer_cte_vs_inner_with);
+
+  // Qualified star `t.*` resolves FROM columns completely for both shadowed
+  // FROM columns and non-shadowed windowed SELECT aliases.
+  const auto qual_star_shadowed =
+      Run("SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM (SELECT t.* FROM sh_alias t) d GROUP BY ROLLUP(a) ORDER BY s");
+  const auto qual_star_coalesce =
+      Run("SELECT COALESCE(a, 99) AS a, SUM(v) AS s "
+          "FROM (SELECT t.* FROM sh_alias t) d GROUP BY ROLLUP(a) ORDER BY s");
+  const auto qual_star_alias =
+      Run("SELECT MOD(a, 2) AS k, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM (SELECT t.* FROM sh_alias t) d "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  expect_shadowed_win(qual_star_shadowed);
+  ASSERT_EQ(qual_star_coalesce.size(), 3U);
+  EXPECT_EQ(qual_star_coalesce[0],
+            Row({Value(int64_t{1}), Value(int64_t{10})}));
+  EXPECT_EQ(qual_star_coalesce[1],
+            Row({Value(int64_t{3}), Value(int64_t{20})}));
+  EXPECT_EQ(qual_star_coalesce[2],
+            Row({Value(int64_t{99}), Value(int64_t{30})}));
+  ASSERT_EQ(qual_star_alias.size(), 2U);
+  EXPECT_EQ(qual_star_alias[0],
+            Row({Value(int64_t{1}), Value(int64_t{30}), Value(int64_t{1})}));
+  EXPECT_TRUE(qual_star_alias[1][0].IsNull());
+  EXPECT_EQ(qual_star_alias[1][1], Value(int64_t{30}));
+  EXPECT_EQ(qual_star_alias[1][2], Value(int64_t{1}));
+
+  // Repeated constant keys defer to ExpandStoredGroupingSets with full FROM
+  // resolution for both shadowed COALESCE and windowed non-shadowed aliases.
+  const auto rep_const_coalesce =
+      Run("SELECT COALESCE(a, 99) AS a, SUM(v) AS s FROM sh_alias "
+          "GROUP BY GROUPING SETS ((a, 'x'), ('x', 'x')) ORDER BY s");
+  const auto rep_const_alias =
+      Run("SELECT MOD(a, 2) AS k, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r FROM sh_alias "
+          "GROUP BY GROUPING SETS ((k, 'x'), (k, 'x')) ORDER BY s");
+  ASSERT_EQ(rep_const_coalesce.size(), 3U);
+  EXPECT_EQ(rep_const_coalesce[0],
+            Row({Value(int64_t{1}), Value(int64_t{10})}));
+  EXPECT_EQ(rep_const_coalesce[1],
+            Row({Value(int64_t{3}), Value(int64_t{20})}));
+  EXPECT_EQ(rep_const_coalesce[2],
+            Row({Value(int64_t{99}), Value(int64_t{30})}));
+  ASSERT_EQ(rep_const_alias.size(), 2U);
+  EXPECT_EQ(rep_const_alias[0],
+            Row({Value(int64_t{1}), Value(int64_t{30}), Value(int64_t{1})}));
+  EXPECT_EQ(rep_const_alias[1],
+            Row({Value(int64_t{1}), Value(int64_t{30}), Value(int64_t{1})}));
+
+  // Scalar UNNEST and literal STRUCT UNNEST preserve completeness so both
+  // shadowed fields and non-shadowed windowed SELECT aliases work accurately.
+  const auto unnest_scalar_alias = Run(
+      "SELECT MOD(u, 2) AS k, COUNT(*) AS c, "
+      "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+      "FROM UNNEST([1, 3, 5]) AS u GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  const auto unnest_struct_shadowed =
+      Run("SELECT MOD(x, 2) AS x, COUNT(*) AS c, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM UNNEST([STRUCT(1 AS x, 2 AS y), STRUCT(3 AS x, 4 AS y)]) "
+          "GROUP BY ROLLUP(x) ORDER BY c, r");
+  const auto unnest_struct_alias =
+      Run("SELECT MOD(x, 2) AS k, COUNT(*) AS c, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM UNNEST([STRUCT(1 AS x, 2 AS y), STRUCT(3 AS x, 4 AS y)]) "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  ASSERT_EQ(unnest_scalar_alias.size(), 2U);
+  EXPECT_EQ(unnest_scalar_alias[0],
+            Row({Value(int64_t{1}), Value(int64_t{3}), Value(int64_t{1})}));
+  EXPECT_TRUE(unnest_scalar_alias[1][0].IsNull());
+  EXPECT_EQ(unnest_scalar_alias[1][1], Value(int64_t{3}));
+  EXPECT_EQ(unnest_scalar_alias[1][2], Value(int64_t{1}));
+  ASSERT_EQ(unnest_struct_shadowed.size(), 3U);
+  EXPECT_EQ(unnest_struct_shadowed[0],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_EQ(unnest_struct_shadowed[1],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(unnest_struct_shadowed[2][0].IsNull());
+  EXPECT_EQ(unnest_struct_shadowed[2][1], Value(int64_t{2}));
+  EXPECT_EQ(unnest_struct_shadowed[2][2], Value(int64_t{1}));
+  ASSERT_EQ(unnest_struct_alias.size(), 2U);
+  EXPECT_EQ(unnest_struct_alias[0],
+            Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{1})}));
+  EXPECT_TRUE(unnest_struct_alias[1][0].IsNull());
+  EXPECT_EQ(unnest_struct_alias[1][1], Value(int64_t{2}));
+  EXPECT_EQ(unnest_struct_alias[1][2], Value(int64_t{1}));
+}
+
 }  // namespace tinylamb
