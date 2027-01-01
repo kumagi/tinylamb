@@ -1312,8 +1312,9 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
     const bool disjoint =
         mode == Keys::kDisjoint || mode == Keys::kTightPrivate;
     // A constrained donor must exceed both all workers' unused refill credit
-    // and the hash-index memory freed from non-adopted workers at Finalize.
-    const int64_t groups = constrained ? 32768 : tight ? 16384 : 1536;
+    // and the hash-index memory freed from non-adopted workers at Finalize
+    // (90112 stays just below the 131072-bucket 0.7 load-factor cliff).
+    const int64_t groups = constrained ? 90112 : tight ? 16384 : 1536;
     const auto type =
         mode == Keys::kStrings ? ValueType::kVarChar : ValueType::kInt64;
     const Schema schema("t",
@@ -1344,18 +1345,20 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
       DataChunk input(schema);
       for (int64_t i = 0; i < groups + 1025; ++i) {
         const auto local = i < groups ? i : 7;  // One hot group per range.
-        // With release_worker_hash_index + streaming radix merge, share 1/4 of
-        // the keys in kConstrained so multi-worker merge body exceeds the freed
-        // worker hash-index credit while the remaining 3/4 private keys force a
-        // mid-donor insertion rejection and spill in serial merge fallback.
+        // With release_worker_hash_index + dynamic-wave streaming radix merge,
+        // share 1/3 of each worker's keys pairwise across {0,1} and {2,3} in
+        // kConstrained so the deduplicated shared body plus permutation still
+        // exceeds the freed hash-index and refill credit, while each donor's
+        // remaining 2/3 private keys force a mid-donor spill in serial merge.
         const bool shared =
             mode == Keys::kShared || mode == Keys::kTightShared ||
-            (!disjoint && local < (constrained ? groups / 4 : 64));
+            (!disjoint && local < (constrained ? groups / 3 : 64));
         // Identical worker ranges, but only the first 64 keys (including
         // NULL) are shared. Hash collisions must preserve all other keys.
-        const auto id = interleaved
-                            ? local * 4 + (shared ? 0 : worker)
-                            : local + (shared ? 0 : worker * (groups + 512));
+        const int64_t owner =
+            shared ? (constrained ? (worker & ~int64_t{1}) : 0) : worker;
+        const auto id = interleaved ? local * 4 + (shared ? 0 : worker)
+                                    : local + owner * (groups + 512);
         Value key;
         if (local != 1 || (disjoint && worker != 0)) {
           if (mode == Keys::kStrings)
