@@ -524,6 +524,21 @@ bool SameColRef(const Col& a, const Col& b) {
          IdentifierEquals(a.name, b.name);
 }
 
+// Like `rd::SafePlannerExpression`, but resolves columns strictly through `m`
+// without falling back to the thread-local active rewrite schema (`CurS()`),
+// which concatenates all base tables and can mis-type bare output columns or
+// shadowed aliases (e.g. `__gw_agg_0` or `MAX(s) AS d`).
+bool SafeMemoExpression(const Memo& m, const Expr& e) {
+  if (!e) {
+    return false;
+  }
+  const EffectSummary eff =
+      SummarizeEffects(e, [&](const Col& col) -> const Column* {
+        return col.name == "*" ? nullptr : rd::LookupMemoCol(m, col);
+      });
+  return eff.IsPure() && !eff.has_param_slot && !eff.may_throw;
+}
+
 std::vector<Col> ExtractCols(const std::vector<Expr>& exprs) {
   std::vector<Col> out;
   for (const Expr& e : exprs) {
@@ -14687,7 +14702,8 @@ std::optional<ValueInterval> ProveExprBound(  // NOLINT(misc-no-recursion)
       std::optional<ValueInterval> acc =
           c.else_clause_ ? sub(c.else_clause_) : ValueInterval::Null();
       for (const auto& [cond, val] : c.when_clauses_) {
-        if (!acc || !cond || CteExprHasHardThrow(m, cond, depth + 1)) {
+        if (!acc || !cond ||
+            CteExprHasHardThrow(m, cond, depth + 1, nullptr, &input)) {
           return std::nullopt;
         }
         const auto v = sub(val);
@@ -14847,7 +14863,7 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
       ContainsVolatileCall(e)) {
     return true;
   }
-  if (rd::SafePlannerExpression(m, e)) {
+  if (SafeMemoExpression(m, e)) {
     return false;
   }
   const auto hard = [&](const Expr& ch) {
@@ -14860,7 +14876,7 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
     case TT::kBinaryExp: {
       const auto& b = e->AsBinaryExpression();
       const BO op = b.Op();
-      // `+ - *` reach here only when SafePlannerExpression could not prove
+      // `+ - *` reach here only when SafeMemoExpression could not prove
       // them total, so they may overflow.
       const bool ok_op = rd::OneOf(
           op, BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
@@ -15233,7 +15249,7 @@ bool SplitProjAggGroupKeyConjuncts(const Memo& m, const Expr& pred,
     if (rw_a && *rw_a && !(*rw_a)->TouchedColumns().empty() &&
         !rd::ContainsAggregate(*rw_a) &&
         !ExprHasNonBinaryCollation(m, sa->relations, *rw_a) &&
-        rd::SafePlannerExpression(m, *rw_a)) {
+        SafeMemoExpression(m, *rw_a)) {
       push_out->push_back(rewrite_to_agg_input ? *rw_a : sc);
     } else if (keep_out != nullptr) {
       keep_out->push_back(sc);
@@ -15800,7 +15816,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               }
             }
             eval_c = FoldPureConstCmpOperands(eval_c);
-            if (!rd::SafePlannerExpression(m, eval_c)) {
+            if (!SafeMemoExpression(m, eval_c)) {
               keep_one();
               continue;
             }
@@ -15987,7 +16003,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               const bool need = out_name.empty() ||
                                 keep_out.contains(AsciiToLower(out_name)) ||
                                 !t.expression ||
-                                !rd::SafePlannerExpression(m, t.expression);
+                                !SafeMemoExpression(m, t.expression);
               if (need) {
                 kept.push_back(t);
                 if (has_sc) {
@@ -16304,9 +16320,9 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               break;
             }
             const bool res_safe =
-                rd::SafePlannerExpression(m, dec.residual_pred) ||
+                SafeMemoExpression(m, dec.residual_pred) ||
                 (dec.consumer_residual &&
-                 rd::SafePlannerExpression(m, dec.consumer_residual));
+                 SafeMemoExpression(m, dec.consumer_residual));
             all_res_safe &= res_safe;
             const Expr canon = rd::CanonicalizeConjuncts(dec.residual_pred);
             Str rid = rd::ExpressionIdentity(canon ? canon : dec.residual_pred);
@@ -16649,7 +16665,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
                                                 : Str{});
           const bool needed =
               out_name.empty() || used_lower.contains(AsciiToLower(out_name)) ||
-              !t.expression || !rd::SafePlannerExpression(m, t.expression);
+              !t.expression || !SafeMemoExpression(m, t.expression);
           if (needed) {
             kept.push_back(t);
             if (has_sc) {
@@ -16788,10 +16804,10 @@ size_t OptimizeCteAnchorNode(const Memo& m,
       const Expr tr1 = TranslateConsumerExprToProducer(
           m, c1->scan_filter, c1->relations[0], prod_body);
       if (tr0 && tr1 &&
-          (rd::SafePlannerExpression(m, tr0) ||
-           rd::SafePlannerExpression(m, c0->scan_filter)) &&
-          (rd::SafePlannerExpression(m, tr1) ||
-           rd::SafePlannerExpression(m, c1->scan_filter))) {
+          (SafeMemoExpression(m, tr0) ||
+           SafeMemoExpression(m, c0->scan_filter)) &&
+          (SafeMemoExpression(m, tr1) ||
+           SafeMemoExpression(m, c1->scan_filter))) {
         const Str& a0 = c0->relations[0];
         const Str& a1 = c1->relations[0];
         auto retarget = [&](auto&& self, const Expr& cur) -> Expr {
@@ -16989,8 +17005,8 @@ size_t OptimizeCteAnchorNode(const Memo& m,
       }
       const Expr tr = TranslateConsumerExprToProducer(
           m, cons.scan_filter, cons.relations[0], prod_body);
-      if (!tr || (!rd::SafePlannerExpression(m, tr) &&
-                  !rd::SafePlannerExpression(m, cons.scan_filter))) {
+      if (!tr || (!SafeMemoExpression(m, tr) &&
+                  !SafeMemoExpression(m, cons.scan_filter))) {
         all_pushable = false;
         break;
       }

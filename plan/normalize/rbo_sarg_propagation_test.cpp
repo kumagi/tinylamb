@@ -25,6 +25,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades.hpp"
@@ -6311,6 +6312,343 @@ TEST(RboSargPropagationTest, CteDisjPushTypesHavingOutputColumns) {
   for (const Outcome& o : {varchar_out, shadow_out, mixed}) {
     EXPECT_FALSE(o.pushed);
   }
+}
+
+TEST(RboSargPropagationTest, CteDisjPushIgnoresActiveRewriteSchemaShadowing) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using AT = AggregationType;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  struct Outcome {
+    bool pushed{false};
+    int notes{0};
+  };
+  const auto col = [](const char* name) {
+    return ColumnValueExp(ColumnName("p", name));
+  };
+  const auto out = [](const char* name) {
+    return ColumnValueExp(ColumnName("", name));
+  };
+  const auto gt0 = [](Expression e) {
+    return BinaryExpressionExp(std::move(e), BO::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{0})));
+  };
+  const auto div2 = [](Expression e) {
+    return BinaryExpressionExp(std::move(e), BO::kDivide,
+                               ConstantValueExp(Value(int64_t{2})));
+  };
+  const auto cte_only_opts = [](int* notes) {
+    normalize::RboOptions opts;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "simplify_setops_unnest_cte") {
+        opts.disabled_passes.insert(name);
+      }
+    }
+    if (notes != nullptr) {
+      opts.snapshot_column_bounds = [](const std::string& rel,
+                                       const std::string& column)
+          -> std::optional<normalize::SnapshotColumnBounds> {
+        if (rel != "p") {
+          return std::nullopt;
+        }
+        normalize::SnapshotColumnBounds sb{.rows = 1000};
+        if (column == "k") {
+          sb.type = ValueType::kInt64;
+          sb.int_lo = 1;
+          sb.int_hi = 20;
+        } else if (column == "d") {
+          sb.type = ValueType::kDouble;
+          sb.dbl_lo = 0.0;
+          sb.dbl_hi = 10000.0;
+        } else if (!column.empty()) {
+          return std::nullopt;
+        }
+        return sb;
+      };
+      opts.note_snapshot_proof = [notes]() { ++(*notes); };
+    }
+    return opts;
+  };
+  const auto run_agg = [&](std::vector<NamedExpression> aggs, Expression having,
+                           bool as_selection) {
+    cascades::Memo memo;
+    const Schema p_sc(
+        "p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+              Column(ColumnName("p", "__gw_agg_0"), ValueType::kDouble),
+              Column(ColumnName("p", "d"), ValueType::kDouble),
+              Column(ColumnName("p", "s"), ValueType::kVarChar)});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    std::vector<NamedExpression> targets{NamedExpression("k", col("k"))};
+    for (NamedExpression& a : aggs) {
+      targets.push_back(std::move(a));
+    }
+    NodePtr body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .predicate =
+               as_selection ? std::nullopt : std::optional<Expression>(having),
+           .target_list = std::move(targets),
+           .grouping_sets = {col("k")}},
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "p"}, {},
+                                   {"p"}));
+    if (as_selection) {
+      body = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kSelection, .predicate = having},
+          std::move(body));
+    }
+    body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("k", col("k")),
+               NamedExpression("total", ConstantValueExp(Value(int64_t{1})))}},
+        std::move(body));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(body));
+    std::vector<NodePtr> jkids;
+    for (const auto& [alias, key] :
+         {std::pair{"c1", int64_t{1}}, std::pair{"c2", int64_t{2}}}) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "c",
+                                                .cte_id = cid},
+                                             {}, {alias});
+      c->scan_filter =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(alias, "k")),
+                              BO::kEquals, ConstantValueExp(Value(key)));
+      jkids.push_back(std::move(c));
+    }
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "total")), BO::kEquals,
+               ColumnValueExp(ColumnName("c2", "total"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+    Outcome res;
+    normalize::RboOptions opts = cte_only_opts(&res.notes);
+    const ScopedActiveRewriteSchema guard(&p_sc);
+
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    res.pushed = (tree.root->rbo_flags & normalize::kRboCteDisjPushed) != 0;
+    return res;
+  };
+  const auto run_case_bound = [&](bool shadow) {
+    cascades::Memo memo;
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "d"), ValueType::kDouble),
+                            Column(ColumnName("p", "s"), ValueType::kVarChar)});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    NodePtr inner = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("k", col("k")),
+                           NamedExpression("d", col(shadow ? "s" : "d"))}},
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "p"}, {},
+                                   {"p"}));
+    Expression case_expr = CaseExpressionExp(
+        {{gt0(out("d")), ConstantValueExp(Value(int64_t{1}))}},
+        ConstantValueExp(Value(int64_t{2})));
+    NodePtr body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("k", col("k")),
+                           NamedExpression("total", BinaryExpressionExp(
+                                                        std::move(case_expr),
+                                                        BO::kAdd, out("k")))}},
+        std::move(inner));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(body));
+    std::vector<NodePtr> jkids;
+    for (const auto& [alias, key] :
+         {std::pair{"c1", int64_t{1}}, std::pair{"c2", int64_t{2}}}) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "c",
+                                                .cte_id = cid},
+                                             {}, {alias});
+      c->scan_filter =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(alias, "k")),
+                              BO::kEquals, ConstantValueExp(Value(key)));
+      jkids.push_back(std::move(c));
+    }
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "total")), BO::kEquals,
+               ColumnValueExp(ColumnName("c2", "total"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+    int notes = 0;
+    normalize::RboOptions opts = cte_only_opts(&notes);
+    const ScopedActiveRewriteSchema guard(&p_sc);
+
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    return (tree.root->rbo_flags & normalize::kRboCteDisjPushed) != 0;
+  };
+  const auto run_prune = [&](bool shadow) -> size_t {
+    cascades::Memo memo;
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "d"), ValueType::kInt64),
+                            Column(ColumnName("p", "s"), ValueType::kVarChar)});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kInt64),
+                       Column(ColumnName("", "dead"), ValueType::kDouble)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    NodePtr inner = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("k", col("k")),
+                           NamedExpression("d", col("s"))}},
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "p"}, {},
+                                   {"p"}));
+    NodePtr body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("k", col("k")),
+               NamedExpression("total", ConstantValueExp(Value(int64_t{1}))),
+               NamedExpression("dead", div2(shadow ? out("d") : col("d")))}},
+        std::move(inner));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(body));
+    std::vector<NodePtr> jkids;
+    for (const auto& [alias, key] :
+         {std::pair{"c1", int64_t{1}}, std::pair{"c2", int64_t{2}}}) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "c",
+                                                .cte_id = cid},
+                                             {}, {alias});
+      c->scan_filter =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(alias, "k")),
+                              BO::kEquals, ConstantValueExp(Value(key)));
+      jkids.push_back(std::move(c));
+    }
+    NodePtr root_proj = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("k", ColumnValueExp(ColumnName("c1", "k")))}},
+        normalize::MakeLogicalNode(
+            LE{.operation = LO::kJoin,
+               .predicate = BinaryExpressionExp(
+                   ColumnValueExp(ColumnName("c1", "total")), BO::kEquals,
+                   ColumnValueExp(ColumnName("c2", "total"))),
+               .join_type = 0},
+            std::move(jkids), {"c1", "c2"}));
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(root_proj));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+    normalize::RboOptions opts = cte_only_opts(nullptr);
+    const ScopedActiveRewriteSchema guard(&p_sc);
+
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const normalize::LogicalNode* p = tree.root->kids[0]->kids[0].get();
+    while (p != nullptr && p->expr.operation == LO::kSelection &&
+           !p->kids.empty()) {
+      p = p->kids[0].get();
+    }
+    return p != nullptr ? p->expr.target_list.size() : 0;
+  };
+  const auto max_s_as = [&](const char* alias) {
+    return std::vector<NamedExpression>{
+        NamedExpression(alias, AggregateExpressionExp(AT::kMax, col("s")))};
+  };
+  const auto sum_d_as = [&](const char* alias) {
+    return std::vector<NamedExpression>{
+        NamedExpression(alias, AggregateExpressionExp(AT::kSum, col("d")))};
+  };
+  const Expression count_star =
+      AggregateExpressionExp(AT::kCount, ColumnValueExp(ColumnName("", "*")));
+
+  const Outcome gw_on_agg =
+      run_agg(max_s_as("__gw_agg_0"), gt0(out("__gw_agg_0")), false);
+  const Outcome gw_on_sel =
+      run_agg(max_s_as("__gw_agg_0"), gt0(out("__gw_agg_0")), true);
+  const Outcome shadow_out = run_agg(max_s_as("d"), gt0(out("d")), true);
+  const Outcome mixed = run_agg(
+      max_s_as("d"),
+      BinaryExpressionExp(gt0(out("d")), BO::kAnd, gt0(count_star)), false);
+  const Outcome sum_ok =
+      run_agg(sum_d_as("__gw_agg_0"), gt0(out("__gw_agg_0")), false);
+  const Outcome qual_ok = run_agg(max_s_as("m"), gt0(col("__gw_agg_0")), false);
+  const bool case_shadow = run_case_bound(/*shadow=*/true);
+  const bool case_ok = run_case_bound(/*shadow=*/false);
+  const size_t prune_shadow = run_prune(/*shadow=*/true);
+  const size_t prune_ok = run_prune(/*shadow=*/false);
+
+  SargSql sql;
+  sql.Exec("CREATE TABLE p (k INT64, __gw_agg_0 DOUBLE, s STRING);");
+  sql.Exec(
+      "INSERT INTO p VALUES (1, 1.0, NULL), (2, 2.0, NULL), "
+      "(3, 3.0, 'boom');");
+  const auto live = sql.TryQuery(
+      "WITH c AS ("
+      "  SELECT k, MAX(s) AS m, COUNT(*) AS cnt "
+      "  FROM p GROUP BY k HAVING MAX(s) > 0"
+      ") "
+      "SELECT c1.k, c2.k FROM c AS c1 JOIN c AS c2 ON c1.cnt = c2.cnt "
+      "WHERE c1.k = 1 AND c2.k = 2;");
+
+  EXPECT_FALSE(gw_on_agg.pushed);
+  EXPECT_FALSE(gw_on_sel.pushed);
+  EXPECT_FALSE(shadow_out.pushed);
+  EXPECT_FALSE(mixed.pushed);
+  EXPECT_TRUE(sum_ok.pushed);
+  EXPECT_GT(sum_ok.notes, 0);
+  EXPECT_TRUE(qual_ok.pushed);
+  EXPECT_FALSE(case_shadow);
+  EXPECT_TRUE(case_ok);
+  EXPECT_EQ(prune_shadow, 3U);
+  EXPECT_EQ(prune_ok, 2U);
+  EXPECT_FALSE(live.HasValue());
 }
 
 }  // namespace
