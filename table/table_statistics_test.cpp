@@ -3327,4 +3327,58 @@ TEST(StreamingStatsCollectorCollationTest,
   EXPECT_EQ(col_enc, row_enc);
 }
 
+TEST(StreamingStatsCollectorCollationTest,
+     JsonAddVarCharOnCaseInsensitiveColumnMatchesAddRowOrderTracking) {
+  Column ci_col("doc", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("json_ci_addvarchar_tbl", {ci_col});
+  // Bytewise non-decreasing, but not under und:ci ("B" > "a"); the two long
+  // values differ bytewise inside the truncated order-tracking prefix while
+  // being equal case-insensitively.
+  const std::vector<std::string> vals = {R"("A")",
+                                         R"("B")",
+                                         R"("a")",
+                                         R"("b")",
+                                         R"("c")",
+                                         "\"c" + std::string(400, 'A') + "\"",
+                                         "\"c" + std::string(400, 'a') + "\""};
+  StreamingStatsCollector row_major(schema);
+  StreamingStatsCollector varchar_major(schema);
+  StreamingStatsCollector mixed(schema);
+
+  for (size_t r = 0; r < vals.size(); ++r) {
+    const Row row({Value(std::string(vals[r])).WithJson()});
+    row_major.AddRow(row);
+    varchar_major.BeginRow();
+    varchar_major.AddVarChar(0, vals[r], /*is_json=*/true);
+    varchar_major.EndRow();
+    if (r < vals.size() - 1) {
+      mixed.BeginRow();
+      mixed.AddVarChar(0, vals[r], /*is_json=*/true);
+      mixed.EndRow();
+    } else {
+      mixed.AddRow(row);
+    }
+  }
+  const auto row_stats = row_major.FinishStats();
+  const auto varchar_stats = varchar_major.FinishStats();
+  const auto mixed_stats = mixed.FinishStats();
+  const std::string row_enc = row_major.FinishEncoded();
+  const std::string varchar_enc = varchar_major.FinishEncoded();
+  const std::string mixed_enc = mixed.FinishEncoded();
+
+  ASSERT_EQ(row_stats.size(), 1U);
+  ASSERT_EQ(varchar_stats.size(), 1U);
+  ASSERT_EQ(mixed_stats.size(), 1U);
+  EXPECT_TRUE(row_stats[0].IsJson());
+  EXPECT_TRUE(varchar_stats[0].IsJson());
+  EXPECT_TRUE(mixed_stats[0].IsJson());
+  EXPECT_TRUE(row_stats[0].IsNonDecreasing());
+  EXPECT_TRUE(varchar_stats[0].IsNonDecreasing());
+  EXPECT_TRUE(mixed_stats[0].IsNonDecreasing());
+  ASSERT_FALSE(row_enc.empty());
+  EXPECT_EQ(varchar_enc, row_enc);
+  EXPECT_EQ(mixed_enc, row_enc);
+}
+
 }  // namespace tinylamb

@@ -2575,7 +2575,7 @@ class ColumnCollector {
                                 ? Utf8SafePrefixLength(val, kMaxOrderTrackBytes)
                                 : kMaxOrderTrackBytes)
             : val;
-    TrackOrderVarChar(ord_sv, ord_trunc);
+    TrackOrderVarChar(ord_sv, ord_trunc, json_val);
     RecordTrackedString(val, json_val, pos);
   }
 
@@ -2860,9 +2860,12 @@ class ColumnCollector {
         rle_.valid = false;
       } else if (has_prev_) {
         ++total_pairs_;
-        if (IsPrefixOrderAmbiguous(prev_, prev_truncated_, other.first_,
-                                   other.first_truncated_,
-                                   IsCaseInsensitiveVarChar())) {
+        // JSON text ignores the column collation (CompareValue compares it
+        // bytewise), so the truncated-prefix check must too.
+        if (IsPrefixOrderAmbiguous(
+                prev_, prev_truncated_, other.first_, other.first_truncated_,
+                IsCaseInsensitiveVarChar() && !prev_.IsJson() &&
+                    !other.first_.IsJson())) {
           order_ambiguous_ = true;
           rle_.valid = false;
         } else {
@@ -4374,16 +4377,22 @@ class ColumnCollector {
     has_prev_ = true;
   }
 
-  void TrackOrderVarChar(std::string_view bounded, bool truncated) {
+  void TrackOrderVarChar(std::string_view bounded, bool truncated,
+                         bool is_json) {
     if (!has_first_) {
       AssignVarCharValue(&first_, bounded);
+      if (is_json) {
+        first_.SetJson();
+      }
       first_truncated_ = truncated;
       has_first_ = true;
       rle_.InitFirst();
     }
     if (has_prev_) {
       ++total_pairs_;
-      const bool ci = IsCaseInsensitiveVarChar();
+      // JSON values carry the JSON tag instead of the column collation, so
+      // order tracking compares them bytewise like Add(const Value&).
+      const bool ci = IsCaseInsensitiveVarChar() && !prev_.IsJson() && !is_json;
       if (prev_truncated_ || truncated) {
         const std::string_view ps = prev_.value.varchar_value;
         const size_t m = std::min(ps.size(), bounded.size());
@@ -4419,6 +4428,9 @@ class ColumnCollector {
       }
     }
     AssignVarCharValue(&prev_, bounded);
+    if (is_json) {
+      prev_.SetJson();
+    }
     prev_truncated_ = truncated;
     has_prev_ = true;
   }
