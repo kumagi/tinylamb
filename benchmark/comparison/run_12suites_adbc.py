@@ -615,6 +615,8 @@ def run_family(family, scale, args, work, sizes):
                 engine.load(table, work / family.key / (table.name + ".csv"))
             if hasattr(engine, "analyze"):
                 engine.analyze()
+            if hasattr(engine, "switch_to_embedded_adbc"):
+                engine.switch_to_embedded_adbc()
             yield from timed_reads(
                 family.key, scale, name, engine.transport, queries,
                 lambda sql: tpcds.arrow_response(engine.arrow, sql), answers,
@@ -647,6 +649,8 @@ def run_bi(suite, args, work, sizes):
                     engine.load(table, work / (table.name + ".csv"))
                 if hasattr(engine, "analyze"):
                     engine.analyze()
+                if hasattr(engine, "switch_to_embedded_adbc"):
+                    engine.switch_to_embedded_adbc()
                 records = []
                 label = {"public_bi": "Public BI", "iceberg": "Iceberg SQL", "pbench": "PBench"}[suite]
                 cloud.measure(engine, label, cases, args.repeats, records)

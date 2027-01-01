@@ -1110,6 +1110,8 @@ class TinylambEngine(QueryEngine):
         self.conn = None
         self.process = None
         self.log = None
+        self._embedded_active = False
+        self._loaded_any = False
 
     def available(self):
         try:
@@ -1176,7 +1178,45 @@ class TinylambEngine(QueryEngine):
     def setup(self):
         pass
 
+    def switch_to_embedded_adbc(self):
+        if self._embedded_active or not self.args.server or self.args.tinylamb_dsn:
+            return False
+        if self.process is None:
+            return False
+        driver = adbc_support.embedded_library(Path(self.args.server))
+        if driver is None:
+            return False
+        self.close_queries()
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.process = None
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+        threads = getattr(self.args, "threads", None) or self.args.read_workers
+        client = adbc_support.embedded(driver, self.work / "tinylamb.db", threads)
+        if client is None:
+            raise EngineUnavailable("adbc-tinylamb-embedded failed to open")
+        client.timeout = getattr(self.args, "timeout", None)
+        self.arrow = client
+        self._embedded_active = True
+        return True
+
+    def prepare_queries(self):
+        if self._loaded_any and self.switch_to_embedded_adbc():
+            return
+        super().prepare_queries()
+
     def open_query_adbc(self):
+        if self._embedded_active and self.arrow is not None:
+            return self.arrow.clone()
         from psycopg2.extensions import make_dsn
         endpoint = self.endpoint
         dsn = make_dsn(**endpoint) if isinstance(endpoint, dict) else endpoint
@@ -1184,6 +1224,7 @@ class TinylambEngine(QueryEngine):
         return adbc_support.postgresql(dsn, engine="tinylamb", timeout=self.args.timeout)
 
     def create_table(self, table):
+        self._loaded_any = True
         with self.conn.cursor() as cur:
             cur.execute(f"DROP TABLE IF EXISTS {table.name}")
             cur.execute(table.ddl("tinylamb"))
@@ -1224,6 +1265,9 @@ class TinylambEngine(QueryEngine):
         return conn
 
     def query(self, sql):
+        if self._embedded_active and self.arrow is not None:
+            _, rows = self.arrow.sample(sql)
+            return rows
         if self.conn is None:
             self.conn = self._open_conn()
         timeout = getattr(self.args, "timeout", None)
@@ -1268,6 +1312,8 @@ class TinylambEngine(QueryEngine):
         return result[0]
 
     def version(self):
+        if self._embedded_active:
+            return "adbc-tinylamb-embedded"
         with self.conn.cursor() as cur:
             cur.execute("SELECT 1")
             return "postgres-protocol/simple-query"
