@@ -2774,8 +2774,7 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
     }
   }
   const char* const begin = input.data();
-  const auto flags = *start > 0 ? (std::regex_constants::match_prev_avail |
-                                   std::regex_constants::match_not_bol)
+  const auto flags = *start > 0 ? std::regex_constants::match_prev_avail
                                 : std::regex_constants::match_default;
   std::cregex_iterator cur(begin + *start, begin + input.size(), *compiled,
                            flags);

@@ -1141,4 +1141,46 @@ TEST(RegexGuardTest, VerifierEdgeCasesShorthandRangesQuantifiersAndRe2Parity) {
   }
 }
 
+TEST(RegexGuardTest, CheckedRegexPositionMultilineAnchorAfterNewline) {
+  struct FastRegexGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ~FastRegexGuard() { SetFastRegexDisabledForTest(false); }
+  } guard;
+
+  struct Case {
+    std::string_view input;
+    std::string_view pattern;
+    int64_t position;
+    int64_t expected;
+  };
+  const std::vector<Case> cases{
+      {"a\nfoo", "(?m)^foo", 3, 3}, {"abfoo", "(?m)^foo", 3, 0},
+      {"a\nfoo", "^foo", 3, 0},     {"abfoo", "^foo", 3, 0},
+      {"a\nfoo", "(?m)^foo", 1, 3}, {"foo\nbar", "(?m)^foo", 1, 1},
+      {"a\nfoo", "(?m)^foo", 2, 3}, {"a\n\nfoo", "(?m)^foo", 3, 4},
+      {"a\rfoo", "(?m)^foo", 3, 3}, {"a b", R"(\bb)", 3, 3},
+      {"abc", R"(\bb)", 2, 0},
+  };
+
+  for (bool byte_mode : {false, true}) {
+    for (const Case& tc : cases) {
+      SCOPED_TRACE(byte_mode ? "bytes" : "utf8");
+      SCOPED_TRACE(tc.pattern);
+      SCOPED_TRACE(tc.input);
+      SCOPED_TRACE(tc.position);
+
+      SetFastRegexDisabledForTest(true);
+      auto off = CheckedRegexPosition(tc.input, tc.pattern, tc.position, 1, 0,
+                                      byte_mode);
+      SetFastRegexDisabledForTest(false);
+      auto on = CheckedRegexPosition(tc.input, tc.pattern, tc.position, 1, 0,
+                                     byte_mode);
+
+      ASSERT_TRUE(off.HasValue());
+      ASSERT_TRUE(on.HasValue());
+      EXPECT_EQ(off.Value(), tc.expected);
+      EXPECT_EQ(on.Value(), tc.expected);
+    }
+  }
+}
+
 }  // namespace tinylamb
