@@ -190,12 +190,12 @@ Ctx* GetThreadLocalZstdCtx() noexcept {
 #endif
 
 // Re-entrancy-guarded Zstd scratch buffer that reuses a capped thread-local
-// string (<= kMaxRetainedZstdScratchBytes) on the hot path and falls back to a
-// transient heap string for larger frames.
+// byte vector (<= kMaxRetainedZstdScratchBytes) on the hot path and falls back
+// to a transient heap vector for larger frames.
 struct ZstdScratchBuffer {
 #ifdef TINYLAMB_HAS_ZSTD
-  std::string* buf{nullptr};
-  std::string owned;
+  std::vector<char>* buf{nullptr};
+  std::vector<char> owned;
   bool* tls_in_use{nullptr};
 
   ZstdScratchBuffer() = default;
@@ -206,14 +206,14 @@ struct ZstdScratchBuffer {
   ~ZstdScratchBuffer() {
     if (tls_in_use != nullptr) {
       if (buf != nullptr && buf->capacity() > kMaxRetainedZstdScratchBytes) {
-        std::string().swap(*buf);
+        std::vector<char>().swap(*buf);
       }
       *tls_in_use = false;
     }
   }
 
   char* Acquire(size_t needed) {
-    static thread_local std::string tl_buf;
+    static thread_local std::vector<char> tl_buf;
     static thread_local bool tl_busy = false;
     if (!tl_busy && needed <= kMaxRetainedZstdScratchBytes) {
       if (needed > tl_buf.size()) {
@@ -224,8 +224,9 @@ struct ZstdScratchBuffer {
           // Growing in place lets the library double capacity past the
           // retention cap, so the destructor would free the buffer and every
           // later 128..256 KiB frame would reallocate it. Reserve the exact
-          // target in a fresh string instead.
-          std::string fresh;
+          // target in a fresh vector (avoiding std::string NUL-byte rounding
+          // on libc++).
+          std::vector<char> fresh;
           fresh.reserve(grown);
           fresh.resize(grown);
           tl_buf.swap(fresh);
