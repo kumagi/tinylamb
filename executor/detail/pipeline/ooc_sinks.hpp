@@ -2254,7 +2254,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     uint64_t build_rows{0};
     uint64_t build_bytes{0};
     uint64_t build_parent_bytes{0};
-    SpillSegmentId probe_seg{kInvalidSpillSegmentId};
+    std::vector<SpillSegmentId> probe_segs;
     uint64_t probe_rows{0};
     uint64_t probe_bytes{0};
     uint32_t depth{0};
@@ -2274,7 +2274,8 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   };
   StatusOr<bool> PullGrace(PipelineContext* ctx, GraceWork& work,
                            TileArena& arena, TileView* out, size_t max_rows,
-                           std::vector<int64_t>* out_ordinals = nullptr);
+                           std::vector<int64_t>* out_ordinals = nullptr,
+                           OocHashProbeStats* probe_stats = nullptr);
 
   struct HybridGraceProbeState;
   struct ParallelProbeWorkerState;
@@ -2291,14 +2292,29 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
                                    size_t* matched_rows_out = nullptr);
   [[nodiscard]] Status PullNextProbeTile(PipelineContext* ctx, TileArena& arena,
                                          TileView* out);
+  [[nodiscard]] size_t ComputeGracePartitionWorkers(
+      PipelineContext* ctx, size_t max_workers, size_t active_buckets) const;
+  [[nodiscard]] Status OpenProbeSourceParallelForGrace(PipelineContext* ctx,
+                                                       size_t part_workers);
   [[nodiscard]] Status OpenHybridGraceProbe(PipelineContext* ctx);
+  [[nodiscard]] Status OpenHybridGraceProbeParallel(PipelineContext* ctx,
+                                                    size_t part_workers);
+  [[nodiscard]] StatusOr<bool> ReadHybridGraceParallel(PipelineContext* ctx,
+                                                       size_t worker_id,
+                                                       TileArena& arena,
+                                                       TileView* out,
+                                                       size_t max_rows);
   [[nodiscard]] Status FinishHybridGracePartitioning(PipelineContext* ctx);
   [[nodiscard]] Status PrepareGracePartitions(PipelineContext* ctx);
+  [[nodiscard]] Status PrepareGracePartitionsParallel(PipelineContext* ctx,
+                                                      size_t part_workers);
   [[nodiscard]] Status PrepareOrderedGraceOutput(PipelineContext* ctx);
-  [[nodiscard]] Status OpenNextPartitionPair(PipelineContext* ctx,
-                                             GraceWork& work,
-                                             PendingJoinPair pair);
+  [[nodiscard]] Status OpenNextPartitionPair(
+      PipelineContext* ctx, GraceWork& work, PendingJoinPair pair,
+      OocHashProbeStats* probe_stats = nullptr);
   void CleanupGracePairs(GraceWork& work) noexcept;
+  void CleanupGraceQueue() noexcept;
+  [[nodiscard]] bool ClaimNextGracePair(GraceWork& work) noexcept;
   bool Published() const noexcept;
   std::shared_ptr<OocHashJoinContext> join_ctx_;
   std::optional<LambValue> required_ready_;
@@ -2373,8 +2389,11 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   Status PublishGrace(PipelineContext* ctx);
   std::mutex grace_producer_mu_;
   std::atomic<bool> grace_published_{false};
+  bool grace_hybrid_parallel_{false};
   Status grace_error_{Status::kSuccess};
   GraceReloadGate grace_reload_gate_;
+  std::vector<PendingJoinPair> grace_shared_queue_;
+  std::atomic<size_t> grace_shared_next_{0};
   GraceWork grace_;
   std::unique_ptr<ExternalSorter> probe_order_sorter_;
   bool ordered_grace_prepared_{false};

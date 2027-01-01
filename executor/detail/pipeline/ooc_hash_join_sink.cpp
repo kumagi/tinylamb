@@ -6785,37 +6785,168 @@ Status FinishProbeBuckets(Ctx* ctx, JoinCtx& jc, const GraceBucketRef& gb,
     OocQueryScope::RecordSpillPartition((*gb.writers)[b]->BytesWritten());
     probe_segs[b] = pseg;
   }
-  RETURN_IF_FAIL(ReservePairs(*pairs, fanout));
-  for (size_t b = start; b < fanout; ++b) {
-    OocBuildSpillBucket& bb = jc.build_buckets[b];
-    const uint64_t pc = (*gb.row_counts)[b];
-    const bool keep_b =
-        bb.row_count > 0 &&
-        (pc > 0 || (keep_build_only && KeepBuildUnmatched(spec)));
-    const bool keep_p =
-        pc > 0 && (bb.row_count > 0 || KeepProbeUnmatched(spec));
-    if (!keep_b) {
-      DropSpillSegments(&ctx->spill_store, &bb.segment_ids);
-    }
-    if (!keep_b && !keep_p) {
-      continue;
-    }
-    pairs->push_back(PairT{
-        .build_segs = keep_b ? std::exchange(bb.segment_ids, {})
-                             : std::vector<SpillSegmentId>{},
-        .build_rows = keep_b ? bb.row_count : 0,
-        .build_bytes = keep_b ? bb.estimated_bytes : 0,
-        .build_parent_bytes = jc.total_build_bytes,
-        .probe_seg =
-            keep_p ? std::exchange(probe_segs[b], kInvalidSeg) : kInvalidSeg,
-        .probe_rows = keep_p ? pc : 0,
-        .probe_bytes = keep_p ? (*gb.est_bytes)[b] : 0,
-        .depth = 0,
-        .bit_offset = jc.root_fanout_bits,
-    });
-  }
-  guard.committed = true;
-  return Status::kSuccess;
+  return RunAllocSafe(
+      [&]() -> Status {
+        std::vector<std::vector<SpillSegmentId>> staged(fanout);
+        for (size_t b = start; b < fanout; ++b) {
+          const uint64_t pc = (*gb.row_counts)[b];
+          const bool keep_p = pc > 0 && (jc.build_buckets[b].row_count > 0 ||
+                                         KeepProbeUnmatched(spec));
+          if (keep_p && probe_segs[b] != kInvalidSeg) {
+            staged[b].reserve(1);
+          }
+        }
+        RETURN_IF_FAIL(ReservePairs(*pairs, fanout));
+        for (size_t b = start; b < fanout; ++b) {
+          OocBuildSpillBucket& bb = jc.build_buckets[b];
+          const uint64_t pc = (*gb.row_counts)[b];
+          const bool keep_b =
+              bb.row_count > 0 &&
+              (pc > 0 || (keep_build_only && KeepBuildUnmatched(spec)));
+          const bool keep_p =
+              pc > 0 && (bb.row_count > 0 || KeepProbeUnmatched(spec));
+          if (!keep_b) {
+            DropSpillSegments(&ctx->spill_store, &bb.segment_ids);
+          }
+          if (!keep_b && !keep_p) {
+            continue;
+          }
+          if (keep_p && probe_segs[b] != kInvalidSeg) {
+            staged[b].push_back(std::exchange(probe_segs[b], kInvalidSeg));
+          }
+          pairs->push_back(PairT{
+              .build_segs = keep_b ? std::exchange(bb.segment_ids, {})
+                                   : std::vector<SpillSegmentId>{},
+              .build_rows = keep_b ? bb.row_count : 0,
+              .build_bytes = keep_b ? bb.estimated_bytes : 0,
+              .build_parent_bytes = jc.total_build_bytes,
+              .probe_segs =
+                  keep_p ? std::move(staged[b]) : std::vector<SpillSegmentId>{},
+              .probe_rows = keep_p ? pc : 0,
+              .probe_bytes = keep_p ? (*gb.est_bytes)[b] : 0,
+              .depth = 0,
+              .bit_offset = jc.root_fanout_bits,
+              .side = nullptr,
+          });
+        }
+        guard.committed = true;
+        return Status::kSuccess;
+      },
+      "Grace probe bucket merge alloc failed");
+}
+
+struct WorkerProbeBucketResult {
+  std::vector<SpillSegmentId> segs;
+  std::vector<uint64_t> rows;
+  std::vector<uint64_t> est_bytes;
+  std::vector<uint64_t> written_bytes;
+  Status status{Status::kSuccess};
+};
+
+void FinishWorkerProbeBuckets(PipelineContext* ctx, const JoinCtx& jc,
+                              const GraceBucketRef& gb, BatchCache* cache,
+                              size_t start, WorkerProbeBucketResult* out) {
+  const Spec& spec = jc.spec;
+  const size_t fanout = jc.build_buckets.size();
+  out->status = RunAllocSafe(
+      [&]() -> Status {
+        out->segs.assign(fanout, kInvalidSeg);
+        out->rows.assign(fanout, 0);
+        out->est_bytes.assign(fanout, 0);
+        out->written_bytes.assign(fanout, 0);
+        for (size_t b = start; b < fanout; ++b) {
+          RETURN_IF_FAIL(PollCancel(ctx, b));
+          if ((*gb.writers)[b] == nullptr) {
+            continue;
+          }
+          RETURN_IF_FAIL(
+              gb.Flush(b, cache, ctx != nullptr ? &ctx->grant : nullptr));
+          if ((*gb.row_counts)[b] == 0 || (jc.build_buckets[b].row_count == 0 &&
+                                           !KeepProbeUnmatched(spec))) {
+            (*gb.writers)[b]->Abort();
+            continue;
+          }
+          ASSIGN_OR_RETURN(SpillSegmentId, pseg,
+                           (*gb.writers)[b]->Finish(false));
+          out->segs[b] = pseg;
+          out->rows[b] = (*gb.row_counts)[b];
+          out->est_bytes[b] = (*gb.est_bytes)[b];
+          out->written_bytes[b] = (*gb.writers)[b]->BytesWritten();
+        }
+        return Status::kSuccess;
+      },
+      "Grace probe bucket finish alloc failed");
+}
+
+template <typename PairT>
+Status MergeWorkerProbeBuckets(
+    Ctx* ctx, JoinCtx& jc, std::span<WorkerProbeBucketResult> worker_results,
+    size_t start, bool keep_build_only, std::vector<PairT>* pairs) {
+  const Spec& spec = jc.spec;
+  const size_t fanout = jc.build_buckets.size();
+  return RunAllocSafe(
+      [&]() -> Status {
+        std::vector<std::vector<SpillSegmentId>> staged(fanout);
+        for (size_t b = start; b < fanout; ++b) {
+          size_t cnt = 0;
+          for (const auto& wr : worker_results) {
+            if (b < wr.segs.size() && wr.segs[b] != kInvalidSeg) {
+              ++cnt;
+            }
+          }
+          if (cnt > 0) {
+            staged[b].reserve(cnt);
+          }
+        }
+        RETURN_IF_FAIL(ReservePairs(*pairs, fanout));
+        for (size_t b = start; b < fanout; ++b) {
+          uint64_t pc = 0;
+          uint64_t pe = 0;
+          uint64_t pw = 0;
+          for (auto& wr : worker_results) {
+            if (b < wr.segs.size() && wr.segs[b] != kInvalidSeg) {
+              staged[b].push_back(std::exchange(wr.segs[b], kInvalidSeg));
+              pc += wr.rows[b];
+              pe += wr.est_bytes[b];
+              pw += wr.written_bytes[b];
+            }
+          }
+          if (!staged[b].empty()) {
+            OocQueryScope::RecordSpillPartition(pw);
+          }
+          OocBuildSpillBucket& bb = jc.build_buckets[b];
+          const bool keep_b =
+              bb.row_count > 0 &&
+              (pc > 0 || (keep_build_only && KeepBuildUnmatched(spec)));
+          const bool keep_p =
+              pc > 0 && (bb.row_count > 0 || KeepProbeUnmatched(spec));
+          if (!keep_b) {
+            DropSpillSegments(&ctx->spill_store, &bb.segment_ids);
+          }
+          if (!keep_p) {
+            DropSpillSegments(&ctx->spill_store, &staged[b]);
+          }
+          if (!keep_b && !keep_p) {
+            continue;
+          }
+          pairs->push_back(PairT{
+              .build_segs = keep_b ? std::exchange(bb.segment_ids, {})
+                                   : std::vector<SpillSegmentId>{},
+              .build_rows = keep_b ? bb.row_count : 0,
+              .build_bytes = keep_b ? bb.estimated_bytes : 0,
+              .build_parent_bytes = jc.total_build_bytes,
+              .probe_segs =
+                  keep_p ? std::move(staged[b]) : std::vector<SpillSegmentId>{},
+              .probe_rows = keep_p ? pc : 0,
+              .probe_bytes = keep_p ? pe : 0,
+              .depth = 0,
+              .bit_offset = jc.root_fanout_bits,
+              .side = nullptr,
+          });
+        }
+        return Status::kSuccess;
+      },
+      "Grace probe bucket merge alloc failed");
 }
 
 void ObserveRowBuildKeyMeta(const Row& row, const Slots& build_cols,
@@ -16275,12 +16406,12 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   BatchCache* grant_cache{nullptr};
   GraceReloadGate* reload_gate{nullptr};
   std::vector<SpillSegmentId> build_segs;
-  SpillSegmentId probe_seg{kInvalidSeg};
+  std::vector<SpillSegmentId> probe_segs;
   std::unique_ptr<SpillSegmentReader> build_slice_reader, probe_reader;
   uint64_t build_total_rows{0}, probe_row_count{0}, probe_global_idx{0},
       pending_chunk_disk_offset{0}, next_build_offset{0};
   size_t budget_bytes{0}, io_buf_bytes{16384}, next_build_seg_idx{0},
-      reader_seg_idx{std::numeric_limits<size_t>::max()},
+      reader_seg_idx{std::numeric_limits<size_t>::max()}, probe_seg_idx{0},
       pending_chunk_disk_seg_idx{0}, probe_row_in_chunk{0},
       unmatched_build_cursor{0}, pending_build_row{0},
       pending_chunk_disk_row{0}, pending_build_skip_rows{0};
@@ -16347,7 +16478,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     ClearSlice();
     DropSegmentsIfAlive(spill_store, spill_store_alive, build_segs);
     build_segs.clear();
-    SpillStore::DropSegmentIfAlive(spill_store, spill_store_alive, probe_seg);
+    DropSegmentsIfAlive(spill_store, spill_store_alive, probe_segs);
+    probe_segs.clear();
   }
 
   // R19-3: depth >= 1 partitions of a separated root bucket carry the root
@@ -16523,18 +16655,32 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     return Status::kSuccess;
   }
 
+  [[nodiscard]] bool HasProbeSegments() const noexcept {
+    return std::ranges::any_of(
+        probe_segs, [](SpillSegmentId s) { return s != kInvalidSeg; });
+  }
+
   Status RewindProbeReader() {
     probe_reader.reset();
-    if (probe_seg != kInvalidSeg) {
-      probe_reader = std::make_unique<SpillSegmentReader>(
-          spill_store, probe_seg, io_buf_bytes);
+    probe_seg_idx = 0;
+    while (probe_seg_idx < probe_segs.size() &&
+           probe_segs[probe_seg_idx] == kInvalidSeg) {
+      ++probe_seg_idx;
+    }
+    if (probe_seg_idx < probe_segs.size()) {
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            probe_reader = std::make_unique<SpillSegmentReader>(
+                spill_store, probe_segs[probe_seg_idx], io_buf_bytes);
+          },
+          "Grace probe reader alloc failed"));
       RETURN_IF_FAIL(probe_reader->Open());
     }
     ResetWireTile(nullptr, active_probe_arena, active_probe_tile,
                   /*release=*/true);
     probe_row_in_chunk = 0;
     probe_global_idx = 0;
-    probe_pass_eof = (probe_seg == kInvalidSeg);
+    probe_pass_eof = (probe_seg_idx >= probe_segs.size());
     return Status::kSuccess;
   }
 
@@ -16820,9 +16966,31 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         return ProbeRead::kYield;
       }
       const auto offset = probe_reader->Offset();
-      ResetWireTile(nullptr, active_probe_arena, active_probe_tile);
+      const bool drop_retained =
+          query_grant != nullptr && query_grant->SpillRequested();
+      ResetWireTile(nullptr, active_probe_arena, active_probe_tile,
+                    drop_retained);
       auto next = ReadTile(probe_reader.get(), active_probe_arena,
                            &active_probe_tile, &codec_scratch);
+      if (!next.HasValue() &&
+          next.GetStatus().GetCode() == Sc::kMemoryLimitExceeded) {
+        const bool had_relief =
+            active_probe_arena.CapacityBytes() > 0 ||
+            (side != nullptr && side->cached_bytes > 0) ||
+            (grant_cache != nullptr && grant_cache->CachedBytes() > 0);
+        ResetWireTile(nullptr, active_probe_arena, active_probe_tile,
+                      /*release=*/true);
+        if (side != nullptr && side->cached_bytes > 0) {
+          side->DropCache();
+        }
+        FlushUnusedCache(grant_cache);
+        probe_row_in_chunk = 0;
+        RETURN_IF_FAIL(probe_reader->Seek(offset));
+        if (had_relief) {
+          next = ReadTile(probe_reader.get(), active_probe_arena,
+                          &active_probe_tile, &codec_scratch);
+        }
+      }
       if (!next.HasValue()) {
         ResetWireTile(nullptr, active_probe_arena, active_probe_tile,
                       /*release=*/true);
@@ -16831,10 +16999,30 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         return next.GetStatus();
       }
       if (!next.Value()) {
-        probe_pass_eof = true;
-        ResetWireTile(nullptr, active_probe_arena, active_probe_tile,
-                      /*release=*/true);
-        return ProbeRead::kEof;
+        size_t next_idx = probe_seg_idx + 1;
+        while (next_idx < probe_segs.size() &&
+               probe_segs[next_idx] == kInvalidSeg) {
+          ++next_idx;
+        }
+        if (next_idx >= probe_segs.size()) {
+          probe_seg_idx = next_idx;
+          probe_reader.reset();
+          probe_pass_eof = true;
+          ResetWireTile(nullptr, active_probe_arena, active_probe_tile,
+                        /*release=*/true);
+          return ProbeRead::kEof;
+        }
+        std::unique_ptr<SpillSegmentReader> next_reader;
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              next_reader = std::make_unique<SpillSegmentReader>(
+                  spill_store, probe_segs[next_idx], io_buf_bytes);
+            },
+            "Grace probe reader alloc failed"));
+        RETURN_IF_FAIL(next_reader->Open());
+        probe_reader = std::move(next_reader);
+        probe_seg_idx = next_idx;
+        continue;
       }
       probe_row_in_chunk = 0;
     }
@@ -16854,8 +17042,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         return false;
       }
     }
-    if (chunked_skew_mode && KeepProbeUnmatched(*spec) &&
-        probe_seg != kInvalidSeg) {
+    if (chunked_skew_mode && KeepProbeUnmatched(*spec) && HasProbeSegments()) {
       RETURN_IF_FAIL(RewindProbeReader());
       emitting_unmatched_probe_pass = true;
       return false;
@@ -17113,9 +17300,74 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
 };
 
 struct OocAdaptiveHashProbeSource::HybridGraceProbeState {
+  // One probe-stream lane for deadlock-free parallel hybrid Grace probing.
+  // Each lane holds `mu` for at most one output batch so idle workers (or a
+  // single caller polling lanes sequentially) can steal remaining tiles from
+  // other lanes without blocking on a cross-worker barrier.
+  struct alignas(64) Lane {
+    Lane() = default;
+    Lane(const Lane&) = delete;
+    Lane& operator=(const Lane&) = delete;
+    Lane(Lane&&) = delete;
+    Lane& operator=(Lane&&) = delete;
+    ~Lane() { ReleaseAll(); }
+
+    void ReleaseAll() noexcept {
+      probe_state.Reset();
+      scratch.Reset();
+      tile.Reset();
+      arena.ReleaseAll();
+      probe_ops_kernel.reset();
+      probe_ops.clear();
+      FreeContainer(p0_rows);
+      FreeContainer(hashes);
+      FreeContainer(key_scratch);
+      AbortWriters(buckets.writers, buckets.batches, &buckets.tile_stages);
+      ResetCache(cache);
+    }
+
+    void ReleaseUpstreamWorker(PipelineSource* src, size_t lane_idx) noexcept {
+      if (!worker_released && src != nullptr) {
+        worker_released = true;
+        src->ReleaseParallelWorker(lane_idx);
+      }
+    }
+
+    std::mutex mu;
+    std::atomic<bool> done{false};
+    std::vector<std::shared_ptr<PipelineOperator>> probe_ops;
+    std::optional<JitBatchKernel> probe_ops_kernel;
+    TileArena arena{nullptr, TileArenaBilling::kWire};
+    TileView tile;
+    TileView scratch;
+    std::vector<uint32_t> p0_rows;
+    size_t p0_cursor{0};
+    ProbeState probe_state;
+    std::string key_scratch;
+    SwcJitCache swc_jit;
+    std::vector<uint64_t> hashes;
+    GraceBucketSet buckets;
+    std::optional<BatchCache> cache;
+    bool probe_eof{false};
+    bool early_stop{false};
+    bool buckets_flushed{false};
+    bool worker_released{false};
+  };
+
+  // Serial hybrid state (used when `grace_hybrid_parallel_ == false`).
   GraceBucketSet buckets;
   bool draining_p0_unmatched{false};
   size_t p0_unmatched_idx{0};
+
+  // Parallel hybrid state (shell stays allocated until source destruction so
+  // workers observing `!grace_published_` never race with `.reset()`).
+  std::vector<std::unique_ptr<Lane>> lanes;
+  std::atomic<size_t> remaining_lanes{0};
+  std::atomic<bool> any_early_stop{false};
+  std::atomic<bool> has_fatal_error{false};
+  // Guarded by `grace_producer_mu_`.
+  bool lanes_marked_complete{false};
+  bool p0_unmatched_started{false};
 };
 
 struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
@@ -17307,8 +17559,17 @@ OocAdaptiveHashProbeSource::~OocAdaptiveHashProbeSource() {
   dhj_chain_.reset();
   probe_order_sorter_.reset();
   star_chain_.reset();
+  if (hybrid_state_ != nullptr && grace_hybrid_parallel_ &&
+      probe_source_ != nullptr) {
+    for (size_t i = 0; i < hybrid_state_->lanes.size(); ++i) {
+      if (hybrid_state_->lanes[i] != nullptr) {
+        hybrid_state_->lanes[i]->ReleaseUpstreamWorker(probe_source_.get(), i);
+      }
+    }
+  }
   hybrid_state_.reset();
   for (auto& worker : parallel_workers_) CleanupGracePairs(worker->grace);
+  CleanupGraceQueue();
   CleanupGracePairs(grace_);
   if (join_ctx_ != nullptr && emit_build_row_ids_) {
     // Keep the resident guard tied to join_ctx_ while OocGroupAggSink still
@@ -17335,11 +17596,37 @@ void OocAdaptiveHashProbeSource::CleanupGracePairs(GraceWork& work) noexcept {
     for (const PendingJoinPair& p : work.pending) {
       DropSegmentsIfAlive(join_ctx_->spill_store, join_ctx_->spill_store_alive,
                           p.build_segs);
-      SpillStore::DropSegmentIfAlive(join_ctx_->spill_store,
-                                     join_ctx_->spill_store_alive, p.probe_seg);
+      DropSegmentsIfAlive(join_ctx_->spill_store, join_ctx_->spill_store_alive,
+                          p.probe_segs);
     }
   }
   work.pending.clear();
+}
+
+void OocAdaptiveHashProbeSource::CleanupGraceQueue() noexcept {
+  if (join_ctx_) {
+    for (const PendingJoinPair& p : grace_shared_queue_) {
+      DropSegmentsIfAlive(join_ctx_->spill_store, join_ctx_->spill_store_alive,
+                          p.build_segs);
+      DropSegmentsIfAlive(join_ctx_->spill_store, join_ctx_->spill_store_alive,
+                          p.probe_segs);
+    }
+  }
+  grace_shared_queue_.clear();
+  grace_shared_next_.store(0, std::memory_order_relaxed);
+}
+
+bool OocAdaptiveHashProbeSource::ClaimNextGracePair(GraceWork& work) noexcept {
+  const size_t total = grace_shared_queue_.size();
+  if (total == 0) {
+    return false;
+  }
+  const size_t idx = grace_shared_next_.fetch_add(1, std::memory_order_relaxed);
+  if (idx >= total) {
+    return false;
+  }
+  work.pending.push_back(std::move(grace_shared_queue_[idx]));
+  return true;
 }
 
 Status OocAdaptiveHashProbeSource::PullNextProbeTile(PipelineContext* ctx,
@@ -17389,6 +17676,66 @@ Status OocAdaptiveHashProbeSource::PullNextProbeTile(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
+size_t OocAdaptiveHashProbeSource::ComputeGracePartitionWorkers(
+    PipelineContext* ctx, size_t max_workers, size_t active_buckets) const {
+  if (max_workers <= 1 || ctx == nullptr || probe_source_ == nullptr ||
+      !probe_source_->SupportsParallelPull()) {
+    return 1;
+  }
+  size_t workers = ParallelWorkerCount(max_workers);
+  if (const std::optional<size_t> src_max =
+          probe_source_->MaxParallelWorkers(ctx);
+      src_max.has_value()) {
+    workers = std::min(workers, std::max<size_t>(1, *src_max));
+  }
+  if (workers <= 1) {
+    return 1;
+  }
+  size_t eff_budget = ActiveBudget(*join_ctx_, ctx);
+  if (const size_t grant = ctx->grant.GrantedBytes(); grant > 0) {
+    const size_t used = ctx->grant.UsedBytes();
+    const size_t avail = grant > used ? (grant - used) : 0;
+    if (avail == 0) {
+      return 1;
+    }
+    eff_budget = eff_budget > 0 ? std::min(eff_budget, avail) : avail;
+  }
+  if (eff_budget > 0) {
+    const size_t buckets = std::max<size_t>(1, active_buckets);
+    const size_t min_per_worker = buckets * size_t{4096};
+    const size_t by_budget =
+        std::max<size_t>(1, (eff_budget / 2) / min_per_worker);
+    workers = std::min(workers, by_budget);
+  }
+  return std::max<size_t>(1, workers);
+}
+
+Status OocAdaptiveHashProbeSource::OpenProbeSourceParallelForGrace(
+    PipelineContext* ctx, size_t part_workers) {
+  auto& jc = *join_ctx_;
+  if (probe_stream_opened_ ||
+      (jc.semi_intake_completed && jc.semi_probe_rescan)) {
+    if (probe_source_ == nullptr || !probe_source_->CanReset()) {
+      return StatusError(
+          Sc::kRuntimeError,
+          probe_stream_opened_
+              ? "cannot retry hash probe open: probe source is not resettable"
+              : "semi-reduction rescan probe source is not resettable");
+    }
+    if (jc.semi_intake_completed && jc.semi_probe_rescan) {
+      probe_source_->AllowObservedRescan();
+    }
+    RETURN_IF_FAIL(probe_source_->Reset(ctx));
+  }
+  probe_stream_opened_ = true;
+  RETURN_IF_FAIL(probe_source_->OpenParallel(ctx, part_workers));
+  probe_source_->MarkObservedStarted();
+  if (jc.probe_may_promote_ci && jc.probe_source_weak.lock() == probe_source_) {
+    RefreshProbeMayPromoteCollation(jc);
+  }
+  return Status::kSuccess;
+}
+
 Status OocAdaptiveHashProbeSource::OpenHybridGraceProbe(PipelineContext* ctx) {
   const size_t fanout = join_ctx_->build_buckets.size();
   const size_t budget = ActiveBudget(*join_ctx_, ctx);
@@ -17396,7 +17743,511 @@ Status OocAdaptiveHashProbeSource::OpenHybridGraceProbe(PipelineContext* ctx) {
   hs->buckets.Init(&ctx->spill_store, fanout,
                    SerialWriterBuf(*join_ctx_, budget, fanout), budget, 1);
   hybrid_state_ = std::move(hs);
+  grace_hybrid_parallel_ = false;
   return Status::kSuccess;
+}
+
+Status OocAdaptiveHashProbeSource::OpenHybridGraceProbeParallel(
+    PipelineContext* ctx, size_t part_workers) {
+  auto& jc = *join_ctx_;
+  const size_t fanout = jc.build_buckets.size();
+  const size_t active_buckets = fanout > 1 ? (fanout - 1) : 1;
+  const size_t budget = ActiveBudget(jc, ctx);
+  const size_t grant = ctx->grant.GrantedBytes();
+  size_t eff_budget = budget;
+  if (grant > 0) {
+    const size_t used = ctx->grant.UsedBytes();
+    const size_t avail = grant > used ? (grant - used) : 0;
+    eff_budget = budget > 0 ? std::min(budget, avail) : avail;
+  }
+  const bool bounded = (budget > 0 || grant > 0);
+  const size_t pw_budget =
+      bounded ? std::max<size_t>(size_t{4096}, eff_budget / part_workers) : 0;
+  const size_t io_budget =
+      bounded ? std::max<size_t>(size_t{4096}, eff_budget) : 0;
+  const size_t wbuf = GraceWriterBufferBytesFor(
+      pw_budget, active_buckets,
+      GraceSerialIoBufferBytesFor(io_budget, jc.serial_io_buf_bytes));
+  const size_t refill = ComputeOocGrantRefillBytes(pw_budget, /*min_b=*/4096);
+  RETURN_IF_FAIL(OpenProbeSourceParallelForGrace(ctx, part_workers));
+  ScopeExit release_all_lanes([&]() noexcept {
+    if (probe_source_ != nullptr) {
+      for (size_t w = 0; w < part_workers; ++w) {
+        probe_source_->ReleaseParallelWorker(w);
+      }
+    }
+  });
+  std::unique_ptr<HybridGraceProbeState> hs;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() {
+        hs = std::make_unique<HybridGraceProbeState>();
+        hs->lanes.reserve(part_workers);
+        for (size_t w = 0; w < part_workers; ++w) {
+          auto lane = std::make_unique<HybridGraceProbeState::Lane>();
+          lane->buckets.Init(&ctx->spill_store, fanout, wbuf, pw_budget,
+                             /*start=*/1);
+          lane->cache.emplace(&ctx->grant, refill);
+          hs->lanes.push_back(std::move(lane));
+        }
+      },
+      "Grace parallel hybrid state alloc failed"));
+  RETURN_IF_FAIL(OpenClonedOps(
+      ctx, probe_ops_, part_workers,
+      [&](size_t w) -> auto& { return hs->lanes[w]->probe_ops; }));
+  for (const auto& op : probe_ops_) {
+    if (op) op->MarkObservedStarted();
+  }
+  hs->remaining_lanes.store(part_workers, std::memory_order_release);
+  hybrid_state_ = std::move(hs);
+  grace_hybrid_parallel_ = true;
+  release_all_lanes.Release();
+  return Status::kSuccess;
+}
+
+StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
+    PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
+    size_t max_rows) {
+  auto& jc = *join_ctx_;
+  auto& hs = *hybrid_state_;
+  ParallelProbeWorkerState& pw = *parallel_workers_[worker_id];
+  auto record_fatal = [&](const Status& st) -> Status {
+    std::scoped_lock lock(grace_producer_mu_);
+    if (grace_error_.ok()) {
+      grace_error_ = st;
+    }
+    hs.has_fatal_error.store(true, std::memory_order_release);
+    return grace_error_;
+  };
+  const auto& pcols = ProbeCols(jc.spec);
+  const auto* ns = NullSafePtr(jc.spec, jc.any_null_safe);
+  const uint32_t fbits = jc.root_fanout_bits;
+  const bool use_bloom = jc.finalized && jc.grace_bloom.words != nullptr &&
+                         jc.grace_bloom.count > 0 &&
+                         std::has_single_bit(jc.grace_bloom.count);
+  const size_t nlanes = hs.lanes.size();
+
+  auto drain_lane = [&](size_t lane_idx, HybridGraceProbeState::Lane& lane,
+                        bool* fatal_out) -> StatusOr<bool> {
+    *fatal_out = false;
+    if (lane.done.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    struct LaneSnap {
+      size_t p0_cursor{0};
+      bool active{false};
+      bool matched_any{false};
+      bool has_non_safe_null{false};
+      bool residual_unknown{false};
+      uint64_t gidx{0};
+      int64_t probe_ordinal{0};
+      size_t next_entry{kNil};
+      Row row;
+      RowPosition pos;
+      bool valid{false};
+    };
+    LaneSnap snap;
+    auto capture = [&]() {
+      snap.p0_cursor = lane.p0_cursor;
+      snap.active = lane.probe_state.active;
+      if (lane.probe_state.active) {
+        snap.matched_any = lane.probe_state.matched_any;
+        snap.has_non_safe_null = lane.probe_state.has_non_safe_null;
+        snap.residual_unknown = lane.probe_state.residual_unknown;
+        snap.gidx = lane.probe_state.gidx;
+        snap.probe_ordinal = lane.probe_state.probe_ordinal;
+        snap.next_entry = lane.probe_state.next_entry;
+        snap.row = lane.probe_state.row;
+        snap.pos = lane.probe_state.pos;
+      }
+      snap.valid = true;
+    };
+    ScopeExit rollback([&]() noexcept {
+      if (!snap.valid || *fatal_out) return;
+      lane.p0_cursor = snap.p0_cursor;
+      if (snap.active) {
+        lane.probe_state.active = true;
+        lane.probe_state.matched_any = snap.matched_any;
+        lane.probe_state.has_non_safe_null = snap.has_non_safe_null;
+        lane.probe_state.residual_unknown = snap.residual_unknown;
+        lane.probe_state.gidx = snap.gidx;
+        lane.probe_state.probe_ordinal = snap.probe_ordinal;
+        lane.probe_state.next_entry = snap.next_entry;
+        lane.probe_state.row = std::move(snap.row);
+        lane.probe_state.pos = snap.pos;
+      } else {
+        lane.probe_state.Reset();
+      }
+    });
+    auto relieve_lane_writers = [&]() {
+      (void)lane.buckets.Ref().FlushAll(CachePtr(lane.cache), /*start=*/1,
+                                        &ctx->grant);
+      ReleaseCache(CachePtr(lane.cache));
+    };
+
+    ScopeExit release_on_fatal([&]() noexcept {
+      if (*fatal_out) {
+        lane.scratch.Reset();
+        ResetWireTile(ctx, lane.arena, lane.tile, /*release=*/true);
+        lane.ReleaseUpstreamWorker(probe_source_.get(), lane_idx);
+      }
+    });
+    JoinOutTile out_b(arena, max_rows);
+    const size_t row_cap = out_b.Cap();
+    if (lane.probe_state.active) {
+      capture();
+    }
+    for (size_t iter = 0; out_b.Size() < row_cap; ++iter) {
+      if (const Status cst = PollCancel(ctx, iter); !cst.ok()) {
+        *fatal_out = true;
+        return cst;
+      }
+      if (!lane.probe_state.active) {
+        if (lane.p0_cursor >= lane.p0_rows.size() && !out_b.Empty()) {
+          break;
+        }
+        if (out_b.Empty()) {
+          snap.valid = false;
+        }
+        while (lane.p0_cursor >= lane.p0_rows.size() && !lane.probe_eof) {
+          if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+            *fatal_out = true;
+            return cst;
+          }
+          lane.scratch.Reset();
+          ResetWireTile(ctx, lane.arena, lane.tile);
+          lane.p0_rows.clear();
+          lane.p0_cursor = 0;
+          StatusOr<bool> has_or = probe_source_->NextTileParallel(
+              ctx, lane_idx, lane.arena, &lane.tile);
+          if (!has_or.HasValue() &&
+              has_or.GetStatus().GetCode() == Sc::kMemoryLimitExceeded) {
+            const bool had_relief =
+                lane.buckets.total_bytes > 0 ||
+                lane.arena.CapacityBytes() > 0 ||
+                (lane.cache.has_value() && lane.cache->HeldBytes() > 0);
+            const Status fl_st = lane.buckets.Ref().FlushAll(
+                CachePtr(lane.cache), /*start=*/1, &ctx->grant);
+            ReleaseCache(CachePtr(lane.cache));
+            ResetWireTile(ctx, lane.arena, lane.tile, /*release=*/true);
+            if (!fl_st.ok()) {
+              *fatal_out = true;
+              return fl_st;
+            }
+            if (had_relief) {
+              has_or = probe_source_->NextTileParallel(ctx, lane_idx,
+                                                       lane.arena, &lane.tile);
+            }
+          }
+          if (!has_or.HasValue()) {
+            ResetWireTile(ctx, lane.arena, lane.tile, /*release=*/true);
+            *fatal_out =
+                (has_or.GetStatus().GetCode() != Sc::kMemoryLimitExceeded);
+            return has_or.GetStatus();
+          }
+          if (!has_or.Value()) {
+            lane.probe_eof = true;
+            ResetWireTile(ctx, lane.arena, lane.tile, /*release=*/true);
+            break;
+          }
+          probe_source_->RecordObservedRows(lane.tile.Size());
+          if (!lane.probe_ops.empty()) {
+            const Status op_st = ApplyOperatorChainTile(
+                ctx, lane.probe_ops, lane.arena, &lane.tile, &lane.scratch,
+                &lane.probe_eof, /*materialize_selection=*/true,
+                &lane.probe_ops_kernel);
+            if (!op_st.ok()) {
+              *fatal_out = true;
+              return op_st;
+            }
+            if (lane.probe_eof) {
+              lane.early_stop = true;
+            }
+          }
+          if (lane.tile.Empty()) {
+            continue;
+          }
+          if (const Status gk_st =
+                  CheckSafeKeyGuardsOnProbeTile(ctx, jc, lane.tile);
+              !gk_st.ok()) {
+            *fatal_out = true;
+            return gk_st;
+          }
+          const uint32_t n = lane.tile.Size();
+          std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
+          uint64_t* hptr = stack_hashes.data();
+          if (n > kDefaultVectorSize) {
+            const Status ha_st =
+                RunAllocSafe([&]() { lane.hashes.resize(n); },
+                             "Grace hybrid probe hash alloc failed");
+            if (!ha_st.ok()) {
+              *fatal_out = true;
+              return ha_st;
+            }
+            hptr = lane.hashes.data();
+          }
+          ComputeJoinTilePartitionHashes(lane.tile, pcols, ns, jc.any_null_safe,
+                                         &lane.key_scratch, hptr, nullptr,
+                                         nullptr);
+          const Status p0_st = RunAllocSafe(
+              [&]() {
+                for (uint32_t i = 0; i < n; ++i) {
+                  const uint64_t h = hptr[i];
+                  if (use_bloom) {
+                    const uint64_t mask =
+                        BlockedBloomRuntimeFilter::WordMask(h);
+                    if ((jc.grace_bloom
+                             .words[(h >> 32U) & (jc.grace_bloom.count - 1)] &
+                         mask) != mask) {
+                      continue;
+                    }
+                  }
+                  if (RecursivePartitioner::RadixBucket(h, 0, fbits) == 0) {
+                    ReserveGeometric(lane.p0_rows, 1);
+                    lane.p0_rows.push_back(i);
+                  }
+                }
+              },
+              "Grace hybrid p0 index alloc failed");
+          if (!p0_st.ok()) {
+            lane.p0_rows.clear();
+            *fatal_out = true;
+            return p0_st;
+          }
+          uint64_t rejected = 0;
+          const GraceSwcScatterInput swc_input{
+              .hashes = std::span<const uint64_t>(hptr, n),
+              .level_offset = 0,
+              .fanout_bits = fbits,
+              .bloom = use_bloom ? &jc.grace_bloom : nullptr,
+              .out_rejected = use_bloom ? &rejected : nullptr,
+              .jit_cache = &lane.swc_jit,
+          };
+          const Status ap_st = lane.buckets.Ref().AppendTile(
+              ctx, CachePtr(lane.cache), lane.tile, swc_input,
+              lane.buckets.batch_cap, lane.buckets.total_cap);
+          if (!ap_st.ok()) {
+            lane.p0_rows.clear();
+            *fatal_out = true;
+            return ap_st;
+          }
+          if (use_bloom) {
+            pw.stats.dynamic_filter_probe_rows += n;
+            pw.stats.dynamic_filter_rejected += rejected;
+          }
+        }
+        if (lane.p0_cursor >= lane.p0_rows.size()) {
+          lane.scratch.Reset();
+          ResetWireTile(ctx, lane.arena, lane.tile, /*release=*/true);
+          if (!lane.buckets_flushed) {
+            const Status fl_st = lane.buckets.Ref().FlushAll(
+                CachePtr(lane.cache), /*start=*/1, &ctx->grant);
+            if (!fl_st.ok()) {
+              *fatal_out = true;
+              return fl_st;
+            }
+            ReleaseCache(CachePtr(lane.cache));
+            lane.buckets_flushed = true;
+          }
+          lane.ReleaseUpstreamWorker(probe_source_.get(), lane_idx);
+          if (lane.early_stop) {
+            hs.any_early_stop.store(true, std::memory_order_release);
+          }
+          lane.done.store(true, std::memory_order_release);
+          hs.remaining_lanes.fetch_sub(1, std::memory_order_acq_rel);
+          break;
+        }
+        if (out_b.Empty()) {
+          capture();
+        }
+        const uint32_t ri = lane.p0_rows[lane.p0_cursor++];
+        lane.probe_state.row = lane.tile.RowAt(ri);
+        lane.probe_state.pos = lane.tile.PositionAt(ri);
+        LookupProbeRow(SideOf(jc), lane.probe_state, &lane.key_scratch);
+      }
+      const Status step_st =
+          StepContextProbe(jc, true, lane.probe_state, &out_b, row_cap);
+      if (!step_st.ok()) {
+        if (step_st.GetCode() == Sc::kMemoryLimitExceeded) {
+          relieve_lane_writers();
+        } else {
+          *fatal_out = true;
+        }
+        return step_st;
+      }
+    }
+    if (out_b.Empty()) {
+      rollback.Release();
+      out_b.Discard();
+      return false;
+    }
+    const size_t emitted_rows = out_b.Size();
+    auto fin_or = out_b.Finish(out);
+    if (!fin_or.HasValue()) {
+      if (fin_or.GetStatus().GetCode() == Sc::kMemoryLimitExceeded) {
+        relieve_lane_writers();
+      } else {
+        *fatal_out = true;
+      }
+      return fin_or.GetStatus();
+    }
+    rollback.Release();
+    pw.stats.join_matches += emitted_rows;
+    return fin_or.Value();
+  };
+
+  while (!grace_published_.load(std::memory_order_acquire)) {
+    if (hs.has_fatal_error.load(std::memory_order_acquire)) {
+      std::scoped_lock lock(grace_producer_mu_);
+      return grace_error_;
+    }
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    if (hs.remaining_lanes.load(std::memory_order_acquire) > 0 && nlanes > 0) {
+      const size_t start = worker_id % nlanes;
+      size_t chosen = nlanes;
+      std::unique_lock<std::mutex> lane_lock;
+      for (size_t off = 0; off < nlanes; ++off) {
+        const size_t idx = (start + off) % nlanes;
+        if (hs.lanes[idx]->done.load(std::memory_order_acquire)) {
+          continue;
+        }
+        std::unique_lock<std::mutex> lk(hs.lanes[idx]->mu, std::try_to_lock);
+        if (lk.owns_lock() &&
+            !hs.lanes[idx]->done.load(std::memory_order_relaxed)) {
+          chosen = idx;
+          lane_lock = std::move(lk);
+          break;
+        }
+      }
+      if (chosen == nlanes) {
+        for (size_t off = 0; off < nlanes; ++off) {
+          const size_t idx = (start + off) % nlanes;
+          if (hs.lanes[idx]->done.load(std::memory_order_acquire)) {
+            continue;
+          }
+          std::unique_lock<std::mutex> lk(hs.lanes[idx]->mu);
+          if (!hs.lanes[idx]->done.load(std::memory_order_relaxed)) {
+            chosen = idx;
+            lane_lock = std::move(lk);
+            break;
+          }
+        }
+      }
+      if (chosen < nlanes) {
+        bool fatal = false;
+        auto got_or = drain_lane(chosen, *hs.lanes[chosen], &fatal);
+        lane_lock.unlock();
+        if (!got_or.HasValue()) {
+          if (fatal) {
+            return record_fatal(got_or.GetStatus());
+          }
+          return got_or.GetStatus();
+        }
+        if (got_or.Value()) {
+          return true;
+        }
+        continue;
+      }
+    }
+    // All probe lanes finished; serialize p0 unmatched drain and bucket seal.
+    std::unique_lock<std::mutex> lock(grace_producer_mu_);
+    RETURN_IF_FAIL(grace_error_);
+    if (grace_published_.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    if (!hs.lanes_marked_complete) {
+      if (!hs.any_early_stop.load(std::memory_order_acquire)) {
+        if (probe_source_) probe_source_->MarkObservedComplete();
+        for (const auto& op : probe_ops_) {
+          if (op) op->MarkObservedComplete();
+        }
+      }
+      hs.lanes_marked_complete = true;
+    }
+    if (KeepBuildUnmatched(jc.spec) && !jc.build_rows.empty()) {
+      if (!hs.p0_unmatched_started) {
+        hs.p0_unmatched_started = true;
+        hs.p0_unmatched_idx = 0;
+      }
+      if (hs.p0_unmatched_idx < jc.build_rows.size()) {
+        const size_t saved_idx = hs.p0_unmatched_idx;
+        JoinOutTile out_b(arena, max_rows);
+        const Status dr_st = DrainUnmatchedBuildRows(
+            ctx, jc.spec, jc.build_rows, jc.build_positions, jc.build_matched,
+            &hs.p0_unmatched_idx, &out_b, out_b.Cap());
+        if (!dr_st.ok()) {
+          hs.p0_unmatched_idx = saved_idx;
+          if (dr_st.GetCode() != Sc::kMemoryLimitExceeded) {
+            grace_error_ = dr_st;
+            hs.has_fatal_error.store(true, std::memory_order_release);
+          }
+          return dr_st;
+        }
+        if (!out_b.Empty()) {
+          auto fin_or = out_b.Finish(out);
+          if (!fin_or.HasValue()) {
+            hs.p0_unmatched_idx = saved_idx;
+            if (fin_or.GetStatus().GetCode() != Sc::kMemoryLimitExceeded) {
+              grace_error_ = fin_or.GetStatus();
+              hs.has_fatal_error.store(true, std::memory_order_release);
+            }
+            return fin_or.GetStatus();
+          }
+          return fin_or.Value();
+        }
+        out_b.Discard();
+      }
+    }
+    std::vector<WorkerProbeBucketResult> results;
+    Status fin_st = RunAllocSafe([&]() { results.resize(nlanes); },
+                                 "Grace hybrid finish results alloc failed");
+    ScopeExit drop_results([&]() noexcept {
+      for (auto& r : results) {
+        DropSpillSegments(&ctx->spill_store, &r.segs);
+      }
+    });
+    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+    auto finish_lane = [&](size_t w) {
+      Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+      OocQueryScope ooc_scope(&ctx->ooc_metrics, &ctx->grant);
+      auto& lane = *hs.lanes[w];
+      std::scoped_lock lk(lane.mu);
+      FinishWorkerProbeBuckets(ctx, jc, lane.buckets.Ref(),
+                               CachePtr(lane.cache), /*start=*/1, &results[w]);
+      lane.ReleaseUpstreamWorker(probe_source_.get(), w);
+      lane.ReleaseAll();
+    };
+    if (fin_st.ok()) {
+      if (nlanes >= 2) {
+        fin_st = RunParallelTasks(nlanes, finish_lane);
+      } else if (nlanes == 1) {
+        finish_lane(0);
+      }
+    }
+    for (const auto& r : results) {
+      if (fin_st.ok() && !r.status.ok()) {
+        fin_st = r.status;
+      }
+    }
+    if (fin_st.ok()) {
+      fin_st =
+          MergeWorkerProbeBuckets(ctx, jc, results, /*start=*/1,
+                                  /*keep_build_only=*/true, &grace_.pending);
+    }
+    if (!fin_st.ok()) {
+      grace_error_ = fin_st;
+      hs.has_fatal_error.store(true, std::memory_order_release);
+      return grace_error_;
+    }
+    jc.ReleaseResidentMemory();
+    DemoteResidentGuard(ctx, consumer_guard_);
+    grace_error_ = PublishGrace(ctx);
+    if (!grace_error_.ok()) {
+      hs.has_fatal_error.store(true, std::memory_order_release);
+      return grace_error_;
+    }
+    return false;
+  }
+  return false;
 }
 
 Status OocAdaptiveHashProbeSource::FinishHybridGracePartitioning(
@@ -17447,7 +18298,19 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   int64_t next_probe_ord = 0;
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    RETURN_IF_FAIL(PullNextProbeTile(ctx, batch_arena, &batch));
+    Status pull_st = PullNextProbeTile(ctx, batch_arena, &batch);
+    if (!pull_st.ok() && pull_st.GetCode() == Sc::kMemoryLimitExceeded) {
+      const bool had_relief = gb.total_bytes > 0 ||
+                              batch_arena.CapacityBytes() > 0 ||
+                              (cache != nullptr && cache->HeldBytes() > 0);
+      RETURN_IF_FAIL(gb.Ref().FlushAll(cache, 0, &ctx->grant));
+      ReleaseCache(cache);
+      ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
+      if (had_relief) {
+        pull_st = PullNextProbeTile(ctx, batch_arena, &batch);
+      }
+    }
+    RETURN_IF_FAIL(pull_st);
     if (batch.Empty()) {
       break;
     }
@@ -17519,6 +18382,227 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
   RETURN_IF_FAIL(FinishProbeBuckets(ctx, jc, gb.Ref(), cache, 0,
                                     /*keep_build_only=*/true, &grace_.pending));
+  jc.grace_bloom = {};
+  if (consumer_guard_.has_value()) {
+    consumer_guard_->UpdateResidentBytes(ResidentGrantBytes(jc));
+  }
+  return Status::kSuccess;
+}
+
+Status OocAdaptiveHashProbeSource::PrepareGracePartitionsParallel(
+    PipelineContext* ctx, size_t part_workers) {
+  if (ctx == nullptr) {
+    return StatusError(Sc::kInvalidArgument, kErrNoCtx);
+  }
+  auto& jc = *join_ctx_;
+  if (IsNullAntiEmpty(jc)) {
+    DropBuckets(&ctx->spill_store, jc.build_buckets);
+    probe_eof_ = true;
+    return Status::kSuccess;
+  }
+  RETURN_IF_FAIL(OpenProbeSourceParallelForGrace(ctx, part_workers));
+  bool workers_launched = false;
+  ScopeExit release_all_lanes([&]() noexcept {
+    if (!workers_launched && probe_source_ != nullptr) {
+      for (size_t w = 0; w < part_workers; ++w) {
+        probe_source_->ReleaseParallelWorker(w);
+      }
+    }
+  });
+  const size_t fanout = jc.build_buckets.size();
+  const size_t budget = ActiveBudget(jc, ctx);
+  const size_t grant = ctx->grant.GrantedBytes();
+  size_t eff_budget = budget;
+  if (grant > 0) {
+    const size_t used = ctx->grant.UsedBytes();
+    const size_t avail = grant > used ? (grant - used) : 0;
+    eff_budget = budget > 0 ? std::min(budget, avail) : avail;
+  }
+  const bool bounded = (budget > 0 || grant > 0);
+  const size_t pw_budget =
+      bounded ? std::max<size_t>(size_t{4096}, eff_budget / part_workers) : 0;
+  const size_t io_budget =
+      bounded ? std::max<size_t>(size_t{4096}, eff_budget) : 0;
+  const size_t wbuf = GraceWriterBufferBytesFor(
+      pw_budget, fanout,
+      GraceSerialIoBufferBytesFor(io_budget, jc.serial_io_buf_bytes));
+  const size_t refill = ComputeOocGrantRefillBytes(pw_budget, /*min_b=*/4096);
+
+  struct alignas(64) PartWorker {
+    std::vector<std::shared_ptr<PipelineOperator>> ops;
+    std::optional<JitBatchKernel> ops_kernel;
+    WorkerProbeBucketResult result;
+    uint64_t df_probe{0};
+    uint64_t df_rejected{0};
+    bool early_stop{false};
+    bool upstream_released{false};
+  };
+  std::vector<PartWorker> workers;
+  RETURN_IF_FAIL(RunAllocSafe([&]() { workers.resize(part_workers); },
+                              "Grace parallel probe workers alloc failed"));
+  RETURN_IF_FAIL(
+      OpenClonedOps(ctx, probe_ops_, part_workers,
+                    [&](size_t w) -> auto& { return workers[w].ops; }));
+  for (const auto& op : probe_ops_) {
+    if (op) op->MarkObservedStarted();
+  }
+  ScopeExit release_unlaunched_lanes([&]() noexcept {
+    if (probe_source_ == nullptr) return;
+    for (size_t w = 0; w < workers.size(); ++w) {
+      if (!workers[w].upstream_released) {
+        workers[w].upstream_released = true;
+        probe_source_->ReleaseParallelWorker(w);
+      }
+    }
+  });
+  workers_launched = true;
+  ScopeExit drop_results([&]() noexcept {
+    for (auto& w : workers) {
+      DropSpillSegments(&ctx->spill_store, &w.result.segs);
+    }
+  });
+  const auto& pcols = ProbeCols(jc.spec);
+  const auto* ns = NullSafePtr(jc.spec, jc.any_null_safe);
+  const bool use_bloom = jc.finalized && jc.grace_bloom.words != nullptr;
+  const uint32_t fbits = jc.root_fanout_bits;
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+
+  const Status run_st = RunParallelTasks(part_workers, [&](size_t wi) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    OocQueryScope ooc_scope(&ctx->ooc_metrics, &ctx->grant);
+    PartWorker& pw = workers[wi];
+    auto release_this_lane = [&]() noexcept {
+      if (!pw.upstream_released) {
+        pw.upstream_released = true;
+        probe_source_->ReleaseParallelWorker(wi);
+      }
+    };
+    ScopeExit release_lane_guard([&]() noexcept { release_this_lane(); });
+    pw.result.status = RunAllocSafe(
+        [&]() -> Status {
+          GraceBucketSet gb;
+          gb.Init(&ctx->spill_store, fanout, wbuf, pw_budget);
+          BatchCache wcache(&ctx->grant, refill);
+          ScopeExit release_wcache([&]() noexcept {
+            AbortWriters(gb.writers, gb.batches, &gb.tile_stages);
+            wcache.ReleaseAll();
+          });
+          TileArena batch_arena = MakePipelineWireArena();
+          TileView batch;
+          TileView scratch;
+          ScopeExit release_arena([&]() noexcept {
+            scratch.Reset();
+            ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
+          });
+          std::string key_scratch;
+          std::vector<uint64_t> hashes;
+          std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
+          SwcJitCache swc_jit;
+          bool eof = false;
+          while (!eof) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+            scratch.Reset();
+            ResetWireTile(ctx, batch_arena, batch);
+            StatusOr<bool> has_or =
+                probe_source_->NextTileParallel(ctx, wi, batch_arena, &batch);
+            if (!has_or.HasValue() &&
+                has_or.GetStatus().GetCode() == Sc::kMemoryLimitExceeded) {
+              const bool had_relief = gb.total_bytes > 0 ||
+                                      batch_arena.CapacityBytes() > 0 ||
+                                      wcache.HeldBytes() > 0;
+              RETURN_IF_FAIL(gb.Ref().FlushAll(&wcache, 0, &ctx->grant));
+              wcache.ReleaseAll();
+              ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
+              if (had_relief) {
+                has_or = probe_source_->NextTileParallel(ctx, wi, batch_arena,
+                                                         &batch);
+              }
+            }
+            ASSIGN_OR_RETURN(bool, has, has_or);
+            if (!has) {
+              eof = true;
+              break;
+            }
+            probe_source_->RecordObservedRows(batch.Size());
+            if (!pw.ops.empty()) {
+              RETURN_IF_FAIL(ApplyOperatorChainTile(
+                  ctx, pw.ops, batch_arena, &batch, &scratch, &eof,
+                  /*materialize_selection=*/true, &pw.ops_kernel));
+              if (eof) {
+                pw.early_stop = true;
+              }
+            }
+            if (batch.Empty()) {
+              continue;
+            }
+            RETURN_IF_FAIL(CheckSafeKeyGuardsOnProbeTile(ctx, jc, batch));
+            const uint32_t n = batch.Size();
+            uint64_t* hptr = stack_hashes.data();
+            if (n > kDefaultVectorSize) {
+              RETURN_IF_FAIL(
+                  RunAllocSafe([&]() { hashes.resize(n); },
+                               "Grace probe partition hash alloc failed"));
+              hptr = hashes.data();
+            }
+            ComputeJoinTilePartitionHashes(batch, pcols, ns, jc.any_null_safe,
+                                           &key_scratch, hptr, nullptr,
+                                           nullptr);
+            uint64_t rejected = 0;
+            const GraceSwcScatterInput swc_input{
+                .hashes = std::span<const uint64_t>(hptr, n),
+                .level_offset = 0,
+                .fanout_bits = fbits,
+                .bloom = use_bloom ? &jc.grace_bloom : nullptr,
+                .out_rejected = use_bloom ? &rejected : nullptr,
+                .jit_cache = &swc_jit,
+            };
+            RETURN_IF_FAIL(gb.Ref().AppendTile(ctx, &wcache, batch, swc_input,
+                                               gb.batch_cap, gb.total_cap));
+            if (use_bloom) {
+              pw.df_probe += n;
+              pw.df_rejected += rejected;
+            }
+          }
+          scratch.Reset();
+          ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
+          release_this_lane();
+          FinishWorkerProbeBuckets(ctx, jc, gb.Ref(), &wcache, /*start=*/0,
+                                   &pw.result);
+          return pw.result.status;
+        },
+        "Grace parallel probe partitioning alloc failed");
+  });
+  RETURN_IF_FAIL(run_st);
+  bool any_early_stop = false;
+  for (const auto& pw : workers) {
+    RETURN_IF_FAIL(pw.result.status);
+    any_early_stop |= pw.early_stop;
+  }
+  if (!any_early_stop) {
+    if (probe_source_) probe_source_->MarkObservedComplete();
+    for (const auto& op : probe_ops_) {
+      if (op) op->MarkObservedComplete();
+    }
+  }
+  for (const auto& pw : workers) {
+    jc.probe_stats.dynamic_filter_probe_rows += pw.df_probe;
+    jc.probe_stats.dynamic_filter_rejected += pw.df_rejected;
+  }
+  std::vector<WorkerProbeBucketResult> results;
+  RETURN_IF_FAIL(RunAllocSafe([&]() { results.reserve(part_workers); },
+                              "Grace parallel probe results alloc failed"));
+  for (auto& pw : workers) {
+    results.push_back(std::move(pw.result));
+  }
+  ScopeExit drop_moved([&]() noexcept {
+    for (auto& r : results) {
+      DropSpillSegments(&ctx->spill_store, &r.segs);
+    }
+  });
+  RETURN_IF_FAIL(MergeWorkerProbeBuckets(ctx, jc, results, /*start=*/0,
+                                         /*keep_build_only=*/true,
+                                         &grace_.pending));
+  probe_eof_ = true;
   jc.grace_bloom = {};
   if (consumer_guard_.has_value()) {
     consumer_guard_->UpdateResidentBytes(ResidentGrantBytes(jc));
@@ -17598,16 +18682,18 @@ Status OocAdaptiveHashProbeSource::PrepareOrderedGraceOutput(
 
 StatusOr<bool> OocAdaptiveHashProbeSource::PullGrace(
     PipelineContext* ctx, GraceWork& work, TileArena& arena, TileView* out,
-    size_t max_rows, std::vector<int64_t>* out_ordinals) {
+    size_t max_rows, std::vector<int64_t>* out_ordinals,
+    OocHashProbeStats* probe_stats) {
   out->Reset();
   if (out_ordinals != nullptr) {
     out_ordinals->clear();
   }
   JoinOutTile out_b(arena, max_rows);
-  while (!work.pending.empty() || work.cursor) {
+  while (!work.pending.empty() || work.cursor || ClaimNextGracePair(work)) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
     if (!work.cursor) {
-      RETURN_IF_FAIL(OpenNextPartitionPair(ctx, work, work.pending.back()));
+      RETURN_IF_FAIL(
+          OpenNextPartitionPair(ctx, work, work.pending.back(), probe_stats));
       continue;
     }
     GracePartitionCursor::CursorSnapshot snap;
@@ -17641,9 +18727,10 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullGrace(
   return false;
 }
 
-Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
-                                                         GraceWork& work,
-                                                         PendingJoinPair pair) {
+Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(
+    PipelineContext* ctx, GraceWork& work, PendingJoinPair pair,
+    OocHashProbeStats* probe_stats) {
+  (void)probe_stats;
   BatchCache* cache = CachePtr(work.cache);
   ReleaseCache(cache);
   const OocHashJoinSpec& spec = join_ctx_->spec;
@@ -17680,17 +18767,17 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     cur->budget_bytes = budget;
     cur->io_buf_bytes = reader_io;
     cur->build_segs = pair.build_segs;
-    cur->probe_seg = pair.probe_seg;
+    cur->probe_segs = pair.probe_segs;
     cur->probe_row_count = pair.probe_rows;
     cur->chunked_skew_mode = skew;
     cur->enforce_budget_cap =
         ((work.shares > 1 || spec.preserve_probe_order) && budget > 0);
     cur->grant_cache = cache;
     cur->reload_gate = work.shares > 1 ? &grace_reload_gate_ : nullptr;
+    cur->query_grant = &ctx->grant;
     if (pair.side != nullptr) {
       cur->side = pair.side;
       cur->side_stats = &join_ctx_->grace_payload;
-      cur->query_grant = &ctx->grant;
       cur->side_grant.emplace(&ctx->grant,
                               ComputeOocGrantRefillBytes(budget, 4096));
     }
@@ -17698,7 +18785,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   };
   auto detach = [](GracePartitionCursor& cur) {
     cur.build_segs.clear();
-    cur.probe_seg = kInvalidSeg;
+    cur.probe_segs.clear();
   };
   auto commit = [&](std::unique_ptr<GracePartitionCursor> cur) {
     // Pending pair owns its segments until the cursor is ready.
@@ -17930,8 +19017,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   Status st =
       partition_side(pair.build_segs, BuildCols(spec), &b_out, new_side.get());
   if (st.ok()) {
-    const std::array<SpillSegmentId, 1> probe_span{pair.probe_seg};
-    st = partition_side(probe_span, ProbeCols(spec), &p_out, nullptr);
+    st = partition_side(pair.probe_segs, ProbeCols(spec), &p_out, nullptr);
   }
   if (!st.ok()) {
     DropBuckets(&ctx->spill_store, b_out);
@@ -17962,7 +19048,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     }
   }
   DropSpillSegments(&ctx->spill_store, &pair.build_segs);
-  ctx->spill_store.DropSegment(pair.probe_seg);
+  DropSpillSegments(&ctx->spill_store, &pair.probe_segs);
 
   for (size_t i = fanout; i > 0; --i) {
     OocBuildSpillBucket& bb = b_out[i - 1];
@@ -17983,7 +19069,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
         .build_rows = bb.row_count,
         .build_bytes = bb.estimated_bytes,
         .build_parent_bytes = pair.build_bytes,
-        .probe_seg = pb.segment_ids.empty() ? kInvalidSeg : pb.segment_ids[0],
+        .probe_segs = std::move(pb.segment_ids),
         .probe_rows = pb.row_count,
         .probe_bytes = pb.estimated_bytes,
         .depth = next_depth,
@@ -18288,29 +19374,37 @@ std::optional<size_t> OocAdaptiveHashProbeSource::MaxParallelWorkers(
 }
 
 Status OocAdaptiveHashProbeSource::PublishGrace(PipelineContext* ctx) {
+  if (grace_published_.load(std::memory_order_acquire)) {
+    return Status::kSuccess;
+  }
   const size_t owners =
       std::min(parallel_workers_.size(), grace_.pending.size());
-  const size_t share_budget =
-      GraceReloadBudget(ActiveBudget(*join_ctx_, ctx), owners);
-  const size_t refill =
-      owners > 1
-          ? ComputeOocGrantRefillBytes(share_budget, /*min_b=*/4096)
-          : ComputeOocGrantRefillBytes(ctx->OperatorBudgetBytes(), 16384);
-  for (size_t w = 0; w < owners; ++w) {
-    auto& work = parallel_workers_[w]->grace;
-    work.shares = owners;
-    work.cache.emplace(&ctx->grant, refill);
-    RETURN_IF_FAIL(ReservePairs(work.pending,
-                                (grace_.pending.size() + owners - 1) / owners));
+  if (owners > 0) {
+    const size_t share_budget =
+        GraceReloadBudget(ActiveBudget(*join_ctx_, ctx), owners);
+    const size_t refill =
+        owners > 1
+            ? ComputeOocGrantRefillBytes(share_budget, /*min_b=*/4096)
+            : ComputeOocGrantRefillBytes(ctx->OperatorBudgetBytes(), 16384);
+    for (auto& pw : parallel_workers_) {
+      auto& work = pw->grace;
+      work.shares = owners;
+      work.cache.emplace(&ctx->grant, refill);
+      // Reserve one slot so `ClaimNextGracePair` never allocates when stealing.
+      RETURN_IF_FAIL(ReservePairs(work.pending, 1));
+    }
+    // Longest-processing-time (LPT) order reduces skewed-partition tail stalls.
+    std::stable_sort(grace_.pending.begin(), grace_.pending.end(),
+                     [](const PendingJoinPair& a, const PendingJoinPair& b) {
+                       return (a.build_bytes + a.probe_bytes) >
+                              (b.build_bytes + b.probe_bytes);
+                     });
   }
   // All allocations precede the ownership transfer. Pending pairs are
   // unreachable by workers until the release store.
-  size_t slot = 0;
-  while (!grace_.pending.empty()) {
-    auto& work = parallel_workers_[slot++ % owners]->grace;
-    work.pending.push_back(std::move(grace_.pending.back()));
-    grace_.pending.pop_back();
-  }
+  grace_shared_queue_ = std::move(grace_.pending);
+  grace_.pending.clear();
+  grace_shared_next_.store(0, std::memory_order_relaxed);
   grace_.cache.reset();
   grace_published_.store(true, std::memory_order_release);
   return Status::kSuccess;
@@ -18323,18 +19417,87 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
   }
   auto& jc = *join_ctx_;
   tuple_slice_jit_ = TupleSliceJitEnabled();
-  if (jc.spilled) {
-    RETURN_IF_FAIL(Open(ctx));
-  } else {
-    AdoptConsumerGuard(ctx, jc.resident_guard, consumer_guard_);
-  }
   const size_t nworkers = std::max<size_t>(1, worker_count);
-  if (!jc.spilled && probe_source_ != nullptr && jc.probe_may_promote_ci &&
+  if (jc.spilled) {
+    if (ctx == nullptr) {
+      return StatusError(Sc::kInvalidArgument, kErrNoCtx);
+    }
+    if (opened_ && grace_published_.load(std::memory_order_acquire)) {
+      return Status::kSuccess;
+    }
+    if (!opened_) {
+      probe_eof_ = false;
+      AdoptConsumerGuard(ctx, jc.resident_guard, consumer_guard_);
+      if ((IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) &&
+          !HasPotentiallyThrowingProbeOp(probe_ops_)) {
+        DropBuckets(&ctx->spill_store, jc.build_buckets);
+        jc.probe_opened = false;
+        probe_eof_ = true;
+        jc.ReleaseResidentMemory();
+        consumer_guard_.reset();
+        opened_ = true;
+        ctx->r13_empty_bypasses.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        if (probe_source_ != nullptr && jc.probe_may_promote_ci &&
+            jc.probe_source_weak.lock() == probe_source_) {
+          RefreshProbeMayPromoteCollation(jc);
+        }
+        const bool use_reduced =
+            jc.semi_intake_completed && jc.reduced_probe_store != nullptr;
+        const bool can_par_stream = nworkers > 1 && !use_reduced &&
+                                    probe_source_ != nullptr &&
+                                    probe_source_->SupportsParallelPull() &&
+                                    !jc.spec.preserve_probe_order;
+        const size_t fanout = jc.build_buckets.size();
+        if (jc.hybrid_p0_resident) {
+          const bool p0_ci_safe =
+              jc.key_mode != KeyMode::kBytes || jc.build_rows.empty() ||
+              !ProbeMayPromoteCollation(jc.spec, jc.build_key_ci,
+                                        *probe_source_, probe_ops_);
+          const size_t active_b = fanout > 1 ? (fanout - 1) : 1;
+          const size_t part_w =
+              (can_par_stream && p0_ci_safe)
+                  ? ComputeGracePartitionWorkers(ctx, nworkers, active_b)
+                  : size_t{1};
+          if (part_w >= 2) {
+            jc.probe_opened = true;
+            RETURN_IF_FAIL(OpenHybridGraceProbeParallel(ctx, part_w));
+            opened_ = true;
+          } else {
+            RETURN_IF_FAIL(Open(ctx));
+          }
+        } else {
+          const size_t part_w = can_par_stream ? ComputeGracePartitionWorkers(
+                                                     ctx, nworkers, fanout)
+                                               : size_t{1};
+          if (part_w >= 2) {
+            jc.probe_opened = true;
+            RETURN_IF_FAIL(PrepareGracePartitionsParallel(ctx, part_w));
+            opened_ = true;
+          } else {
+            RETURN_IF_FAIL(Open(ctx));
+          }
+        }
+      }
+    }
+    parallel_workers_.clear();
+    parallel_workers_.reserve(nworkers);
+    for (size_t w = 0; w < nworkers; ++w) {
+      parallel_workers_.push_back(std::make_unique<ParallelProbeWorkerState>());
+    }
+    if (hybrid_state_ != nullptr &&
+        !grace_published_.load(std::memory_order_acquire)) {
+      return Status::kSuccess;
+    }
+    return PublishGrace(ctx);
+  }
+  AdoptConsumerGuard(ctx, jc.resident_guard, consumer_guard_);
+  if (probe_source_ != nullptr && jc.probe_may_promote_ci &&
       jc.probe_source_weak.lock() == probe_source_) {
     RefreshProbeMayPromoteCollation(jc);
   }
   std::shared_ptr<ParallelProbeWorkerState::SharedFallback> shared_fallback;
-  if (!jc.spilled && jc.tuple_index_ready) {
+  if (jc.tuple_index_ready) {
     const bool may_promote =
         jc.probe_may_promote_ci ||
         (probe_source_ != nullptr &&
@@ -18353,9 +19516,6 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
     auto pw = std::make_unique<ParallelProbeWorkerState>();
     pw->tuple_fallback = shared_fallback;
     parallel_workers_.push_back(std::move(pw));
-  }
-  if (jc.spilled) {
-    return hybrid_state_ ? Status::kSuccess : PublishGrace(ctx);
   }
   parallel_drain_unmatched_ =
       KeepBuildUnmatched(jc.spec) && jc.BuildRowCount() > 0;
@@ -18650,24 +19810,33 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
   }
   if (join_ctx_->spilled) {
     if (!grace_published_.load(std::memory_order_acquire)) {
-      std::unique_lock lock(grace_producer_mu_);
-      RETURN_IF_FAIL(grace_error_);
-      if (!grace_published_.load(std::memory_order_relaxed)) {
-        // Consume at most one output batch from resident partition zero.
-        // No reader may inspect the sibling writers before their Finish.
-        auto part = ReadProbeTile(ctx, arena, out, max_rows);
-        if (!part.HasValue()) {
-          grace_error_ = part.GetStatus();
-          return grace_error_;
+      if (grace_hybrid_parallel_) {
+        ASSIGN_OR_RETURN(
+            bool, got_hybrid,
+            ReadHybridGraceParallel(ctx, worker_id, arena, out, max_rows));
+        if (got_hybrid) {
+          return true;
         }
-        if (!hybrid_state_) {
-          grace_error_ = PublishGrace(ctx);
-          RETURN_IF_FAIL(grace_error_);
+      } else {
+        std::unique_lock lock(grace_producer_mu_);
+        RETURN_IF_FAIL(grace_error_);
+        if (!grace_published_.load(std::memory_order_relaxed)) {
+          // Consume at most one output batch from resident partition zero.
+          // No reader may inspect the sibling writers before their Finish.
+          auto part = ReadProbeTile(ctx, arena, out, max_rows);
+          if (!part.HasValue()) {
+            grace_error_ = part.GetStatus();
+            return grace_error_;
+          }
+          if (!hybrid_state_) {
+            grace_error_ = PublishGrace(ctx);
+            RETURN_IF_FAIL(grace_error_);
+          }
+          if (part.Value()) return true;
         }
-        if (part.Value()) return true;
       }
     }
-    return PullGrace(ctx, pw.grace, arena, out, max_rows);
+    return PullGrace(ctx, pw.grace, arena, out, max_rows, nullptr, &pw.stats);
   }
   auto& jc = *join_ctx_;
   const Spec& spec = jc.spec;
@@ -19221,7 +20390,8 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
       rollback_snap.Release();
       out_b.Discard();
       ASSIGN_OR_RETURN(bool, produced,
-                       PullGrace(ctx, grace_, arena, out, max_rows));
+                       PullGrace(ctx, grace_, arena, out, max_rows, nullptr,
+                                 &jc.probe_stats));
       if (produced) return true;
       CleanupGracePairs(grace_);
       consumer_guard_.reset();
