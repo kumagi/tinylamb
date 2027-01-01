@@ -10891,20 +10891,31 @@ TEST(TlcsFileTest, RssPressureReclaimSkipsHotMmapAfterColderFileRelievesRss) {
   });
   constexpr uint32_t kRows = 16000;
   constexpr size_t kPayloadLen = 1500;
+  constexpr size_t kTotalBytes = size_t{kRows} * kPayloadLen;
+  static_assert(kTotalBytes % sizeof(uint64_t) == 0);
+  // Fill with distinct high-entropy ASCII bytes (`0x41..0x60`) so >255 unique
+  // strings bypass kNarrowDict even when TINYLAMB_DISABLE_TLCS_COMPRESSION=1.
   TlcsImportSource src{
       .blocks = 1, .workers = 1, .read = [&](size_t, ImportBlock& block) {
         block.rows = kRows;
         block.columns.assign(2, ImportColumn{});
-        block.columns[0].words.reserve(kRows);
-        block.columns[1].bytes.reserve(size_t{kRows} * kPayloadLen);
-        block.columns[1].ends.reserve(kRows);
+        block.columns[0].words.resize(kRows);
+        std::iota(block.columns[0].words.begin(), block.columns[0].words.end(),
+                  int64_t{0});
+        block.columns[1].bytes.resize(kTotalBytes);
+        for (size_t off = 0, step = 1; off < kTotalBytes;
+             off += sizeof(uint64_t), ++step) {
+          const uint64_t word =
+              0x4141414141414141ULL +
+              (SplitMix64Finalizer(step * 0x9E3779B97F4A7C15ULL) &
+               0x1F1F1F1F1F1F1F1FULL);
+          std::memcpy(block.columns[1].bytes.data() + off, &word,
+                      sizeof(uint64_t));
+        }
+        block.columns[1].ends.resize(kRows);
         for (uint32_t r = 0; r < kRows; ++r) {
-          block.columns[0].words.push_back(static_cast<int64_t>(r));
-          const char ch = static_cast<char>(0x21 + (r % 94U));
-          block.columns[1].bytes.insert(block.columns[1].bytes.end(),
-                                        kPayloadLen, ch);
-          block.columns[1].ends.push_back(
-              static_cast<uint32_t>(block.columns[1].bytes.size()));
+          block.columns[1].ends[r] =
+              static_cast<uint32_t>(size_t{r + 1} * kPayloadLen);
         }
         return Status::kSuccess;
       }};
