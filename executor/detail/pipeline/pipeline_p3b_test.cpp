@@ -17158,5 +17158,334 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
 }
 
+TEST(PipelineP3bTest,
+     Exec01PartitionChainCatchesThrowingPullExceptionAsStickyParallelFatal) {
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+  const size_t par_dop = ParallelWorkerCount(4);
+
+  // Subtest A: Parallel PartitionWiseChain where one partition's post-open
+  // `lane.active_source->NextTile` throws a C++ exception (`std::bad_alloc` or
+  // `std::runtime_error`) while sibling lanes complete other partitions.
+  // `RunExceptionSafe` must catch it and latch sticky parallel fatal status.
+  if (par_dop >= 2) {
+    class ThrowOnPullSource final : public PipelineSource {
+     public:
+      ThrowOnPullSource(std::shared_ptr<PipelineSource> inner, int throw_mode)
+          : inner_(std::move(inner)), throw_mode_(throw_mode) {}
+
+      Status Open(PipelineContext* ctx) override { return inner_->Open(ctx); }
+      StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena,
+                              TileView* out, size_t max_rows) override {
+        if (throw_mode_ == 1) {
+          throw std::bad_alloc();
+        }
+        if (throw_mode_ == 2) {
+          throw std::runtime_error("injected post-open pull exception");
+        }
+        return inner_->NextTile(ctx, arena, out, max_rows);
+      }
+      [[nodiscard]] std::string Describe() const override {
+        return "ThrowOnPullSource";
+      }
+
+     private:
+      std::shared_ptr<PipelineSource> inner_;
+      int throw_mode_{0};
+    };
+
+    class ThrowingDistinctSink final : public PipelineSink {
+     public:
+      ThrowingDistinctSink(Schema schema, int throw_mode)
+          : inner_(std::move(schema), std::vector<slot_t>{0, 1}, "ThrowDist"),
+            throw_mode_(throw_mode) {}
+
+      Status Init(PipelineContext* ctx, size_t dop) override {
+        return inner_.Init(ctx, dop);
+      }
+      Status ConsumeTile(PipelineContext* ctx, size_t w,
+                         const TileView& tile) override {
+        return inner_.ConsumeTile(ctx, w, tile);
+      }
+      Status OnSpillRequested(PipelineContext* ctx) override {
+        return inner_.OnSpillRequested(ctx);
+      }
+      Status Combine(PipelineContext* ctx) override {
+        return inner_.Combine(ctx);
+      }
+      StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+          PipelineContext* ctx) override {
+        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                         inner_.Finalize(ctx));
+        return std::shared_ptr<PipelineSource>(
+            std::make_shared<ThrowOnPullSource>(std::move(src), throw_mode_));
+      }
+      [[nodiscard]] std::string Describe() const override {
+        return "ThrowingDistinctSink";
+      }
+
+     private:
+      OocDistinctSink inner_;
+      int throw_mode_{0};
+    };
+
+    const Schema in_s(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema agg_s(
+        "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    std::vector<Row> rows;
+    rows.reserve(4096);
+    for (int64_t i = 0; i < 4096; ++i) {
+      rows.push_back(Row({Value(i % 256), Value(i)}));
+    }
+
+    for (const auto& [throw_mode, expected_code] :
+         std::vector<std::pair<int, StatusCode>>{
+             {1, StatusCode::kMemoryLimitExceeded},
+             {2, StatusCode::kRuntimeError},
+         }) {
+      auto chain = std::make_shared<PipelinePartitionChain>();
+      chain->stage_begin = 0;
+      chain->stage_end = 2;
+      chain->input_schema = in_s;
+      chain->key_spec = {
+          PartitionKeyColumn{.slot = 0, .type = ValueType::kInt64}};
+      chain->only_when_constrained = false;
+      chain->force_spill = true;
+      chain->estimated_working_set_bytes = size_t{8} << 20;
+      chain->telemetry = std::make_shared<PipelinePartitionChain::Telemetry>();
+      chain->stage_sinks.push_back(
+          [&](PipelineContext*, size_t,
+              bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+            return std::shared_ptr<PipelineSink>(
+                std::make_shared<OocGroupAggSink>(
+                    in_s, std::vector<Expression>{ColumnValueExp("k")},
+                    std::vector<Expression>{AggregateExpressionExp(
+                        AggregationType::kSum, ColumnValueExp("v"))},
+                    agg_s, "Agg"));
+          });
+      std::atomic<size_t> built_parts{0};
+      chain->stage_sinks.push_back(
+          [&, throw_mode](PipelineContext*, size_t,
+                          bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+            const int mode =
+                built_parts.fetch_add(1, std::memory_order_relaxed) == 1
+                    ? throw_mode
+                    : 0;
+            return std::shared_ptr<PipelineSink>(
+                std::make_shared<ThrowingDistinctSink>(agg_s, mode));
+          });
+      auto s0_out = std::make_shared<DeferredPipelineSource>("s0");
+      PipelineGraph g;
+      g.capture_explain = true;
+      g.output_schema = agg_s;
+      g.requested_dop = par_dop;
+      g.estimated_grant_bytes = size_t{4} << 20;
+      g.stages.push_back(PipelineStage{
+          .id = 0,
+          .name = "S0",
+          .source = std::make_shared<Exec01ParallelTestSource>(rows, par_dop),
+          .output_binding = s0_out,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 1,
+          .name = "S1",
+          .source = s0_out,
+      });
+      g.partition_chains.push_back(chain);
+      ASSERT_EQ(g.Verify(), Status::kSuccess);
+      TestKnobsGuard guard(size_t{4} << 20, /*always_spill=*/false);
+      PipelineExecutor exec(nullptr, std::move(g));
+      (void)DrainExecutor(&exec);
+      EXPECT_EQ(exec.GetStatus().GetCode(), expected_code)
+          << "throw_mode=" << throw_mode;
+    }
+  }
+
+  // Subtest B: Parallel root JoinPartitionChain with post-join operators that
+  // throw `std::bad_alloc` once (must convert via `RunExceptionSafe` and replay
+  // `pending_post_batch` losslessly) or `std::runtime_error` (must fail closed
+  // with sticky `kRuntimeError`).
+  {
+    class ThrowingPostJoinOp final : public PipelineOperator {
+     public:
+      ThrowingPostJoinOp(int throw_mode,
+                         std::shared_ptr<std::atomic<size_t>> thrown)
+          : throw_mode_(throw_mode), thrown_(std::move(thrown)) {}
+
+      [[nodiscard]] bool IsPassThrough() const noexcept override {
+        return true;
+      }
+      [[nodiscard]] bool IsParallelSafe() const noexcept override {
+        return true;
+      }
+      [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+        return false;
+      }
+      [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
+          const override {
+        return std::make_unique<ThrowingPostJoinOp>(throw_mode_, thrown_);
+      }
+      Status ProcessTile(PipelineContext* /*ctx*/, const TileView& in,
+                         TileArena& /*arena*/, TileView* out,
+                         bool* exhausted) override {
+        *exhausted = false;
+        if (in.Empty()) {
+          out->Reset();
+          return Status::kSuccess;
+        }
+        MaybeThrow();
+        ++seen_tiles_;
+        *out = in;
+        return Status::kSuccess;
+      }
+      Status ProcessTilePassThrough(PipelineContext* /*ctx*/,
+                                    const TileView& in, TileArena& /*arena*/,
+                                    TileView* /*out*/, bool* exhausted,
+                                    bool* passed) override {
+        *passed = false;
+        if (!in.Empty()) {
+          MaybeThrow();
+          ++seen_tiles_;
+        }
+        *exhausted = false;
+        *passed = true;
+        return Status::kSuccess;
+      }
+      [[nodiscard]] std::string Describe() const override {
+        return "ThrowingPostJoinOp";
+      }
+
+     private:
+      void MaybeThrow() {
+        if (seen_tiles_ == 1 && !did_throw_) {
+          did_throw_ = true;
+          thrown_->fetch_add(1, std::memory_order_relaxed);
+          if (throw_mode_ == 1) {
+            throw std::bad_alloc();
+          }
+          if (throw_mode_ == 2) {
+            throw std::runtime_error("injected post-join runtime error");
+          }
+        }
+      }
+
+      int throw_mode_{0};
+      std::shared_ptr<std::atomic<size_t>> thrown_;
+      size_t seen_tiles_{0};
+      bool did_throw_{false};
+    };
+
+    const Schema a_s("a", {Column("k", ValueType::kInt64),
+                           Column("va", ValueType::kVarChar)});
+    const Schema b_s("b", {Column("kb", ValueType::kInt64),
+                           Column("vb", ValueType::kInt64)});
+    const Schema c_s("c", {Column("kc", ValueType::kInt64),
+                           Column("vc", ValueType::kInt64)});
+    const Schema ab_s = a_s + b_s;
+    const Schema abc_s = ab_s + c_s;
+    std::vector<Row> probe_rows;
+    probe_rows.reserve(4096);
+    for (int64_t i = 0; i < 4096; ++i) {
+      probe_rows.push_back(Row(
+          {Value(i % 128), Value("post_exc_payload_" + std::to_string(i))}));
+    }
+    std::vector<Row> b0_rows;
+    std::vector<Row> b1_rows;
+    for (int64_t k = 0; k < 128; ++k) {
+      b0_rows.push_back(Row({Value(k), Value(k * 3)}));
+      b1_rows.push_back(Row({Value(k), Value(k * 7)}));
+    }
+
+    auto run_join = [&](size_t dop, int throw_mode, Status* status_out,
+                        size_t* thrown_out) {
+      OocHashJoinSpec sp0;
+      sp0.kind = JoinKind::kInner;
+      sp0.left_schema = a_s;
+      sp0.right_schema = b_s;
+      sp0.left_cols = {0};
+      sp0.right_cols = {0};
+      sp0.estimated_build_bytes = size_t{16} << 20;
+      OocHashJoinSpec sp1;
+      sp1.kind = JoinKind::kInner;
+      sp1.left_schema = ab_s;
+      sp1.right_schema = c_s;
+      sp1.left_cols = {0};
+      sp1.right_cols = {0};
+      sp1.estimated_build_bytes = size_t{16} << 20;
+      auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+      auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+      auto probe_src = std::make_shared<Exec01ParallelTestSource>(
+          probe_rows, dop, uint64_t{probe_rows.size()});
+      auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+          jc0, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{},
+          "J0");
+      auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+          jc1, p0, std::vector<std::shared_ptr<PipelineOperator>>{}, "J1");
+      auto thrown = std::make_shared<std::atomic<size_t>>(0);
+      std::vector<std::shared_ptr<PipelineOperator>> post_ops;
+      if (throw_mode != 0) {
+        post_ops.push_back(
+            std::make_shared<ThrowingPostJoinOp>(throw_mode, thrown));
+      }
+      PipelineGraph g;
+      g.capture_explain = true;
+      g.output_schema = abc_s;
+      g.requested_dop = dop;
+      g.estimated_grant_bytes = size_t{4} << 20;
+      g.stages.push_back(PipelineStage{
+          .id = 0,
+          .name = "B0",
+          .source = std::make_shared<Exec01ParallelTestSource>(b0_rows, dop),
+          .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+          .ready_after = 0,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 1,
+          .name = "B1",
+          .source = std::make_shared<Exec01ParallelTestSource>(b1_rows, dop),
+          .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+          .ready_after = 0,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 2,
+          .name = "P",
+          .source = p1,
+          .operators = std::move(post_ops),
+          .ready_after = 2,
+      });
+      TestKnobsGuard guard(size_t{4} << 20, /*always_spill=*/false);
+      PipelineExecutor exec(nullptr, std::move(g));
+      const std::vector<Row> out = DrainExecutor(&exec);
+      if (status_out != nullptr) *status_out = exec.GetStatus();
+      if (thrown_out != nullptr) {
+        *thrown_out = thrown->load(std::memory_order_relaxed);
+      }
+      return Exec01SortedStrings(out);
+    };
+
+    Status ref_st;
+    const auto ref = run_join(1, 0, &ref_st, nullptr);
+    ASSERT_EQ(ref_st, Status::kSuccess);
+    ASSERT_EQ(ref.size(), 4096U);
+
+    if (par_dop >= 2) {
+      Status oom_st;
+      size_t oom_thrown = 0;
+      const auto par_oom = run_join(par_dop, 1, &oom_st, &oom_thrown);
+      EXPECT_EQ(oom_st, Status::kSuccess);
+      EXPECT_EQ(par_oom, ref);
+      EXPECT_GE(oom_thrown, 1U);
+
+      Status err_st;
+      size_t err_thrown = 0;
+      (void)run_join(par_dop, 2, &err_st, &err_thrown);
+      EXPECT_EQ(err_st.GetCode(), StatusCode::kRuntimeError);
+      EXPECT_GE(err_thrown, 1U);
+    }
+  }
+
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
+}
+
 }  // namespace
 }  // namespace tinylamb

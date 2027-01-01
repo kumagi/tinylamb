@@ -5155,8 +5155,11 @@ class PartitionWiseChainSource final : public PipelineSource {
       if (const Status cancel_st = ctx->CheckCancelled(); !cancel_st.ok()) {
         return handle_error(cancel_st, /*replayable=*/false);
       }
-      StatusOr<bool> more =
-          lane.active_source->NextTile(ctx, arena, out, max_rows);
+      StatusOr<bool> more = RunExceptionSafe(
+          [&]() -> StatusOr<bool> {
+            return lane.active_source->NextTile(ctx, arena, out, max_rows);
+          },
+          "PartitionWiseChainSource pull failed");
       if (!more.HasValue()) {
         // Post-open partition sources cannot safely be replayed after cursor
         // advance (and their input leaves were already released on Open), so
@@ -5190,136 +5193,130 @@ class PartitionWiseChainSource final : public PipelineSource {
       lane.has_live_partition = true;
       ctx->partition_chain_partitions.fetch_add(1, std::memory_order_relaxed);
 
-      Status part_st = Status::kSuccess;
       const size_t num_stages = chain_->stage_sinks.size();
       std::shared_ptr<PipelineSource> stage_src;
-      for (size_t s = 0; s < num_stages; ++s) {
-        StatusOr<std::shared_ptr<PipelineSink>> sink_or(nullptr);
-        if (is_parallel) {
-          std::lock_guard<std::mutex> lock(factory_mu_);
-          sink_or = chain_->stage_sinks[s](ctx, group.partition_id,
-                                           group.skew_fallback);
-        } else {
-          sink_or = chain_->stage_sinks[s](ctx, group.partition_id,
-                                           group.skew_fallback);
-        }
-        if (!sink_or.HasValue()) {
-          part_st = sink_or.GetStatus();
-          break;
-        }
-        std::shared_ptr<PipelineSink> sink = std::move(sink_or.Value());
-        if (!sink) {
-          part_st = StatusError(StatusCode::kInvalidArgument,
-                                "L12 stage sink factory returned null");
-          break;
-        }
-        part_st = sink->Init(ctx, 1);
-        if (!part_st.ok()) break;
-        if (group.skew_fallback) {
-          part_st = sink->OnSpillRequested(ctx);
-          if (!part_st.ok()) break;
-        }
-        if (s == 0) {
-          for (size_t leaf_idx : group.leaf_indices) {
-            part_st = RecursivePartitioner::ReadLeafTiles(
-                &ctx->spill_store, leaves_.leaves[leaf_idx],
-                [&](TileView&& tile) -> Status {
+      const Status part_st = RunExceptionSafe(
+          [&]() -> Status {
+            for (size_t s = 0; s < num_stages; ++s) {
+              StatusOr<std::shared_ptr<PipelineSink>> sink_or(nullptr);
+              if (is_parallel) {
+                std::lock_guard<std::mutex> lock(factory_mu_);
+                sink_or = chain_->stage_sinks[s](ctx, group.partition_id,
+                                                 group.skew_fallback);
+              } else {
+                sink_or = chain_->stage_sinks[s](ctx, group.partition_id,
+                                                 group.skew_fallback);
+              }
+              if (!sink_or.HasValue()) return sink_or.GetStatus();
+              std::shared_ptr<PipelineSink> sink = std::move(sink_or.Value());
+              if (!sink) {
+                return StatusError(StatusCode::kInvalidArgument,
+                                   "L12 stage sink factory returned null");
+              }
+              RETURN_IF_FAIL(sink->Init(ctx, 1));
+              if (group.skew_fallback) {
+                RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+              }
+              if (s == 0) {
+                for (size_t leaf_idx : group.leaf_indices) {
+                  const Status leaf_st = RecursivePartitioner::ReadLeafTiles(
+                      &ctx->spill_store, leaves_.leaves[leaf_idx],
+                      [&](TileView&& tile) -> Status {
+                        RETURN_IF_FAIL(ctx->CheckCancelled());
+                        if (tile.Empty()) return Status::kSuccess;
+                        RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, tile));
+                        if (ctx->grant.SpillRequested()) {
+                          tile.Reset();
+                          RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+                        }
+                        return Status::kSuccess;
+                      },
+                      SpillStore::kBlockSize, &ctx->grant);
+                  if (!is_parallel) {
+                    // R10: drop input leaf p immediately after stage 0 consumes
+                    // it.
+                    leaves_.DropLeaf(leaf_idx);
+                  }
+                  RETURN_IF_FAIL(leaf_st);
+                }
+              } else {
+                TileArena feed_arena = MakePipelineWireArena();
+                TileView batch;
+                TileView scratch;
+                std::span<const std::shared_ptr<PipelineOperator>> ops;
+                if (s < lane.stage_ops.size()) ops = lane.stage_ops[s];
+                ScopeExit release_feed([&]() noexcept {
+                  batch.Reset();
+                  scratch.Reset();
+                  feed_arena.ReleaseAll();
+                  for (const auto& op : ops) {
+                    if (op) op->ReleaseScratch();
+                  }
+                  // R10: release stage s - 1's finalized source before
+                  // combining s.
+                  stage_src.reset();
+                });
+                bool exhausted = false;
+                while (!exhausted) {
                   RETURN_IF_FAIL(ctx->CheckCancelled());
-                  if (tile.Empty()) return Status::kSuccess;
-                  RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, tile));
+                  batch.Reset();
+                  scratch.Reset();
+                  feed_arena.Reset();
+                  ASSIGN_OR_RETURN(bool, more,
+                                   stage_src->NextTile(ctx, feed_arena, &batch,
+                                                       kDefaultVectorSize));
+                  if (!more) break;
+                  if (batch.Empty()) continue;
+                  const TileView* cur = &batch;
+                  if (!ops.empty()) {
+                    RETURN_IF_FAIL(ApplyChainStageOps(ctx, ops, feed_arena,
+                                                      &batch, &scratch, &cur,
+                                                      &exhausted));
+                    if (exhausted) {
+                      any_early_stop_.store(true, std::memory_order_release);
+                    }
+                  }
+                  if (!cur->Empty()) {
+                    RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, *cur));
+                  }
                   if (ctx->grant.SpillRequested()) {
-                    tile.Reset();
+                    batch.Reset();
+                    scratch.Reset();
+                    feed_arena.ReleaseAll();
                     RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
                   }
-                  return Status::kSuccess;
-                },
-                SpillStore::kBlockSize, &ctx->grant);
-            if (!is_parallel) {
-              // R10: drop input leaf p immediately after stage 0 consumes it.
-              leaves_.DropLeaf(leaf_idx);
-            }
-            if (!part_st.ok()) break;
-          }
-          if (!part_st.ok()) break;
-        } else {
-          TileArena feed_arena = MakePipelineWireArena();
-          TileView batch;
-          TileView scratch;
-          std::span<const std::shared_ptr<PipelineOperator>> ops;
-          if (s < lane.stage_ops.size()) ops = lane.stage_ops[s];
-          bool exhausted = false;
-          while (!exhausted) {
-            part_st = ctx->CheckCancelled();
-            if (!part_st.ok()) break;
-            batch.Reset();
-            scratch.Reset();
-            feed_arena.Reset();
-            StatusOr<bool> more = stage_src->NextTile(ctx, feed_arena, &batch,
-                                                      kDefaultVectorSize);
-            if (!more.HasValue()) {
-              part_st = more.GetStatus();
-              break;
-            }
-            if (!more.Value()) break;
-            if (batch.Empty()) continue;
-            const TileView* cur = &batch;
-            if (!ops.empty()) {
-              part_st = ApplyChainStageOps(ctx, ops, feed_arena, &batch,
-                                           &scratch, &cur, &exhausted);
-              if (!part_st.ok()) break;
-              if (exhausted) {
-                any_early_stop_.store(true, std::memory_order_release);
+                }
+              }
+              RETURN_IF_FAIL(sink->Combine(ctx));
+              StatusOr<std::shared_ptr<PipelineSource>> next_src_or =
+                  sink->Finalize(ctx);
+              // R10: destroy sink immediately once Finalize returns its source.
+              sink.reset();
+              if (!next_src_or.HasValue()) return next_src_or.GetStatus();
+              std::shared_ptr<PipelineSource> next_src =
+                  std::move(next_src_or.Value());
+              if (!next_src) {
+                return StatusError(StatusCode::kRuntimeError,
+                                   "L12 chained stage Finalize returned null "
+                                   "source");
+              }
+              RETURN_IF_FAIL(next_src->Open(ctx));
+              if (s + 1 < num_stages) {
+                stage_src = std::move(next_src);
+              } else {
+                if (is_parallel) {
+                  DropGroupLeaves(group, /*is_parallel=*/true);
+                }
+                lane.active_source = std::move(next_src);
+                return Status::kSuccess;
               }
             }
-            if (!cur->Empty()) {
-              part_st = sink->ConsumeTile(ctx, 0, *cur);
-              if (!part_st.ok()) break;
-            }
-            if (ctx->grant.SpillRequested()) {
-              batch.Reset();
-              scratch.Reset();
-              feed_arena.ReleaseAll();
-              part_st = sink->OnSpillRequested(ctx);
-              if (!part_st.ok()) break;
-            }
-          }
-          batch.Reset();
-          scratch.Reset();
-          feed_arena.ReleaseAll();
-          for (const auto& op : ops) op->ReleaseScratch();
-          // R10: release stage s - 1's finalized source before combining s.
-          stage_src.reset();
-          if (!part_st.ok()) break;
-        }
-        part_st = sink->Combine(ctx);
-        if (!part_st.ok()) break;
-        StatusOr<std::shared_ptr<PipelineSource>> next_src_or =
-            sink->Finalize(ctx);
-        // R10: destroy sink immediately once Finalize returns its source.
-        sink.reset();
-        if (!next_src_or.HasValue()) {
-          part_st = next_src_or.GetStatus();
-          break;
-        }
-        std::shared_ptr<PipelineSource> next_src =
-            std::move(next_src_or.Value());
-        if (!next_src) {
-          part_st = StatusError(StatusCode::kRuntimeError,
-                                "L12 chained stage Finalize returned null "
-                                "source");
-          break;
-        }
-        part_st = next_src->Open(ctx);
-        if (!part_st.ok()) break;
-        if (s + 1 < num_stages) {
-          stage_src = std::move(next_src);
-        } else {
-          if (is_parallel) {
-            DropGroupLeaves(group, /*is_parallel=*/true);
-          }
-          lane.active_source = std::move(next_src);
-          return Status::kSuccess;
-        }
+            return StatusError(StatusCode::kRuntimeError,
+                               "L12 partition chain had no stage sinks");
+          },
+          "PartitionWiseChainSource open partition failed");
+      if (part_st.ok() && lane.active_source) {
+        return Status::kSuccess;
       }
       stage_src.reset();
       ReleaseLanePartition(lane);
@@ -7618,11 +7615,24 @@ class JoinPartitionChainSource final : public PipelineSource {
         TileView batch;
         TileView scratch;
         if (!lane.pending_post_batch.Empty()) {
-          batch = lane.pending_post_batch;
+          const Status copy_st = RunAllocSafe(
+              [&]() -> Status {
+                batch = lane.pending_post_batch;
+                return Status::kSuccess;
+              },
+              "JoinPartitionChainSource copy pending post-join batch failed");
+          if (!copy_st.ok()) {
+            batch.Reset();
+            return handle_error(copy_st, /*replayable=*/is_parallel);
+          }
         } else if (is_parallel) {
           TileArena pull_arena = MakePipelineWireArena();
-          StatusOr<bool> more =
-              lane.active_source->NextTile(ctx, pull_arena, &batch, max_rows);
+          StatusOr<bool> more = RunExceptionSafe(
+              [&]() -> StatusOr<bool> {
+                return lane.active_source->NextTile(ctx, pull_arena, &batch,
+                                                    max_rows);
+              },
+              "JoinPartitionChainSource pull failed");
           if (!more.HasValue()) {
             batch.Reset();
             pull_arena.ReleaseAll();
@@ -7645,11 +7655,27 @@ class JoinPartitionChainSource final : public PipelineSource {
             pull_arena.ReleaseAll();
             return handle_error(pin_or.GetStatus(), /*replayable=*/false);
           }
-          if (pin_or.Value()) batch.AddPin(std::move(pin_or.Value()));
-          lane.pending_post_batch = batch;
+          const Status stash_st = RunAllocSafe(
+              [&]() -> Status {
+                if (pin_or.Value()) batch.AddPin(std::move(pin_or.Value()));
+                lane.pending_post_batch = batch;
+                return Status::kSuccess;
+              },
+              "JoinPartitionChainSource stash post-join batch failed");
+          if (!stash_st.ok()) {
+            lane.pending_post_batch.Reset();
+            batch.Reset();
+            pin_or.Value().Reset();
+            pull_arena.ReleaseAll();
+            return handle_error(stash_st, /*replayable=*/false);
+          }
         } else {
-          StatusOr<bool> more =
-              lane.active_source->NextTile(ctx, arena, &batch, max_rows);
+          StatusOr<bool> more = RunExceptionSafe(
+              [&]() -> StatusOr<bool> {
+                return lane.active_source->NextTile(ctx, arena, &batch,
+                                                    max_rows);
+              },
+              "JoinPartitionChainSource pull failed");
           if (!more.HasValue()) {
             return handle_error(more.GetStatus(), /*replayable=*/false);
           }
@@ -7661,8 +7687,12 @@ class JoinPartitionChainSource final : public PipelineSource {
         }
         const TileView* cur = &batch;
         bool exhausted = false;
-        const Status op_st = ApplyChainStageOps(
-            ctx, lane.post_join_ops, arena, &batch, &scratch, &cur, &exhausted);
+        const Status op_st = RunExceptionSafe(
+            [&]() -> Status {
+              return ApplyChainStageOps(ctx, lane.post_join_ops, arena, &batch,
+                                        &scratch, &cur, &exhausted);
+            },
+            "JoinPartitionChainSource post-join op failed");
         if (!op_st.ok()) {
           if (is_parallel &&
               op_st.GetCode() == StatusCode::kMemoryLimitExceeded) {
@@ -7675,19 +7705,19 @@ class JoinPartitionChainSource final : public PipelineSource {
           return handle_error(op_st, /*replayable=*/false);
         }
         if (!cur->Empty()) {
-          *out = *cur;
-          if (is_parallel) {
-            const Status pin_st = RunAllocSafe(
-                [&]() -> Status {
+          const Status emit_st = RunAllocSafe(
+              [&]() -> Status {
+                *out = *cur;
+                if (is_parallel) {
                   for (const BufferPin& pin : lane.pending_post_batch.Pins()) {
                     out->AddPin(pin);
                   }
-                  return Status::kSuccess;
-                },
-                "JoinPartitionChainSource pin propagation failed");
-            if (!pin_st.ok()) {
-              return handle_error(pin_st, /*replayable=*/true);
-            }
+                }
+                return Status::kSuccess;
+              },
+              "JoinPartitionChainSource post-join output failed");
+          if (!emit_st.ok()) {
+            return handle_error(emit_st, /*replayable=*/is_parallel);
           }
           RecordObservedRows(out->Size());
         }
@@ -7700,8 +7730,11 @@ class JoinPartitionChainSource final : public PipelineSource {
         if (!out->Empty()) return true;
         continue;
       }
-      StatusOr<bool> more =
-          lane.active_source->NextTile(ctx, arena, out, max_rows);
+      StatusOr<bool> more = RunExceptionSafe(
+          [&]() -> StatusOr<bool> {
+            return lane.active_source->NextTile(ctx, arena, out, max_rows);
+          },
+          "JoinPartitionChainSource pull failed");
       if (!more.HasValue()) {
         return handle_error(more.GetStatus(), /*replayable=*/false);
       }
@@ -7796,311 +7829,286 @@ class JoinPartitionChainSource final : public PipelineSource {
 
       const size_t active_steps =
           first_empty_inner_semi.value_or(steps_.size());
-      std::vector<std::shared_ptr<OocHashJoinContext>> local_jcs;
-      local_jcs.reserve(active_steps);
-      for (size_t i = 0; i < active_steps; ++i) {
-        JoinStep& step = steps_[i];
-        OocHashJoinSpec local_spec = step.orig_spec;
-        // Full-build dynamic filters were already published to scan targets
-        // and applied via `probe_blooms_` before partitioning the probe stream;
-        // per-partition builds read already-spilled partition segments.
-        local_spec.dynamic_filter = false;
-        local_spec.runtime_filter_probe_target.reset();
-        local_spec.runtime_filter_probe_col.reset();
-        local_spec.runtime_filter_bindings.clear();
-        local_spec.semi_reduction = false;
-        local_spec.semi_build_rf_target.reset();
-        local_spec.surrogate_dim_spec.reset();
-        local_spec.allow_build_side_flip = false;
-        local_spec.repeat.reset();
-        local_spec.estimated_build_bytes =
-            static_cast<size_t>(step.build_bytes[p]);
-        local_spec.estimated_probe_rows =
-            static_cast<size_t>(std::max<uint64_t>(1, p_cnt));
-
-        auto local_jc =
-            std::make_shared<OocHashJoinContext>(std::move(local_spec));
-        local_jc->output_layout = step.orig_output_layout;
-        local_jc->probe_may_promote_ci = step.orig_probe_may_promote_ci;
-        if (local_jc->spec.residual_predicate) {
-          (void)local_jc->TryBindTupleResidual(
-              local_jc->spec.residual_predicate,
-              local_jc->spec.residual_schema);
-        }
-
-        Status build_st = Status::kSuccess;
-        {
-          OocHashBuildSink local_build(local_jc, "JoinChainBuild");
-          build_st = local_build.Init(ctx, 1);
-          if (build_st.ok() && step.build_segs[p] != kInvalidSpillSegmentId) {
-            auto brdr = std::make_unique<SpillSegmentReader>(
-                &ctx->spill_store, step.build_segs[p], read_io_buf_);
-            build_st = brdr->Open();
-            if (build_st.ok()) {
-              TileArena build_arena = MakePipelineWireArena();
-              TileView tile;
-              std::string rscratch;
-              for (;;) {
-                build_st = ctx->CheckCancelled();
-                if (!build_st.ok()) break;
-                tile.Reset();
-                build_arena.Reset();
-                StatusOr<bool> ok =
-                    ReadTile(brdr.get(), build_arena, &tile, &rscratch);
-                if (!ok.HasValue()) {
-                  build_st = ok.GetStatus();
-                  break;
+      bool drained_empty_step = false;
+      const Status open_part_st = RunExceptionSafe(
+          [&]() -> Status {
+            std::vector<std::shared_ptr<OocHashJoinContext>> local_jcs;
+            ScopeExit release_jcs(
+                [&]() noexcept { ReleaseLocalJcs(local_jcs); });
+            ScopeExit release_ops([&]() noexcept {
+              for (auto& op : lane.post_join_ops) {
+                if (op) op->ReleaseScratch();
+              }
+              for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
+                for (auto& op : lane.step_probe_ops[i]) {
+                  if (op) op->ReleaseScratch();
                 }
-                if (!ok.Value()) break;
-                if (tile.Empty()) continue;
-                build_st = local_build.ConsumeTile(ctx, 0, tile);
-                if (!build_st.ok()) break;
+              }
+            });
+            local_jcs.reserve(active_steps);
+            for (size_t i = 0; i < active_steps; ++i) {
+              JoinStep& step = steps_[i];
+              OocHashJoinSpec local_spec = step.orig_spec;
+              // Full-build dynamic filters were already published to scan
+              // targets and applied via `probe_blooms_` before partitioning the
+              // probe stream; per-partition builds read already-spilled
+              // partition segments.
+              local_spec.dynamic_filter = false;
+              local_spec.runtime_filter_probe_target.reset();
+              local_spec.runtime_filter_probe_col.reset();
+              local_spec.runtime_filter_bindings.clear();
+              local_spec.semi_reduction = false;
+              local_spec.semi_build_rf_target.reset();
+              local_spec.surrogate_dim_spec.reset();
+              local_spec.allow_build_side_flip = false;
+              local_spec.repeat.reset();
+              local_spec.estimated_build_bytes =
+                  static_cast<size_t>(step.build_bytes[p]);
+              local_spec.estimated_probe_rows =
+                  static_cast<size_t>(std::max<uint64_t>(1, p_cnt));
+
+              auto local_jc =
+                  std::make_shared<OocHashJoinContext>(std::move(local_spec));
+              ScopeExit release_cur_jc([&]() noexcept {
+                if (local_jc) local_jc->ReleaseResidentMemory();
+              });
+              local_jc->output_layout = step.orig_output_layout;
+              local_jc->probe_may_promote_ci = step.orig_probe_may_promote_ci;
+              if (local_jc->spec.residual_predicate) {
+                (void)local_jc->TryBindTupleResidual(
+                    local_jc->spec.residual_predicate,
+                    local_jc->spec.residual_schema);
+              }
+
+              Status build_st = Status::kSuccess;
+              {
+                OocHashBuildSink local_build(local_jc, "JoinChainBuild");
+                build_st = local_build.Init(ctx, 1);
+                if (build_st.ok() &&
+                    step.build_segs[p] != kInvalidSpillSegmentId) {
+                  auto brdr = std::make_unique<SpillSegmentReader>(
+                      &ctx->spill_store, step.build_segs[p], read_io_buf_);
+                  build_st = brdr->Open();
+                  if (build_st.ok()) {
+                    TileArena build_arena = MakePipelineWireArena();
+                    TileView tile;
+                    std::string rscratch;
+                    for (;;) {
+                      build_st = ctx->CheckCancelled();
+                      if (!build_st.ok()) break;
+                      tile.Reset();
+                      build_arena.Reset();
+                      StatusOr<bool> ok =
+                          ReadTile(brdr.get(), build_arena, &tile, &rscratch);
+                      if (!ok.HasValue()) {
+                        build_st = ok.GetStatus();
+                        break;
+                      }
+                      if (!ok.Value()) break;
+                      if (tile.Empty()) continue;
+                      build_st = local_build.ConsumeTile(ctx, 0, tile);
+                      if (!build_st.ok()) break;
+                      if (ctx->grant.SpillRequested()) {
+                        tile.Reset();
+                        build_arena.ReleaseAll();
+                        build_st = local_build.OnSpillRequested(ctx);
+                        if (!build_st.ok()) break;
+                      }
+                    }
+                    tile.Reset();
+                    build_arena.ReleaseAll();
+                  }
+                  brdr.reset();
+                  if (!is_parallel) {
+                    // R10: drop build segment p immediately after feeding local
+                    // build.
+                    SpillStore::DropSegmentIfAlive(
+                        spill_store_, spill_store_alive_, step.build_segs[p]);
+                    step.build_segs[p] = kInvalidSpillSegmentId;
+                  }
+                }
+                if (build_st.ok()) {
+                  build_st = local_build.Combine(ctx);
+                }
+                if (build_st.ok()) {
+                  StatusOr<std::shared_ptr<PipelineSource>> build_done =
+                      local_build.Finalize(ctx);
+                  if (!build_done.HasValue()) {
+                    build_st = build_done.GetStatus();
+                  }
+                }
+              }
+              RETURN_IF_FAIL(build_st);
+              local_jcs.push_back(std::move(local_jc));
+              release_cur_jc.Release();
+            }
+
+            std::shared_ptr<PipelineSource> probe_cur =
+                probe_segs_[p] != kInvalidSpillSegmentId
+                    ? std::shared_ptr<PipelineSource>(
+                          std::make_shared<TileSegmentReaderSource>(
+                              &ctx->spill_store, probe_segs_[p], p_cnt,
+                              probe_bytes_[p], read_io_buf_))
+                    : std::shared_ptr<PipelineSource>(
+                          std::make_shared<EmptyPipelineSource>());
+            for (size_t i = 0; i < active_steps; ++i) {
+              probe_cur = std::make_shared<OocAdaptiveHashProbeSource>(
+                  local_jcs[i], std::move(probe_cur),
+                  i == 0 ? std::vector<std::shared_ptr<PipelineOperator>>{}
+                         : lane.step_probe_ops[i],
+                  "JoinChainProbe");
+            }
+
+            if (first_empty_inner_semi.has_value()) {
+              // `steps_[stop_step]` is an empty INNER/SEMI build, so this
+              // partition emits zero rows unless an earlier step throws. Drain
+              // steps before it and apply `steps_[stop_step].probe_ops`
+              // directly instead of wrapping in `OocAdaptiveHashProbeSource`,
+              // whose R13 empty-build short-circuit only checks its own
+              // `probe_ops_` and would skip throwing residuals in earlier join
+              // steps.
+              const size_t stop_step = *first_empty_inner_semi;
+              RETURN_IF_FAIL(probe_cur->Open(ctx));
+              TileArena feed_arena = MakePipelineWireArena();
+              TileView batch;
+              TileView scratch;
+              ScopeExit release_feed([&]() noexcept {
+                batch.Reset();
+                scratch.Reset();
+                feed_arena.ReleaseAll();
+                probe_cur.reset();
+              });
+              bool exhausted = false;
+              while (!exhausted) {
+                RETURN_IF_FAIL(ctx->CheckCancelled());
+                batch.Reset();
+                scratch.Reset();
+                feed_arena.Reset();
+                ASSIGN_OR_RETURN(bool, more,
+                                 probe_cur->NextTile(ctx, feed_arena, &batch,
+                                                     kDefaultVectorSize));
+                if (!more) break;
+                if (batch.Empty()) continue;
+                if (stop_step < lane.step_probe_ops.size() &&
+                    !lane.step_probe_ops[stop_step].empty()) {
+                  const TileView* cur = &batch;
+                  RETURN_IF_FAIL(ApplyChainStageOps(
+                      ctx, lane.step_probe_ops[stop_step], feed_arena, &batch,
+                      &scratch, &cur, &exhausted));
+                  if (exhausted) {
+                    any_early_stop_.store(true, std::memory_order_release);
+                  }
+                }
                 if (ctx->grant.SpillRequested()) {
-                  tile.Reset();
-                  build_arena.ReleaseAll();
-                  build_st = local_build.OnSpillRequested(ctx);
-                  if (!build_st.ok()) break;
+                  batch.Reset();
+                  scratch.Reset();
+                  feed_arena.ReleaseAll();
                 }
               }
-              tile.Reset();
-              build_arena.ReleaseAll();
+              drained_empty_step = true;
+              return Status::kSuccess;
             }
-            brdr.reset();
-            if (!is_parallel) {
-              // R10: drop build segment p immediately after feeding local
-              // build.
-              SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
-                                             step.build_segs[p]);
-              step.build_segs[p] = kInvalidSpillSegmentId;
-            }
-          }
-          if (build_st.ok()) {
-            build_st = local_build.Combine(ctx);
-          }
-          if (build_st.ok()) {
-            StatusOr<std::shared_ptr<PipelineSource>> build_done =
-                local_build.Finalize(ctx);
-            if (!build_done.HasValue()) {
-              build_st = build_done.GetStatus();
-            }
-          }
-        }
-        if (!build_st.ok()) {
-          local_jc->ReleaseResidentMemory();
-          ReleaseLocalJcs(local_jcs);
-          return fail_partition(std::move(build_st));
-        }
-        local_jcs.push_back(std::move(local_jc));
-      }
 
-      std::shared_ptr<PipelineSource> probe_cur =
-          probe_segs_[p] != kInvalidSpillSegmentId
-              ? std::shared_ptr<PipelineSource>(
-                    std::make_shared<TileSegmentReaderSource>(
-                        &ctx->spill_store, probe_segs_[p], p_cnt,
-                        probe_bytes_[p], read_io_buf_))
-              : std::shared_ptr<PipelineSource>(
-                    std::make_shared<EmptyPipelineSource>());
-      for (size_t i = 0; i < active_steps; ++i) {
-        probe_cur = std::make_shared<OocAdaptiveHashProbeSource>(
-            local_jcs[i], std::move(probe_cur),
-            i == 0 ? std::vector<std::shared_ptr<PipelineOperator>>{}
-                   : lane.step_probe_ops[i],
-            "JoinChainProbe");
-      }
-
-      if (first_empty_inner_semi.has_value()) {
-        // `steps_[stop_step]` is an empty INNER/SEMI build, so this partition
-        // emits zero rows unless an earlier step throws. Drain steps before it
-        // and apply `steps_[stop_step].probe_ops` directly instead of wrapping
-        // in `OocAdaptiveHashProbeSource`, whose R13 empty-build short-circuit
-        // only checks its own `probe_ops_` and would skip throwing residuals in
-        // earlier join steps.
-        const size_t stop_step = *first_empty_inner_semi;
-        Status probe_st = probe_cur->Open(ctx);
-        if (probe_st.ok()) {
-          TileArena feed_arena = MakePipelineWireArena();
-          TileView batch;
-          TileView scratch;
-          bool exhausted = false;
-          while (!exhausted) {
-            probe_st = ctx->CheckCancelled();
-            if (!probe_st.ok()) break;
-            batch.Reset();
-            scratch.Reset();
-            feed_arena.Reset();
-            StatusOr<bool> more = probe_cur->NextTile(ctx, feed_arena, &batch,
-                                                      kDefaultVectorSize);
-            if (!more.HasValue()) {
-              probe_st = more.GetStatus();
-              break;
+            if (!sink_factory_) {
+              RETURN_IF_FAIL(probe_cur->Open(ctx));
+              if (is_parallel) DropBuildSegments(p);
+              lane.active_local_jcs = std::move(local_jcs);
+              lane.active_probe_part = p;
+              lane.active_source = std::move(probe_cur);
+              release_jcs.Release();
+              release_ops.Release();
+              return Status::kSuccess;
             }
-            if (!more.Value()) break;
-            if (batch.Empty()) continue;
-            if (stop_step < lane.step_probe_ops.size() &&
-                !lane.step_probe_ops[stop_step].empty()) {
-              const TileView* cur = &batch;
-              probe_st = ApplyChainStageOps(ctx, lane.step_probe_ops[stop_step],
-                                            feed_arena, &batch, &scratch, &cur,
-                                            &exhausted);
-              if (!probe_st.ok()) break;
-              if (exhausted) {
-                any_early_stop_.store(true, std::memory_order_release);
+
+            StatusOr<std::shared_ptr<PipelineSink>> sink_or(nullptr);
+            if (is_parallel) {
+              std::lock_guard<std::mutex> lock(factory_mu_);
+              sink_or = sink_factory_(ctx, p, /*skew_fallback=*/false);
+            } else {
+              sink_or = sink_factory_(ctx, p, /*skew_fallback=*/false);
+            }
+            if (!sink_or.HasValue()) return sink_or.GetStatus();
+            std::shared_ptr<PipelineSink> sink = std::move(sink_or.Value());
+            if (!sink) {
+              return StatusError(StatusCode::kInvalidArgument,
+                                 "L12 join chain sink factory returned null");
+            }
+            RETURN_IF_FAIL(sink->Init(ctx, 1));
+            {
+              ScopeExit release_probe([&]() noexcept {
+                // R10: release local probes and hash tables before finalizing
+                // the downstream sink.
+                probe_cur.reset();
+                ReleaseLocalJcs(local_jcs);
+                if (!is_parallel) DropProbeSegment(p);
+              });
+              RETURN_IF_FAIL(probe_cur->Open(ctx));
+              TileArena feed_arena = MakePipelineWireArena();
+              TileView batch;
+              TileView scratch;
+              ScopeExit release_feed([&]() noexcept {
+                batch.Reset();
+                scratch.Reset();
+                feed_arena.ReleaseAll();
+              });
+              bool exhausted = false;
+              while (!exhausted) {
+                RETURN_IF_FAIL(ctx->CheckCancelled());
+                batch.Reset();
+                scratch.Reset();
+                feed_arena.Reset();
+                ASSIGN_OR_RETURN(bool, more,
+                                 probe_cur->NextTile(ctx, feed_arena, &batch,
+                                                     kDefaultVectorSize));
+                if (!more) break;
+                if (batch.Empty()) continue;
+                const TileView* cur = &batch;
+                if (!lane.post_join_ops.empty()) {
+                  RETURN_IF_FAIL(
+                      ApplyChainStageOps(ctx, lane.post_join_ops, feed_arena,
+                                         &batch, &scratch, &cur, &exhausted));
+                  if (exhausted) {
+                    any_early_stop_.store(true, std::memory_order_release);
+                  }
+                }
+                if (!cur->Empty()) {
+                  RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, *cur));
+                }
+                if (ctx->grant.SpillRequested()) {
+                  batch.Reset();
+                  scratch.Reset();
+                  feed_arena.ReleaseAll();
+                  RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+                }
               }
             }
-            if (ctx->grant.SpillRequested()) {
-              batch.Reset();
-              scratch.Reset();
-              feed_arena.ReleaseAll();
+
+            RETURN_IF_FAIL(sink->Combine(ctx));
+            StatusOr<std::shared_ptr<PipelineSource>> out_src_or =
+                sink->Finalize(ctx);
+            sink.reset();
+            if (!out_src_or.HasValue()) return out_src_or.GetStatus();
+            std::shared_ptr<PipelineSource> out_src =
+                std::move(out_src_or.Value());
+            if (!out_src) {
+              return StatusError(StatusCode::kRuntimeError,
+                                 "L12 join chain Finalize returned null "
+                                 "source");
             }
-          }
-          batch.Reset();
-          scratch.Reset();
-          feed_arena.ReleaseAll();
-        }
-        probe_cur.reset();
-        ReleaseLocalJcs(local_jcs);
-        for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
-          for (const auto& op : lane.step_probe_ops[i]) {
-            if (op) op->ReleaseScratch();
-          }
-        }
-        if (!probe_st.ok()) {
-          return fail_partition(std::move(probe_st));
-        }
+            RETURN_IF_FAIL(out_src->Open(ctx));
+            if (is_parallel) DropPartitionSegments(p);
+            lane.active_source = std::move(out_src);
+            return Status::kSuccess;
+          },
+          "JoinPartitionChainSource open partition failed");
+      if (!open_part_st.ok()) {
+        return fail_partition(open_part_st);
+      }
+      if (drained_empty_step) {
         ReleaseLanePartition(lane);
         DropPartitionSegments(p);
         continue;
       }
-
-      if (!sink_factory_) {
-        const Status probe_st = probe_cur->Open(ctx);
-        if (!probe_st.ok()) {
-          probe_cur.reset();
-          ReleaseLocalJcs(local_jcs);
-          for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
-            for (const auto& op : lane.step_probe_ops[i]) op->ReleaseScratch();
-          }
-          return fail_partition(probe_st);
-        }
-        if (is_parallel) DropBuildSegments(p);
-        lane.active_local_jcs = std::move(local_jcs);
-        lane.active_probe_part = p;
-        lane.active_source = std::move(probe_cur);
-        return Status::kSuccess;
-      }
-
-      StatusOr<std::shared_ptr<PipelineSink>> sink_or(nullptr);
-      if (is_parallel) {
-        std::lock_guard<std::mutex> lock(factory_mu_);
-        sink_or = sink_factory_(ctx, p, /*skew_fallback=*/false);
-      } else {
-        sink_or = sink_factory_(ctx, p, /*skew_fallback=*/false);
-      }
-      if (!sink_or.HasValue()) {
-        probe_cur.reset();
-        ReleaseLocalJcs(local_jcs);
-        return fail_partition(sink_or.GetStatus());
-      }
-      std::shared_ptr<PipelineSink> sink = std::move(sink_or.Value());
-      if (!sink) {
-        probe_cur.reset();
-        ReleaseLocalJcs(local_jcs);
-        return fail_partition(
-            StatusError(StatusCode::kInvalidArgument,
-                        "L12 join chain sink factory returned null"));
-      }
-      Status init_st = sink->Init(ctx, 1);
-      if (!init_st.ok()) {
-        probe_cur.reset();
-        ReleaseLocalJcs(local_jcs);
-        return fail_partition(std::move(init_st));
-      }
-      {
-        Status probe_st = probe_cur->Open(ctx);
-        if (probe_st.ok()) {
-          TileArena feed_arena = MakePipelineWireArena();
-          TileView batch;
-          TileView scratch;
-          bool exhausted = false;
-          while (!exhausted) {
-            probe_st = ctx->CheckCancelled();
-            if (!probe_st.ok()) break;
-            batch.Reset();
-            scratch.Reset();
-            feed_arena.Reset();
-            StatusOr<bool> more = probe_cur->NextTile(ctx, feed_arena, &batch,
-                                                      kDefaultVectorSize);
-            if (!more.HasValue()) {
-              probe_st = more.GetStatus();
-              break;
-            }
-            if (!more.Value()) break;
-            if (batch.Empty()) continue;
-            const TileView* cur = &batch;
-            if (!lane.post_join_ops.empty()) {
-              probe_st = ApplyChainStageOps(ctx, lane.post_join_ops, feed_arena,
-                                            &batch, &scratch, &cur, &exhausted);
-              if (!probe_st.ok()) break;
-              if (exhausted) {
-                any_early_stop_.store(true, std::memory_order_release);
-              }
-            }
-            if (!cur->Empty()) {
-              probe_st = sink->ConsumeTile(ctx, 0, *cur);
-              if (!probe_st.ok()) break;
-            }
-            if (ctx->grant.SpillRequested()) {
-              batch.Reset();
-              scratch.Reset();
-              feed_arena.ReleaseAll();
-              probe_st = sink->OnSpillRequested(ctx);
-              if (!probe_st.ok()) break;
-            }
-          }
-          batch.Reset();
-          scratch.Reset();
-          feed_arena.ReleaseAll();
-          for (const auto& op : lane.post_join_ops) op->ReleaseScratch();
-          for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
-            for (const auto& op : lane.step_probe_ops[i]) op->ReleaseScratch();
-          }
-        }
-        // R10: release local probes and hash tables before finalizing the
-        // downstream sink.
-        probe_cur.reset();
-        ReleaseLocalJcs(local_jcs);
-        if (!is_parallel) DropProbeSegment(p);
-        if (!probe_st.ok()) {
-          sink.reset();
-          return fail_partition(std::move(probe_st));
-        }
-      }
-
-      Status comb_st = sink->Combine(ctx);
-      if (!comb_st.ok()) {
-        sink.reset();
-        return fail_partition(std::move(comb_st));
-      }
-      StatusOr<std::shared_ptr<PipelineSource>> out_src_or =
-          sink->Finalize(ctx);
-      sink.reset();
-      if (!out_src_or.HasValue()) {
-        return fail_partition(out_src_or.GetStatus());
-      }
-      std::shared_ptr<PipelineSource> out_src = std::move(out_src_or.Value());
-      if (!out_src) {
-        return fail_partition(
-            StatusError(StatusCode::kRuntimeError,
-                        "L12 join chain Finalize returned null source"));
-      }
-      Status open_out_st = out_src->Open(ctx);
-      if (!open_out_st.ok()) {
-        out_src.reset();
-        return fail_partition(std::move(open_out_st));
-      }
-      if (is_parallel) DropPartitionSegments(p);
-      lane.active_source = std::move(out_src);
       return Status::kSuccess;
     }
     if (!lane.eof_counted) {
