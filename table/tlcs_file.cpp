@@ -314,10 +314,14 @@ uint64_t ComputeEagerResidentCap(uint64_t effective_col_max, uint64_t col_used,
   if (env_limit.has_value()) {
     return mmap_cap;
   }
+  // Keep synchronous all-column decode on TlcsFile::Open modest so large
+  // multi-column tables stay on-demand (64 MiB at <=4 GiB limit, 128 MiB at
+  // 16 GiB limit with col_max=8 GiB), while scaling up toward
+  // kDefaultResidentMmapLimitBytes on larger-memory hosts.
   const uint64_t headroom =
       effective_col_max > col_used ? effective_col_max - col_used : 0;
   const uint64_t scaled =
-      std::max<uint64_t>(TlcsFile::kEagerResidentFileBytes, headroom / 4);
+      std::max<uint64_t>(TlcsFile::kEagerResidentFileBytes, headroom / 64);
   return std::min(mmap_cap, scaled);
 }
 
@@ -4065,7 +4069,8 @@ struct TlcsFile::Helper {
       if (mp->OpenFd(f->fd_) == 0 && mp->IsValid()) {
         AdviseHugePages(const_cast<uint8_t*>(mp->Data()), mp->Size());
         std::shared_ptr<LSTableStore> res_store;
-        if (f->file_size_ <= res_cap) {
+        if (f->file_size_ <= res_cap &&
+            !Budget::Global().UnderMemoryPressure()) {
           res_store = f->BuildResidentStoreInternal(*expected_schema, nullptr,
                                                     res_cap, mp);
         }

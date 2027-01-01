@@ -11014,29 +11014,87 @@ TEST(TlcsFileTest, EagerResidentCapScalesWithColumnarHeadroom) {
 
   const uint64_t small_pool =
       TlcsFile::ComputeEagerResidentCapForTest(64 * kMiB, 0, std::nullopt);
-  const uint64_t floor_pool =
-      TlcsFile::ComputeEagerResidentCapForTest(256 * kMiB, 0, std::nullopt);
-  const uint64_t med_pool =
-      TlcsFile::ComputeEagerResidentCapForTest(1 * kGiB, 0, std::nullopt);
-  const uint64_t large_pool =
+  const uint64_t limit_4g =
+      TlcsFile::ComputeEagerResidentCapForTest(2 * kGiB, 0, std::nullopt);
+  const uint64_t floor_edge =
+      TlcsFile::ComputeEagerResidentCapForTest(4 * kGiB, 0, std::nullopt);
+  const uint64_t limit_16g =
       TlcsFile::ComputeEagerResidentCapForTest(8 * kGiB, 0, std::nullopt);
-  const uint64_t throttled = TlcsFile::ComputeEagerResidentCapForTest(
-      8 * kGiB, (7 * kGiB) + (512 * kMiB), std::nullopt);
+  const uint64_t limit_24g =
+      TlcsFile::ComputeEagerResidentCapForTest(12 * kGiB, 0, std::nullopt);
+  const uint64_t limit_64g =
+      TlcsFile::ComputeEagerResidentCapForTest(32 * kGiB, 0, std::nullopt);
+  const uint64_t limit_128g =
+      TlcsFile::ComputeEagerResidentCapForTest(64 * kGiB, 0, std::nullopt);
+  const uint64_t throttled_16g = TlcsFile::ComputeEagerResidentCapForTest(
+      8 * kGiB, 4 * kGiB, std::nullopt);
+  const uint64_t throttled_128g = TlcsFile::ComputeEagerResidentCapForTest(
+      64 * kGiB, 48 * kGiB, std::nullopt);
   const uint64_t full_pool = TlcsFile::ComputeEagerResidentCapForTest(
-      8 * kGiB, 8 * kGiB, std::nullopt);
+      64 * kGiB, 64 * kGiB, std::nullopt);
   const uint64_t env_override =
-      TlcsFile::ComputeEagerResidentCapForTest(8 * kGiB, 0, 128 * kMiB);
+      TlcsFile::ComputeEagerResidentCapForTest(8 * kGiB, 0, 256 * kMiB);
   const uint64_t env_zero =
       TlcsFile::ComputeEagerResidentCapForTest(8 * kGiB, 0, uint64_t{0});
 
   EXPECT_EQ(small_pool, 32 * kMiB);
-  EXPECT_EQ(floor_pool, TlcsFile::kEagerResidentFileBytes);
-  EXPECT_EQ(med_pool, 256 * kMiB);
-  EXPECT_EQ(large_pool, TlcsFile::kDefaultResidentMmapLimitBytes);
-  EXPECT_EQ(throttled, 128 * kMiB);
+  EXPECT_EQ(limit_4g, TlcsFile::kEagerResidentFileBytes);
+  EXPECT_EQ(floor_edge, TlcsFile::kEagerResidentFileBytes);
+  EXPECT_EQ(limit_16g, 128 * kMiB);
+  EXPECT_EQ(limit_24g, 192 * kMiB);
+  EXPECT_EQ(limit_64g, 512 * kMiB);
+  EXPECT_EQ(limit_128g, TlcsFile::kDefaultResidentMmapLimitBytes);
+  EXPECT_EQ(throttled_16g, TlcsFile::kEagerResidentFileBytes);
+  EXPECT_EQ(throttled_128g, 256 * kMiB);
   EXPECT_EQ(full_pool, TlcsFile::kEagerResidentFileBytes);
-  EXPECT_EQ(env_override, 128 * kMiB);
+  EXPECT_EQ(env_override, 256 * kMiB);
   EXPECT_EQ(env_zero, 0U);
+}
+
+TEST(TlcsFileTest, OpenSkipsEagerResidentDecodeUnderMemoryPressure) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{256} << 20, size_t{32} << 20, size_t{64} << 20,
+                      /*check_rss_pressure=*/false);
+  const Schema schema("eager_press", {Column("id", ValueType::kInt64)});
+  const std::string prefix = "tlcs_eager_press_" + RandomString();
+  std::string path;
+  const ScopeExit cleanup([&] { RemovePinTestTlcs(prefix, path); });
+  TlcsImportSource src{
+      .blocks = 1, .workers = 1, .read = [](size_t, ImportBlock& block) {
+        constexpr uint32_t kRows = 128;
+        block.rows = kRows;
+        block.columns.assign(1, ImportColumn{});
+        block.columns[0].words.resize(kRows);
+        std::iota(block.columns[0].words.begin(), block.columns[0].words.end(),
+                  int64_t{10});
+        return Status::kSuccess;
+      }};
+  bool balanced = false;
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(prefix, src, schema, &path, &balanced));
+  ASSERT_TRUE(balanced);
+  const size_t columnar_before = budget.ColumnarUsed();
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f_calm,
+                        TlcsFile::Open(path, schema));
+  const bool calm_has_store = f_calm->ResidentStore() != nullptr;
+  f_calm.reset();
+  ProcessMemoryCharge pressure(MemoryPoolKind::kQuery);
+  ASSERT_TRUE(pressure.TryAdd(
+      budget.SoftLimit() - budget.TotalUsed() + (size_t{1} << 20), false));
+  ASSERT_TRUE(budget.UnderMemoryPressure());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f_pressured,
+                        TlcsFile::Open(path, schema));
+  const bool pressured_has_mmap = f_pressured->HasResidentMmapForTest();
+  const bool pressured_has_store = f_pressured->ResidentStore() != nullptr;
+  pressure.ReleaseAll();
+  f_pressured.reset();
+
+  EXPECT_TRUE(calm_has_store);
+  EXPECT_TRUE(pressured_has_mmap);
+  EXPECT_FALSE(pressured_has_store);
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before);
 }
 
 TEST(TlcsFileTest,
