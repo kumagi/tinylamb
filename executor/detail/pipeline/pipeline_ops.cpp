@@ -16309,17 +16309,26 @@ Status EvaluateStageLane(
                                   ? program.CallArg(id, 2)
                                   : UINT32_MAX;
         if (has_sc) {
-          if (ws.has_err[inst.lhs]) {
-            RETURN_IF_FAIL(record_err(id, ws.errs[inst.lhs]));
-            break;
-          }
-          if (has_arg1 && ws.has_err[arg1]) {
-            RETURN_IF_FAIL(record_err(id, ws.errs[arg1]));
-            break;
-          }
-          if (arg2 != UINT32_MAX && ws.has_err[arg2]) {
-            RETURN_IF_FAIL(record_err(id, ws.errs[arg2]));
-            break;
+          if (inst.kind == kCallBuiltin) {
+            bool child_err = false;
+            for (uint8_t k = 0; k < inst.arity; ++k) {
+              const uint32_t ak = program.CallArg(id, k);
+              if (ws.has_err[ak]) {
+                RETURN_IF_FAIL(record_err(id, ws.errs[ak]));
+                child_err = true;
+                break;
+              }
+            }
+            if (child_err) break;
+          } else {
+            if (ws.has_err[inst.lhs]) {
+              RETURN_IF_FAIL(record_err(id, ws.errs[inst.lhs]));
+              break;
+            }
+            if (has_arg1 && ws.has_err[arg1]) {
+              RETURN_IF_FAIL(record_err(id, ws.errs[arg1]));
+              break;
+            }
           }
         }
         auto result = [&]() -> StatusOr<Value> {
@@ -16412,6 +16421,58 @@ Status EvaluateStageLane(
               if (LambScalar::IsLiteralLeaf(src.kind)) return ScalarCell{};
               return ScalarCell{.value = &values[i]};
             };
+            auto view = [&](const ScalarCell& cell, uint32_t i) {
+              if (cell.value)
+                return std::string_view(cell.value->value.varchar_value);
+              if (cell.HasColumn()) return cell.StringView();
+              if (code[i].kind == kImm) return program.ImmText(code[i]);
+              return LambScalar::LiteralText(literals.data() +
+                                             literals[code[i].lhs]);
+            };
+            if (inst.kind == kCallBuiltin &&
+                inst.builtin == ScalarFunctionId::kConcat && inst.arity >= 3) {
+              std::array<ScalarCell, UINT8_MAX> cells{};
+              bool any_missing = false;
+              bool all_plain = true;
+              for (uint8_t k = 0; k < inst.arity; ++k) {
+                const uint32_t aid = program.CallArg(id, k);
+                cells[k] = text_cell(aid);
+                if (cells[k].Missing()) {
+                  any_missing = true;
+                } else if (!cells[k].PlainText(code[aid].type)) {
+                  all_plain = false;
+                }
+              }
+              if (all_plain) {
+                if (any_missing) return Value();
+                std::array<std::string_view, UINT8_MAX> parts{};
+                for (uint8_t k = 0; k < inst.arity; ++k) {
+                  parts[k] = view(cells[k], program.CallArg(id, k));
+                }
+                const StringSlice* slice =
+                    storage().ConcatMany(std::span<const std::string_view>(
+                        parts.data(), inst.arity));
+                if (!slice) return storage().GetStatus();
+                return inst.type == ValueType::kBytes
+                           ? Value::Bytes(slice->View())
+                           : Value(std::string(slice->View()));
+              }
+              std::vector<Value> args;
+              args.reserve(inst.arity);
+              for (uint8_t k = 0; k < inst.arity; ++k) {
+                const uint32_t aid = program.CallArg(id, k);
+                const ScalarCell& cell = cells[k];
+                if (cell.HasColumn() || cell.value) {
+                  args.push_back(cell.Read());
+                } else {
+                  args.push_back(code[aid].type == ValueType::kBytes
+                                     ? Value::Bytes(view(cell, aid))
+                                     : Value(std::string(view(cell, aid))));
+                }
+              }
+              return ExecuteFunction(
+                  std::string(ScalarFunctionName(inst.builtin)), args);
+            }
             const auto left_id = inst.lhs;
             const auto left = text_cell(left_id);
             if (inst.kind == kUnary)
@@ -16443,14 +16504,6 @@ Status EvaluateStageLane(
             }
             auto signed_integer = [](const Value& value) {
               return value.type == ValueType::kInt64 && !value.IsUnsigned();
-            };
-            auto view = [&](const ScalarCell& cell, uint32_t i) {
-              if (cell.value)
-                return std::string_view(cell.value->value.varchar_value);
-              if (cell.HasColumn()) return cell.StringView();
-              if (code[i].kind == kImm) return program.ImmText(code[i]);
-              return LambScalar::LiteralText(literals.data() +
-                                             literals[code[i].lhs]);
             };
             if (left.PlainText(source) &&
                 (!length || signed_integer(*length)) &&

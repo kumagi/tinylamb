@@ -2713,4 +2713,46 @@ TEST(DifferentialTest, E16SharedArmExpressionParityAcrossTiers) {
   tally.Summarize("e16 shared arms");
 }
 
+TEST(DifferentialTest, FlattenedNestedConcatMatchesAstAndStage) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kVarChar), Column("b", ValueType::kVarChar),
+            Column("c", ValueType::kVarChar)});
+  const auto a = ColumnValueExp("t.a");
+  const auto b = ColumnValueExp("t.b");
+  const auto c = ColumnValueExp("t.c");
+  const auto dash = ConstantValueExp(TextValue("-"));
+  const auto colon = ConstantValueExp(TextValue(":"));
+  const auto nested3 =
+      FunctionCallExp("concat", {FunctionCallExp("concat", {a, dash}), b});
+  const auto nested5 = FunctionCallExp(
+      "concat", {FunctionCallExp("concat", {nested3, colon}), c});
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  const std::vector<std::pair<std::string, Expression>> cases{
+      {"concat3-flat", rewriter.Rewrite(nested3)},
+      {"concat5-flat", rewriter.Rewrite(nested5)},
+  };
+  const std::vector<Row> rows{
+      Row({TextValue("alpha"), TextValue("beta"), TextValue("gamma")}),
+      Row({TextValue(""), TextValue(""), TextValue("")}),
+      Row({TextValue("x"), Value(), TextValue("z")}),
+      Row({TextValue(std::string(32, 'm')), TextValue(""),
+           TextValue(std::string(32, 'n'))}),
+  };
+  DifferentialTally tally;
+
+  for (const auto& [name, expr] : cases) {
+    const auto stage = CompileStageForDiff(expr, schema);
+    ASSERT_TRUE(stage.has_value()) << name;
+    for (const Row& row : rows) {
+      tally.Compare(name, DescribeRow(schema, row),
+                    {{"ast", EvaluateAst(expr, row, schema)},
+                     {"stage", EvaluateStage(stage, schema, row)}});
+    }
+  }
+
+  tally.Summarize("flattened variadic concat");
+}
+
 }  // namespace tinylamb

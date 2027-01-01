@@ -25191,5 +25191,138 @@ TEST(HighProgramTest, PartialProjectionMergesMatchedSubsetSafely) {
   }
 }
 
+TEST(HighProgramTest, VariadicConcatMatchesMergesAndPreservesAstParity) {
+  for (const bool bytes : {false, true}) {
+    SCOPED_TRACE(bytes ? "BYTES" : "STRING");
+    const ValueType vt = bytes ? ValueType::kBytes : ValueType::kVarChar;
+    const Schema schema(
+        "t", {Column("a", vt), Column("b", vt), Column("c", vt),
+              Column("n", ValueType::kInt64), Column("d", ValueType::kInt64)});
+    const auto a = ColumnValueExp("t.a");
+    const auto b = ColumnValueExp("t.b");
+    const auto c = ColumnValueExp("t.c");
+    const auto n = ColumnValueExp("t.n");
+    const auto d = ColumnValueExp("t.d");
+    auto mk = [bytes](std::string_view sv) {
+      return bytes ? Value::Bytes(sv) : Value(std::string(sv));
+    };
+    const std::string_view dash = bytes ? std::string_view("\0-", 2) : "-";
+    const std::string_view colon = bytes ? std::string_view(":\0", 2) : ":";
+    const auto lit_dash = ConstantValueExp(mk(dash));
+    const auto lit_colon = ConstantValueExp(mk(colon));
+    const auto lit_empty = ConstantValueExp(mk(""));
+    const auto typed_null = CastExpressionExp(ConstantValueExp(Value()),
+                                              bytes ? "BYTES" : "STRING");
+
+    DataChunk input(schema);
+    input.Append(Row({mk("alpha"), mk("beta"), mk("gamma"), Value(int64_t{2}),
+                      Value(int64_t{1})}));
+    input.Append(
+        Row({mk(""), mk(""), mk(""), Value(int64_t{2}), Value(int64_t{1})}));
+    input.Append(
+        Row({mk("x"), mk(""), mk("z"), Value(int64_t{2}), Value(int64_t{1})}));
+    input.Append(
+        Row({mk("a"), Value(), mk("c"), Value(int64_t{2}), Value(int64_t{1})}));
+    input.Append(
+        Row({Value(), mk("b"), mk("c"), Value(int64_t{2}), Value(int64_t{1})}));
+    input.Append(
+        Row({mk("a"), mk("b"), Value(), Value(int64_t{2}), Value(int64_t{1})}));
+    const std::string long_s(40, 'q');
+    input.Append(Row({mk(long_s), mk(dash), mk(long_s), Value(int64_t{2}),
+                      Value(int64_t{1})}));
+    input.Append(Row(
+        {mk("ok"), mk("ok"), mk("ok"), Value(int64_t{2}), Value(int64_t{0})}));
+    const std::vector<uint32_t> all{0, 1, 2, 3, 4, 5, 6};
+
+    const auto c3 = FunctionCallExp("concat", {a, b, c});
+    const auto c3_lit = FunctionCallExp("concat", {a, lit_dash, b});
+    const auto c3_empty = FunctionCallExp("concat", {lit_empty, b, lit_empty});
+    const auto c3_null = FunctionCallExp("concat", {a, typed_null, c});
+    const auto c5 = FunctionCallExp("concat", {a, lit_dash, b, lit_colon, c});
+    const auto c5_alt =
+        FunctionCallExp("concat", {a, lit_colon, b, lit_dash, c});
+    for (const auto& expr : {c3, c3_lit, c3_empty, c3_null, c5, c5_alt}) {
+      CheckBuiltinStage(schema, input, expr, all, {}, ScalarFunctionId::kConcat,
+                        vt);
+    }
+
+    // 4th-argument error propagation under IFERROR (exercises has_sc path for
+    // arity >= 4 in EvaluateStageLane and JIT).
+    const auto div_mod = FunctionCallExp("mod", {n, d});
+    const auto arg3_err = FunctionCallExp(
+        "if", {BinaryExpressionExp(div_mod, BinaryOperation::kEquals,
+                                   ConstantValueExp(Value(int64_t{0}))),
+               a, b});
+    const auto recovered = FunctionCallExp(
+        "iferror", {FunctionCallExp("concat", {a, b, c, arg3_err}),
+                    ConstantValueExp(mk("recovered"))});
+    CheckBuiltinStage(schema, input, recovered, {0, 3, 6, 7}, {});
+
+    // 4+-arg CONCAT inside a merged projection DAG deduplicates identical
+    // variadic calls without colliding with distinct argument orders.
+    const std::vector<NamedExpression> cols{
+        {"k1", c5}, {"k2", c5}, {"k3", c5_alt}};
+    const auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+        std::make_shared<ValuesPlan>(schema, std::vector<Row>{}), cols));
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto stage = high.Instructions().back().ProjectionStage();
+    ASSERT_TRUE(stage);
+    ASSERT_EQ(stage->items.size(), 1U);
+    const auto& dag = stage->items.front().program;
+    ASSERT_EQ(dag.outputs.size(), 3U);
+    EXPECT_EQ(dag.outputs[0], dag.outputs[1]);
+    EXPECT_NE(dag.outputs[0], dag.outputs[2]);
+  }
+
+  // Tight QueryMemoryGrant surfaces kMemoryLimitExceeded on 3-arg CONCAT.
+  {
+    const Schema schema("t", {Column("a", ValueType::kVarChar),
+                              Column("b", ValueType::kVarChar),
+                              Column("c", ValueType::kVarChar)});
+    const auto expr = FunctionCallExp(
+        "concat",
+        {ColumnValueExp("t.a"), ColumnValueExp("t.b"), ColumnValueExp("t.c")});
+    LambProjectionStage::Bound bound{};
+    auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+    ASSERT_TRUE(item);
+    EXPECT_TRUE(item->program.NeedsArena());
+    if (JitInt64Kernels::Available()) {
+      auto kernel = JitInt64Kernels::CompileStage(item->program);
+      ASSERT_TRUE(kernel);
+      const std::string big(128, 'a');
+      const StringSlice sa = StringSlice::MakePointer(
+          big.data(), static_cast<uint32_t>(big.size()));
+      const std::array<LambScalar::Input, 3> views{
+          LambScalar::Input{&sa, nullptr}, LambScalar::Input{&sa, nullptr},
+          LambScalar::Input{&sa, nullptr}};
+      int64_t out_bits = 0;
+      uint64_t out_null = 0;
+      QueryMemoryCoordinator coord(nullptr);
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(1));
+      LambStageArena tight(&grant);
+      EXPECT_EQ(kernel->RunStage(views.data(), bound.literals.data(), nullptr,
+                                 1, &out_bits, &out_null, nullptr, nullptr,
+                                 nullptr, &tight),
+                UINT64_MAX);
+      EXPECT_EQ(tight.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    }
+  }
+
+  // Mixed VARCHAR/BYTES and collated/single-arg/over-255 CONCAT stay rejected.
+  const Schema mix_schema(
+      "m", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0,
+      FunctionCallExp("concat", {ColumnValueExp("m.s"), ColumnValueExp("m.s"),
+                                 ColumnValueExp("m.b")}),
+      mix_schema));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("concat", {ColumnValueExp("m.s")}), mix_schema));
+  std::vector<Expression> too_many(static_cast<size_t>(UINT8_MAX) + 1U,
+                                   ColumnValueExp("m.s"));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("concat", std::move(too_many)), mix_schema));
+}
+
 }  // namespace
 }  // namespace tinylamb
