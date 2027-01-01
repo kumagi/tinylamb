@@ -17907,5 +17907,95 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
 }
 
+TEST(PipelineP3bTest,
+     Exec01CloneTileToPinnedAndSegmentReaderOpenUnwindCleanliness) {
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+
+  std::vector<Row> rows;
+  rows.reserve(16);
+  for (int64_t i = 0; i < 16; ++i) {
+    rows.push_back(Row(
+        {Value(i), Value("clone_pin_payload_string_" + std::to_string(i))}));
+  }
+  DataChunk chunk;
+  for (const Row& r : rows) chunk.Append(r);
+  TileArena src_arena = MakePipelineWireArena();
+  TileView src_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(chunk, src_arena, &src_tile));
+
+  // 1. CloneTileToPinned under an exhausted tight grant fails closed with
+  // kMemoryLimitExceeded, leaving `out` empty, `alloc_bytes == 0`, and zero
+  // leaked grant bytes.
+  {
+    TestKnobsGuard tiny_guard(128, /*always_spill=*/false);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, tight_grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(128, 128));
+    ASSERT_TRUE(tight_grant.TryConsume(tight_grant.GrantedBytes()));
+    const ScopeExit release_tight(
+        [&] { tight_grant.ReleaseConsumed(tight_grant.UsedBytes()); });
+    TileView cloned;
+    size_t alloc_bytes = 999;
+    const Status st =
+        CloneTileToPinned(src_tile, &cloned, &tight_grant,
+                          TileArenaBilling::kGrantOrGlobal, &alloc_bytes);
+    EXPECT_EQ(st.GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_TRUE(cloned.Empty());
+    EXPECT_EQ(alloc_bytes, 0U);
+  }
+
+  // 2. Healthy CloneTileToPinned succeeds, pins self-contained buffers, and
+  // releases all grant bytes when `cloned.Reset()` runs.
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, ok_grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(size_t{1} << 20));
+    TileView cloned;
+    size_t alloc_bytes = 0;
+    ASSERT_SUCCESS(CloneTileToPinned(src_tile, &cloned, &ok_grant,
+                                     TileArenaBilling::kGrantOrGlobal,
+                                     &alloc_bytes));
+    EXPECT_EQ(cloned.Size(), 16U);
+    EXPECT_GT(alloc_bytes, 0U);
+    EXPECT_GT(ok_grant.UsedBytes(), 0U);
+    cloned.Reset();
+    EXPECT_EQ(ok_grant.UsedBytes(), 0U);
+  }
+
+  // 3. TileSegmentReaderSource::Open fails cleanly on a dropped segment
+  // without latching `opened_` or leaking state, and succeeds on a valid one.
+  {
+    SpillSegmentWriter writer(&ctx.spill_store, SpillStore::kBlockSize);
+    uint32_t framed_bytes = 0;
+    ASSERT_SUCCESS(
+        WriteFramedChainTileForTest(&writer, src_tile, &framed_bytes));
+    ASSIGN_OR_ASSERT_FAIL(SpillSegmentId, seg_id, writer.Finish());
+
+    auto valid_src = MakeTileSegmentReaderSourceForTest(
+        &ctx.spill_store, seg_id, rows.size(), framed_bytes, /*io_buf=*/4096);
+    ASSERT_SUCCESS(valid_src->Open(&ctx));
+    TileArena pull_arena = MakePipelineWireArena();
+    TileView out;
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          valid_src->NextTile(&ctx, pull_arena, &out, 1024));
+    ASSERT_TRUE(got);
+    EXPECT_EQ(out.Size(), rows.size());
+    out.Reset();
+    pull_arena.ReleaseAll();
+    valid_src.reset();
+
+    ctx.spill_store.DropSegment(seg_id);
+    auto dropped_src = MakeTileSegmentReaderSourceForTest(
+        &ctx.spill_store, seg_id, rows.size(), framed_bytes, /*io_buf=*/4096);
+    EXPECT_FALSE(dropped_src->Open(&ctx).ok());
+    EXPECT_FALSE(dropped_src->Open(&ctx).ok());
+  }
+
+  src_tile.Reset();
+  src_arena.ReleaseAll();
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
+}
+
 }  // namespace
 }  // namespace tinylamb

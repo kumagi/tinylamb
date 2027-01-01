@@ -5410,7 +5410,13 @@ class TileSegmentReaderSource final : public PipelineSource {
       eof_ = true;
       return Status::kSuccess;
     }
-    auto rdr = std::make_unique<SpillSegmentReader>(store_, seg_id_, io_buf_);
+    std::unique_ptr<SpillSegmentReader> rdr;
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          rdr = std::make_unique<SpillSegmentReader>(store_, seg_id_, io_buf_);
+          return Status::kSuccess;
+        },
+        "TileSegmentReaderSource reader allocation failed"));
     RETURN_IF_FAIL(rdr->Open());
     reader_ = std::move(rdr);
     opened_ = true;
@@ -11701,12 +11707,34 @@ Status CloneTileToPinned(const TileView& src, TileView* out,
       std::clamp<size_t>(est, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
   TileArena owned(grant, billing, init_slab);
   TileView copy;
-  RETURN_IF_FAIL(src.CompactInto(owned, &copy, /*copy_strings=*/true,
-                                 /*preserve_dict=*/true));
+  const Status compact_st = src.CompactInto(owned, &copy, /*copy_strings=*/true,
+                                            /*preserve_dict=*/true);
+  if (!compact_st.ok()) {
+    copy.Reset();
+    owned.ReleaseAll();
+    return compact_st;
+  }
   const size_t cap = owned.CapacityBytes();
-  ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
+  StatusOr<BufferPin> pin_or = owned.FreezeToPin();
+  if (!pin_or.HasValue()) {
+    copy.Reset();
+    owned.ReleaseAll();
+    return pin_or.GetStatus();
+  }
+  BufferPin pin = std::move(pin_or.Value());
   if (pin) {
-    copy.AddPin(std::move(pin));
+    const Status pin_st = RunAllocSafe(
+        [&]() -> Status {
+          copy.AddPin(std::move(pin));
+          return Status::kSuccess;
+        },
+        "CloneTileToPinned attach pin out of memory");
+    if (!pin_st.ok()) {
+      copy.Reset();
+      pin.Reset();
+      owned.ReleaseAll();
+      return pin_st;
+    }
   }
   if (allocated_bytes != nullptr) {
     *allocated_bytes = cap;
