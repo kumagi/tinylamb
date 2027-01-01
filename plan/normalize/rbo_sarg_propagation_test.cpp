@@ -6151,3 +6151,167 @@ TEST(RboSargPropagationTest, CteDisjPushRejectsGroupedAggregateModifiers) {
 
 }  // namespace
 }  // namespace tinylamb
+
+namespace tinylamb {
+namespace {
+
+// A HAVING filter reads the aggregation's output: `__gw_agg_0 > 0` (as the
+// logical builder spells HAVING SUM(d) > 0, on the aggregation or in a
+// Selection above it) types the column through its aggregate, so the SUM keeps
+// the snapshot proof, while an output typed VARCHAR (including an alias that
+// shadows the DOUBLE base column `d`) or a mix of output columns and aggregate
+// arguments fails closed.
+TEST(RboSargPropagationTest, CteDisjPushTypesHavingOutputColumns) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using AT = AggregationType;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  struct Outcome {
+    bool pushed{false};
+    int notes{0};
+  };
+  const auto col = [](const char* name) {
+    return ColumnValueExp(ColumnName("p", name));
+  };
+  const auto out = [](const char* name) {
+    return ColumnValueExp(ColumnName("", name));
+  };
+  const auto gt0 = [](Expression e) {
+    return BinaryExpressionExp(std::move(e), BO::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{0})));
+  };
+  const auto run_case = [&](std::vector<NamedExpression> aggs,
+                            Expression having, bool as_selection) {
+    cascades::Memo memo;
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "d"), ValueType::kDouble),
+                            Column(ColumnName("p", "s"), ValueType::kVarChar)});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kDouble)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+
+    std::vector<NamedExpression> targets{NamedExpression("k", col("k"))};
+    for (NamedExpression& a : aggs) {
+      targets.push_back(std::move(a));
+    }
+    NodePtr body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .predicate =
+               as_selection ? std::nullopt : std::optional<Expression>(having),
+           .target_list = std::move(targets),
+           .grouping_sets = {col("k")}},
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "p"}, {},
+                                   {"p"}));
+    if (as_selection) {
+      body = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kSelection, .predicate = having},
+          std::move(body));
+    }
+    body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("k", col("k")),
+                           NamedExpression("total", out("__gw_agg_0"))}},
+        std::move(body));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(body));
+    std::vector<NodePtr> jkids;
+    for (const auto& [alias, key] :
+         {std::pair{"c1", int64_t{1}}, std::pair{"c2", int64_t{2}}}) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "c",
+                                                .cte_id = cid},
+                                             {}, {alias});
+      c->scan_filter =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(alias, "k")),
+                              BO::kEquals, ConstantValueExp(Value(key)));
+      jkids.push_back(std::move(c));
+    }
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "total")), BO::kLessThan,
+               ColumnValueExp(ColumnName("c2", "total"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+    Outcome res;
+    normalize::RboOptions opts;
+    opts.snapshot_column_bounds = [](const std::string& rel,
+                                     const std::string& column)
+        -> std::optional<normalize::SnapshotColumnBounds> {
+      if (rel != "p") {
+        return std::nullopt;
+      }
+      normalize::SnapshotColumnBounds sb{.rows = 1000};
+      if (column == "k") {
+        sb.type = ValueType::kInt64;
+        sb.int_lo = 1;
+        sb.int_hi = 20;
+      } else if (column == "d") {
+        sb.type = ValueType::kDouble;
+        sb.dbl_lo = 0.0;
+        sb.dbl_hi = 10000.0;
+      } else if (!column.empty()) {
+        return std::nullopt;
+      }
+      return sb;
+    };
+    opts.note_snapshot_proof = [&res]() { ++res.notes; };
+
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    res.pushed = (tree.root->rbo_flags & normalize::kRboCteDisjPushed) != 0;
+    return res;
+  };
+  const auto sum_d = [&] {
+    std::vector<NamedExpression> aggs;
+    aggs.emplace_back("__gw_agg_0", AggregateExpressionExp(AT::kSum, col("d")));
+    return aggs;
+  };
+  const auto max_s_as = [&](const char* alias) {
+    std::vector<NamedExpression> aggs;
+    aggs.emplace_back("__gw_agg_0", AggregateExpressionExp(AT::kSum, col("d")));
+    aggs.emplace_back(alias, AggregateExpressionExp(AT::kMax, col("s")));
+    return aggs;
+  };
+
+  const Outcome on_agg = run_case(sum_d(), gt0(out("__gw_agg_0")), false);
+  const Outcome on_sel = run_case(sum_d(), gt0(out("__gw_agg_0")), true);
+  const Outcome agg_arg =
+      run_case(sum_d(), gt0(AggregateExpressionExp(AT::kSum, col("d"))), false);
+  const Outcome varchar_out = run_case(max_s_as("m"), gt0(out("m")), false);
+  const Outcome shadow_out = run_case(max_s_as("d"), gt0(out("d")), true);
+  const Outcome mixed =
+      run_case(sum_d(),
+               BinaryExpressionExp(out("__gw_agg_0"), BO::kGreaterThanEquals,
+                                   AggregateExpressionExp(AT::kSum, col("d"))),
+               false);
+
+  for (const Outcome& o : {on_agg, on_sel, agg_arg}) {
+    EXPECT_TRUE(o.pushed);
+    EXPECT_GT(o.notes, 0);
+  }
+  for (const Outcome& o : {varchar_out, shadow_out, mixed}) {
+    EXPECT_FALSE(o.pushed);
+  }
+}
+
+}  // namespace
+}  // namespace tinylamb

@@ -1961,7 +1961,8 @@ struct OverflowProof {
 };
 
 bool CteExprHasHardThrow(const Memo& m, const Expr& e, size_t depth = 0,
-                         const OverflowProof* proof = nullptr);
+                         const OverflowProof* proof = nullptr,
+                         const LogicalNode* scope = nullptr);
 
 // True when no operator below `n`, including `n`, can raise, so that folding it
 // away unread hides no error.
@@ -14228,10 +14229,13 @@ bool IsSignedNumberArg(const CteArgType& t) {
          t.type == VT::kDouble || t.type == VT::kNull;
 }
 
-// Proves the type of columns (Memo schemas), literals, INT64/DOUBLE `+ - * /`,
-// boolean operators, CASE and COALESCE/IFNULL; nullopt for everything else.
+// Proves the type of columns (Memo schemas, or the target list / grouping key
+// of `scope`, the node whose output the expression reads), literals,
+// INT64/DOUBLE `+ - * /`, boolean operators, CASE and COALESCE/IFNULL; nullopt
+// for everything else.
 std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
-    const Memo& m, const Expr& e, size_t depth = 0) {
+    const Memo& m, const Expr& e, size_t depth = 0,
+    const LogicalNode* scope = nullptr) {
   if (!e || depth > 64 || ContainsParameterSlot(e)) {
     return std::nullopt;
   }
@@ -14271,6 +14275,47 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
           .is_json = v.IsJson()};
     }
     case TT::kColumnValue: {
+      // A bare name read from a projection or aggregation output binds to its
+      // unique target or grouping key of that name (e.g. the `__gw_agg_0`
+      // holding SUM(amt) in a HAVING filter); two candidates, one of which
+      // could shadow the other, fail closed.
+      const LogicalNode* s = scope;
+      while (s != nullptr && s->kids.size() == 1 && s->kids[0] &&
+             rd::OneOf(s->expr.operation, LO::kSelection, LO::kSort, LO::kTopN,
+                       LO::kLimit, LO::kDistinct)) {
+        s = s->kids[0].get();
+      }
+      if (s != nullptr && rd::ColOf(e).schema.empty() &&
+          rd::OneOf(s->expr.operation, LO::kProjection, LO::kAggregation)) {
+        const Str& name = rd::ColOf(e).name;
+        std::vector<const Expr*> defs;
+        for (const NE& t : s->expr.target_list) {
+          if (IdentifierEquals(t.name, name)) {
+            defs.push_back(&t.expression);
+          }
+        }
+        if (s->expr.operation == LO::kAggregation) {
+          for (const Expr& g : s->expr.grouping_sets) {
+            if (rd::IsCol(g) && IdentifierEquals(rd::ColOf(g).name, name)) {
+              defs.push_back(&g);
+            }
+          }
+        }
+        if (defs.size() > 1 && rg::all_of(defs, [&](const Expr* d) {
+              return *d && *defs.front() &&
+                     (*d)->ToString() == (*defs.front())->ToString();
+            })) {
+          defs.resize(1);  // A pass-through grouping key listed twice.
+        }
+        if (defs.size() > 1) {
+          return std::nullopt;
+        }
+        if (defs.size() == 1) {
+          const LogicalNode* in =
+              s->kids.size() == 1 && s->kids[0] ? s->kids[0].get() : nullptr;
+          return CteExprArgType(m, *defs.front(), depth + 1, in);
+        }
+      }
       const Column* cm = rd::LookupMemoCol(m, rd::ColOf(e));
       if (cm == nullptr || cm->IsVector()) {
         return std::nullopt;
@@ -14299,7 +14344,7 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
       if (star) {
         return std::nullopt;
       }
-      const auto ct = CteExprArgType(m, a.Child(), depth + 1);
+      const auto ct = CteExprArgType(m, a.Child(), depth + 1, scope);
       if (!ct) {
         return std::nullopt;
       }
@@ -14346,8 +14391,8 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
       if (!rd::OneOf(op, BO::kAdd, BO::kSubtract, BO::kMultiply, BO::kDivide)) {
         return std::nullopt;
       }
-      const auto l = CteExprArgType(m, b.Left(), depth + 1);
-      const auto r = CteExprArgType(m, b.Right(), depth + 1);
+      const auto l = CteExprArgType(m, b.Left(), depth + 1, scope);
+      const auto r = CteExprArgType(m, b.Right(), depth + 1, scope);
       if (!l || !r || !IsSignedNumberArg(*l) || !IsSignedNumberArg(*r) ||
           (l->type == VT::kNull && r->type == VT::kNull)) {
         return std::nullopt;
@@ -14360,12 +14405,12 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
       const auto& c = e->AsCaseExpression();
       std::optional<CteArgType> acc;
       for (const auto& [cond, val] : c.when_clauses_) {
-        if (!merge(acc, CteExprArgType(m, val, depth + 1))) {
+        if (!merge(acc, CteExprArgType(m, val, depth + 1, scope))) {
           return std::nullopt;
         }
       }
       if (c.else_clause_ &&
-          !merge(acc, CteExprArgType(m, c.else_clause_, depth + 1))) {
+          !merge(acc, CteExprArgType(m, c.else_clause_, depth + 1, scope))) {
         return std::nullopt;
       }
       return acc ? acc : std::optional<CteArgType>(CteArgType{});
@@ -14378,7 +14423,7 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
       }
       std::optional<CteArgType> acc;
       for (const Expr& arg : fn.Args()) {
-        if (!merge(acc, CteExprArgType(m, arg, depth + 1))) {
+        if (!merge(acc, CteExprArgType(m, arg, depth + 1, scope))) {
           return std::nullopt;
         }
       }
@@ -14391,13 +14436,14 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
 
 // An AND/OR/NOT operand or CASE WHEN condition the engine accepts as BOOL
 // (IsValidBoolOperand): a proven BOOL/NULL expression or an INT64 0/1 literal.
-bool CteBoolOperand(const Memo& m, const Expr& e) {
+bool CteBoolOperand(const Memo& m, const Expr& e,
+                    const LogicalNode* scope = nullptr) {
   if (rd::IsConst(e)) {
     const Value& v = rd::ValOf(e);
     return v.IsNull() || (v.type == VT::kInt64 && !v.IsUnsigned() &&
                           (v.value.int_value == 0 || v.value.int_value == 1));
   }
-  return IsBoolOrNullArg(CteExprArgType(m, e));
+  return IsBoolOrNullArg(CteExprArgType(m, e, 0, scope));
 }
 
 // ---------------------------------------------------------------------------
@@ -14792,7 +14838,8 @@ bool ProvenSumNoOverflow(const Memo& m, const AggregateExpression& a,
 // snapshot-exact column bounds proves in range, and SUM whose every group
 // total provably stays in range, are admitted as well (OverflowProof).
 bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
-    const Memo& m, const Expr& e, size_t depth, const OverflowProof* proof) {
+    const Memo& m, const Expr& e, size_t depth, const OverflowProof* proof,
+    const LogicalNode* scope) {
   if (!e) {
     return false;
   }
@@ -14804,7 +14851,7 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
     return false;
   }
   const auto hard = [&](const Expr& ch) {
-    return CteExprHasHardThrow(m, ch, depth + 1, proof);
+    return CteExprHasHardThrow(m, ch, depth + 1, proof, scope);
   };
   switch (e->Type()) {
     case TT::kConstantValue:
@@ -14822,7 +14869,7 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
       bool ok_div_const = false;
       if (op == BO::kDivide && rd::IsConst(b.Right()) &&
           !b.Right()->AsConstantValue().GetValue().IsNull() &&
-          CteExprArgType(m, e).has_value()) {
+          CteExprArgType(m, e, 0, scope).has_value()) {
         const Value& rv = b.Right()->AsConstantValue().GetValue();
         // Matches the SafePlannerExpression divisor rule (rewrite.cpp): a
         // finite DOUBLE divisor below 1 can still overflow a finite dividend.
@@ -14842,14 +14889,15 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
       }
       if (rd::OneOf(op, BO::kAnd, BO::kOr)) {
         // "AND/OR requires BOOL operands" (NeedsBooleanRight).
-        if (!CteBoolOperand(m, b.Left()) || !CteBoolOperand(m, b.Right())) {
+        if (!CteBoolOperand(m, b.Left(), scope) ||
+            !CteBoolOperand(m, b.Right(), scope)) {
           return true;
         }
       } else if (ok_op) {
         // Cross-type operands raise "type mismatch" and two different
         // collations raise a collation conflict.
-        const auto lt = CteExprArgType(m, b.Left());
-        const auto rt = CteExprArgType(m, b.Right());
+        const auto lt = CteExprArgType(m, b.Left(), 0, scope);
+        const auto rt = CteExprArgType(m, b.Right(), 0, scope);
         if (!lt || !rt || !CteArgsComparable(*lt, *rt)) {
           return true;
         }
@@ -14862,7 +14910,7 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
         return !ProvenNoOverflow(m, e, proof);
       }
       return !rd::OneOf(u.Op(), UO::kNot, UO::kIsNull, UO::kIsNotNull) ||
-             (u.Op() == UO::kNot && !CteBoolOperand(m, u.Child())) ||
+             (u.Op() == UO::kNot && !CteBoolOperand(m, u.Child(), scope)) ||
              hard(u.Child());
     }
     case TT::kAggregateExp: {
@@ -14887,7 +14935,7 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
       }
       if (!star_child && a.GetType() != AT::kCount &&
           a.GetType() != AT::kAnyValue) {
-        const auto at = CteExprArgType(m, a.Child());
+        const auto at = CteExprArgType(m, a.Child(), 0, scope);
         if (!at || at->type == VT::kNull) {
           return true;
         }
@@ -14930,11 +14978,11 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
       // WHEN conditions must be BOOL, and the THEN/ELSE values must share one
       // type so no branch needs a (possibly raising) result coercion.
       const auto& c = e->AsCaseExpression();
-      if (!CteExprArgType(m, e).has_value()) {
+      if (!CteExprArgType(m, e, 0, scope).has_value()) {
         return true;
       }
       for (const auto& [cond, val] : c.when_clauses_) {
-        if (!CteBoolOperand(m, cond) || hard(cond) || hard(val)) {
+        if (!CteBoolOperand(m, cond, scope) || hard(cond) || hard(val)) {
           return true;
         }
       }
@@ -14943,9 +14991,9 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
     case TT::kInExp: {
       // Every list item is compared with the probe value.
       const auto& in = e->AsInExpression();
-      const auto ct = CteExprArgType(m, in.child_);
+      const auto ct = CteExprArgType(m, in.child_, 0, scope);
       if (!ct || !rg::all_of(in.list_, [&](const Expr& item) {
-            const auto it = CteExprArgType(m, item);
+            const auto it = CteExprArgType(m, item, 0, scope);
             return it.has_value() && CteArgsComparable(*ct, *it);
           })) {
         return true;
@@ -14955,6 +15003,28 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
     default:
       return true;
   }
+}
+
+// True when `x` reads a column (or a subquery or lambda that might) outside an
+// aggregate; on an aggregation that is the node's own output, whose aliases
+// may shadow input columns.
+bool ReadsOutsideAggregate(const Expr& x) {  // NOLINT(misc-no-recursion)
+  if (!x || x->Type() == TT::kAggregateExp) {
+    return false;
+  }
+  return rd::OneOf(x->Type(), TT::kColumnValue, TT::kQueryExp,
+                   TT::kLambdaExp) ||
+         rg::any_of(ExpressionChildren(x), ReadsOutsideAggregate);
+}
+
+// Scope typing the columns of an aggregation's HAVING predicate: the node's
+// own output when the predicate reads only output columns, its input when it
+// reads only aggregate arguments; a mix of both stays untyped.
+const LogicalNode* HavingScope(const LogicalNode& agg, const Expr& pred) {
+  if (!ReadsOutsideAggregate(pred)) {
+    return agg.kids.size() == 1 && agg.kids[0] ? agg.kids[0].get() : nullptr;
+  }
+  return rd::ContainsAggregate(pred) ? nullptr : &agg;
 }
 
 bool CteSubtreeHasHardThrow(  // NOLINT(misc-no-recursion)
@@ -14981,31 +15051,33 @@ bool CteSubtreeHasHardThrow(  // NOLINT(misc-no-recursion)
   }
   const OverflowProof proof{.bounds = bounds, .input = input, .used = used};
   const OverflowProof* pp = input != nullptr ? &proof : nullptr;
+  // The node whose output names the expressions read, so output columns such
+  // as a projection alias or an aggregate's `__gw_agg_N` get a type; scans
+  // and joins read base columns.
+  const LogicalNode* scope =
+      !rd::OneOf(n.expr.operation, LO::kScan, LO::kJoin, LO::kOuterJoin,
+                 LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin) &&
+              n.kids.size() == 1 && n.kids[0]
+          ? n.kids[0].get()
+          : nullptr;
   const auto hard = [&](const Expr& x) {
-    return CteExprHasHardThrow(m, x, 0, pp);
+    return CteExprHasHardThrow(m, x, 0, pp, scope);
   };
   // An aggregation's HAVING predicate reads the node's own output, where an
   // output alias may shadow a base column of `input`, so a column read outside
   // an aggregate takes the strict gate rather than `input`'s column bounds.
   // Aggregate arguments always read `input` rows (HAVING SUM(amt) > 0 keeps
   // the snapshot proof).
-  const auto reads_output = [](const auto& self,  // NOLINT(misc-no-recursion)
-                               const Expr& x) -> bool {
-    if (!x || x->Type() == TT::kAggregateExp) {
-      return false;
-    }
-    return rd::OneOf(x->Type(), TT::kColumnValue, TT::kQueryExp,
-                     TT::kLambdaExp) ||
-           rg::any_of(ExpressionChildren(x),
-                      [&](const Expr& c) { return self(self, c); });
-  };
-  const bool pred_reads_output = n.expr.operation == LO::kAggregation &&
-                                 rd::HasPred(n.expr) &&
-                                 reads_output(reads_output, *n.expr.predicate);
+  const bool having =
+      n.expr.operation == LO::kAggregation && rd::HasPred(n.expr);
+  const bool pred_reads_output =
+      having && ReadsOutsideAggregate(*n.expr.predicate);
+  const LogicalNode* pred_scope =
+      having ? HavingScope(n, *n.expr.predicate) : scope;
   if (hard(n.scan_filter) ||
       (rd::HasPred(n.expr) &&
        CteExprHasHardThrow(m, *n.expr.predicate, 0,
-                           pred_reads_output ? nullptr : pp)) ||
+                           pred_reads_output ? nullptr : pp, pred_scope)) ||
       (n.expr.demand_guard && *n.expr.demand_guard &&
        hard(*n.expr.demand_guard))) {
     return true;
@@ -15079,11 +15151,14 @@ bool SplitProjAggGroupKeyConjuncts(const Memo& m, const Expr& pred,
   if (sp != nullptr && (sp->expr.target_list.empty() ||
                         rg::any_of(sp->expr.target_list, [&](const NE& t) {
                           return t.expression &&
-                                 CteExprHasHardThrow(m, t.expression);
+                                 CteExprHasHardThrow(m, t.expression, 0,
+                                                     nullptr, sa);
                         }))) {
     return false;
   }
-  if (rd::HasPred(sa->expr) && CteExprHasHardThrow(m, *sa->expr.predicate)) {
+  if (rd::HasPred(sa->expr) &&
+      CteExprHasHardThrow(m, *sa->expr.predicate, 0, nullptr,
+                          HavingScope(*sa, *sa->expr.predicate))) {
     return false;
   }
   for (const Expr& sc : SplitConjuncts(pred)) {
