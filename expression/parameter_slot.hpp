@@ -248,8 +248,8 @@ inline bool AnyDirectChild(const Expression& expr, Fn&& fn, bool on_unknown) {
       const auto& a = expr->AsAggregateExpression();
       return fn(a.Child()) || fn(a.SecondaryArg()) ||
              any_vec(a.TrailingArgs()) || fn(a.WhereFilter()) ||
-             fn(a.HavingCondition()) || any_order(a.InnerOrderBy()) ||
-             any_vec(a.InnerGroupBy());
+             fn(a.RowWeight()) || fn(a.HavingCondition()) ||
+             any_order(a.InnerOrderBy()) || any_vec(a.InnerGroupBy());
     }
     case TypeTag::kWindowFunctionExp: {
       const auto& w = expr->AsWindowFunctionCallExpression();
@@ -485,6 +485,12 @@ inline Expression RebuildAggregateAttributes(const Expression& expression,
   }
   if (agg.HasWhereFilter()) {
     bound->SetWhereFilter(map(agg.WhereFilter()));
+    if (aborted()) {
+      return expression;
+    }
+  }
+  if (agg.HasRowWeight()) {
+    bound->SetRowWeight(map(agg.RowWeight()));
     if (aborted()) {
       return expression;
     }

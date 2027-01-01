@@ -18,6 +18,7 @@
 #include <arm_neon.h>
 #endif
 
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
@@ -4227,9 +4228,11 @@ Status ParallelTableScanSource::PrepareMorsels(PipelineContext* ctx) {
     if (scheduling_store != nullptr) {
       const size_t n_pages = scheduling_store->page_ids.size();
       const size_t base_step = std::max<size_t>(1, pages_per_morsel_);
-      effective_morsel_pages_ = n_pages / 16 < base_step
-                                    ? std::max<size_t>(1, n_pages / 16)
-                                    : base_step;
+      const size_t target_morsels = std::max<size_t>(
+          16, std::max<size_t>(1, ParallelWorkerCount(32)) * 2);
+      const size_t scaled = n_pages / target_morsels;
+      effective_morsel_pages_ =
+          scaled < base_step ? std::max<size_t>(1, scaled) : base_step;
       morsel_store_ = std::move(scheduling_store);
       morsel_status_ = Status::kSuccess;
     } else if (tlcs_file != nullptr) {

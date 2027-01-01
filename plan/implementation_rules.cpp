@@ -12808,8 +12808,13 @@ Alts ImplAggregation(const RuleArgs& a) {
       agg_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(agg_dop, 0.85));
   double agg_spill =
       SpillStreamCost(std::max(orows, distinct_state_rows), pl.memory);
+  const double parallel_merge_cpu =
+      (!gkeys.empty() && agg_dop > 1 && orows > 1024.0)
+          ? (std::min(rows / ToD(agg_dop), orows) * 3.5)
+          : 0.0;
   double agg_cpu =
-      (((rows * row_unit) + state_codec + partial_decode) * agg_dfac) + carg;
+      (((rows * row_unit) + state_codec + partial_decode) * agg_dfac) +
+      parallel_merge_cpu + carg;
   // GroupJoinFuse & SurrogateDim (`executor/pipeline_lowering.cpp`): when
   // HashAggregate sits directly over an in-memory HashJoin and every group key
   // resolves to a non-nested build-side column with matching collation, the

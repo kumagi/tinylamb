@@ -2502,6 +2502,56 @@ Status Acc::Add(const Value& value) {
   return TryApplyCore(value);
 }
 
+Status Acc::AddWeighted(const Value& value, int64_t weight) {
+  if (IsDone() || weight == 0) {
+    return Ok();
+  }
+  if (weight < 0) {
+    return InvalidArg("aggregate row weight must be non-negative");
+  }
+  if (weight == 1) {
+    return Add(value);
+  }
+  if (value.IsNull()) {
+    return Ok();
+  }
+  if (core_type_ == kCount && !distinct_mode_) {
+    if (count > std::numeric_limits<int64_t>::max() - weight) {
+      return StatusError(StatusCode::kIsInfinity, "aggregate count overflow");
+    }
+    count += weight;
+    return Ok();
+  }
+  if (OneOf(core_type_, kSum, kAvg) && !distinct_mode_ && !sum_is_uint64 &&
+      !total_is_numeric && !total_is_double && value.type == kInt64 &&
+      !value.IsUnsigned()) {
+    if (count > std::numeric_limits<int64_t>::max() - weight) {
+      return StatusError(StatusCode::kIsInfinity, "aggregate count overflow");
+    }
+    count += weight;
+    int_total += Int128{value.value.int_value} * Int128{weight};
+    return Ok();
+  }
+  // Exact O(log weight) binary exponentiation via Merge for DOUBLE
+  // (ExactF64Sum), NUMERIC (WideNumericSum), UINT64, or mixed-type groups.
+  AggregateAccumulator unit(expression);
+  RETURN_IF_FAIL(unit.Add(value));
+  int64_t rem = weight;
+  while (rem > 0) {
+    if ((rem & 1) != 0) {
+      RETURN_IF_FAIL(Merge(unit));
+    }
+    rem >>= 1;
+    if (rem > 0) {
+      AggregateAccumulator doubled(expression);
+      RETURN_IF_FAIL(doubled.Merge(unit));
+      RETURN_IF_FAIL(doubled.Merge(unit));
+      unit = std::move(doubled);
+    }
+  }
+  return Ok();
+}
+
 void Acc::SetWideNumeric(const WideNumericSum& w) {
   EnsureCold().wide_numeric_ = w;
   total_is_numeric = true;

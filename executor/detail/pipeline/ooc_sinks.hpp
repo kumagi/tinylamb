@@ -660,6 +660,7 @@ class OocGroupAggSink final : public PipelineSink {
     bool is_count_star{false};
     bool volatile_child{false};
     std::optional<slot_t> child_slot;
+    std::optional<slot_t> weight_slot;
   };
   struct CompactAggInputView : AggregateInputView {
     size_t RowAt(RowMapping rows, size_t logical) const noexcept {
@@ -671,6 +672,7 @@ class OocGroupAggSink final : public PipelineSink {
     bool all_null{false};
     bool has_nulls{false};
     bool is_partial_bytes{false};
+    const int64_t* weight_i64{nullptr};
   };
   struct FlatInt64GroupMap {
     struct Entry {

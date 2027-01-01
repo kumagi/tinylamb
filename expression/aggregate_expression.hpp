@@ -121,6 +121,12 @@ class AggregateExpression : public ExpressionBase {
   [[nodiscard]] const Expression& WhereFilter() const { return where_filter_; }
   [[nodiscard]] bool HasWhereFilter() const { return where_filter_ != nullptr; }
   void SetWhereFilter(Expression filter) { where_filter_ = std::move(filter); }
+  // Per-row positive integer multiplicity (used by one-sided eager aggregation
+  // over inner equi-joins so SUM/AVG/COUNT accumulate exact weighted totals
+  // without materializing multiplied rows or risking INT64 multiply overflow).
+  [[nodiscard]] const Expression& RowWeight() const { return row_weight_; }
+  [[nodiscard]] bool HasRowWeight() const { return row_weight_ != nullptr; }
+  void SetRowWeight(Expression weight) { row_weight_ = std::move(weight); }
   // Static SQL type of ARRAY_AGG's element (BOOL, INT32, ...), inferred from
   // the argument AST.  Empty means infer from the aggregated values.
   [[nodiscard]] const std::string& ArrayElementSqlType() const {
@@ -172,6 +178,7 @@ class AggregateExpression : public ExpressionBase {
   Expression secondary_arg_;
   std::vector<Expression> trailing_args_;
   Expression where_filter_;
+  Expression row_weight_;
   std::string array_element_sql_type_;
   std::vector<Expression> inner_group_by_;
   PartialAggMode partial_mode_{PartialAggMode::kNone};

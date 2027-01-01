@@ -214,6 +214,7 @@ struct AggregateAccumulator {
   }
 
   Status Add(const Value& value);
+  Status AddWeighted(const Value& value, int64_t weight);
   [[nodiscard]] bool CanMerge() const;
   Status Merge(const AggregateAccumulator& other);
   [[nodiscard]] bool CanSerializePartial() const noexcept;

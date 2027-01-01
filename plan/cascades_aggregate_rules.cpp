@@ -942,6 +942,78 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     } else {
       b.Emit(WithChild(expr, agg_in, std::move(both_fin_tgts)));
     }
+    // One-sided scaled Yan-Larson eager aggregation: pre-aggregate only side
+    // `s`, join against raw side `1 - s`, and weight side `1 - s`'s SUM/AVG/
+    // COUNT directly by `cnt_names[s]` (avoiding a high-cardinality pre-agg on
+    // side `1 - s` and a scaling Projection stage).
+    for (int s = 0; s < 2; ++s) {
+      if (covers_ck[s] || pre_agg[s] == kInvalidGroup) {
+        continue;
+      }
+      const GId jl_1s = (s == 0) ? pre_agg[0] : sids[0];
+      const GId jr_1s = (s == 0) ? sids[1] : pre_agg[1];
+      const GId join_1s =
+          b.DeriveBin(in_rels, "eager_1s_join:", Op::kJoin, jl_1s, jr_1s,
+                      Canon(eq_preds), {in_id, jl_1s, jr_1s});
+      if (join_1s == kInvalidGroup) {
+        continue;
+      }
+      TVec one_fin_tgts, one_out_proj_tgts;
+      size_t oaidx = 0;
+      for (const NE& t : expr.target_list) {
+        if (IsCol(t.expression) && Has(okeys, ColOf(t.expression))) {
+          one_fin_tgts.push_back(t);
+          continue;
+        }
+        const size_t i = oaidx++;
+        const AggItem& item = agg_items[i];
+        const Str fin_name =
+            needs_out_coalesce ? fresh_name("$ea_fin_") : item.out_name;
+        std::shared_ptr<AggregateExpression> fa;
+        if (agg_side[i] < 0) {
+          fa = std::make_shared<AggregateExpression>(
+              AT::kSum, ColumnValueExp(Col("", cnt_names[s])), false);
+        } else if (agg_side[i] == s) {
+          fa = std::make_shared<AggregateExpression>(
+              item.type == AT::kCount ? AT::kSum : item.type,
+              ColumnValueExp(Col("", pre_names[i])), false);
+          if (item.is_partial_sum_avg) {
+            fa->SetPartialMode(PartialAggMode::kFinal);
+          }
+          fa->SetArrayElementSqlType(item.array_elem_type);
+        } else {
+          fa = CloneAggregate(*item.raw, false);
+          if (!OneOf(item.type, AT::kMin, AT::kMax)) {
+            fa->SetRowWeight(ColumnValueExp(Col("", cnt_names[s])));
+          }
+        }
+        one_fin_tgts.emplace_back(fin_name, std::move(fa));
+        if (needs_out_coalesce) {
+          Expr pe = ColumnValueExp(Col("", fin_name));
+          if (item.type == AT::kCount) {
+            pe = FunctionCallExp(
+                "coalesce",
+                {std::move(pe), ConstantValueExp(Value(int64_t{0}))});
+          }
+          one_out_proj_tgts.emplace_back(item.out_name, std::move(pe));
+        }
+      }
+      if (needs_out_coalesce) {
+        LE fin_agg = WithChild(expr, join_1s, std::move(one_fin_tgts));
+        fin_agg.output_schema = Schema{};
+        const GId fin_gid =
+            b.Derive(in_rels,
+                     "eager_1s_final_agg:" + GroupIdsTag({join_1s}) +
+                         TargetListFingerprint(fin_agg.target_list),
+                     std::move(fin_agg), {in_id, join_1s}, true);
+        if (fin_gid != kInvalidGroup) {
+          b.Emit(MakeLE(Op::kProjection, {fin_gid}, {},
+                        std::move(one_out_proj_tgts), expr.output_schema));
+        }
+      } else {
+        b.Emit(WithChild(expr, join_1s, std::move(one_fin_tgts)));
+      }
+    }
   };
   auto visit_join = [&](const LE& j) {
     if (j.join_type != 0 || !SafePlannerExpression(m, *j.predicate)) {

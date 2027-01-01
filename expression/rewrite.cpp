@@ -255,6 +255,7 @@ bool EachAggSlot(const AggregateExpression& a, Fn&& fn) {
   return fn(a.Child()) && (!a.SecondaryArg() || fn(a.SecondaryArg())) &&
          AllOf(a.TrailingArgs(), [&fn](const E& e) { return !e || fn(e); }) &&
          (!a.HasWhereFilter() || fn(a.WhereFilter())) &&
+         (!a.HasRowWeight() || fn(a.RowWeight())) &&
          (!a.HavingCondition() || fn(a.HavingCondition())) &&
          AllOf(a.InnerOrderBy(),
                [&fn](const auto& t) {
@@ -8792,6 +8793,9 @@ E WithKidsSpan(const E& expr, std::span<E> children, VE* owned_vec) {
       }
       if (a.HasWhereFilter()) {
         r->SetWhereFilter(std::move(*it++));
+      }
+      if (a.HasRowWeight()) {
+        r->SetRowWeight(std::move(*it++));
       }
       r->SetHaving(a.Having(),
                    a.HavingCondition() ? std::move(*it++) : Expression{});

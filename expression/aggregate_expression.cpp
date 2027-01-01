@@ -77,6 +77,7 @@ std::unordered_set<ColumnName> AggregateExpression::TouchedColumns() const {
   add(child_);
   add(having_cond_);
   add(where_filter_);
+  add(row_weight_);
   add(secondary_arg_);
   for (const auto& term : inner_order_by_) {
     add(term.expression);
@@ -148,6 +149,9 @@ std::string AggregateExpression::ToString() const {
   }
   if (where_filter_) {
     out += " WHERE " + where_filter_->ToString();
+  }
+  if (row_weight_) {
+    out += " WEIGHT " + row_weight_->ToString();
   }
   // A hand-built tree may carry a modifier before its condition is attached.
   // Do not emit a dangling HAVING clause for that incomplete node.

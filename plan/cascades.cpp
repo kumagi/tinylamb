@@ -1746,6 +1746,9 @@ std::shared_ptr<AggregateExpression> CloneAggregate(
   if (s.HasWhereFilter()) {
     c->SetWhereFilter(s.WhereFilter());
   }
+  if (s.HasRowWeight()) {
+    c->SetRowWeight(s.RowWeight());
+  }
   c->SetArrayElementSqlType(s.ArrayElementSqlType());
   c->SetInnerGroupBy(s.InnerGroupBy());
   c->SetPartialMode(s.GetPartialMode());

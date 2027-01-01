@@ -506,19 +506,29 @@ struct LambAggregateTraits {
   // state blob on finalization).
   [[nodiscard]] static bool SimpleRawInput(const AggregateExpression& agg) {
     const auto mode = agg.GetPartialMode();
-    return !agg.Distinct() && !agg.HasWhereFilter() &&
+    return !agg.Distinct() && !agg.HasWhereFilter() && !agg.HasRowWeight() &&
            !agg.NeedsGroupContext() && !agg.HasInnerGroupBy() &&
            (mode == PartialAggMode::kNone ||
             (mode == PartialAggMode::kPartial &&
              (agg.GetType() == AggregationType::kSum ||
               agg.GetType() == AggregationType::kAvg)));
   }
+  // True for SUM/AVG/COUNT with an explicit per-row integer weight expression
+  // (emitted by one-sided scaled eager aggregation over inner equi-joins).
+  [[nodiscard]] static bool IsWeightedRawInput(const AggregateExpression& agg) {
+    return agg.HasRowWeight() && !agg.Distinct() && !agg.HasWhereFilter() &&
+           !agg.NeedsGroupContext() && !agg.HasInnerGroupBy() &&
+           agg.GetPartialMode() == PartialAggMode::kNone &&
+           (agg.GetType() == AggregationType::kSum ||
+            agg.GetType() == AggregationType::kAvg ||
+            agg.GetType() == AggregationType::kCount);
+  }
   // True for SUM/AVG kCombine or kFinal aggregates whose input is a serialized
   // kBytes partial-state blob produced by AggregateAccumulator / CompactState.
   [[nodiscard]] static bool IsPartialSumAvgInput(
       const AggregateExpression& agg) {
     const auto mode = agg.GetPartialMode();
-    return !agg.Distinct() && !agg.HasWhereFilter() &&
+    return !agg.Distinct() && !agg.HasWhereFilter() && !agg.HasRowWeight() &&
            !agg.NeedsGroupContext() && !agg.HasInnerGroupBy() &&
            (agg.GetType() == AggregationType::kSum ||
             agg.GetType() == AggregationType::kAvg) &&

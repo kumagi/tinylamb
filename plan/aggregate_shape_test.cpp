@@ -2343,4 +2343,108 @@ TEST_F(AggregateShapeTest, EagerAggTwoSidedSqlTypesCollationAndHaving) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST_F(AggregateShapeTest, EagerAggOneSidedScaledWeightedParityAndDenseMerge) {
+  SqlEngine engine(*database_);
+  auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    std::vector<Row> out;
+    StatusOr<Executor> exec = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(exec.HasValue()) << sql << " -> " << engine.LastError();
+    if (!exec.HasValue()) return out;
+    Row row;
+    while (exec.Value()->Next(&row, nullptr)) {
+      out.push_back(row);
+      row = Row();
+    }
+    EXPECT_EQ(exec.Value()->GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+
+  TransactionContext ddl = database_->BeginContext();
+  (void)run(ddl, "CREATE TABLE x (id1 INT64, id2 INT64, id4 INT64, v1 INT64);");
+  (void)run(ddl, "CREATE TABLE y (id4 INT64, v2 INT64);");
+  const int64_t half_max = std::numeric_limits<int64_t>::max() / 2;
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, xt, database_->GetTable(ddl, "x"));
+    ASSIGN_OR_ASSERT_FAIL(Table, yt, database_->GetTable(ddl, "y"));
+    for (int i = 0; i < 4000; ++i) {
+      const int64_t id1 = (i % 40) + 1;
+      const int64_t id2 = (i / 40) % 50;
+      const int64_t id4 = (i % 20) + 1;
+      const Value v1 = (i % 7 == 0) ? Value() : Value(int64_t{(i % 7) + 1});
+      ASSERT_SUCCESS(
+          xt.Insert(ddl.txn_, Row({Value(id1), Value(id2), Value(id4), v1}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        xt.Insert(ddl.txn_, Row({Value(int64_t{1}), Value(int64_t{0}),
+                                 Value(int64_t{1}), Value(half_max)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        xt.Insert(ddl.txn_, Row({Value(int64_t{1}), Value(int64_t{0}),
+                                 Value(int64_t{1}), Value(-half_max)}))
+            .GetStatus());
+    for (int i = 0; i < 600; ++i) {
+      const int64_t id4 = (i % 20) + 1;
+      ASSERT_SUCCESS(
+          yt.Insert(ddl.txn_,
+                    Row({Value(id4), Value(int64_t{((i / 20) % 5) + 1})}))
+              .GetStatus());
+    }
+  }
+  (void)run(ddl, "ANALYZE x;");
+  (void)run(ddl, "ANALYZE y;");
+  ASSERT_SUCCESS(ddl.PreCommit());
+
+  TransactionContext ro = database_->BeginContext();
+  const std::string join_sql =
+      "SELECT x.id1, SUM(x.v1) AS sx, SUM(y.v2) AS sy, AVG(x.v1) AS ax, "
+      "COUNT(x.v1) AS cx, COUNT(*) AS ct, MIN(x.v1) AS mn, MAX(y.v2) AS mx "
+      "FROM x JOIN y ON x.id4 = y.id4 GROUP BY x.id1 ORDER BY x.id1";
+  const std::string dense2_sql =
+      "SELECT id1, id2, COUNT(*) AS n, SUM(v1) AS s, AVG(v1) AS a "
+      "FROM x GROUP BY id1, id2 ORDER BY id1, id2";
+  const auto join_rows = run(ro, join_sql);
+  const auto dense2_rows = run(ro, dense2_sql);
+  std::vector<Row> spill_join_rows;
+  {
+    struct AlwaysSpillGuard {
+      bool prev{ProcessMemoryBudget::Global().AlwaysSpillEnabled()};
+      AlwaysSpillGuard() {
+        ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+      }
+      ~AlwaysSpillGuard() {
+        ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev);
+      }
+    } spill_guard;
+    spill_join_rows = run(ro, join_sql);
+  }
+  ASSERT_SUCCESS(ro.Abort());
+
+  ASSERT_EQ(join_rows.size(), 40U);
+  ASSERT_EQ(spill_join_rows.size(), 40U);
+  for (size_t i = 0; i < join_rows.size(); ++i) {
+    EXPECT_EQ(join_rows[i][0], spill_join_rows[i][0]);
+    EXPECT_EQ(join_rows[i][1], spill_join_rows[i][1]);
+    EXPECT_EQ(join_rows[i][2], spill_join_rows[i][2]);
+    EXPECT_DOUBLE_EQ(join_rows[i][3].AsDouble(),
+                     spill_join_rows[i][3].AsDouble());
+    EXPECT_EQ(join_rows[i][4], spill_join_rows[i][4]);
+    EXPECT_EQ(join_rows[i][5], spill_join_rows[i][5]);
+    EXPECT_EQ(join_rows[i][6], spill_join_rows[i][6]);
+    EXPECT_EQ(join_rows[i][7], spill_join_rows[i][7]);
+  }
+  // id1=1 has 100 base rows (i=0,40,80,...; 15 of them have i%7==0 -> NULL,
+  // 85 non-null) + 2 extreme rows, each matching 30 rows in y.
+  EXPECT_EQ(join_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(join_rows[0][4], Value(int64_t{87 * 30}));
+  EXPECT_EQ(join_rows[0][5], Value(int64_t{102 * 30}));
+  EXPECT_EQ(join_rows[0][6], Value(-half_max));
+  EXPECT_EQ(join_rows[0][7], Value(int64_t{5}));
+  // 2-key dense merge: 40 * 50 = 2000 groups (> 1024 presize threshold).
+  ASSERT_EQ(dense2_rows.size(), 2000U);
+  EXPECT_EQ(dense2_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(dense2_rows[0][1], Value(int64_t{0}));
+  EXPECT_EQ(dense2_rows[0][2], Value(int64_t{4}));
+}
+
 }  // namespace tinylamb
