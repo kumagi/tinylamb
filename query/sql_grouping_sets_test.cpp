@@ -1912,18 +1912,29 @@ TEST_F(SqlGroupingSetsTest,
   EXPECT_EQ(ovf_rows[1][2], Value(int64_t{1}));
   EXPECT_EQ(ovf_rows[2][2], Value(int64_t{2}));
 
-  // Volatile WHERE subquery or ORDER BY must fail closed off the lattice.
+  // Volatile WHERE subquery, window input, or inner-materialized ORDER BY must
+  // fail closed off the lattice. (Pure `ORDER BY RAND()` stays on the outer
+  // wrapper above the lattice, so it still evaluates once per grouped row.)
   EXPECT_EQ(explain_str("SELECT a, COUNT(*) AS c FROM opt20_f "
                         "WHERE v > (SELECT CAST(RAND() * 0 AS INT64)) "
                         "GROUP BY ROLLUP(a) ORDER BY a NULLS LAST")
                 .find("__tinylamb_gset_lat_"),
             std::string::npos);
-  EXPECT_EQ(explain_str("SELECT a, COUNT(*) AS c FROM opt20_f "
-                        "GROUP BY ROLLUP(a) ORDER BY RAND()")
+  EXPECT_EQ(explain_str("SELECT a, SUM(v) AS s FROM opt20_f "
+                        "GROUP BY ROLLUP(a) ORDER BY SUM(v) + RAND()")
                 .find("__tinylamb_gset_lat_"),
             std::string::npos);
+  EXPECT_EQ(explain_str("SELECT a, ROW_NUMBER() OVER (ORDER BY RAND()) "
+                        "FROM opt20_f GROUP BY ROLLUP(a)")
+                .find("__tinylamb_gset_lat_"),
+            std::string::npos);
+  EXPECT_EQ(Run("SELECT a, COUNT(*) AS c FROM opt20_f GROUP BY ROLLUP(a) "
+                "ORDER BY RAND()")
+                .size(),
+            4U);
 
-  // Alias-key ROLLUP with window keeps alias semantics via fallback.
+  // Alias-key ROLLUP with window keeps alias semantics via fallback (including
+  // referencing the alias in the window ORDER BY).
   const auto alias_key_win = Run(
       "SELECT a AS k, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
       "FROM opt20_f GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
@@ -1931,6 +1942,14 @@ TEST_F(SqlGroupingSetsTest,
   EXPECT_EQ(alias_key_win[0][0], Value(int64_t{1}));
   EXPECT_EQ(alias_key_win[0][1], Value(int64_t{4}));
   EXPECT_EQ(alias_key_win[0][2], Value(int64_t{2}));
+  const auto alias_key_win_ord = Run(
+      "SELECT a AS k, COUNT(*) AS c, RANK() OVER (ORDER BY k NULLS LAST) AS r "
+      "FROM opt20_f GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  ASSERT_EQ(alias_key_win_ord.size(), 4U);
+  EXPECT_EQ(alias_key_win_ord[0][0], Value(int64_t{1}));
+  EXPECT_EQ(alias_key_win_ord[0][2], Value(int64_t{1}));
+  EXPECT_EQ(alias_key_win_ord[1][0], Value(int64_t{2}));
+  EXPECT_EQ(alias_key_win_ord[1][2], Value(int64_t{2}));
 
   // Direct window function in ORDER BY remains rejected.
   EXPECT_THROW(Run("SELECT a, COUNT(*) AS c FROM opt20_f GROUP BY ROLLUP(a) "

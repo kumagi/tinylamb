@@ -131,6 +131,14 @@ bool OnlyReferencesWrapperColumns(const Expression& e, const string& alias) {
   });
 }
 
+bool IsWindowCountStarArg(const WindowFunctionCallExpression& w, size_t arg_idx,
+                          const Expression& arg) {
+  return arg_idx == 0 && w.function == "COUNT" && w.args.size() == 1 &&
+         !w.distinct && arg && arg->Type() == TypeTag::kColumnValue &&
+         arg->AsColumnValue().GetColumnName().schema.empty() &&
+         arg->AsColumnValue().GetColumnName().name == "*";
+}
+
 StatusOr<Expression> RewireWindowInputs(
     const Expression& e, const string& alias,
     const std::unordered_map<string, string>& hidden) {
@@ -144,6 +152,9 @@ StatusOr<Expression> RewireWindowInputs(
     const size_t mapped_count = w.args.size() + w.inner_order_by.size() +
                                 w.partition_by.size() + w.order_by.size();
     for (size_t i = 0; i < mapped_count; ++i) {
+      if (i < w.args.size() && IsWindowCountStarArg(w, i, children[i])) {
+        continue;
+      }
       const auto it = hidden.find(children[i]->ToString());
       if (it == hidden.end()) {
         return AstStatus(
@@ -188,6 +199,47 @@ Status RewriteGroupingSetBranchStmt(SelectStatement& branch,
     add_unqualified(k, &active_aliases, false);
   }
   const bool windowed = window_inputs != nullptr;
+  // Windowed branches rename projected aliases to internal `$gscN` slots, so
+  // record active SELECT-list alias definitions to substitute into GROUP BY,
+  // HAVING, and hidden window-input expressions.
+  std::unordered_map<string, Expression> alias_exprs;
+  if (windowed && !active_aliases.empty()) {
+    std::unordered_map<string, size_t> alias_counts;
+    for (const NamedExpression& item : src_list) {
+      if (!item.name.empty()) {
+        ++alias_counts[Lower(item.name)];
+      }
+    }
+    for (const NamedExpression& item : src_list) {
+      if (!item.name.empty() && item.expression &&
+          !HasWindowCall(item.expression) &&
+          !ContainsAggregate(item.expression) &&
+          !ContainsGroupingCall(item.expression)) {
+        const string lname = Lower(item.name);
+        if (active_aliases.contains(lname) && alias_counts[lname] == 1 &&
+            item.expression->ToString() != item.name) {
+          alias_exprs.emplace(lname, item.expression);
+        }
+      }
+    }
+  }
+  const std::function<StatusOr<Expression>(const Expression&)> expand_aliases =
+      [&](const Expression& e) -> StatusOr<Expression> {
+    if (!e || alias_exprs.empty() || StopsGroupingWalk(e->Type())) {
+      return e;
+    }
+    if (e->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = e->AsColumnValue().GetColumnName();
+      if (col.schema.empty()) {
+        if (const auto it = alias_exprs.find(Lower(col.name));
+            it != alias_exprs.end()) {
+          return it->second;
+        }
+      }
+      return e;
+    }
+    return MapChildrenIfChanged(e, expand_aliases);
+  };
   NamedVec out;
   out.reserve(src_list.size() + (windowed ? window_inputs->size() : 0));
   for (size_t j = 0; j < src_list.size(); ++j) {
@@ -225,6 +277,10 @@ Status RewriteGroupingSetBranchStmt(SelectStatement& branch,
     for (size_t i = 0; i < window_inputs->size(); ++i) {
       ASSIGN_OR_RETURN(Expression, rw,
                        RewriteGroupingSetBranch((*window_inputs)[i], ctx));
+      if (!alias_exprs.empty()) {
+        ASSIGN_OR_RETURN(Expression, expanded, expand_aliases(rw));
+        rw = std::move(expanded);
+      }
       out.emplace_back(HiddenCol(i), std::move(rw));
     }
     if (out.empty()) {
@@ -235,9 +291,19 @@ Status RewriteGroupingSetBranchStmt(SelectStatement& branch,
   if (branch.Having()) {
     ASSIGN_OR_RETURN(Expression, h,
                      RewriteGroupingSetBranch(branch.Having(), ctx));
+    if (!alias_exprs.empty()) {
+      ASSIGN_OR_RETURN(Expression, expanded, expand_aliases(h));
+      h = std::move(expanded);
+    }
     branch.SetHaving(std::move(h));
   }
   ExprVec keys = active;
+  if (!alias_exprs.empty()) {
+    for (Expression& k : keys) {
+      ASSIGN_OR_RETURN(Expression, expanded, expand_aliases(k));
+      k = std::move(expanded);
+    }
+  }
   if (keys.empty()) {
     keys.push_back(ConstantValueExp(Value(int64_t{0})));
     branch.SetGroupAll(true);
@@ -364,10 +430,13 @@ StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
           "AGG(x WHERE p) OVER (...) with GROUPING SETS / ROLLUP / CUBE is "
           "not supported");
     }
-    for (const ExprVec* vec : {&call->args, &call->partition_by}) {
-      for (const Expression& e : *vec) {
-        RETURN_IF_FAIL(add_input(e));
+    for (size_t i = 0; i < call->args.size(); ++i) {
+      if (!IsWindowCountStarArg(*call, i, call->args[i])) {
+        RETURN_IF_FAIL(add_input(call->args[i]));
       }
+    }
+    for (const Expression& e : call->partition_by) {
+      RETURN_IF_FAIL(add_input(e));
     }
     for (const auto* vec : {&call->order_by, &call->inner_order_by}) {
       for (const WindowOrderTerm& t : *vec) {
