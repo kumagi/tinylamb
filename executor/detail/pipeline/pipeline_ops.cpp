@@ -13202,6 +13202,55 @@ ParallelTableScanSource::CompositeRuntimeFilterColumnsForTest() const {
   return cols;
 }
 
+size_t ParallelTableScanSource::WorkerTlcsPinCountForTest(
+    size_t worker_id) const noexcept {
+  if (worker_id >= workers_.size()) {
+    return 0;
+  }
+  const WorkerState& w = workers_[worker_id];
+  size_t count = 0;
+  for (const auto& p : w.tlcs_pins) {
+    if (p != nullptr) {
+      ++count;
+    }
+  }
+  for (const auto& p : w.tlcs_forbp_pins) {
+    if (p != nullptr) {
+      ++count;
+    }
+  }
+  if (w.tlcs_read_ctx.mmap_pin != nullptr) {
+    ++count;
+  }
+  if (w.tlcs_read_ctx.cached_dg != nullptr) {
+    ++count;
+  }
+  return count;
+}
+
+void ParallelTableScanSource::ReleaseParallelWorker(size_t worker_id) noexcept {
+  if (worker_id >= workers_.size()) {
+    return;
+  }
+  WorkerState& w = workers_[worker_id];
+  w.ResetTlcsState(/*release_context=*/true);
+  w.ResetLazyBlockCache();
+  w.ResetPaxPackedCache();
+  w.pax_num_scratch.ReleaseAll();
+  w.iter.reset();
+  w.typed_tile.Reset();
+  w.typed_arena.ReleaseAll();
+  w.pending_tile_builder.Abort();
+  w.pending_tile.Reset();
+  w.pending_tile_cursor = 0;
+  w.pending_tile_arena.ReleaseAll();
+  w.pending_rows.Release();
+  w.pending_typed_count = 0;
+  w.pending_typed_project = false;
+  w.has_lstable_block = false;
+  w.eof = true;
+}
+
 StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
     PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
     size_t max_rows) {
@@ -13210,13 +13259,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
   const size_t col_count = output_schema_.ColumnCount();
   const uint32_t total_blocks = morsel_tlcs_->BlockCount();
   auto clear_tlcs_block = [&]() noexcept {
-    w.tlcs_pins.clear();
-    w.tlcs_forbp_pins.clear();
-    w.tlcs_block_idx = 0;
-    w.tlcs_row_count = 0;
-    w.tlcs_row_cursor = 0;
-    w.tlcs_row_end = 0;
-    w.has_tlcs_block = false;
+    w.ResetTlcsState(/*release_context=*/false);
   };
   bool keep_pins = false;
   const ScopeExit drop_pins_on_exit([&]() noexcept {

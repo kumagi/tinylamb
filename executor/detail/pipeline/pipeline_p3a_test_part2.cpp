@@ -15303,5 +15303,114 @@ TEST(PipelineP3aTest, TlcsPinFastPathLateMaterializesProjectedRemappedSlots) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3aTest, TlcsPinFastPathReleaseParallelWorkerDropsOnlyThatWorker) {
+  const std::string db_name = "tlcs_pin_release_w_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    if (db != nullptr) {
+      db->DeleteAll();
+    }
+  });
+  const Schema schema("tp_rel_w", {Column("k", ValueType::kInt64),
+                                   Column("d", ValueType::kDouble)});
+  constexpr int64_t kRows = 40000;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_,
+                     Row({Value(i), Value(static_cast<double>(i) * 0.25)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "tp_rel_w"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  db.reset();
+
+  const ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "tp_rel_w"));
+  const auto tlcs = tbl.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_TRUE(tlcs->IsPaged());
+  ASSERT_GE(tlcs->BlockCount(), 2U);
+
+  PipelineContext ctx(&ro, QueryMemoryGrant{}, 2);
+  ParallelTableScanSource scan(&tbl, schema);
+  scan.SetCapturePositions(false);
+  ASSERT_SUCCESS(scan.OpenParallel(&ctx, 2));
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+
+  ASSIGN_OR_ASSERT_FAIL(bool, more0,
+                        scan.NextTileParallel(&ctx, 0, arena, &tile, 1024));
+  ASSERT_TRUE(more0);
+  tile.Reset();
+  arena.Reset();
+  ASSIGN_OR_ASSERT_FAIL(bool, more1,
+                        scan.NextTileParallel(&ctx, 1, arena, &tile, 1024));
+  ASSERT_TRUE(more1);
+  tile.Reset();
+  ASSERT_GT(scan.WorkerTlcsPinCountForTest(0), 0U);
+  ASSERT_GT(scan.WorkerTlcsPinCountForTest(1), 0U);
+  const size_t w1_pins_before = scan.WorkerTlcsPinCountForTest(1);
+
+  scan.ReleaseParallelWorker(0);
+  scan.ReleaseParallelWorker(0);
+  scan.ReleaseParallelWorker(999);
+
+  EXPECT_EQ(scan.WorkerTlcsPinCountForTest(0), 0U);
+  EXPECT_EQ(scan.WorkerTlcsPinCountForTest(1), w1_pins_before);
+  ASSIGN_OR_ASSERT_FAIL(bool, after0,
+                        scan.NextTileParallel(&ctx, 0, arena, &tile, 1024));
+  EXPECT_FALSE(after0);
+
+  size_t w1_rows = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          scan.NextTileParallel(&ctx, 1, arena, &tile, 1024));
+    if (!more) {
+      break;
+    }
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      const int64_t k = tile.ValueAt(0, r).AsInt64();
+      EXPECT_DOUBLE_EQ(tile.ValueAt(1, r).AsDouble(),
+                       static_cast<double>(k) * 0.25);
+      ++w1_rows;
+    }
+  }
+  scan.ReleaseParallelWorker(1);
+  EXPECT_GT(w1_rows, 0U);
+  EXPECT_EQ(scan.WorkerTlcsPinCountForTest(1), 0U);
+
+  ASSERT_SUCCESS(scan.Reset(&ctx));
+  ASSERT_SUCCESS(scan.OpenParallel(&ctx, 2));
+  size_t total_after_reset = 0;
+  for (size_t wid = 0; wid < 2; ++wid) {
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, more, scan.NextTileParallel(&ctx, wid, arena, &tile, 1024));
+      if (!more) {
+        break;
+      }
+      total_after_reset += tile.Size();
+    }
+  }
+  EXPECT_EQ(total_after_reset, static_cast<size_t>(kRows));
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -667,6 +667,7 @@ class ParallelTableScanSource final : public PipelineSource {
   StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
                                   TileArena& arena, TileView* out,
                                   size_t max_rows) override;
+  void ReleaseParallelWorker(size_t worker_id) noexcept override;
 
   [[nodiscard]] bool HasRuntimeFilterDependency() const noexcept override {
     return !runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
@@ -825,6 +826,8 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] std::vector<slot_t> VarcharRuntimeFilterColumnsForTest() const;
   [[nodiscard]] std::vector<std::vector<slot_t>>
   CompositeRuntimeFilterColumnsForTest() const;
+  [[nodiscard]] size_t WorkerTlcsPinCountForTest(
+      size_t worker_id) const noexcept;
   [[nodiscard]] uint64_t EncodedRfFusedBatchesForTest() const noexcept {
     return encoded_rf_fused_batches_.load(std::memory_order_relaxed);
   }
@@ -934,6 +937,25 @@ class ParallelTableScanSource final : public PipelineSource {
     bool tlcs_started{false};
     std::vector<std::shared_ptr<TlcsFile::BufferPin>> tlcs_pins;
     std::vector<std::shared_ptr<TlcsFile::PinnedForBpBlock>> tlcs_forbp_pins;
+    void ResetTlcsState(bool release_context = false) noexcept {
+      if (release_context) {
+        std::vector<std::shared_ptr<TlcsFile::BufferPin>>().swap(tlcs_pins);
+        std::vector<std::shared_ptr<TlcsFile::PinnedForBpBlock>>().swap(
+            tlcs_forbp_pins);
+        tlcs_block_next = 0;
+        tlcs_block_end = 0;
+        tlcs_started = false;
+        tlcs_read_ctx = {};
+      } else {
+        tlcs_pins.clear();
+        tlcs_forbp_pins.clear();
+      }
+      tlcs_block_idx = 0;
+      tlcs_row_cursor = 0;
+      tlcs_row_count = 0;
+      tlcs_row_end = 0;
+      has_tlcs_block = false;
+    }
     std::vector<uint32_t> parachute_sel;
     std::vector<uint32_t> parachute_intersect;
     size_t last_packed_kept{0};
