@@ -3505,9 +3505,13 @@ TEST(TierC0Test, CastScalarToVarcharMatchesCastSemanticsAndSafeCast) {
   const std::array<std::string_view, 6> dwant = {"0",   "0",   denorm_want,
                                                  "nan", "inf", "-inf"};
   const uint64_t dnull = 0ULL;
-  const std::array<int64_t, 4> dtvals = {0, -719162, kDateMaxDays, -719163};
-  const std::array<std::string_view, 3> dtwant = {"1970-01-01", "0001-01-01",
-                                                  "9999-12-31"};
+  // kDateMaxDays == 11000000 ("32086-12-23"); 2932896 is "9999-12-31". Pass
+  // raw int64_t values (bypassing Value::DateFromDays clamping) to cover both
+  // year <= 0 (-719163) and days > kDateMaxDays (kDateMaxDays + 1).
+  const std::array<int64_t, 6> dtvals = {
+      0, -719162, 2932896, kDateMaxDays, -719163, kDateMaxDays + 1};
+  const std::array<std::string_view, 4> dtwant = {"1970-01-01", "0001-01-01",
+                                                  "9999-12-31", "32086-12-23"};
   const uint64_t dtnull = 0ULL;
 
   const LambScalar i_prog{{{Kind::kInput, 0, 0, {}, VT::kInt64},
@@ -3555,24 +3559,25 @@ TEST(TierC0Test, CastScalarToVarcharMatchesCastSemanticsAndSafeCast) {
   }
   {
     const LambScalar::Input ins[] = {{dtvals.data(), &dtnull}};
-    int64_t ov[4]{};
+    int64_t ov[6]{};
     uint64_t on[1]{};
     const LambScalar::Output outs[] = {{ins, nullptr, ov, on}};
     const LambScalar* ps_strict[] = {&dt_strict};
-    EXPECT_EQ(RunStageTierC0(ps_strict, nullptr, outs, nullptr, 0, 4, nullptr,
+    EXPECT_EQ(RunStageTierC0(ps_strict, nullptr, outs, nullptr, 0, 6, nullptr,
                              nullptr, nullptr, &arena),
               UINT64_MAX);
     EXPECT_TRUE(arena.GetStatus().ok());
     arena.Reset();
     const LambScalar* ps_safe[] = {&dt_safe};
-    ASSERT_EQ(RunStageTierC0(ps_safe, nullptr, outs, nullptr, 0, 4, nullptr,
+    ASSERT_EQ(RunStageTierC0(ps_safe, nullptr, outs, nullptr, 0, 6, nullptr,
                              nullptr, nullptr, &arena),
-              4U);
-    for (size_t k = 0; k < 3; ++k) {
+              6U);
+    for (size_t k = 0; k < 4; ++k) {
       EXPECT_FALSE(GetBit(on, k));
       EXPECT_EQ(std::bit_cast<const StringSlice*>(ov[k])->View(), dtwant[k]);
     }
-    EXPECT_TRUE(GetBit(on, 3));
+    EXPECT_TRUE(GetBit(on, 4));
+    EXPECT_TRUE(GetBit(on, 5));
   }
   {
     const LambScalar::Input ins[] = {{ivals.data(), nullptr}};

@@ -25241,9 +25241,75 @@ TEST(HighProgramTest, VariadicConcatMatchesMergesAndPreservesAstParity) {
     const auto c5 = FunctionCallExp("concat", {a, lit_dash, b, lit_colon, c});
     const auto c5_alt =
         FunctionCallExp("concat", {a, lit_colon, b, lit_dash, c});
-    for (const auto& expr : {c3, c3_lit, c3_empty, c3_null, c5, c5_alt}) {
+    for (const auto& expr : {c3, c3_lit, c3_null, c5, c5_alt}) {
+      SCOPED_TRACE(expr->ToString());
       CheckBuiltinStage(schema, input, expr, all, {}, ScalarFunctionId::kConcat,
                         vt);
+    }
+
+    // RewriteLambScalar (E8 GVN via RunMaskedGvnAndDce, with default
+    // trust_frame_slot_eq_group=true) deduplicates the repeated empty literal
+    // kFrameSlot into node 0 (code.size()==3, extra_operands={1,0}), so verify
+    // the folded IR shape and C++/LLVM AST parity directly instead of
+    // CheckBuiltinStage's distinct-operand size check.
+    {
+      SCOPED_TRACE(c3_empty->ToString());
+      LambProjectionStage::Bound empty_bound{};
+      auto empty_item = LambProjectionStage::Match(0, c3_empty, schema,
+                                                   &empty_bound.literals);
+      ASSERT_TRUE(empty_item);
+      ASSERT_TRUE(empty_item->program.Valid());
+      ASSERT_EQ(empty_item->program.code.size(), 3U);
+      EXPECT_EQ(empty_item->program.code.back(),
+                (LambScalar::Inst{LambScalar::Kind::kCallBuiltin,
+                                  0U,
+                                  0U,
+                                  {},
+                                  vt,
+                                  {},
+                                  ScalarFunctionId::kConcat,
+                                  3U}));
+      EXPECT_EQ(empty_item->program.extra_operands,
+                (std::vector<uint32_t>{1U, 0U}));
+      empty_bound.stage = *empty_item;
+      TestTileBindPool tile_bind_pool;
+      for (const bool jit : {false, true}) {
+        SCOPED_TRACE(jit ? "LLVM" : "C++");
+        if (jit) {
+          if (!JitInt64Kernels::Available()) break;
+          empty_bound.kernel =
+              JitInt64Kernels::CompileStage(empty_item->program);
+          ASSERT_TRUE(empty_bound.kernel);
+        }
+        input.SetSelection(all);
+        if (jit) {
+          std::vector<LambScalar::Input> views;
+          ASSERT_TRUE(tile_bind_pool.Bind(input, *empty_item, views));
+          std::vector<int64_t> bits(input.Size());
+          std::vector<uint64_t> nulls((input.Size() + 63U) / 64U);
+          LambStageArena arena;
+          EXPECT_EQ(empty_bound.kernel->RunStage(
+                        views.data(), empty_bound.literals.data(),
+                        input.Selection().data(), input.Size(), bits.data(),
+                        nulls.data(), nullptr, nullptr, nullptr, &arena),
+                    all.size());
+          ASSERT_SUCCESS(arena.GetStatus());
+        }
+        bool attempted = false;
+        ASSIGN_OR_ASSERT_FAIL(
+            ColumnVector, output,
+            TestEvalBound(empty_bound, input, schema, &attempted));
+
+        EXPECT_EQ(attempted, jit);
+        ASSERT_EQ(output.Size(), all.size());
+        for (size_t r = 0; r < all.size(); ++r) {
+          ASSIGN_OR_ASSERT_FAIL(Value, ast,
+                                c3_empty->TryEvaluate(input.RowAt(r), schema));
+          const auto value = output.ValueAt(r);
+          ASSERT_EQ(value.type, ast.type);
+          EXPECT_EQ(value, ast) << r;
+        }
+      }
     }
 
     // 4th-argument error propagation under IFERROR (exercises has_sc path for
@@ -25414,9 +25480,12 @@ TEST(HighProgramTest, CastAliasesAndScalarToVarcharMatchAstParity) {
   txt_in.Append(
       Row({Value(INT64_MAX), Value(std::numeric_limits<double>::quiet_NaN()),
            Value::DateFromDays(-719163), Value("y"), Value::Bytes("z")}));
-  txt_in.Append(Row({Value(), Value(std::numeric_limits<double>::infinity()),
-                     Value::DateFromDays(kDateMaxDays + 1), Value("z"),
-                     Value::Bytes("w")}));
+  // Value::DateFromDays clamps to [kDateMinDays, kDateMaxDays], so use
+  // kDateMinDays for the second rejected (BC) date rather than
+  // kDateMaxDays + 1 (which clamps to valid kDateMaxDays).
+  txt_in.Append(
+      Row({Value(), Value(std::numeric_limits<double>::infinity()),
+           Value::DateFromDays(kDateMinDays), Value("z"), Value::Bytes("w")}));
   txt_in.Append(
       Row({Value(int64_t{7}), Value(-std::numeric_limits<double>::infinity()),
            Value::DateFromDays(19000), Value("w"), Value::Bytes("v")}));
