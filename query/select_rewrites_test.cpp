@@ -4159,5 +4159,25 @@ TEST_F(SelectRewritesTest, NormalizerRequiresBoolOperandsWhenCombiningWithAnd) {
   EXPECT_TRUE(union_eq_rows.empty());
 }
 
+TEST_F(SelectRewritesTest,
+       FlattenDerivedJoinIgnoresSiblingWithLocalShadowingCte) {
+  auto stmt = ParseSelect(
+      "SELECT a.id, b.category "
+      "FROM (SELECT id, category FROM items WHERE price >= 2) a "
+      "JOIN (WITH items AS (SELECT 'not_an_int' AS category) "
+      "      SELECT category FROM items) b "
+      "ON a.category = b.category");
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(stmt->Sources().size(), 2U);
+  ASSERT_NE(stmt->Sources()[1].query, nullptr);
+  ASSERT_FALSE(stmt->Sources()[1].query->WithQueries().empty());
+
+  const bool flattened = FlattenDerivedSources(stmt.get(), *ctx_);
+
+  EXPECT_FALSE(flattened);
+  EXPECT_NE(stmt->Sources()[0].query, nullptr);
+  EXPECT_NE(stmt->Sources()[1].query, nullptr);
+}
+
 }  // namespace
 }  // namespace tinylamb

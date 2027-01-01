@@ -1251,7 +1251,7 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
     const auto derived_cols = [&](const Src& s) {
       const Stmt& q = *s.query;
       if (s.alias.empty() || !IsPlainDerivedSlot(s) || IsSetOp(q) ||
-          SelectListHasStarOrModifiers(q)) {
+          !q.WithQueries().empty() || SelectListHasStarOrModifiers(q)) {
         return false;
       }
       vector<Column> qcols;
