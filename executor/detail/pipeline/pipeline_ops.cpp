@@ -13377,9 +13377,6 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       for (const size_t s : row_filter_batch_->cold.stage.inputs) {
         mark_slot(s);
       }
-      for (size_t i = 0; i < row_filter_batch_->slot_count; ++i) {
-        mark_slot(row_filter_batch_->slots[i]);
-      }
     }
   }
   size_t emitted_payload_count = 0;
