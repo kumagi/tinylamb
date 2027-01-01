@@ -16315,18 +16315,24 @@ TEST_F(ImplementationRulesTest,
               /*is_measured=*/true);
     return std::make_shared<TableStatistics>(std::move(ts));
   };
-  auto has_partial_and_final = [](const Plan& plan) {
-    if (!plan) {
-      return false;
+  auto dump_plan = [](const std::optional<cascades::BestPlan>& best)
+      -> std::optional<std::string> {
+    if (!best.has_value() || !best->plan) {
+      return std::nullopt;
     }
     std::ostringstream oss;
-    plan->Dump(oss, 0);
-    const std::string text = oss.str();
+    best->plan->Dump(oss, 0);
+    return oss.str();
+  };
+  auto has_partial_and_final = [](const std::string& text) {
     return text.find("PARTIAL") != std::string::npos &&
            text.find("FINAL") != std::string::npos;
   };
+  // Dump plans while `rctx.tables` is alive: `FullScanPlan` holds a
+  // non-owning `const Table&`.
   auto optimize_two_way = [&](size_t fact_rows, size_t yr_ndv, size_t dim_rows,
-                              const ColumnName& gkey, size_t dop) -> Plan {
+                              const ColumnName& gkey,
+                              size_t dop) -> std::optional<std::string> {
     const std::string sfx = RandomString();
     TransactionContext tx = db_->BeginContext();
     const Schema fsc(
@@ -16373,10 +16379,9 @@ TEST_F(ImplementationRulesTest,
                                   cascades::RuleSet::Default());
     auto best = search.Optimize(root, PhysicalProperties{},
                                 DefaultImplementationRules(), rctx);
-    EXPECT_TRUE(best.has_value());
-    return best.has_value() ? best->plan : nullptr;
+    return dump_plan(best);
   };
-  auto optimize_three_way_star = [&]() -> Plan {
+  auto optimize_three_way_star = [&]() -> std::optional<std::string> {
     const std::string sfx = RandomString();
     TransactionContext tx = db_->BeginContext();
     const Schema fsc(
@@ -16437,32 +16442,31 @@ TEST_F(ImplementationRulesTest,
                                   cascades::RuleSet::Default());
     auto best = search.Optimize(root, PhysicalProperties{},
                                 DefaultImplementationRules(), rctx);
-    EXPECT_TRUE(best.has_value());
-    return best.has_value() ? best->plan : nullptr;
+    return dump_plan(best);
   };
 
   // Grouping by f.yr (10 groups) over a 50k-row dimension would explode
   // pre-agg groups to NDV(f.yr, f.dim_id) (~158k); reject eager agg.
-  const Plan exploded =
+  const std::optional<std::string> exploded =
       optimize_two_way(1000000, 10, 50000, ColumnName("f", "yr"), 4);
   // Multi-hop star join (120 final groups) must not split a 20k dimension
   // above pre-agg.
-  const Plan star = optimize_three_way_star();
+  const std::optional<std::string> star = optimize_three_way_star();
   // High-reduction (1000x) and non-expanding (P == G == 10k, 50x) joins keep
   // eager aggregation.
-  const Plan valid_1000x =
+  const std::optional<std::string> valid_1000x =
       optimize_two_way(1000000, 10, 1000, ColumnName("d", "cat"), 4);
-  const Plan valid_same_g =
+  const std::optional<std::string> valid_same_g =
       optimize_two_way(500000, 10, 10000, ColumnName("d", "id"), 4);
 
-  ASSERT_NE(exploded, nullptr);
-  ASSERT_NE(star, nullptr);
-  ASSERT_NE(valid_1000x, nullptr);
-  ASSERT_NE(valid_same_g, nullptr);
-  EXPECT_FALSE(has_partial_and_final(exploded));
-  EXPECT_FALSE(has_partial_and_final(star));
-  EXPECT_TRUE(has_partial_and_final(valid_1000x));
-  EXPECT_TRUE(has_partial_and_final(valid_same_g));
+  ASSERT_TRUE(exploded.has_value());
+  ASSERT_TRUE(star.has_value());
+  ASSERT_TRUE(valid_1000x.has_value());
+  ASSERT_TRUE(valid_same_g.has_value());
+  EXPECT_FALSE(has_partial_and_final(*exploded)) << *exploded;
+  EXPECT_FALSE(has_partial_and_final(*star)) << *star;
+  EXPECT_TRUE(has_partial_and_final(*valid_1000x)) << *valid_1000x;
+  EXPECT_TRUE(has_partial_and_final(*valid_same_g)) << *valid_same_g;
 }
 
 TEST_F(ImplementationRulesTest,
