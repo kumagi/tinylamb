@@ -3505,9 +3505,11 @@ TEST(TierC0Test, CastScalarToVarcharMatchesCastSemanticsAndSafeCast) {
   const std::array<std::string_view, 6> dwant = {"0",   "0",   denorm_want,
                                                  "nan", "inf", "-inf"};
   const uint64_t dnull = 0ULL;
-  // kDateMaxDays == 11000000 ("32086-12-23"); 2932896 is "9999-12-31". Pass
-  // raw int64_t values (bypassing Value::DateFromDays clamping) to cover both
-  // year <= 0 (-719163) and days > kDateMaxDays (kDateMaxDays + 1).
+  // kDateMaxDays == 11000000 ("32086-12-23"); 2932896 is "9999-12-31". All
+  // tiers (Value::DateFromDays, DataChunk, Tier C0 clamp_date, and LLVM JIT)
+  // clamp DATE values to [kDateMinDays, kDateMaxDays], so kDateMaxDays + 1
+  // clamps to kDateMaxDays, while -719163 (year 0) stays in-range and fails
+  // TryFormatDateDays (y <= 0).
   const std::array<int64_t, 6> dtvals = {
       0, -719162, 2932896, kDateMaxDays, -719163, kDateMaxDays + 1};
   const std::array<std::string_view, 4> dtwant = {"1970-01-01", "0001-01-01",
@@ -3577,7 +3579,8 @@ TEST(TierC0Test, CastScalarToVarcharMatchesCastSemanticsAndSafeCast) {
       EXPECT_EQ(std::bit_cast<const StringSlice*>(ov[k])->View(), dtwant[k]);
     }
     EXPECT_TRUE(GetBit(on, 4));
-    EXPECT_TRUE(GetBit(on, 5));
+    ASSERT_FALSE(GetBit(on, 5));
+    EXPECT_EQ(std::bit_cast<const StringSlice*>(ov[5])->View(), "32086-12-23");
   }
   {
     const LambScalar::Input ins[] = {{ivals.data(), nullptr}};
