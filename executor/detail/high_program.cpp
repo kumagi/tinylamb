@@ -1524,7 +1524,6 @@ LambProjectionStage MatchProjection(
     std::vector<std::optional<LambLiteralFrame>>* out_frames = nullptr) {
   LambProjectionStage stage;
   std::vector<LambProjectionStage::Bound> bindings;
-  bool complete = true;
   for (size_t i = 0; i < columns.size(); ++i) {
     if (logical && !logical->RetainMapOutput(i, schema)) continue;
     const auto& expr = columns[i].expression;
@@ -1532,13 +1531,14 @@ LambProjectionStage MatchProjection(
     LambLiteralFrame frame;
     if (auto item = LambProjectionStage::Match(i, expr, schema, &frame)) {
       bindings.push_back({std::move(*item), std::move(frame), {}});
-    } else {
-      complete = false;
-      if (auto tc = LambProjectionStage::MatchTileCall(i, expr, schema))
-        stage.tile_calls.push_back(std::move(*tc));
+    } else if (auto tc = LambProjectionStage::MatchTileCall(i, expr, schema)) {
+      stage.tile_calls.push_back(std::move(*tc));
     }
   }
-  if (complete && bindings.size() > 1) {
+  // Merge the matched subset into one multi-root DAG even when a sibling
+  // output failed Match. Callers requiring all-or-nothing coverage (such as
+  // filter-projection fusion) check CoversProjection() or OutputCount().
+  if (bindings.size() > 1) {
     std::vector<const LambProjectionStage::Bound*> maps;
     maps.reserve(bindings.size());
     for (const auto& binding : bindings) maps.push_back(&binding);

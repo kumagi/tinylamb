@@ -25067,5 +25067,129 @@ TEST(HighProgramTest,
             PipelineGrantRequestBytes(size_t{16} << 20));
 }
 
+TEST(HighProgramTest, PartialProjectionMergesMatchedSubsetSafely) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const auto a = ColumnValueExp("t.a");
+  const auto b = ColumnValueExp("t.b");
+  const auto s = ColumnValueExp("t.s");
+  auto product = [&] { return BinaryExpressionExp(a, kMultiply, b); };
+  auto source = std::make_shared<ValuesPlan>(
+      schema,
+      std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{3}), Value("x")}),
+                       Row({Value(), Value(int64_t{7}), Value("y")}),
+                       Row({Value(int64_t{-4}), Value(int64_t{5}), Value()})});
+  auto filter = std::make_shared<SelectionPlan>(
+      source, BinaryExpressionExp(a, kGreaterThan, ConstantValueExp(Value(0))),
+      source->GetStats());
+
+  const std::vector<NamedExpression> with_tile{
+      {"ab", product()},
+      {"a", a},
+      {"sha", FunctionCallExp("sha256", {s})},
+      {"plus",
+       BinaryExpressionExp(product(), kAdd, ConstantValueExp(Value(1)))},
+      {"copy", product()}};
+
+  const auto high_tile =
+      ImportHigh(std::make_shared<ProjectionPlan>(filter, with_tile));
+
+  ASSERT_SUCCESS(high_tile.GetStatus());
+  const auto tile_stage = high_tile.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(tile_stage);
+  ASSERT_EQ(tile_stage->items.size(), 1U);
+  EXPECT_EQ(tile_stage->result_slots, (std::vector<size_t>{0, 3, 4}));
+  ASSERT_EQ(tile_stage->tile_calls.size(), 1U);
+  EXPECT_EQ(tile_stage->tile_calls[0].output, 2U);
+  EXPECT_FALSE(tile_stage->HasFusedFilter());
+  EXPECT_FALSE(tile_stage->stage_program.CanSinkErrors());
+  const auto& tile_dag = tile_stage->items.front().program;
+  ASSERT_EQ(tile_dag.outputs.size(), 3U);
+  EXPECT_EQ(tile_dag.outputs[0], tile_dag.outputs[2]);
+
+  DataChunk input(schema);
+  input.Append(Row({Value(int64_t{2}), Value(int64_t{3}), Value("hi")}));
+  input.Append(Row({Value(), Value(int64_t{7}), Value("ok")}));
+  input.Append(Row({Value(int64_t{-4}), Value(int64_t{-2}), Value()}));
+  input.SetSelection(std::array<uint32_t, 3>{2, 0, 1});
+  ProjectOp tile_project(with_tile, schema, tile_stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk out;
+  bool exhausted = false;
+
+  ASSERT_SUCCESS(TestProcessChunk(tile_project, &ctx, input, &out, &exhausted));
+
+  ASSERT_EQ(out.Size(), input.Size());
+  for (size_t r = 0; r < input.Size(); ++r) {
+    for (size_t c = 0; c < with_tile.size(); ++c) {
+      ASSIGN_OR_ASSERT_FAIL(
+          Value, expected,
+          with_tile[c].expression->TryEvaluate(input.RowAt(r), schema));
+      EXPECT_EQ(out.RowAt(r)[c], expected) << r << " " << c;
+    }
+  }
+
+  // Error order matches column order when a residual tile call sits between
+  // matched outputs (earlier column's error wins).
+  if (StageEvalEnabled()) {
+    const std::vector<NamedExpression> err_cols{
+        {"ab", product()},
+        {"boom", FunctionCallExp("error", {s})},
+        {"next", BinaryExpressionExp(a, kAdd, ConstantValueExp(Value(1)))}};
+    const auto high_err =
+        ImportHigh(std::make_shared<ProjectionPlan>(source, err_cols));
+    ASSERT_SUCCESS(high_err.GetStatus());
+    ProjectOp err_project(err_cols, schema,
+                          high_err.Instructions().back().ProjectionStage());
+    DataChunk bad(schema);
+    bad.Append(Row({Value(int64_t{2}), Value(int64_t{3}), Value("row0")}));
+    bad.Append(Row({Value(INT64_MAX), Value(int64_t{2}), Value("row1")}));
+    const auto expected_ovf =
+        err_cols[0].expression->TryEvaluate(bad.RowAt(1), schema);
+    ASSERT_FALSE(expected_ovf.HasValue());
+
+    const Status err_st =
+        TestProcessChunk(err_project, &ctx, bad, &out, &exhausted);
+
+    EXPECT_EQ(err_st.GetCode(), expected_ovf.GetStatus().GetCode());
+  }
+
+  // Unmatched non-tile-call output (unsigned constant) also keeps sibling
+  // matched outputs merged while disabling filter fusion.
+  Value unsigned_one(int64_t{1});
+  unsigned_one.SetUnsigned();
+  const std::vector<NamedExpression> with_unmatched{
+      {"ab", product()},
+      {"u", ConstantValueExp(unsigned_one)},
+      {"copy", product()}};
+
+  const auto high_unmatched =
+      ImportHigh(std::make_shared<ProjectionPlan>(filter, with_unmatched));
+
+  ASSERT_SUCCESS(high_unmatched.GetStatus());
+  const auto um_stage = high_unmatched.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(um_stage);
+  ASSERT_EQ(um_stage->items.size(), 1U);
+  EXPECT_EQ(um_stage->result_slots, (std::vector<size_t>{0, 2}));
+  EXPECT_TRUE(um_stage->tile_calls.empty());
+  EXPECT_FALSE(um_stage->HasFusedFilter());
+  ASSERT_EQ(um_stage->items.front().program.outputs.size(), 2U);
+  EXPECT_EQ(um_stage->items.front().program.outputs[0],
+            um_stage->items.front().program.outputs[1]);
+  ProjectOp um_project(with_unmatched, schema, um_stage);
+  ASSERT_SUCCESS(TestProcessChunk(um_project, &ctx, input, &out, &exhausted));
+  ASSERT_EQ(out.Size(), input.Size());
+  for (size_t r = 0; r < input.Size(); ++r) {
+    for (size_t c = 0; c < with_unmatched.size(); ++c) {
+      ASSIGN_OR_ASSERT_FAIL(
+          Value, expected,
+          with_unmatched[c].expression->TryEvaluate(input.RowAt(r), schema));
+      EXPECT_EQ(out.RowAt(r)[c], expected) << r << " " << c;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
