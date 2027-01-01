@@ -14291,47 +14291,93 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
     }
     case TT::kColumnValue: {
       // A bare name read from a projection or aggregation output binds to its
-      // unique target or grouping key of that name (e.g. the `__gw_agg_0`
+      // unique grouping key or target of that name (e.g. the `__gw_agg_0`
       // holding SUM(amt) in a HAVING filter); two candidates, one of which
       // could shadow the other, fail closed.
-      const LogicalNode* s = scope;
-      while (s != nullptr && s->kids.size() == 1 && s->kids[0] &&
-             rd::OneOf(s->expr.operation, LO::kSelection, LO::kSort, LO::kTopN,
-                       LO::kLimit, LO::kDistinct)) {
-        s = s->kids[0].get();
+      const Col& col = rd::ColOf(e);
+      if (col.name.empty() || col.name == "*") {
+        return std::nullopt;
       }
-      if (s != nullptr && rd::ColOf(e).schema.empty() &&
-          rd::OneOf(s->expr.operation, LO::kProjection, LO::kAggregation)) {
-        const Str& name = rd::ColOf(e).name;
-        std::vector<const Expr*> defs;
-        for (const NE& t : s->expr.target_list) {
-          if (IdentifierEquals(t.name, name)) {
-            defs.push_back(&t.expression);
-          }
+      if (col.schema.empty()) {
+        const LogicalNode* s = scope;
+        while (s != nullptr && s->kids.size() == 1 && s->kids[0] &&
+               rd::OneOf(s->expr.operation, LO::kSelection, LO::kSort,
+                         LO::kTopN, LO::kLimit, LO::kDistinct)) {
+          s = s->kids[0].get();
         }
-        if (s->expr.operation == LO::kAggregation) {
-          for (const Expr& g : s->expr.grouping_sets) {
-            if (rd::IsCol(g) && IdentifierEquals(rd::ColOf(g).name, name)) {
-              defs.push_back(&g);
+        if (s == nullptr ||
+            !rd::OneOf(s->expr.operation, LO::kProjection, LO::kAggregation)) {
+          return std::nullopt;
+        }
+        const Str& name = col.name;
+        const bool is_agg = s->expr.operation == LO::kAggregation;
+        std::vector<const Expr*> defs;
+        // Match AggregationPlan::GenerateSchema() slot order: grouping keys
+        // (grouping_sets, or partition_by when empty) before target_list.
+        if (is_agg) {
+          const auto& gkeys = s->expr.grouping_sets.empty()
+                                  ? s->expr.partition_by
+                                  : s->expr.grouping_sets;
+          for (size_t i = 0; i < gkeys.size(); ++i) {
+            const Expr& g = gkeys[i];
+            if (!g || (rd::IsCol(g) && rd::ColOf(g).name == "*")) {
+              return std::nullopt;
+            }
+            if (rd::IsCol(g)) {
+              if (IdentifierEquals(rd::ColOf(g).name, name)) {
+                defs.push_back(&g);
+              }
+            } else if (IdentifierEquals("group_key_" + std::to_string(i),
+                                        name)) {
+              return std::nullopt;
             }
           }
         }
-        if (defs.size() > 1 && rg::all_of(defs, [&](const Expr* d) {
-              return *d && *defs.front() &&
-                     (*d)->ToString() == (*defs.front())->ToString();
+        for (size_t i = 0; i < s->expr.target_list.size(); ++i) {
+          const NE& t = s->expr.target_list[i];
+          if (!t.expression || (rd::IsCol(t.expression) &&
+                                rd::ColOf(t.expression).name == "*")) {
+            return std::nullopt;
+          }
+          if (!t.name.empty()) {
+            if (t.name.find('.') != Str::npos) {
+              if (IdentifierEquals(t.name, name) ||
+                  IdentifierEquals(Col(t.name).name, name)) {
+                return std::nullopt;
+              }
+            } else if (IdentifierEquals(t.name, name)) {
+              defs.push_back(&t.expression);
+            }
+            continue;
+          }
+          const Str eff_name = rd::IsCol(t.expression)
+                                   ? rd::ColOf(t.expression).name
+                                   : "$col" + std::to_string(i);
+          if (!IdentifierEquals(eff_name, name)) {
+            continue;
+          }
+          // AggregationPlan::GenerateSchema leaves unnamed targets unnamed
+          // (only a matching pass-through grouping key already in `defs`
+          // exposes the name); fail closed otherwise.
+          if (is_agg && (!rd::IsCol(t.expression) || defs.empty())) {
+            return std::nullopt;
+          }
+          defs.push_back(&t.expression);
+        }
+        if (defs.size() > 1 && rd::IsCol(*defs.front()) &&
+            rg::all_of(defs, [&](const Expr* d) {
+              return rd::IsCol(*d) && rd::ColOf(*d) == rd::ColOf(*defs.front());
             })) {
           defs.resize(1);  // A pass-through grouping key listed twice.
         }
-        if (defs.size() > 1) {
+        if (defs.size() != 1) {
           return std::nullopt;
         }
-        if (defs.size() == 1) {
-          const LogicalNode* in =
-              s->kids.size() == 1 && s->kids[0] ? s->kids[0].get() : nullptr;
-          return CteExprArgType(m, *defs.front(), depth + 1, in);
-        }
+        const LogicalNode* in =
+            s->kids.size() == 1 && s->kids[0] ? s->kids[0].get() : nullptr;
+        return CteExprArgType(m, *defs.front(), depth + 1, in);
       }
-      const Column* cm = rd::LookupMemoCol(m, rd::ColOf(e));
+      const Column* cm = rd::LookupMemoCol(m, col);
       if (cm == nullptr || cm->IsVector()) {
         return std::nullopt;
       }

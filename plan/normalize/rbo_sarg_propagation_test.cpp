@@ -6651,5 +6651,190 @@ TEST(RboSargPropagationTest, CteDisjPushIgnoresActiveRewriteSchemaShadowing) {
   EXPECT_FALSE(live.HasValue());
 }
 
+TEST(RboSargPropagationTest, CteDisjPushRejectsShadowedScopedColumns) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using AT = AggregationType;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  const auto col = [](const char* name) {
+    return ColumnValueExp(ColumnName("p", name));
+  };
+  const auto out = [](const char* name) {
+    return ColumnValueExp(ColumnName("", name));
+  };
+  const auto one = [] { return ConstantValueExp(Value(int64_t{1})); };
+  const auto str = [](const char* s) { return ConstantValueExp(Value(s)); };
+  const auto gt0 = [](Expression e) {
+    return BinaryExpressionExp(std::move(e), BO::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{0})));
+  };
+  const auto count_k = [&] {
+    return AggregateExpressionExp(AT::kCount, col("k"));
+  };
+  const auto make_scan = [] {
+    return normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "p"},
+                                      {}, {"p"});
+  };
+  const auto run_case = [&](NodePtr scoped, const char* probe_name,
+                            bool on_having = false) {
+    cascades::Memo memo;
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "s"), ValueType::kVarChar)});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    Expression pred = gt0(out(probe_name));
+    NodePtr body;
+    if (on_having) {
+      scoped->expr.predicate = std::move(pred);
+      body = std::move(scoped);
+    } else {
+      body = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kSelection, .predicate = std::move(pred)},
+          std::move(scoped));
+    }
+    body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("k", col("k")),
+                           NamedExpression("total", one())}},
+        std::move(body));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(body));
+    std::vector<NodePtr> jkids;
+    for (const auto& [alias, key] :
+         {std::pair{"c1", int64_t{1}}, std::pair{"c2", int64_t{2}}}) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "c",
+                                                .cte_id = cid},
+                                             {}, {alias});
+      c->scan_filter =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(alias, "k")),
+                              BO::kEquals, ConstantValueExp(Value(key)));
+      jkids.push_back(std::move(c));
+    }
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "total")), BO::kEquals,
+               ColumnValueExp(ColumnName("c2", "total"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+    normalize::RboOptions opts;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "simplify_setops_unnest_cte") {
+        opts.disabled_passes.insert(name);
+      }
+    }
+
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    return (tree.root->rbo_flags & normalize::kRboCteDisjPushed) != 0;
+  };
+  const auto proj = [&](std::vector<NamedExpression> tl,
+                        NodePtr child = nullptr) {
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection, .target_list = std::move(tl)},
+        child ? std::move(child) : make_scan());
+  };
+  const auto agg =
+      [&](std::vector<NamedExpression> tl, std::vector<Expression> gsets,
+          std::vector<Expression> pby = {}, NodePtr child = nullptr) {
+        return normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kAggregation,
+               .target_list = std::move(tl),
+               .partition_by = std::move(pby),
+               .grouping_sets = std::move(gsets)},
+            child ? std::move(child) : make_scan());
+      };
+
+  const bool unnamed_shadow = run_case(
+      proj({NamedExpression("", col("s")), NamedExpression("s", one())}), "s");
+  const bool unnamed_safe =
+      run_case(proj({NamedExpression("", col("k"))}), "k");
+  const bool dollar_col_shadow = run_case(
+      proj({NamedExpression("", str("boom")), NamedExpression("$col0", one())}),
+      "$col0");
+  const bool dollar_col_ci = run_case(
+      proj({NamedExpression("", str("boom")), NamedExpression("$col0", one())}),
+      "$COL0");
+  const bool partition_by_shadow =
+      run_case(agg({NamedExpression("s", count_k())}, {}, {col("s")}), "s",
+               /*on_having=*/true);
+  const bool wildcard_target = run_case(
+      proj({NamedExpression("", col("*")), NamedExpression("s", one())}), "s");
+  const bool null_target = run_case(
+      proj({NamedExpression("x", Expression{}), NamedExpression("s", one())}),
+      "s");
+  const bool non_col_gkey =
+      run_case(agg({NamedExpression("group_key_0", count_k())},
+                   {FunctionCallExp("lower", {col("s")})}),
+               "group_key_0", /*on_having=*/true);
+  const bool non_col_gkey_ci =
+      run_case(agg({NamedExpression("group_key_0", count_k())},
+                   {FunctionCallExp("lower", {col("s")})}),
+               "GROUP_KEY_0", /*on_having=*/true);
+  const bool non_col_gkey_other =
+      run_case(agg({NamedExpression("group_key_1", count_k())},
+                   {FunctionCallExp("lower", {col("s")})}),
+               "group_key_1", /*on_having=*/true);
+  const bool tostring_collision =
+      run_case(agg({NamedExpression("1", one())}, {out("1")}, {},
+                   proj({NamedExpression("k", col("k")),
+                         NamedExpression("1", col("s"))})),
+               "1");
+  const bool dup_bare_ci = run_case(
+      proj({NamedExpression("s", col("s")), NamedExpression("S", one())}), "s");
+  const bool dup_bare_diff_col = run_case(
+      proj({NamedExpression("s", col("s")), NamedExpression("s", col("k"))}),
+      "s");
+  const bool dotted_alias_shadow = run_case(
+      proj({NamedExpression("p.s", col("s")), NamedExpression("s", one())}),
+      "s");
+  const bool agg_unnamed_no_gkey =
+      run_case(agg({NamedExpression("", col("k"))}, {}), "k");
+  const bool agg_qual_vs_bare = run_case(
+      agg({NamedExpression("k", out("k")), NamedExpression("c", count_k())},
+          {col("k")}),
+      "k");
+  const bool agg_passthrough_ok = run_case(
+      agg({NamedExpression("k", col("k")), NamedExpression("c", count_k())},
+          {col("k")}),
+      "k");
+  const bool agg_partition_by_ok = run_case(
+      agg({NamedExpression("k", col("k")), NamedExpression("c", count_k())}, {},
+          {col("k")}),
+      "k");
+
+  for (const bool pushed :
+       {unnamed_shadow, dollar_col_shadow, dollar_col_ci, partition_by_shadow,
+        wildcard_target, null_target, non_col_gkey, non_col_gkey_ci,
+        tostring_collision, dup_bare_ci, dup_bare_diff_col, dotted_alias_shadow,
+        agg_unnamed_no_gkey, agg_qual_vs_bare}) {
+    EXPECT_FALSE(pushed);
+  }
+  EXPECT_TRUE(unnamed_safe);
+  EXPECT_TRUE(non_col_gkey_other);
+  EXPECT_TRUE(agg_passthrough_ok);
+  EXPECT_TRUE(agg_partition_by_ok);
+}
+
 }  // namespace
 }  // namespace tinylamb
