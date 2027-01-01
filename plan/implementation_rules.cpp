@@ -12984,9 +12984,22 @@ Alts ImplAggregation(const RuleArgs& a) {
         NEs restore;
         restore.reserve(orig_sc.ColumnCount());
         bool map_ok = (ssc.ColumnCount() == orig_sc.ColumnCount());
+        // Original key `perm[pi]` sits at stream slot `pi`; aggregates keep
+        // their slot. A name reference must resolve to exactly that slot:
+        // `Schema::Offset` returns the first match, so a shadowing column
+        // (mixed qualifiers, an aggregate alias equal to a key name) would
+        // otherwise silently duplicate one column and drop another.
+        std::vector<size_t> inv_perm(perm.size(), perm.size());
+        for (size_t pi = 0; pi < perm.size(); ++pi) {
+          if (perm[pi] < perm.size()) {
+            inv_perm[perm[pi]] = pi;
+          }
+        }
         for (size_t ci = 0; map_ok && ci < orig_sc.ColumnCount(); ++ci) {
           const CN& want = orig_sc.GetColumn(ci).Name();
-          if (ssc.Offset(want) < 0) {
+          const size_t slot = ci < perm.size() ? inv_perm[ci] : ci;
+          if (slot >= ssc.ColumnCount() ||
+              ssc.Offset(want) != static_cast<int>(slot)) {
             map_ok = false;
             break;
           }
