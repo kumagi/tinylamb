@@ -16558,5 +16558,483 @@ TEST_F(ImplementationRulesTest,
   EXPECT_TRUE(explores_eager_two_sided(200.0, 5.0, 200.0, 4.0));
 }
 
+TEST_F(ImplementationRulesTest,
+       HashJoinPrunesTransitiveKeysThroughAggMultiHopAndBothSides) {
+  auto make_leaf = [](const std::string& name, std::vector<Column> cols) {
+    return Plan(std::make_shared<ValuesPlan>(Schema(name, std::move(cols)),
+                                             std::vector<Row>{}));
+  };
+  auto and_all = [](std::vector<Expression> parts) {
+    Expression acc = std::move(parts.front());
+    for (size_t i = 1; i < parts.size(); ++i) {
+      acc = BinaryExpressionExp(std::move(acc), BinaryOperation::kAnd,
+                                std::move(parts[i]));
+    }
+    return acc;
+  };
+  auto run_join =
+      [](std::string_view rule_name, const Plan& lp, const Plan& rp,
+         Expression pred, const std::string& lr, const std::string& rr,
+         LogicalOperator op = LogicalOperator::kJoin, uint8_t jt = 0) {
+        Memo memo;
+        const GroupId root = memo.Build({lr, rr});
+        const GroupId gl = memo.EnsureGroup({lr});
+        const GroupId gr = memo.EnsureGroup({rr});
+        LogicalExpression le = memo.Get(root).expressions.front();
+        le.operation = op;
+        le.join_type = jt;
+        le.predicate = std::move(pred);
+        const std::vector<BestPlan> ch{
+            BestPlan{.plan = lp, .estimated_rows = 100.0, .group = gl},
+            BestPlan{.plan = rp, .estimated_rows = 100.0, .group = gr}};
+        return FindRule(rule_name).Apply(
+            memo, root, le, ch, PhysicalProperties{}, RuleContext::Empty());
+      };
+  auto hash_keys = [&](const Plan& lp, const Plan& rp, Expression pred,
+                       const std::string& lr = "l",
+                       const std::string& rr = "r") -> size_t {
+    const auto alts = run_join("hash_join", lp, rp, std::move(pred), lr, rr);
+    if (alts.empty()) {
+      return 0;
+    }
+    const auto* prod = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
+    return prod == nullptr ? size_t{0} : prod->LeftKeys().size();
+  };
+
+  const Plan t = make_leaf(
+      "t", {Column("id", ValueType::kInt64), Column("yr", ValueType::kInt64)});
+  const Plan mk = make_leaf("mk", {Column("movie_id", ValueType::kInt64)});
+  const Plan mi = make_leaf("mi", {Column("movie_id", ValueType::kInt64)});
+  const Plan a = make_leaf("a", {Column("k", ValueType::kInt64)});
+  const Plan b = make_leaf("b", {Column("k", ValueType::kInt64)});
+  const Plan c = make_leaf("c", {Column("k", ValueType::kInt64)});
+  const Plan d = make_leaf("d", {Column("k", ValueType::kInt64)});
+  const Plan x = make_leaf("x", {Column("z", ValueType::kInt64)});
+
+  const Plan t_mk = std::make_shared<ProductPlan>(
+      t, std::vector<ColumnName>{ColumnName("t", "id")}, mk,
+      std::vector<ColumnName>{ColumnName("mk", "movie_id")});
+  AggregatePayload pre_pl;
+  pre_pl.group_keys = {
+      NamedExpression("id", ColumnValueExp(ColumnName("t", "id"))),
+      NamedExpression("movie_id", ColumnValueExp(ColumnName("mk", "movie_id"))),
+      NamedExpression("yr", ColumnValueExp(ColumnName("t", "yr")))};
+  pre_pl.aggregates = {NamedExpression(
+      "$ea_cnt", AggregateExpressionExp(AggregationType::kCount, nullptr))};
+  pre_pl.estimated_groups = 100.0;
+  const Plan agg_t_mk =
+      std::make_shared<HashAggregatePlan>(t_mk, std::move(pre_pl));
+
+  const Expression j2_single = MakeEq("mi", "movie_id", "t", "id");
+  const Expression j2_dup =
+      and_all({j2_single, MakeEq("mi", "movie_id", "mk", "movie_id")});
+  const auto j2_s_alts =
+      run_join("hash_join", mi, agg_t_mk, j2_single, "mi", "agg");
+  const auto j2_d_alts =
+      run_join("hash_join", mi, agg_t_mk, j2_dup, "mi", "agg");
+  const auto mj_alts =
+      run_join("merge_join", mi, agg_t_mk, j2_dup, "mi", "agg");
+
+  ASSERT_FALSE(j2_s_alts.empty());
+  ASSERT_FALSE(j2_d_alts.empty());
+  const auto* j2_prod =
+      dynamic_cast<const ProductPlan*>(j2_d_alts[0].plan.get());
+  ASSERT_NE(j2_prod, nullptr);
+  EXPECT_EQ(j2_prod->LeftKeys().size(), 1U);
+  EXPECT_DOUBLE_EQ(j2_d_alts[0].estimated_rows, j2_s_alts[0].estimated_rows);
+  ASSERT_FALSE(mj_alts.empty());
+  const auto* mj = dynamic_cast<const MergeJoinPlan*>(mj_alts[0].plan.get());
+  ASSERT_NE(mj, nullptr);
+  EXPECT_EQ(mj->LeftKeys().size(), 1U);
+
+  // Multi-hop transitive 4-way chain ((a=b) JOIN c on b=c) JOIN d on a=d, c=d.
+  const Plan ab = std::make_shared<ProductPlan>(
+      a, std::vector<ColumnName>{ColumnName("a", "k")}, b,
+      std::vector<ColumnName>{ColumnName("b", "k")});
+  const Plan abc = std::make_shared<ProductPlan>(
+      ab, std::vector<ColumnName>{ColumnName("b", "k")}, c,
+      std::vector<ColumnName>{ColumnName("c", "k")});
+  EXPECT_EQ(hash_keys(abc, d,
+                      and_all({MakeEq("a", "k", "d", "k"),
+                               MakeEq("c", "k", "d", "k")})),
+            1U);
+
+  // Simultaneous equivalence on both join sides: a=b in L, c=d in R.
+  const Plan cd = std::make_shared<ProductPlan>(
+      c, std::vector<ColumnName>{ColumnName("c", "k")}, d,
+      std::vector<ColumnName>{ColumnName("d", "k")});
+  EXPECT_EQ(hash_keys(ab, cd,
+                      and_all({MakeEq("a", "k", "c", "k"),
+                               MakeEq("b", "k", "d", "k")})),
+            1U);
+
+  // Same-join cross-side transitivity (4 edges on 2x2 cols -> 3 kept).
+  const Plan lab = make_leaf(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Plan rcd = make_leaf(
+      "r", {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const Expression cycle =
+      and_all({MakeEq("l", "a", "r", "c"), MakeEq("l", "a", "r", "d"),
+               MakeEq("l", "b", "r", "c"), MakeEq("l", "b", "r", "d")});
+  EXPECT_EQ(hash_keys(lab, rcd, cycle), 3U);
+
+  // Selection over CrossJoin, Sort, Distinct, Limit, MergeJoin, and preserved
+  // outer-join sides.
+  const Plan sel_ab = std::make_shared<SelectionPlan>(
+      std::make_shared<ProductPlan>(a, b), MakeEq("a", "k", "b", "k"));
+  const Plan sort_ab = std::make_shared<SortPlan>(
+      ab, std::vector<SortKey>{SortKey{ColumnValueExp(ColumnName("a", "k")),
+                                       true, std::nullopt}});
+  const Plan dist_ab = std::make_shared<DistinctPlan>(ab);
+  const Plan lim_ab = std::make_shared<LimitPlan>(ab, 10, 0);
+  const Plan mj_ab = std::make_shared<MergeJoinPlan>(
+      a, std::vector<ColumnName>{ColumnName("a", "k")}, b,
+      std::vector<ColumnName>{ColumnName("b", "k")}, JoinKind::kInner);
+  const Plan loj_pres = std::make_shared<ProductPlan>(
+      ab, std::vector<ColumnName>{ColumnName("a", "k")}, x,
+      std::vector<ColumnName>{ColumnName("x", "z")}, HashJoinMode::kInMemory,
+      JoinKind::kLeftOuter);
+  const Plan roj_pres = std::make_shared<ProductPlan>(
+      x, std::vector<ColumnName>{ColumnName("x", "z")}, ab,
+      std::vector<ColumnName>{ColumnName("a", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kRightOuter);
+  const Expression ac_bc =
+      and_all({MakeEq("a", "k", "c", "k"), MakeEq("b", "k", "c", "k")});
+  EXPECT_EQ(hash_keys(sel_ab, c, ac_bc), 1U);
+  EXPECT_EQ(hash_keys(sort_ab, c, ac_bc), 1U);
+  EXPECT_EQ(hash_keys(dist_ab, c, ac_bc), 1U);
+  EXPECT_EQ(hash_keys(lim_ab, c, ac_bc), 1U);
+  EXPECT_EQ(hash_keys(mj_ab, c, ac_bc), 1U);
+  EXPECT_EQ(hash_keys(loj_pres, c, ac_bc), 1U);
+  EXPECT_EQ(hash_keys(roj_pres, c, ac_bc), 1U);
+
+  // FreeJoin inner child sharing var 0 across a and b.
+  const Schema ab_sc = a->GetSchema() + b->GetSchema();
+  const Plan fj = std::make_shared<FreeJoinPlan>(
+      std::vector<FreeJoinAtom>{FreeJoinAtom{.input = a,
+                                             .key_vars = {0},
+                                             .key_cols = {ColumnName("a", "k")},
+                                             .key_types = {ValueType::kInt64},
+                                             .key_is_unsigned = {0}},
+                                FreeJoinAtom{.input = b,
+                                             .key_vars = {0},
+                                             .key_cols = {ColumnName("b", "k")},
+                                             .key_types = {ValueType::kInt64},
+                                             .key_is_unsigned = {0}}},
+      std::vector<FreeJoinLevel>{
+          FreeJoinLevel{.vars = {0}, .cover_atom = 0, .probe_atoms = {1}}},
+      std::vector<FreeJoinOutputRef>{FreeJoinOutputRef{.atom = 0, .col = 0},
+                                     FreeJoinOutputRef{.atom = 1, .col = 0}},
+      1, nullptr, ab_sc, TableStatistics(ab_sc));
+  EXPECT_EQ(hash_keys(fj, c, ac_bc), 1U);
+
+  // Same exact DOUBLE kind and same explicit und:ci collation across all 3.
+  const Plan da = make_leaf("a", {Column("k", ValueType::kDouble)});
+  const Plan db_leaf = make_leaf("b", {Column("k", ValueType::kDouble)});
+  const Plan dc = make_leaf("c", {Column("k", ValueType::kDouble)});
+  const Plan dab = std::make_shared<ProductPlan>(
+      da, std::vector<ColumnName>{ColumnName("a", "k")}, db_leaf,
+      std::vector<ColumnName>{ColumnName("b", "k")});
+  EXPECT_EQ(hash_keys(dab, dc, ac_bc), 1U);
+
+  auto make_ci = [](const std::string& name) {
+    Column col("k", ValueType::kVarChar);
+    col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    return Plan(
+        std::make_shared<ValuesPlan>(Schema(name, {col}), std::vector<Row>{}));
+  };
+  const Plan ci_ab = std::make_shared<ProductPlan>(
+      make_ci("a"), std::vector<ColumnName>{ColumnName("a", "k")}, make_ci("b"),
+      std::vector<ColumnName>{ColumnName("b", "k")});
+  EXPECT_EQ(hash_keys(ci_ab, make_ci("c"), ac_bc), 1U);
+}
+
+TEST_F(ImplementationRulesTest, HashJoinPreservesNonTransitiveOuterAnd3VlKeys) {
+  auto make_leaf = [](const std::string& name, std::vector<Column> cols) {
+    return Plan(std::make_shared<ValuesPlan>(Schema(name, std::move(cols)),
+                                             std::vector<Row>{}));
+  };
+  auto and_all = [](std::vector<Expression> parts) {
+    Expression acc = std::move(parts.front());
+    for (size_t i = 1; i < parts.size(); ++i) {
+      acc = BinaryExpressionExp(std::move(acc), BinaryOperation::kAnd,
+                                std::move(parts[i]));
+    }
+    return acc;
+  };
+  auto run_hj = [](const Plan& lp, const Plan& rp, Expression pred,
+                   LogicalOperator op = LogicalOperator::kJoin, uint8_t jt = 0,
+                   bool mark_null_aware = false) {
+    Memo memo;
+    const GroupId root = memo.Build({"l", "r"});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = op;
+    le.join_type = jt;
+    le.predicate = std::move(pred);
+    le.mark_column = ColumnName("", "__mk");
+    le.mark_null_aware = mark_null_aware;
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = lp, .estimated_rows = 100.0, .group = gl},
+        BestPlan{.plan = rp, .estimated_rows = 100.0, .group = gr}};
+    return FindRule("hash_join")
+        .Apply(memo, root, le, ch, PhysicalProperties{}, RuleContext::Empty());
+  };
+  auto key_count = [&](const Plan& lp, const Plan& rp, Expression pred,
+                       LogicalOperator op = LogicalOperator::kJoin,
+                       uint8_t jt = 0, bool mark_null_aware = false) -> size_t {
+    const auto alts = run_hj(lp, rp, std::move(pred), op, jt, mark_null_aware);
+    if (alts.empty()) {
+      return 0;
+    }
+    const auto* prod = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
+    return prod == nullptr ? size_t{0} : prod->LeftKeys().size();
+  };
+
+  const Plan a = make_leaf("a", {Column("k", ValueType::kInt64)});
+  const Plan b = make_leaf("b", {Column("k", ValueType::kInt64)});
+  const Plan c = make_leaf("c", {Column("k", ValueType::kInt64)});
+  const Plan x = make_leaf("x", {Column("z", ValueType::kInt64)});
+  const Plan ab = std::make_shared<ProductPlan>(
+      a, std::vector<ColumnName>{ColumnName("a", "k")}, b,
+      std::vector<ColumnName>{ColumnName("b", "k")});
+  const Expression ac_bc =
+      and_all({MakeEq("a", "k", "c", "k"), MakeEq("b", "k", "c", "k")});
+
+  // Null-supplying sides of outer joins and FULL OUTER JOIN must NOT drop keys.
+  const Plan loj_null_side = std::make_shared<ProductPlan>(
+      x, std::vector<ColumnName>{ColumnName("x", "z")}, ab,
+      std::vector<ColumnName>{ColumnName("a", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kLeftOuter);
+  const Plan roj_null_side = std::make_shared<ProductPlan>(
+      ab, std::vector<ColumnName>{ColumnName("a", "k")}, x,
+      std::vector<ColumnName>{ColumnName("x", "z")}, HashJoinMode::kInMemory,
+      JoinKind::kRightOuter);
+  const Plan foj = std::make_shared<ProductPlan>(
+      a, std::vector<ColumnName>{ColumnName("a", "k")}, b,
+      std::vector<ColumnName>{ColumnName("b", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kFullOuter);
+  EXPECT_EQ(key_count(loj_null_side, c, ac_bc), 2U);
+  EXPECT_EQ(key_count(roj_null_side, c, ac_bc), 2U);
+  EXPECT_EQ(key_count(foj, c, ac_bc), 2U);
+
+  // IS NOT DISTINCT FROM (child or outer) must NOT drop keys.
+  auto ns_ab = std::make_shared<ProductPlan>(
+      a, std::vector<ColumnName>{ColumnName("a", "k")}, b,
+      std::vector<ColumnName>{ColumnName("b", "k")});
+  ns_ab->SetJoinNotes({true}, nullptr);
+  EXPECT_EQ(key_count(ns_ab, c, ac_bc), 2U);
+  const Expression ac_bc_ns = and_all(
+      {MakeEq("a", "k", "c", "k", BinaryOperation::kIsNotDistinctFrom),
+       MakeEq("b", "k", "c", "k", BinaryOperation::kIsNotDistinctFrom)});
+  EXPECT_EQ(key_count(ab, c, ac_bc_ns), 2U);
+
+  // Mismatched NUMERIC scale and FLOAT32 vs FLOAT64 must NOT drop keys.
+  Column n2("k", ValueType::kNumeric);
+  n2.SetNumericParameters(10, 2);
+  Column n4("k", ValueType::kNumeric);
+  n4.SetNumericParameters(10, 4);
+  const Plan n_ab = std::make_shared<ProductPlan>(
+      make_leaf("a", {n2}), std::vector<ColumnName>{ColumnName("a", "k")},
+      make_leaf("b", {n4}), std::vector<ColumnName>{ColumnName("b", "k")});
+  EXPECT_EQ(key_count(n_ab, make_leaf("c", {n2}), ac_bc), 2U);
+
+  Column f32("k", ValueType::kDouble);
+  f32.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+  Column f64("k", ValueType::kDouble);
+  const Plan f_ab = std::make_shared<ProductPlan>(
+      make_leaf("a", {f32}), std::vector<ColumnName>{ColumnName("a", "k")},
+      make_leaf("b", {f32}), std::vector<ColumnName>{ColumnName("b", "k")});
+  EXPECT_EQ(key_count(f_ab, make_leaf("c", {f64}), ac_bc), 2U);
+
+  // One-side-only equality (`b.x = b.y` without `a.x = a.y`) stays 2 keys.
+  const Plan axy = make_leaf(
+      "a", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Plan bxy = std::make_shared<SelectionPlan>(
+      make_leaf("b", {Column("x", ValueType::kInt64),
+                      Column("y", ValueType::kInt64)}),
+      MakeEq("b", "x", "b", "y"));
+  EXPECT_EQ(key_count(axy, bxy,
+                      and_all({MakeEq("a", "x", "b", "x"),
+                               MakeEq("a", "y", "b", "y")})),
+            2U);
+
+  // 3VL joins: child-proven strict equality IS preserved (unlocks 1-key NAA),
+  // whereas cross-side 2x2 cycle on 2-valued LEFT OUTER/kMark drops to 3 keys
+  // and 3VL kNullAwareAnti / null-aware kMark refuses cross-side dropping.
+  EXPECT_EQ(key_count(ab, c, ac_bc, LogicalOperator::kAntiJoin,
+                      static_cast<uint8_t>(JoinKind::kNullAwareAnti)),
+            1U);
+  const Plan lab = make_leaf(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Plan rcd = make_leaf(
+      "r", {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const Expression cycle =
+      and_all({MakeEq("l", "a", "r", "c"), MakeEq("l", "a", "r", "d"),
+               MakeEq("l", "b", "r", "c"), MakeEq("l", "b", "r", "d")});
+  EXPECT_EQ(key_count(lab, rcd, cycle, LogicalOperator::kOuterJoin, 0), 3U);
+  EXPECT_EQ(key_count(lab, rcd, cycle, LogicalOperator::kJoin,
+                      static_cast<uint8_t>(JoinKind::kMark),
+                      /*mark_null_aware=*/false),
+            3U);
+  EXPECT_TRUE(run_hj(lab, rcd, cycle, LogicalOperator::kAntiJoin,
+                     static_cast<uint8_t>(JoinKind::kNullAwareAnti))
+                  .empty());
+  const auto na_mark_alts = run_hj(lab, rcd, cycle, LogicalOperator::kJoin,
+                                   static_cast<uint8_t>(JoinKind::kMark),
+                                   /*mark_null_aware=*/true);
+  ASSERT_EQ(na_mark_alts.size(), 1U);
+  const auto* na_mark_prod =
+      dynamic_cast<const ProductPlan*>(na_mark_alts[0].plan.get());
+  ASSERT_NE(na_mark_prod, nullptr);
+  EXPECT_TRUE(na_mark_prod->LeftKeys().empty());
+  ASSERT_NE(na_mark_prod->ResidualNote(), nullptr);
+  EXPECT_EQ(SplitConjuncts(na_mark_prod->ResidualNote()).size(), 4U);
+
+  // Correlated null-aware kMark emits a 1-key hash join on the null-safe
+  // correlation key and demotes plain `=` keys into ResidualNote(); keeping all
+  // 4 cycle conjuncts (instead of 3) verifies `allow_cross_transitive ==
+  // false`.
+  const Plan l_corr = make_leaf(
+      "l", {Column("corr", ValueType::kInt64), Column("a", ValueType::kInt64),
+            Column("b", ValueType::kInt64)});
+  const Plan r_corr = make_leaf(
+      "r", {Column("corr", ValueType::kInt64), Column("c", ValueType::kInt64),
+            Column("d", ValueType::kInt64)});
+  const Expression corr_cycle = and_all(
+      {MakeEq("l", "corr", "r", "corr", BinaryOperation::kIsNotDistinctFrom),
+       MakeEq("l", "a", "r", "c"), MakeEq("l", "a", "r", "d"),
+       MakeEq("l", "b", "r", "c"), MakeEq("l", "b", "r", "d")});
+  const auto corr_mark_alts =
+      run_hj(l_corr, r_corr, corr_cycle, LogicalOperator::kJoin,
+             static_cast<uint8_t>(JoinKind::kMark),
+             /*mark_null_aware=*/true);
+  ASSERT_FALSE(corr_mark_alts.empty());
+  const auto* corr_mark_prod =
+      dynamic_cast<const ProductPlan*>(corr_mark_alts[0].plan.get());
+  ASSERT_NE(corr_mark_prod, nullptr);
+  EXPECT_EQ(corr_mark_prod->LeftKeys().size(), 1U);
+  ASSERT_NE(corr_mark_prod->ResidualNote(), nullptr);
+  EXPECT_EQ(SplitConjuncts(corr_mark_prod->ResidualNote()).size(), 4U);
+
+  // IndexJoin with SetLookupRange: equality prefix (`k`) prunes 2 -> 1, while
+  // the appended range-bound column (`x`) must NOT be treated as an equality.
+  {
+    TransactionContext wtx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx, Schema("idx_r", {Column("k", ValueType::kInt64),
+                                               Column("x", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db_->CreateIndex(
+        wtx, "idx_r",
+        IndexSchema("idx_rkx", {0, 1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  TransactionContext rtx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rtbl, rtx.GetTable("idx_r"));
+  ASSERT_EQ(rtbl->IndexCount(), 1U);
+  const Plan l_ij = make_leaf(
+      "l", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Plan s_ij = make_leaf(
+      "s", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const TableStatistics r_ij_ts(rtbl->GetSchema());
+  auto ij = std::make_shared<ProductPlan>(
+      l_ij, std::vector<ColumnName>{ColumnName("l", "k")}, *rtbl,
+      rtbl->GetIndex(0), std::vector<ColumnName>{ColumnName("idx_r", "k")},
+      r_ij_ts);
+  ASSERT_TRUE(ij->SetLookupRange(1, ColumnName("l", "x"),
+                                 ColumnName("idx_r", "x"),
+                                 BinaryOperation::kLessThan));
+  EXPECT_EQ(key_count(ij, s_ij,
+                      and_all({MakeEq("l", "k", "s", "k"),
+                               MakeEq("idx_r", "k", "s", "k")})),
+            1U);
+  EXPECT_EQ(key_count(ij, s_ij,
+                      and_all({MakeEq("l", "x", "s", "x"),
+                               MakeEq("idx_r", "x", "s", "x")})),
+            2U);
+  ASSERT_SUCCESS(rtx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       AggregationPropagatesEquivalenceClassesAcrossGroupKeys) {
+  Memo memo;
+  const Schema st(
+      "t", {Column("id", ValueType::kInt64), Column("yr", ValueType::kInt64)});
+  const Schema smk("mk", {Column("movie_id", ValueType::kInt64)});
+  memo.SetTableSchemas({{"t", st}, {"mk", smk}});
+  (void)memo.Build({"t", "mk"});
+  const GroupId gt = memo.EnsureGroup({"t"});
+  const GroupId gmk = memo.EnsureGroup({"mk"});
+  const GroupId gj = memo.EnsureDerivedGroup({"t", "mk"}, "j");
+  ASSERT_TRUE(memo.AddExpression(
+      gj, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gt, gmk},
+                            .predicate = MakeEq("t", "id", "mk", "movie_id")}));
+  const std::vector<std::string> rels = {"t", "mk"};
+  const auto& child_lp = memo.Get(gj).logical_properties;
+  ASSERT_TRUE(child_lp.AreEqual("t.id", "mk.movie_id"));
+  ASSERT_EQ(child_lp.typed_equivalence_classes.size(), 1U);
+  const std::vector<cascades::LogicalChildView> kids{
+      {.props = &child_lp, .relations = &rels}};
+
+  // Implicit grouping keys (EagerAggOverJoin shape).
+  const LogicalExpression eager_agg{
+      .operation = LogicalOperator::kAggregation,
+      .children = {gj},
+      .target_list = {NamedExpression(
+          "$cnt", AggregateExpressionExp(AggregationType::kCount, nullptr))},
+      .grouping_sets = {ColumnValueExp(ColumnName("t", "id")),
+                        ColumnValueExp(ColumnName("mk", "movie_id")),
+                        ColumnValueExp(ColumnName("t", "yr"))}};
+  const auto eager_lp = cascades::DeriveNodeLogicalProperties(
+      memo, rels, Expression{}, eager_agg, kids);
+
+  EXPECT_TRUE(eager_lp.AreEqual("t.id", "mk.movie_id"));
+  EXPECT_FALSE(eager_lp.AreEqual("t.id", "t.yr"));
+  ASSERT_EQ(eager_lp.typed_equivalence_classes.size(), 1U);
+  EXPECT_EQ(eager_lp.typed_equivalence_classes[0].column_ids.size(), 2U);
+
+  // Explicit aliased grouping keys propagate without stale ColumnIds.
+  const LogicalExpression aliased_agg{
+      .operation = LogicalOperator::kAggregation,
+      .children = {gj},
+      .target_list = {
+          NamedExpression("gx", ColumnValueExp(ColumnName("t", "id"))),
+          NamedExpression("gy", ColumnValueExp(ColumnName("mk", "movie_id")))},
+      .grouping_sets = {ColumnValueExp(ColumnName("t", "id")),
+                        ColumnValueExp(ColumnName("mk", "movie_id"))}};
+  const auto aliased_lp = cascades::DeriveNodeLogicalProperties(
+      memo, rels, Expression{}, aliased_agg, kids);
+
+  EXPECT_TRUE(aliased_lp.AreEqual("gx", "gy"));
+  ASSERT_EQ(aliased_lp.typed_equivalence_classes.size(), 1U);
+  EXPECT_TRUE(aliased_lp.typed_equivalence_classes[0].column_ids.empty());
+
+  // Duplicating one source column or mismatching grouping_sets stays empty.
+  const LogicalExpression dup_agg{
+      .operation = LogicalOperator::kAggregation,
+      .children = {gj},
+      .target_list = {
+          NamedExpression("gx", ColumnValueExp(ColumnName("t", "id"))),
+          NamedExpression("gy", ColumnValueExp(ColumnName("t", "id")))},
+      .grouping_sets = {ColumnValueExp(ColumnName("t", "id")),
+                        ColumnValueExp(ColumnName("t", "id"))}};
+  const auto dup_lp = cascades::DeriveNodeLogicalProperties(
+      memo, rels, Expression{}, dup_agg, kids);
+
+  EXPECT_TRUE(dup_lp.equivalence_classes.empty());
+  EXPECT_TRUE(dup_lp.typed_equivalence_classes.empty());
+
+  LogicalExpression mismatched_agg = eager_agg;
+  mismatched_agg.partition_by = {ColumnValueExp(ColumnName("t", "id"))};
+  const auto mm_lp = cascades::DeriveNodeLogicalProperties(
+      memo, rels, Expression{}, mismatched_agg, kids);
+
+  EXPECT_TRUE(mm_lp.equivalence_classes.empty());
+  EXPECT_TRUE(mm_lp.typed_equivalence_classes.empty());
+}
+
 }  // namespace
 }  // namespace tinylamb

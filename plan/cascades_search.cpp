@@ -3696,6 +3696,7 @@ bool AccumulateLogicalProperties(
           size_t target_idx{0};
           bool has_target{false};
           bool is_double{false};
+          bool key_aliased{false};
         };
         std::vector<ProjectedBareKey> projected_bare_keys;
         const bool has_agg_target =
@@ -3782,7 +3783,8 @@ bool AccumulateLogicalProperties(
                   .out_name = out_name,
                   .target_idx = match_ti,
                   .has_target = match_ti < e.target_list.size(),
-                  .is_double = is_double});
+                  .is_double = is_double,
+                  .key_aliased = key_aliased});
             }
             aliased_gk.insert(std::move(out_name));
           } else {
@@ -3926,6 +3928,76 @@ bool AccumulateLogicalProperties(
             if (ck_ok && !mapped_ck.empty()) {
               emit_key_fds(mapped_ck, ck_has_double, skip_ck_targets);
               push_ck(std::move(mapped_ck));
+            }
+          }
+        }
+        // Single-grouping-set aggregation emits each output group from at least
+        // one matching input row, preserving strict column equalities among
+        // distinct projected bare-column grouping keys (e.g. eager pre-agg over
+        // an inner equi-join).
+        if (!has_mismatched_grouping && child_props != nullptr &&
+            projected_bare_keys.size() >= 2 &&
+            (!e.target_list.empty() || e.output_schema.ColumnCount() == 0)) {
+          const auto ec_key_usable = [&](const ProjectedBareKey& pb) {
+            return !(pb.has_target && e.output_schema.ColumnCount() > 0 &&
+                     !SchemaAliasOfTarget(e, pb.target_idx).empty());
+          };
+          for (const StrSet& cec : child_props->equivalence_classes) {
+            StrSet mapped;
+            std::vector<std::string_view> seen_raw;
+            for (const ProjectedBareKey& pb : projected_bare_keys) {
+              if (!ec_key_usable(pb) ||
+                  !SetMatches(cec, pb.raw_name, child_props->single_relation)) {
+                continue;
+              }
+              if (rg::none_of(seen_raw, [&](std::string_view prev) {
+                    return MatchPropCol(prev, pb.raw_name,
+                                        child_props->single_relation);
+                  })) {
+                seen_raw.push_back(pb.raw_name);
+              }
+              mapped.insert(pb.out_name);
+            }
+            if (seen_raw.size() >= 2) {
+              push_ec(std::move(mapped));
+            }
+          }
+          for (const TypedEquivalenceClass& tec :
+               child_props->typed_equivalence_classes) {
+            TypedEquivalenceClass mtec;
+            mtec.type = tec.type;
+            mtec.is_unsigned = tec.is_unsigned;
+            mtec.collation = tec.collation;
+            mtec.numeric_scale = tec.numeric_scale;
+            std::vector<std::string_view> seen_raw;
+            for (const ProjectedBareKey& pb : projected_bare_keys) {
+              if (!ec_key_usable(pb)) {
+                continue;
+              }
+              const bool in_tec =
+                  rg::any_of(tec.columns, [&](const std::string& tc_col) {
+                    return MatchPropCol(tc_col, pb.raw_name,
+                                        child_props->single_relation);
+                  });
+              if (!in_tec || Has(mtec.columns, pb.out_name)) {
+                continue;
+              }
+              if (rg::none_of(seen_raw, [&](std::string_view prev) {
+                    return MatchPropCol(prev, pb.raw_name,
+                                        child_props->single_relation);
+                  })) {
+                seen_raw.push_back(pb.raw_name);
+              }
+              mtec.columns.push_back(pb.out_name);
+              if (!pb.key_aliased) {
+                if (const auto cid = resolve_col_id(pb.out_name);
+                    cid && !Has(mtec.column_ids, *cid)) {
+                  mtec.column_ids.push_back(*cid);
+                }
+              }
+            }
+            if (seen_raw.size() >= 2) {
+              push_typed_ec(mtec);
             }
           }
         }

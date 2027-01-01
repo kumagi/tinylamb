@@ -294,105 +294,535 @@ Alt MkAlt(Plan p, double cost, double rows, std::optional<double> cc = {}) {
 Alts One(Plan p, double cost, double rows, std::optional<double> cc = {}) {
   return {MkAlt(std::move(p), cost, rows, cc)};
 }
-bool PredEnforcedByEquiJoin(const Plan& plan, int o1, int o2, int depth = 0) {
-  if (!plan || depth > 16 || o1 < 0 || o2 < 0 || o1 == o2) {
+constexpr size_t kMaxEquiDsuCols = 512;
+
+// Exact equivalence-domain compatibility for sound non-null-safe `=`
+// transitivity. Rejects NULL/ARRAY/STRUCT, cross-type/signedness/bool/vector
+// pairs, mixed VARCHAR collations, and mismatched DOUBLE/NUMERIC declared
+// kinds or NUMERIC scales.
+bool SameEquivJoinColumn(const Column& a, const Column& b) {
+  if (a.Type() == VT::kNull || a.Type() == VT::kArray ||
+      a.Type() == VT::kStruct || a.Type() != b.Type() ||
+      a.IsUnsigned() != b.IsUnsigned() || a.IsBool() != b.IsBool() ||
+      a.IsVector() != b.IsVector()) {
     return false;
   }
-  const PlanBase* cur = plan.get();
-  while (const auto* ren = dynamic_cast<const RelationRenamePlan*>(cur)) {
-    const Plan& src = ren->GetSource();
-    if (!src ||
-        src->GetSchema().ColumnCount() != ren->GetSchema().ColumnCount()) {
-      return false;
-    }
-    cur = src.get();
+  if (a.Type() == VT::kVarChar && a.GetCollation() != b.GetCollation()) {
+    return false;
   }
-  if (const auto* sel = dynamic_cast<const SelectionPlan*>(cur)) {
-    return PredEnforcedByEquiJoin(sel->Src(), o1, o2, depth + 1);
+  if ((a.Type() == VT::kDouble || a.Type() == VT::kNumeric) &&
+      a.GetDeclaredNumericKind() != b.GetDeclaredNumericKind()) {
+    return false;
   }
-  if (const auto* proj = dynamic_cast<const ProjectionPlan*>(cur)) {
-    const Plan& src = proj->GetSource();
-    if (!src || ToSz(o1) >= proj->Columns().size() ||
-        ToSz(o2) >= proj->Columns().size() ||
-        proj->Columns().size() != proj->GetSchema().ColumnCount()) {
-      return false;
-    }
-    const Schema& src_sc = src->GetSchema();
-    const auto map_col = [&](int out_off) -> int {
-      const Expr& e = proj->Columns()[ToSz(out_off)].expression;
-      if (!e || e->Type() != TT::kColumnValue) {
+  if (a.Type() == VT::kNumeric && a.NumericScale() != b.NumericScale()) {
+    return false;
+  }
+  return true;
+}
+
+int FindUniqueSchemaOffset(const Schema& sc, const CN& cn) {
+  int found = -1;
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    const CN& sc_cn = sc.GetColumn(i).Name();
+    const bool match = cn.schema.empty()
+                           ? IdentifierEquals(sc_cn.name, cn.name)
+                           : (IdentifierEquals(sc_cn.schema, cn.schema) &&
+                              IdentifierEquals(sc_cn.name, cn.name));
+    if (match) {
+      if (found >= 0) {
         return -1;
       }
-      const CN& cn = e->AsColumnValue().GetColumnName();
-      int found = -1;
-      for (size_t i = 0; i < src_sc.ColumnCount(); ++i) {
-        const CN& sc_cn = src_sc.GetColumn(i).Name();
-        const bool match =
-            cn.schema.empty() ? (sc_cn.name == cn.name) : (sc_cn == cn);
-        if (match) {
-          if (found >= 0) {
-            return -1;
-          }
-          found = static_cast<int>(i);
-        }
+      found = static_cast<int>(i);
+    }
+  }
+  return found;
+}
+
+struct EquiDsu {
+  std::vector<uint16_t> parent;
+  EquiDsu() = default;
+  explicit EquiDsu(size_t n) : parent(n) {
+    for (size_t i = 0; i < n; ++i) {
+      parent[i] = static_cast<uint16_t>(i);
+    }
+  }
+  size_t Find(size_t x) {
+    while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  }
+  bool Same(size_t a, size_t b) {
+    return a < parent.size() && b < parent.size() && Find(a) == Find(b);
+  }
+  void Unite(size_t a, size_t b) {
+    if (a >= parent.size() || b >= parent.size()) {
+      return;
+    }
+    const size_t ra = Find(a);
+    const size_t rb = Find(b);
+    if (ra != rb) {
+      parent[rb] = static_cast<uint16_t>(ra);
+    }
+  }
+};
+
+// Collects non-null-safe column equality classes (a = b strictly TRUE, so both
+// endpoints are non-NULL and non-NaN in one exact `SameEquivJoinColumn` domain)
+// guaranteed on every output row of `plan`.
+// Implements the child-equivalence side of
+// `lean/TinylambOpt/Optimizer/TransitiveEquivPredicatePushdownAndDupKeyDrop.lean`.
+EquiDsu CollectPlanEquiClasses(const Plan& plan,  // NOLINT(misc-no-recursion)
+                               int depth = 0) {
+  if (!plan || depth > 16) {
+    return {};
+  }
+  const Schema& sc = plan->GetSchema();
+  const size_t n = sc.ColumnCount();
+  if (n < 2 || n > kMaxEquiDsuCols) {
+    return {};
+  }
+  EquiDsu dsu(n);
+  const auto unite_checked = [&](size_t a, size_t b) {
+    if (a != b && a < n && b < n &&
+        SameEquivJoinColumn(sc.GetColumn(a), sc.GetColumn(b))) {
+      dsu.Unite(a, b);
+    }
+  };
+  const auto copy_prefix = [&](const Plan& child, size_t dst_offset) {
+    if (!child) {
+      return;
+    }
+    const size_t cn = child->GetSchema().ColumnCount();
+    if (dst_offset > n || cn > n - dst_offset || cn < 2 ||
+        cn > kMaxEquiDsuCols) {
+      return;
+    }
+    EquiDsu cd = CollectPlanEquiClasses(child, depth + 1);
+    if (cd.parent.size() != cn) {
+      return;
+    }
+    for (size_t i = 0; i < cn; ++i) {
+      const size_t r = cd.Find(i);
+      if (r != i) {
+        unite_checked(dst_offset + r, dst_offset + i);
       }
-      return found;
-    };
-    const int so1 = map_col(o1);
-    const int so2 = map_col(o2);
-    return PredEnforcedByEquiJoin(src, so1, so2, depth + 1);
-  }
-  const auto* prod = dynamic_cast<const ProductPlan*>(cur);
-  if (prod == nullptr || prod->RightIndex() != nullptr || !prod->Left() ||
-      (prod->Kind() != JK::kInner && prod->Kind() != JK::kSemi)) {
-    return false;
-  }
-  const Schema& lsc = prod->Left()->GetSchema();
-  const size_t ln = lsc.ColumnCount();
-  if (prod->Kind() == JK::kSemi) {
-    return prod->GetSchema().ColumnCount() == ln &&
-           PredEnforcedByEquiJoin(prod->Left(), o1, o2, depth + 1);
-  }
-  if (!prod->Right()) {
-    return false;
-  }
-  const Schema& rsc = prod->Right()->GetSchema();
-  const size_t total = ln + rsc.ColumnCount();
-  const size_t u1 = ToSz(o1);
-  const size_t u2 = ToSz(o2);
-  if (prod->GetSchema().ColumnCount() != total || u1 >= total || u2 >= total) {
-    return false;
-  }
-  if (u1 < ln && u2 < ln) {
-    return PredEnforcedByEquiJoin(prod->Left(), o1, o2, depth + 1);
-  }
-  if (u1 >= ln && u2 >= ln) {
-    return PredEnforcedByEquiJoin(prod->Right(), static_cast<int>(u1 - ln),
-                                  static_cast<int>(u2 - ln), depth + 1);
-  }
-  const int target_l = static_cast<int>(u1 < ln ? u1 : u2);
-  const int target_r = static_cast<int>((u1 < ln ? u2 : u1) - ln);
-  if (!prod->LeftKeys().empty() &&
-      prod->LeftKeys().size() == prod->RightKeys().size()) {
-    for (size_t i = 0; i < prod->LeftKeys().size(); ++i) {
-      if (i < prod->KeyNullSafe().size() && prod->KeyNullSafe()[i]) {
+    }
+  };
+  const auto copy_mapped = [&](const Plan& src, const NEs& cols, size_t count) {
+    if (!src || count < 2 || count > n || count > cols.size()) {
+      return;
+    }
+    const Schema& src_sc = src->GetSchema();
+    const size_t sn = src_sc.ColumnCount();
+    if (sn < 2 || sn > kMaxEquiDsuCols) {
+      return;
+    }
+    EquiDsu cd = CollectPlanEquiClasses(src, depth + 1);
+    if (cd.parent.size() != sn) {
+      return;
+    }
+    // Require distinct source offsets (`so != first_src[r]`) so duplicating an
+    // unconstrained column (`SELECT x AS a, x AS b`) never synthesizes `a = b`
+    // (which would drop a NULL/NaN-rejecting self-equality).
+    constexpr size_t kUnset = std::numeric_limits<size_t>::max();
+    std::vector<size_t> first_out(sn, kUnset);
+    std::vector<size_t> first_src(sn, kUnset);
+    for (size_t i = 0; i < count; ++i) {
+      const Expr& e = cols[i].expression;
+      if (!e || e->Type() != TT::kColumnValue) {
         continue;
       }
-      const int lo = lsc.Offset(prod->LeftKeys()[i]);
-      const int ro = rsc.Offset(prod->RightKeys()[i]);
-      if (lo == target_l && ro == target_r) {
-        const Column& lc = lsc.GetColumn(ToSz(lo));
-        const Column& rc = rsc.GetColumn(ToSz(ro));
-        if (lc.Type() == rc.Type() && lc.IsUnsigned() == rc.IsUnsigned() &&
-            lc.IsVector() == rc.IsVector() &&
-            (lc.Type() != VT::kVarChar ||
-             lc.GetCollation() == rc.GetCollation())) {
-          return true;
+      const int so =
+          FindUniqueSchemaOffset(src_sc, e->AsColumnValue().GetColumnName());
+      if (so < 0 || ToSz(so) >= sn) {
+        continue;
+      }
+      const size_t uso = ToSz(so);
+      const size_t r = cd.Find(uso);
+      if (first_out[r] == kUnset) {
+        first_out[r] = i;
+        first_src[r] = uso;
+      } else if (uso != first_src[r]) {
+        unite_checked(first_out[r], i);
+      }
+    }
+  };
+  const auto add_pred_eqs = [&](const Expr& pred) {
+    if (!pred) {
+      return;
+    }
+    for (const Expr& conj : SplitConjuncts(pred)) {
+      if (!conj || conj->Type() != TT::kBinaryExp ||
+          conj->AsBinaryExpression().Op() != BO::kEquals ||
+          !conj->AsBinaryExpression().Left() ||
+          conj->AsBinaryExpression().Left()->Type() != TT::kColumnValue ||
+          !conj->AsBinaryExpression().Right() ||
+          conj->AsBinaryExpression().Right()->Type() != TT::kColumnValue) {
+        continue;
+      }
+      const int o1 = FindUniqueSchemaOffset(
+          sc,
+          conj->AsBinaryExpression().Left()->AsColumnValue().GetColumnName());
+      const int o2 = FindUniqueSchemaOffset(
+          sc,
+          conj->AsBinaryExpression().Right()->AsColumnValue().GetColumnName());
+      if (o1 >= 0 && o2 >= 0) {
+        unite_checked(ToSz(o1), ToSz(o2));
+      }
+    }
+  };
+  const auto copy_binary_join = [&](const Plan& left, const Plan& right,
+                                    JK kind, const Cols* lk, const Cols* rk,
+                                    const Bools* ns) {
+    if (!left) {
+      return;
+    }
+    const Schema& lsc = left->GetSchema();
+    const size_t ln = lsc.ColumnCount();
+    const bool preserves_left = kind == JK::kInner || kind == JK::kLeftOuter ||
+                                kind == JK::kSemi || kind == JK::kAnti ||
+                                kind == JK::kNullAwareAnti ||
+                                kind == JK::kMark || kind == JK::kSingle;
+    if (kind == JK::kSemi || kind == JK::kAnti || kind == JK::kNullAwareAnti) {
+      if (n == ln) {
+        copy_prefix(left, 0);
+      }
+      return;
+    }
+    if (kind == JK::kMark) {
+      if (n == ln + 1) {
+        copy_prefix(left, 0);
+      }
+      return;
+    }
+    if (!right) {
+      return;
+    }
+    const Schema& rsc = right->GetSchema();
+    if (ln > n || rsc.ColumnCount() != n - ln) {
+      return;
+    }
+    if (preserves_left) {
+      copy_prefix(left, 0);
+    }
+    if (kind == JK::kInner || kind == JK::kRightOuter) {
+      copy_prefix(right, ln);
+    }
+    if (kind == JK::kInner && lk != nullptr && rk != nullptr &&
+        lk->size() == rk->size()) {
+      for (size_t i = 0; i < lk->size(); ++i) {
+        if (ns != nullptr && i < ns->size() && (*ns)[i]) {
+          continue;
+        }
+        const int lo = FindUniqueSchemaOffset(lsc, (*lk)[i]);
+        const int ro = FindUniqueSchemaOffset(rsc, (*rk)[i]);
+        if (lo >= 0 && ro >= 0) {
+          unite_checked(ToSz(lo), ln + ToSz(ro));
         }
       }
     }
+  };
+
+  const PlanBase* cur = plan.get();
+  switch (cur->NodeKind()) {
+    case PlanKind::kRelationRename: {
+      const auto& src =
+          static_cast<const RelationRenamePlan*>(cur)->GetSource();
+      if (src && src->GetSchema().ColumnCount() == n) {
+        copy_prefix(src, 0);
+      }
+      break;
+    }
+    case PlanKind::kSelection: {
+      const auto* sel = static_cast<const SelectionPlan*>(cur);
+      if (sel->Src() && sel->Src()->GetSchema().ColumnCount() == n) {
+        copy_prefix(sel->Src(), 0);
+        add_pred_eqs(sel->Predicate());
+      }
+      break;
+    }
+    case PlanKind::kProjection: {
+      const auto* proj = static_cast<const ProjectionPlan*>(cur);
+      if (proj->Columns().size() == n) {
+        copy_mapped(proj->GetSource(), proj->Columns(), n);
+      }
+      break;
+    }
+    case PlanKind::kAggregation: {
+      const auto* agg = static_cast<const AggregationPlan*>(cur);
+      // AggregationPlan represents a single grouping set (multi-set GROUPING
+      // SETS / ROLLUP / CUBE expand to UNION ALL before Cascades) and outputs
+      // `group_keys_` followed by `aggregates_`.
+      if (agg->GroupKeys().size() + agg->Aggregates().size() == n) {
+        copy_mapped(agg->Child(), agg->GroupKeys(), agg->GroupKeys().size());
+      }
+      break;
+    }
+    case PlanKind::kLimit: {
+      const auto& src = static_cast<const LimitPlan*>(cur)->Src();
+      if (src && src->GetSchema().ColumnCount() == n) {
+        copy_prefix(src, 0);
+      }
+      break;
+    }
+    case PlanKind::kSort: {
+      const auto& src = static_cast<const SortPlan*>(cur)->Child();
+      if (src && src->GetSchema().ColumnCount() == n) {
+        copy_prefix(src, 0);
+      }
+      break;
+    }
+    case PlanKind::kIncrementalSort: {
+      const auto& src = static_cast<const IncrementalSortPlan*>(cur)->Child();
+      if (src && src->GetSchema().ColumnCount() == n) {
+        copy_prefix(src, 0);
+      }
+      break;
+    }
+    case PlanKind::kTopN: {
+      const auto& src = static_cast<const TopNPlan*>(cur)->Child();
+      if (src && src->GetSchema().ColumnCount() == n) {
+        copy_prefix(src, 0);
+      }
+      break;
+    }
+    case PlanKind::kDistinct: {
+      const auto& src = static_cast<const DistinctPlan*>(cur)->Child();
+      if (src && src->GetSchema().ColumnCount() == n) {
+        copy_prefix(src, 0);
+      }
+      break;
+    }
+    case PlanKind::kSortDistinct: {
+      const auto& src = static_cast<const SortDistinctPlan*>(cur)->Child();
+      if (src && src->GetSchema().ColumnCount() == n) {
+        copy_prefix(src, 0);
+      }
+      break;
+    }
+    case PlanKind::kSample: {
+      const auto& src = static_cast<const SamplePlan*>(cur)->Child();
+      if (src && src->GetSchema().ColumnCount() <= n) {
+        copy_prefix(src, 0);
+      }
+      break;
+    }
+    case PlanKind::kWindow: {
+      const auto& src = static_cast<const WindowPlan*>(cur)->GetSource();
+      if (src && src->GetSchema().ColumnCount() <= n) {
+        copy_prefix(src, 0);
+      }
+      break;
+    }
+    case PlanKind::kProduct: {
+      const auto* prod = static_cast<const ProductPlan*>(cur);
+      if (prod->RightIndex() == nullptr) {
+        copy_binary_join(prod->Left(), prod->Right(), prod->Kind(),
+                         &prod->LeftKeys(), &prod->RightKeys(),
+                         &prod->KeyNullSafe());
+      } else if (prod->Left()) {
+        const JK kind = prod->Kind();
+        const Schema& lsc = prod->Left()->GetSchema();
+        const size_t ln = lsc.ColumnCount();
+        const bool preserves_left =
+            kind == JK::kInner || kind == JK::kLeftOuter || kind == JK::kSemi ||
+            kind == JK::kAnti || kind == JK::kNullAwareAnti ||
+            kind == JK::kMark || kind == JK::kSingle;
+        if (preserves_left && ln <= n) {
+          copy_prefix(prod->Left(), 0);
+        }
+        // Only the index-enforced lookup prefix is guaranteed by the IndexJoin
+        // itself (remaining conjuncts are enforced by any enclosing Selection).
+        if (kind == JK::kInner && prod->RightTable() != nullptr &&
+            prod->Lookup().has_value() &&
+            rg::none_of(prod->KeyNullSafe(), std::identity{})) {
+          const Schema& rphys = prod->RightTable()->GetSchema();
+          const Index& idx = *prod->RightIndex();
+          const auto& lk = *prod->Lookup();
+          if (ln <= n && rphys.ColumnCount() == n - ln &&
+              lk.left_columns.size() == lk.right_columns.size()) {
+            // Stop before `range_position`: `SetLookupRange` appends `<`/`<=`/
+            // `>`/`>=` bounds onto `left_columns`/`right_columns`.
+            const size_t eq_len =
+                std::min({lk.left_columns.size(), idx.sc_.key_.size(),
+                          lk.range_position.value_or(lk.left_columns.size())});
+            for (size_t i = 0; i < eq_len; ++i) {
+              const int lo = FindUniqueSchemaOffset(lsc, lk.left_columns[i]);
+              const int ro = FindUniqueSchemaOffset(rphys, lk.right_columns[i]);
+              if (lo < 0 || ro < 0) {
+                continue;
+              }
+              const size_t ulo = ToSz(lo);
+              const size_t uro = ToSz(ro);
+              const Column& lc = lsc.GetColumn(ulo);
+              const Column& rc = rphys.GetColumn(uro);
+              const bool l_ci =
+                  CollationOf(lc.GetCollation()) == Collation::kCaseInsensitive;
+              const bool idx_ci =
+                  idx.sc_.KeyCollation(i) == Collation::kCaseInsensitive;
+              if (l_ci == idx_ci &&
+                  IdentifierEquals(sc.GetColumn(ln + uro).Name().name,
+                                   rc.Name().name) &&
+                  SameEquivJoinColumn(lc, rc)) {
+                unite_checked(ulo, ln + uro);
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
+    case PlanKind::kMergeJoin: {
+      const auto* mj = static_cast<const MergeJoinPlan*>(cur);
+      copy_binary_join(mj->Left(), mj->Right(), mj->Kind(), &mj->LeftKeys(),
+                       &mj->RightKeys(), &mj->KeyNullSafe());
+      break;
+    }
+    case PlanKind::kBandJoin: {
+      const auto* bj = static_cast<const BandJoinPlan*>(cur);
+      copy_binary_join(bj->Left(), bj->Right(), bj->Kind(), nullptr, nullptr,
+                       nullptr);
+      break;
+    }
+    case PlanKind::kLateMaterializationJoin: {
+      const auto* lm = static_cast<const LateMaterializationJoinPlan*>(cur);
+      if (lm->Left() && lm->Left()->GetSchema().ColumnCount() <= n) {
+        const Schema& lsc = lm->Left()->GetSchema();
+        const size_t ln = lsc.ColumnCount();
+        copy_prefix(lm->Left(), 0);
+        const auto& rproj = lm->RightProjection();
+        if (lm->RightTable() != nullptr && lm->RightIndex() != nullptr &&
+            !lm->RightIndex()->sc_.HasCaseInsensitiveKey() &&
+            rproj.size() == n - ln &&
+            lm->LeftKeys().size() == lm->RightKeys().size()) {
+          const Schema& rphys = lm->RightTable()->GetSchema();
+          for (size_t i = 0; i < lm->LeftKeys().size(); ++i) {
+            const int lo = FindUniqueSchemaOffset(lsc, lm->LeftKeys()[i]);
+            const int ro = FindUniqueSchemaOffset(rphys, lm->RightKeys()[i]);
+            if (lo < 0 || ro < 0) {
+              continue;
+            }
+            const auto it = rg::find(rproj, static_cast<slot_t>(ro));
+            if (it == rproj.end()) {
+              continue;
+            }
+            const size_t out_r = ln + static_cast<size_t>(it - rproj.begin());
+            const Column& lc = lsc.GetColumn(ToSz(lo));
+            const Column& rc = rphys.GetColumn(ToSz(ro));
+            if (CollationOf(lc.GetCollation()) != Collation::kCaseInsensitive &&
+                IdentifierEquals(sc.GetColumn(out_r).Name().name,
+                                 rc.Name().name) &&
+                SameEquivJoinColumn(lc, rc)) {
+              unite_checked(ToSz(lo), out_r);
+            }
+          }
+        }
+      }
+      break;
+    }
+    case PlanKind::kFreeJoin: {
+      const auto* fj = static_cast<const FreeJoinPlan*>(cur);
+      const auto& atoms = fj->Atoms();
+      const auto& omap = fj->OutputMap();
+      if (atoms.empty() || omap.size() != n) {
+        break;
+      }
+      std::vector<size_t> base(atoms.size(), 0);
+      size_t total = 0;
+      bool fits = true;
+      for (size_t ai = 0; ai < atoms.size(); ++ai) {
+        if (!atoms[ai].input) {
+          fits = false;
+          break;
+        }
+        const size_t an = atoms[ai].input->GetSchema().ColumnCount();
+        if (an > kMaxEquiDsuCols || total > (kMaxEquiDsuCols * 2) - an) {
+          fits = false;
+          break;
+        }
+        base[ai] = total;
+        total += an;
+      }
+      if (!fits || total < 2) {
+        break;
+      }
+      EquiDsu adsu(total);
+      std::vector<const Column*> acols(total, nullptr);
+      for (size_t ai = 0; ai < atoms.size(); ++ai) {
+        const Schema& asc = atoms[ai].input->GetSchema();
+        for (size_t ci = 0; ci < asc.ColumnCount(); ++ci) {
+          acols[base[ai] + ci] = &asc.GetColumn(ci);
+        }
+        EquiDsu cd = CollectPlanEquiClasses(atoms[ai].input, depth + 1);
+        if (cd.parent.size() == asc.ColumnCount()) {
+          for (size_t ci = 0; ci < asc.ColumnCount(); ++ci) {
+            const size_t r = cd.Find(ci);
+            if (r != ci) {
+              adsu.Unite(base[ai] + r, base[ai] + ci);
+            }
+          }
+        }
+      }
+      constexpr size_t kUnset = std::numeric_limits<size_t>::max();
+      std::vector<size_t> var_rep(fj->NumVars(), kUnset);
+      for (size_t ai = 0; ai < atoms.size(); ++ai) {
+        const auto& atom = atoms[ai];
+        const Schema& asc = atom.input->GetSchema();
+        if (atom.key_vars.size() != atom.key_cols.size()) {
+          continue;
+        }
+        for (size_t ki = 0; ki < atom.key_vars.size(); ++ki) {
+          const size_t v = atom.key_vars[ki];
+          if (v >= var_rep.size()) {
+            continue;
+          }
+          const int co = FindUniqueSchemaOffset(asc, atom.key_cols[ki]);
+          if (co < 0 || ToSz(co) >= asc.ColumnCount()) {
+            continue;
+          }
+          const size_t gid = base[ai] + ToSz(co);
+          if (var_rep[v] == kUnset) {
+            var_rep[v] = gid;
+          } else if (acols[var_rep[v]] != nullptr && acols[gid] != nullptr &&
+                     SameEquivJoinColumn(*acols[var_rep[v]], *acols[gid])) {
+            adsu.Unite(var_rep[v], gid);
+          }
+        }
+      }
+      std::vector<size_t> first_out(total, kUnset);
+      std::vector<size_t> first_src(total, kUnset);
+      for (size_t i = 0; i < n; ++i) {
+        const FreeJoinOutputRef ref = omap[i];
+        if (ref.atom >= atoms.size() ||
+            ref.col >= atoms[ref.atom].input->GetSchema().ColumnCount()) {
+          continue;
+        }
+        const size_t gid = base[ref.atom] + ref.col;
+        const size_t r = adsu.Find(gid);
+        if (first_out[r] == kUnset) {
+          first_out[r] = i;
+          first_src[r] = gid;
+        } else if (gid != first_src[r]) {
+          unite_checked(first_out[r], i);
+        }
+      }
+      add_pred_eqs(fj->Residual());
+      break;
+    }
+    default:
+      break;
   }
-  return false;
+  return dsu;
+}
+
+bool PredEnforcedByEquiJoin(const Plan& plan, int o1, int o2) {
+  if (!plan || o1 < 0 || o2 < 0 || o1 == o2) {
+    return false;
+  }
+  EquiDsu dsu = CollectPlanEquiClasses(plan);
+  return dsu.Same(ToSz(o1), ToSz(o2));
 }
 bool IsRedundantEquiJoinConj(const Plan& plan, const Schema& psc,
                              const Expr& conj) {
@@ -7697,10 +8127,59 @@ struct EquiSplit {
 EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
                         bool allow_ns, bool check_coll,
                         const Plan& lplan = nullptr,
-                        const Plan& rplan = nullptr) {
+                        const Plan& rplan = nullptr,
+                        bool allow_cross_transitive = true) {
   EquiSplit out;
   const Exprs all = SplitConjuncts(pred);
   StrSet seen;
+  const size_t ln = lsc.ColumnCount();
+  const size_t rn = rsc.ColumnCount();
+  bool dsu_ready = false;
+  bool has_non_ns = false;
+  EquiDsu ldsu;
+  EquiDsu rdsu;
+  EquiDsu cross_dsu;
+  auto init_dsu = [&]() {
+    dsu_ready = true;
+    if (lplan && lplan->GetSchema().ColumnCount() == ln) {
+      ldsu = CollectPlanEquiClasses(lplan);
+    }
+    if (rplan && rplan->GetSchema().ColumnCount() == rn) {
+      rdsu = CollectPlanEquiClasses(rplan);
+    }
+    // Cross-side transitivity is valid only when ON is 2-valued (TRUE vs
+    // NOT TRUE); for 3VL joins (kNullAwareAnti / null-aware kMark),
+    // `a=c AND a=d AND b=c AND b=d` differs between FALSE and UNKNOWN when
+    // `a IS NULL, b=1, c=1, d=2`.
+    if (allow_cross_transitive && ln <= kMaxEquiDsuCols &&
+        rn <= kMaxEquiDsuCols) {
+      cross_dsu = EquiDsu(ln + rn);
+      for (size_t i = 0; i < ldsu.parent.size(); ++i) {
+        const size_t r = ldsu.Find(i);
+        if (r != i) {
+          cross_dsu.Unite(r, i);
+        }
+      }
+      for (size_t i = 0; i < rdsu.parent.size(); ++i) {
+        const size_t r = rdsu.Find(i);
+        if (r != i) {
+          cross_dsu.Unite(ln + r, ln + i);
+        }
+      }
+      for (size_t j = 0; j < out.lcols.size(); ++j) {
+        if (out.null_safe[j]) {
+          continue;
+        }
+        const int jlo = lsc.Offset(out.lcols[j]);
+        const int jro = rsc.Offset(out.rcols[j]);
+        if (jlo >= 0 && jro >= 0 &&
+            SameEquivJoinColumn(lsc.GetColumn(ToSz(jlo)),
+                                rsc.GetColumn(ToSz(jro)))) {
+          cross_dsu.Unite(ToSz(jlo), ln + ToSz(jro));
+        }
+      }
+    }
+  };
   for (const Expr& conj : all) {
     CN lc, rc;
     BO op = BO::kEquals;
@@ -7714,41 +8193,58 @@ EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
       continue;
     }
     bool dup = false;
-    if (!ns) {
-      const int lo = lsc.Offset(lc);
-      const int ro = rsc.Offset(rc);
-      const auto same_var_coll = [](const Column& a, const Column& b) {
-        return a.Type() != VT::kVarChar || a.GetCollation() == b.GetCollation();
-      };
+    const int lo = !ns ? lsc.Offset(lc) : -1;
+    const int ro = !ns ? rsc.Offset(rc) : -1;
+    const bool same_ec_col =
+        !ns && lo >= 0 && ro >= 0 &&
+        SameEquivJoinColumn(lsc.GetColumn(ToSz(lo)), rsc.GetColumn(ToSz(ro)));
+    if (!ns && has_non_ns) {
       for (size_t j = 0; j < out.lcols.size(); ++j) {
         if (out.null_safe[j]) {
           continue;
         }
-        const int jlo = lsc.Offset(out.lcols[j]);
-        const int jro = rsc.Offset(out.rcols[j]);
-        if (lo == jlo && ro == jro) {
+        if (lo == lsc.Offset(out.lcols[j]) && ro == rsc.Offset(out.rcols[j])) {
           dup = true;
           break;
         }
-        if (ro == jro && lo >= 0 && jlo >= 0 && ro >= 0 && lplan &&
-            same_var_coll(lsc.GetColumn(ToSz(lo)), lsc.GetColumn(ToSz(jlo))) &&
-            same_var_coll(lsc.GetColumn(ToSz(lo)), rsc.GetColumn(ToSz(ro))) &&
-            PredEnforcedByEquiJoin(lplan, lo, jlo)) {
-          dup = true;
-          break;
+      }
+      if (!dup && same_ec_col) {
+        if (!dsu_ready) {
+          init_dsu();
         }
-        if (lo == jlo && ro >= 0 && jro >= 0 && lo >= 0 && rplan &&
-            same_var_coll(rsc.GetColumn(ToSz(ro)), rsc.GetColumn(ToSz(jro))) &&
-            same_var_coll(lsc.GetColumn(ToSz(lo)), rsc.GetColumn(ToSz(ro))) &&
-            PredEnforcedByEquiJoin(rplan, ro, jro)) {
-          dup = true;
-          break;
+        if (!cross_dsu.parent.empty()) {
+          dup = cross_dsu.Same(ToSz(lo), ln + ToSz(ro));
+        } else {
+          for (size_t j = 0; j < out.lcols.size(); ++j) {
+            if (out.null_safe[j]) {
+              continue;
+            }
+            const int jlo = lsc.Offset(out.lcols[j]);
+            const int jro = rsc.Offset(out.rcols[j]);
+            if (jlo < 0 || jro < 0) {
+              continue;
+            }
+            const bool l_same = lo == jlo || ldsu.Same(ToSz(lo), ToSz(jlo));
+            const bool r_same = ro == jro || rdsu.Same(ToSz(ro), ToSz(jro));
+            if (l_same && r_same &&
+                SameEquivJoinColumn(lsc.GetColumn(ToSz(jlo)),
+                                    rsc.GetColumn(ToSz(jro)))) {
+              dup = true;
+              break;
+            }
+          }
         }
       }
     }
     seen.insert(conj->ToString());
     if (dup) {
       continue;
+    }
+    if (!ns) {
+      has_non_ns = true;
+      if (dsu_ready && same_ec_col && !cross_dsu.parent.empty()) {
+        cross_dsu.Unite(ToSz(lo), ln + ToSz(ro));
+      }
     }
     out.lcols.push_back(lc);
     out.rcols.push_back(rc);
@@ -8942,7 +9438,8 @@ Expr SafePrefixBeforeThrowingConjunct(const Expr& pred, const Schema& joined_sc,
 EquiSplit SplitNonInnerEquiJoin(const Expr& pred, const Schema& lsc,
                                 const Schema& rsc, bool include_null_safe,
                                 bool require_compatible, const Plan& lp,
-                                const Plan& rp) {
+                                const Plan& rp,
+                                bool allow_cross_transitive = true) {
   EquiSplit eq;
   if (!pred) {
     return eq;
@@ -8952,7 +9449,7 @@ EquiSplit SplitNonInnerEquiJoin(const Expr& pred, const Schema& lsc,
       SafePrefixBeforeThrowingConjunct(pred, lsc + rsc, &suffix_residuals);
   if (safe_prefix) {
     eq = SplitEquiJoin(safe_prefix, lsc, rsc, include_null_safe,
-                       require_compatible, lp, rp);
+                       require_compatible, lp, rp, allow_cross_transitive);
   }
   eq.residuals.insert(eq.residuals.end(), suffix_residuals.begin(),
                       suffix_residuals.end());
@@ -9447,11 +9944,14 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   // Non-INNER ON contract (R-JOIN-02): do not extract equi-keys past an
   // earlier conjunct that may throw, so hash/merge/lookup joins never skip
   // an error that OocLazyCrossJoinSource raises on the same row pair.
+  const bool allow_cross_transitive =
+      kind != JK::kNullAwareAnti && !(kind == JK::kMark && mark_null_aware);
   EquiSplit eq =
       (kind != JK::kInner && pred)
           ? SplitNonInnerEquiJoin(pred, lsc, rsc, true, false, left.plan,
-                                  right.plan)
-          : SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan);
+                                  right.plan, allow_cross_transitive)
+          : SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan,
+                          allow_cross_transitive);
   const EquiSplit orig_eq = eq;
   NEs extra_left, extra_right;
   std::vector<JoinSafeKeyGuard> safe_guards;
@@ -10662,11 +11162,12 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
                           GroupId lgrp = c::kInvalidGroup,
                           GroupId rgrp = c::kInvalidGroup) {
   const Expr pred = cond.value_or(nullptr);
+  const bool allow_cross_transitive = kind != JK::kNullAwareAnti;
   EquiSplit eq =
       (kind != JK::kInner && pred)
           ? SplitNonInnerEquiJoin(pred, left.plan->GetSchema(),
                                   right.plan->GetSchema(), true, true,
-                                  left.plan, right.plan)
+                                  left.plan, right.plan, allow_cross_transitive)
           : SplitEquiJoin(pred, left.plan->GetSchema(), right.plan->GetSchema(),
                           true, true, left.plan, right.plan);
   if (eq.equi.empty()) {
@@ -10928,7 +11429,7 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
   if (is_null_aware_anti) {
     const EquiSplit naa_eq = SplitNonInnerEquiJoin(
         pred, left.plan->GetSchema(), right.plan->GetSchema(), true, false,
-        left.plan, right.plan);
+        left.plan, right.plan, /*allow_cross_transitive=*/false);
     const bool any_ns = rg::any_of(naa_eq.null_safe, [](bool b) { return b; });
     naa_hash_ineligible =
         naa_eq.equi.size() != 1 || any_ns || !naa_eq.residuals.empty();
@@ -17142,8 +17643,11 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
   const BP& right = children[1];
   const Schema& lsc = left.plan->GetSchema();
   const Schema& rsc = right.plan->GetSchema();
-  const EquiSplit eq =
-      SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan);
+  const bool allow_cross_transitive =
+      kind != JK::kNullAwareAnti &&
+      !(kind == JK::kMark && expr.mark_null_aware);
+  const EquiSplit eq = SplitEquiJoin(pred, lsc, rsc, true, false, left.plan,
+                                     right.plan, allow_cross_transitive);
   const auto is_redundant_nn = [&](const Expr& conj) {
     if (!conj || conj->Type() != TT::kUnaryExp) {
       return false;
