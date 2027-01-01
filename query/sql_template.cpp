@@ -1350,8 +1350,7 @@ struct SqlScanner {
     const bool should_upper =
         !up.empty() &&
         ((IsReservedSqlKeyword(up) && !after_as) || is_stmt_lead_kw ||
-         followed_by_str || (is_decimal_kw && after_as) || is_offset_clause ||
-         up == "ASSERT_ROWS_MODIFIED");
+         followed_by_str || is_offset_clause || up == "ASSERT_ROWS_MODIFIED");
     out.fingerprint.append(should_upper ? up : raw);
     EmitRaw(raw);
     last_non_trivia_end = i;

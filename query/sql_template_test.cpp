@@ -2581,5 +2581,71 @@ TEST(SqlTemplateTest, Opt27ParamTypesSignatureDistinguishesValueMetadata) {
   db->DeleteAll();
 }
 
+TEST(SqlTemplateTest, Opt27DecimalAndNumericAliasesPreserveCasing) {
+  const SqlTemplate n_low =
+      ExtractSqlTemplate("SELECT * FROM (SELECT 1 AS numeric) t;");
+  const SqlTemplate n_up =
+      ExtractSqlTemplate("SELECT * FROM (SELECT 2 AS NUMERIC) t;");
+  const SqlTemplate d_low =
+      ExtractSqlTemplate("SELECT * FROM (SELECT 1 AS decimal) t;");
+  const SqlTemplate d_up =
+      ExtractSqlTemplate("SELECT * FROM (SELECT 2 AS DECIMAL) t;");
+  const SqlTemplate cast_up = ExtractSqlTemplate(
+      "SELECT CAST(x AS NUMERIC(10, 2)) FROM t WHERE a = 1;");
+  const SqlTemplate cast_low = ExtractSqlTemplate(
+      "SELECT CAST(x AS numeric(10, 2)) FROM t WHERE a = 2;");
+  const SqlTemplate cast_bare =
+      ExtractSqlTemplate("SELECT CAST(x AS NUMERIC) FROM t WHERE a = 1;");
+
+  EXPECT_EQ(n_low.fingerprint, "SELECT * FROM (SELECT 0 AS numeric) t;");
+  EXPECT_EQ(n_up.fingerprint, "SELECT * FROM (SELECT 0 AS NUMERIC) t;");
+  EXPECT_NE(n_low.fingerprint, n_up.fingerprint);
+  EXPECT_EQ(d_low.fingerprint, "SELECT * FROM (SELECT 0 AS decimal) t;");
+  EXPECT_EQ(d_up.fingerprint, "SELECT * FROM (SELECT 0 AS DECIMAL) t;");
+  EXPECT_NE(d_low.fingerprint, d_up.fingerprint);
+  EXPECT_TRUE(cast_up.templatable);
+  EXPECT_EQ(cast_up.fingerprint,
+            "SELECT CAST(x AS NUMERIC(10, 2)) FROM t WHERE a = 0;");
+  EXPECT_TRUE(cast_low.templatable);
+  EXPECT_EQ(cast_low.fingerprint,
+            "SELECT CAST(x AS numeric(10, 2)) FROM t WHERE a = 0;");
+  EXPECT_TRUE(cast_bare.templatable);
+  EXPECT_EQ(cast_bare.fingerprint,
+            "SELECT CAST(x AS NUMERIC) FROM t WHERE a = 0;");
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  auto db_or = Database::Create("sql_template_opt27_alias-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+  auto run_check = [&](std::string_view sql, std::string_view expected_col,
+                       int64_t expected_val) {
+    auto res = engine.Execute(ctx, sql);
+    ASSERT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    ASSERT_EQ(q.GetStatus(), Status::kSuccess) << sql << ": " << q.GetStatus();
+    ASSERT_EQ(engine.ResultColumnNames().size(), 1U) << sql;
+    EXPECT_EQ(engine.ResultColumnNames()[0], expected_col) << sql;
+    ASSERT_EQ(rows.size(), 1U) << sql;
+    EXPECT_EQ(rows[0][0], Value(expected_val)) << sql;
+  };
+
+  run_check("SELECT * FROM (SELECT 1 AS numeric) t;", "numeric", 1);
+  run_check("SELECT * FROM (SELECT 2 AS NUMERIC) t;", "NUMERIC", 2);
+  run_check("SELECT * FROM (SELECT 3 AS decimal) t;", "decimal", 3);
+  run_check("SELECT * FROM (SELECT 4 AS DECIMAL) t;", "DECIMAL", 4);
+  run_check("SELECT * FROM (SELECT 5 AS numeric) t;", "numeric", 5);
+  run_check("SELECT * FROM (SELECT 6 AS DECIMAL) t;", "DECIMAL", 6);
+
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb
