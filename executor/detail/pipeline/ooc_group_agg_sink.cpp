@@ -27721,8 +27721,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
             }
             // The pessimistic unmerged sum did not fit upfront; admit dynamic
-            // wave-by-wave reservation if the largest single partition fits,
-            // releasing deduplicated savings after each wave completes.
+            // wave-by-wave reservation only when the sound per-partition lower
+            // bound fits (each merged partition stays resident across waves
+            // with at least its largest contributor's distinct groups and arena
+            // bytes, while `dynamic_wide_bytes` accumulates across waves),
+            // avoiding speculative waves that must roll back and inflate peak.
             std::sort(active_parts.begin(),
                       active_parts.begin() + num_active_parts,
                       [&](size_t a, size_t b) {
@@ -27731,8 +27734,72 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                         if (ca != cb) return ca > cb;
                         return a < b;
                       });
+            auto min_body_for = [&](size_t part_id) noexcept -> Wide {
+              size_t best_ai = 0;
+              size_t best_n = 0;
+              for (size_t wi = 0; wi < num_active; ++wi) {
+                const size_t cnt = buckets[wi].Slice(part_id).size();
+                if (cnt > best_n) {
+                  best_n = cnt;
+                  best_ai = wi;
+                }
+              }
+              if (best_n == 0) return 0;
+              const auto& csrc = *workers_[active_indices[best_ai]]->compact_;
+              const size_t raw_group_bytes =
+                  CompactState::GroupBytes(csrc.ng,
+                                           csrc.state_layout.record_bytes) -
+                  sizeof(uint32_t);
+              const Wide row_bytes = Wide{raw_group_bytes} +
+                                     Wide{static_cast<size_t>(std::popcount(
+                                         part_str_mask[part_id]))} *
+                                         sizeof(CompactState::CompactStringKey);
+              return Wide{best_n} * row_bytes +
+                     buckets[best_ai].arena_bytes[part_id];
+            };
+            Wide prefix_min_body = 0;
+            Wide prefix_wide = 0;
+            Wide min_peak_with_wide = 0;
+            Wide min_peak_grant = 0;
+            for (size_t i = 0; i < num_active_parts; ++i) {
+              const size_t part_id = active_parts[i];
+              const Wide step_grant =
+                  prefix_min_body + costs[part_id] + wide_costs[part_id];
+              min_peak_grant = std::max(min_peak_grant, step_grant);
+              min_peak_with_wide =
+                  std::max(min_peak_with_wide, prefix_wide + step_grant);
+              prefix_min_body += min_body_for(part_id);
+              prefix_wide += wide_costs[part_id];
+            }
+            const Wide base_used =
+                Wide{total_partial_bytes} + scratch.HeldBytes();
+            bool can_fit = (base_used + min_peak_with_wide <= SIZE_MAX) &&
+                           (min_peak_grant <= SIZE_MAX);
+            if (can_fit) {
+              const size_t need_peak =
+                  static_cast<size_t>(base_used + min_peak_with_wide);
+              const size_t need_grant = static_cast<size_t>(min_peak_grant);
+              if (can_grow_merge_budget()) {
+                if ((merge_budget > 0 && need_peak > merge_budget) ||
+                    need_grant > 0) {
+                  can_fit = TryGrowOperatorBudget(ctx, &merge_budget, need_peak,
+                                                  need_grant,
+                                                  /*geometric=*/false);
+                }
+              } else {
+                if (merge_budget > 0 && need_peak > merge_budget) {
+                  can_fit = false;
+                }
+                if (can_fit && !ctx->grant.Unlimited()) {
+                  const size_t granted = ctx->grant.GrantedBytes();
+                  const size_t used = ctx->grant.UsedBytes();
+                  const size_t avail = granted > used ? (granted - used) : 0;
+                  can_fit = need_grant <= avail;
+                }
+              }
+            }
             const size_t p0 = active_parts[0];
-            if (reserve_with_wide(costs[p0], wide_costs[p0])) {
+            if (can_fit && reserve_with_wide(costs[p0], wide_costs[p0])) {
               scratch.Release(static_cast<size_t>(costs[p0]));
               scratch.FlushUnusedCache();
               dynamic_stream_waves = true;
@@ -28086,7 +28153,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
               local->ResetDense();
               std::vector<CompactState::BucketEntry>().swap(local->buckets);
-              if (shrink_if_sparse && local->Size() * 2 < sum_len) {
+              if (shrink_if_sparse && local->Size() * 2 <= sum_len) {
                 (void)RunAllocSafe([&]() -> Status {
                   local->keys.shrink_to_fit();
                   local->str_keys.shrink_to_fit();
