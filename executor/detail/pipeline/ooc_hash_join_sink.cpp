@@ -17975,6 +17975,7 @@ struct OocAdaptiveHashProbeSource::HybridGraceProbeState {
     bool early_stop{false};
     bool buckets_flushed{false};
     bool worker_released{false};
+    Status fatal_error{Status::kSuccess};
   };
 
   // Serial hybrid state (used when `grace_hybrid_parallel_ == false`).
@@ -18452,6 +18453,10 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
   auto drain_lane = [&](size_t lane_idx, HybridGraceProbeState::Lane& lane,
                         bool* fatal_out) -> StatusOr<bool> {
     *fatal_out = false;
+    if (!lane.fatal_error.ok()) {
+      *fatal_out = true;
+      return lane.fatal_error;
+    }
     if (lane.done.load(std::memory_order_relaxed)) {
       return false;
     }
@@ -18507,11 +18512,27 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
       ReleaseCache(CachePtr(lane.cache));
     };
 
+    auto fail_lane = [&](Status st) noexcept -> Status {
+      *fatal_out = true;
+      if (lane.fatal_error.ok()) {
+        lane.fatal_error = st;
+      }
+      lane.probe_state.Reset();
+      lane.p0_rows.clear();
+      lane.p0_cursor = 0;
+      lane.probe_eof = true;
+      lane.scratch.Reset();
+      ResetWireTile(ctx, lane.arena, lane.tile, /*release=*/true);
+      lane.ReleaseUpstreamWorker(probe_source_.get(), lane_idx);
+      lane.done.store(true, std::memory_order_release);
+      // Do not decrement `hs.remaining_lanes`: a failed lane must prevent any
+      // sibling worker from entering `FinishHybridGraceParallel`.
+      return st;
+    };
     ScopeExit release_on_fatal([&]() noexcept {
-      if (*fatal_out) {
-        lane.scratch.Reset();
-        ResetWireTile(ctx, lane.arena, lane.tile, /*release=*/true);
-        lane.ReleaseUpstreamWorker(probe_source_.get(), lane_idx);
+      if (*fatal_out && !lane.done.load(std::memory_order_relaxed)) {
+        (void)fail_lane(
+            StatusError(Sc::kRuntimeError, "Grace hybrid lane fatal error"));
       }
     });
     JoinOutTile out_b(arena, max_rows);
@@ -18521,8 +18542,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
     }
     for (size_t iter = 0; out_b.Size() < row_cap; ++iter) {
       if (const Status cst = PollCancel(ctx, iter); !cst.ok()) {
-        *fatal_out = true;
-        return cst;
+        return fail_lane(cst);
       }
       if (!lane.probe_state.active) {
         if (lane.p0_cursor >= lane.p0_rows.size() && !out_b.Empty()) {
@@ -18533,8 +18553,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
         }
         while (lane.p0_cursor >= lane.p0_rows.size() && !lane.probe_eof) {
           if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
-            *fatal_out = true;
-            return cst;
+            return fail_lane(cst);
           }
           lane.scratch.Reset();
           ResetWireTile(ctx, lane.arena, lane.tile);
@@ -18553,8 +18572,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
             ReleaseCache(CachePtr(lane.cache));
             ResetWireTile(ctx, lane.arena, lane.tile, /*release=*/true);
             if (!fl_st.ok()) {
-              *fatal_out = true;
-              return fl_st;
+              return fail_lane(fl_st);
             }
             if (had_relief) {
               has_or = probe_source_->NextTileParallel(ctx, lane_idx,
@@ -18563,8 +18581,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
           }
           if (!has_or.HasValue()) {
             ResetWireTile(ctx, lane.arena, lane.tile, /*release=*/true);
-            *fatal_out =
-                (has_or.GetStatus().GetCode() != Sc::kMemoryLimitExceeded);
+            if (has_or.GetStatus().GetCode() != Sc::kMemoryLimitExceeded) {
+              return fail_lane(has_or.GetStatus());
+            }
             return has_or.GetStatus();
           }
           if (!has_or.Value()) {
@@ -18579,8 +18598,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
                 &lane.probe_eof, /*materialize_selection=*/true,
                 &lane.probe_ops_kernel);
             if (!op_st.ok()) {
-              *fatal_out = true;
-              return op_st;
+              return fail_lane(op_st);
             }
             if (lane.probe_eof) {
               lane.early_stop = true;
@@ -18592,8 +18610,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
           if (const Status gk_st =
                   CheckSafeKeyGuardsOnProbeTile(ctx, jc, lane.tile);
               !gk_st.ok()) {
-            *fatal_out = true;
-            return gk_st;
+            return fail_lane(gk_st);
           }
           const uint32_t n = lane.tile.Size();
           std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
@@ -18603,8 +18620,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
                 RunAllocSafe([&]() { lane.hashes.resize(n); },
                              "Grace hybrid probe hash alloc failed");
             if (!ha_st.ok()) {
-              *fatal_out = true;
-              return ha_st;
+              return fail_lane(ha_st);
             }
             hptr = lane.hashes.data();
           }
@@ -18632,9 +18648,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
               },
               "Grace hybrid p0 index alloc failed");
           if (!p0_st.ok()) {
-            lane.p0_rows.clear();
-            *fatal_out = true;
-            return p0_st;
+            return fail_lane(p0_st);
           }
           uint64_t rejected = 0;
           const GraceSwcScatterInput swc_input{
@@ -18649,9 +18663,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
               ctx, CachePtr(lane.cache), lane.tile, swc_input,
               lane.buckets.batch_cap, lane.buckets.total_cap);
           if (!ap_st.ok()) {
-            lane.p0_rows.clear();
-            *fatal_out = true;
-            return ap_st;
+            return fail_lane(ap_st);
           }
           if (use_bloom) {
             pw.stats.dynamic_filter_probe_rows += n;
@@ -18665,8 +18677,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
             const Status fl_st = lane.buckets.Ref().FlushAll(
                 CachePtr(lane.cache), /*start=*/1, &ctx->grant);
             if (!fl_st.ok()) {
-              *fatal_out = true;
-              return fl_st;
+              return fail_lane(fl_st);
             }
             ReleaseCache(CachePtr(lane.cache));
             lane.buckets_flushed = true;
@@ -18692,10 +18703,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
       if (!step_st.ok()) {
         if (step_st.GetCode() == Sc::kMemoryLimitExceeded) {
           relieve_lane_writers();
-        } else {
-          *fatal_out = true;
+          return step_st;
         }
-        return step_st;
+        return fail_lane(step_st);
       }
     }
     if (out_b.Empty()) {
@@ -18708,10 +18718,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
     if (!fin_or.HasValue()) {
       if (fin_or.GetStatus().GetCode() == Sc::kMemoryLimitExceeded) {
         relieve_lane_writers();
-      } else {
-        *fatal_out = true;
+        return fin_or.GetStatus();
       }
-      return fin_or.GetStatus();
+      return fail_lane(fin_or.GetStatus());
     }
     rollback.Release();
     pw.stats.join_matches += emitted_rows;
@@ -18734,11 +18743,22 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
           continue;
         }
         std::unique_lock<std::mutex> lk(hs.lanes[idx]->mu, std::try_to_lock);
-        if (lk.owns_lock() &&
-            !hs.lanes[idx]->done.load(std::memory_order_relaxed)) {
-          chosen = idx;
-          lane_lock = std::move(lk);
-          break;
+        if (lk.owns_lock()) {
+          if (!hs.lanes[idx]->fatal_error.ok()) {
+            const Status err = hs.lanes[idx]->fatal_error;
+            lk.unlock();
+            return record_fatal(err);
+          }
+          if (hs.has_fatal_error.load(std::memory_order_acquire)) {
+            lk.unlock();
+            std::scoped_lock err_lock(grace_producer_mu_);
+            return grace_error_;
+          }
+          if (!hs.lanes[idx]->done.load(std::memory_order_relaxed)) {
+            chosen = idx;
+            lane_lock = std::move(lk);
+            break;
+          }
         }
       }
       if (chosen == nlanes) {
@@ -18748,6 +18768,16 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
             continue;
           }
           std::unique_lock<std::mutex> lk(hs.lanes[idx]->mu);
+          if (!hs.lanes[idx]->fatal_error.ok()) {
+            const Status err = hs.lanes[idx]->fatal_error;
+            lk.unlock();
+            return record_fatal(err);
+          }
+          if (hs.has_fatal_error.load(std::memory_order_acquire)) {
+            lk.unlock();
+            std::scoped_lock err_lock(grace_producer_mu_);
+            return grace_error_;
+          }
           if (!hs.lanes[idx]->done.load(std::memory_order_relaxed)) {
             chosen = idx;
             lane_lock = std::move(lk);
@@ -18767,6 +18797,19 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadHybridGraceParallel(
         }
         if (got_or.Value()) {
           return true;
+        }
+        continue;
+      }
+      // Every lane is marked `done`, yet `remaining_lanes > 0`: either a
+      // sibling failed a lane without decrementing or is just decrementing now.
+      if (hs.remaining_lanes.load(std::memory_order_acquire) > 0) {
+        for (size_t idx = 0; idx < nlanes; ++idx) {
+          std::unique_lock<std::mutex> lk(hs.lanes[idx]->mu);
+          if (!hs.lanes[idx]->fatal_error.ok()) {
+            const Status err = hs.lanes[idx]->fatal_error;
+            lk.unlock();
+            return record_fatal(err);
+          }
         }
         continue;
       }
@@ -20078,14 +20121,14 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
         const size_t fanout = jc.build_buckets.size();
         if (jc.hybrid_p0_resident) {
           const bool p0_ci_safe =
-              jc.key_mode != KeyMode::kBytes || jc.build_rows.empty() ||
-              !ProbeMayPromoteCollation(jc.spec, jc.build_key_ci,
-                                        *probe_source_, probe_ops_);
+              can_par_stream && probe_source_ != nullptr &&
+              (jc.key_mode != KeyMode::kBytes || jc.build_rows.empty() ||
+               !ProbeMayPromoteCollation(jc.spec, jc.build_key_ci,
+                                         *probe_source_, probe_ops_));
           const size_t active_b = fanout > 1 ? (fanout - 1) : 1;
           const size_t part_w =
-              (can_par_stream && p0_ci_safe)
-                  ? ComputeGracePartitionWorkers(ctx, nworkers, active_b)
-                  : size_t{1};
+              p0_ci_safe ? ComputeGracePartitionWorkers(ctx, nworkers, active_b)
+                         : size_t{1};
           if (part_w >= 2) {
             jc.probe_opened = true;
             RETURN_IF_FAIL(OpenHybridGraceProbeParallel(ctx, part_w));
