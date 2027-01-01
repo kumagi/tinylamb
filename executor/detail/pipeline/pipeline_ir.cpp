@@ -6923,19 +6923,32 @@ class JoinPartitionChainSource final : public PipelineSource {
     return st;
   }
 
+  static bool IsSafeToSkipEval(const Expression& expr,
+                               const Schema& schema) noexcept {
+    if (!expr) return true;
+    try {
+      for (const ColumnName& col : expr->TouchedColumns()) {
+        if (schema.Offset(col) < 0) return false;
+      }
+      return SafeToReduceEvaluationCountWithSchema(expr, schema);
+    } catch (...) {
+      return false;
+    }
+  }
+
   static bool HasPotentiallyThrowingOp(
       const std::vector<std::shared_ptr<PipelineOperator>>& ops) noexcept {
     for (const auto& op : ops) {
       if (op == nullptr) continue;
       if (const auto* f = dynamic_cast<const FilterOp*>(op.get())) {
-        if (f->Predicate() && !SafeToReduceEvaluationCountWithSchema(
-                                  f->Predicate(), f->InputSchema())) {
+        if (f->Predicate() &&
+            !IsSafeToSkipEval(f->Predicate(), f->InputSchema())) {
           return true;
         }
       } else if (const auto* p = dynamic_cast<const ProjectOp*>(op.get())) {
         for (const auto& ne : p->Expressions()) {
-          if (ne.expression && !SafeToReduceEvaluationCountWithSchema(
-                                   ne.expression, p->InputSchema())) {
+          if (ne.expression &&
+              !IsSafeToSkipEval(ne.expression, p->InputSchema())) {
             return true;
           }
         }
@@ -6985,20 +6998,10 @@ class JoinPartitionChainSource final : public PipelineSource {
       if (eval_schema == nullptr || eval_schema->ColumnCount() == 0) {
         return true;
       }
-      try {
-        for (const Expression& conj : conjuncts) {
-          if (!conj) return true;
-          for (const ColumnName& col : conj->TouchedColumns()) {
-            if (eval_schema->Offset(col) < 0) {
-              return true;
-            }
-          }
-          if (!SafeToReduceEvaluationCountWithSchema(conj, *eval_schema)) {
-            return true;
-          }
+      for (const Expression& conj : conjuncts) {
+        if (!conj || !IsSafeToSkipEval(conj, *eval_schema)) {
+          return true;
         }
-      } catch (...) {
-        return true;
       }
       return false;
     }
@@ -7030,10 +7033,10 @@ class JoinPartitionChainSource final : public PipelineSource {
           HasPotentiallyThrowingSource(step.build_source.get());
       step.has_throwing_probe_ops = HasPotentiallyThrowingOp(step.probe_ops) ||
                                     (i == 0 && probe_source_may_throw);
-      step.has_throwing_residual = step.orig_spec.residual_predicate &&
-                                   !SafeToReduceEvaluationCountWithSchema(
-                                       step.orig_spec.residual_predicate,
-                                       step.orig_spec.residual_schema);
+      step.has_throwing_residual =
+          step.orig_spec.residual_predicate &&
+          !IsSafeToSkipEval(step.orig_spec.residual_predicate,
+                            step.orig_spec.residual_schema);
     }
 
     const size_t op_budget = ctx->OperatorBudgetBytes();

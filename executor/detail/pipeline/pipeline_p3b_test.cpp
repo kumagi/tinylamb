@@ -17715,5 +17715,197 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
 }
 
+TEST(PipelineP3bTest,
+     Exec01JoinPartitionChainMissingColumnOpsAndResidualsNotShortCircuited) {
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+  const Schema a_s(
+      "a", {Column("k", ValueType::kInt64), Column("va", ValueType::kInt64)});
+  const Schema b_s(
+      "b", {Column("kb", ValueType::kInt64), Column("vb", ValueType::kInt64)});
+  const Schema c_s(
+      "c", {Column("kc", ValueType::kInt64), Column("vc", ValueType::kInt64)});
+  const Schema ab_s = a_s + b_s;
+  const Schema abc_s = ab_s + c_s;
+
+  auto run_chain = [&](std::vector<Row> b0_rows, std::vector<Row> b1_rows,
+                       std::vector<std::shared_ptr<PipelineOperator>> p0_ops,
+                       std::vector<std::shared_ptr<PipelineOperator>> b0_ops,
+                       Expression j0_residual, bool reverse_builds,
+                       bool* probe_started_out, bool* b0_started_out,
+                       std::string* exp_out) {
+    auto probe_counter = std::make_shared<RuntimeFactCounter>();
+    auto probe_src = std::make_shared<RowVectorSource>(
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})});
+    probe_src->SetRuntimeFactCounter(probe_counter);
+    auto b0_counter = std::make_shared<RuntimeFactCounter>();
+    std::shared_ptr<PipelineSource> b0_src =
+        b0_rows.empty()
+            ? std::shared_ptr<PipelineSource>(
+                  std::make_shared<EmptyPipelineSource>())
+            : std::shared_ptr<PipelineSource>(
+                  std::make_shared<RowVectorSource>(std::move(b0_rows)));
+    b0_src->SetRuntimeFactCounter(b0_counter);
+    std::shared_ptr<PipelineSource> b1_src =
+        b1_rows.empty()
+            ? std::shared_ptr<PipelineSource>(
+                  std::make_shared<EmptyPipelineSource>())
+            : std::shared_ptr<PipelineSource>(
+                  std::make_shared<RowVectorSource>(std::move(b1_rows)));
+
+    OocHashJoinSpec sp0;
+    sp0.kind = JoinKind::kInner;
+    sp0.left_schema = a_s;
+    sp0.right_schema = b_s;
+    sp0.left_cols = {0};
+    sp0.right_cols = {0};
+    sp0.estimated_build_bytes = size_t{16} << 20;
+    if (j0_residual) {
+      sp0.residual_predicate = std::move(j0_residual);
+      sp0.residual_schema = ab_s;
+    }
+    OocHashJoinSpec sp1;
+    sp1.kind = JoinKind::kInner;
+    sp1.left_schema = ab_s;
+    sp1.right_schema = c_s;
+    sp1.left_cols = {0};
+    sp1.right_cols = {0};
+    sp1.estimated_build_bytes = size_t{16} << 20;
+    auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+    auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+    auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc0, std::move(probe_src), std::move(p0_ops), "J0");
+    auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, p0, std::vector<std::shared_ptr<PipelineOperator>>{}, "J1");
+
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = abc_s;
+    g.requested_dop = 1;
+    g.estimated_grant_bytes = size_t{2} << 20;
+    if (reverse_builds) {
+      g.stages.push_back(PipelineStage{
+          .id = 0,
+          .name = "B1",
+          .source = std::move(b1_src),
+          .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+          .ready_after = 0,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 1,
+          .name = "B0",
+          .source = std::move(b0_src),
+          .operators = std::move(b0_ops),
+          .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+          .ready_after = 1,
+      });
+    } else {
+      g.stages.push_back(PipelineStage{
+          .id = 0,
+          .name = "B0",
+          .source = std::move(b0_src),
+          .operators = std::move(b0_ops),
+          .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+          .ready_after = 0,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 1,
+          .name = "B1",
+          .source = std::move(b1_src),
+          .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+          .ready_after = 0,
+      });
+    }
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "P",
+        .source = p1,
+        .ready_after = 2,
+    });
+    TestKnobsGuard guard(size_t{2} << 20, /*always_spill=*/true);
+    PipelineExecutor exec(nullptr, std::move(g));
+    const auto out = DrainExecutor(&exec);
+    EXPECT_TRUE(out.empty());
+    if (probe_started_out != nullptr) {
+      *probe_started_out =
+          probe_counter->started.load(std::memory_order_acquire);
+    }
+    if (b0_started_out != nullptr) {
+      *b0_started_out = b0_counter->started.load(std::memory_order_acquire);
+    }
+    if (exp_out != nullptr) *exp_out = exec.ExplainPipeline();
+    return exec.GetStatus();
+  };
+
+  // 1. Missing-column FilterOp on probe_ops must NOT be short-circuited by
+  // empty inner builds.
+  {
+    const Expression missing_filter = BinaryExpressionExp(
+        ColumnValueExp("no_such_probe_col"), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    bool probe_started = false;
+    std::string exp;
+    const Status st = run_chain(
+        {}, {}, {std::make_shared<FilterOp>(missing_filter, a_s)}, {}, nullptr,
+        /*reverse_builds=*/false, &probe_started, nullptr, &exp);
+    EXPECT_FALSE(st.ok()) << exp;
+    EXPECT_TRUE(probe_started) << exp;
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+  }
+
+  // 2. Missing-column ProjectOp on probe_ops must NOT be short-circuited by
+  // empty inner builds.
+  {
+    auto missing_proj = std::make_shared<ProjectOp>(
+        std::vector<NamedExpression>{
+            NamedExpression("k", ColumnName("k")),
+            NamedExpression("va", ColumnName("no_such_proj_col")),
+        },
+        a_s);
+    bool probe_started = false;
+    std::string exp;
+    const Status st =
+        run_chain({}, {}, {missing_proj}, {}, nullptr,
+                  /*reverse_builds=*/false, &probe_started, nullptr, &exp);
+    EXPECT_FALSE(st.ok()) << exp;
+    EXPECT_TRUE(probe_started) << exp;
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+  }
+
+  // 3. Missing-column FilterOp on a remaining build stage must NOT be
+  // short-circuited by an earlier empty build.
+  {
+    const Expression missing_b0_filter = BinaryExpressionExp(
+        ColumnValueExp("no_such_build_col"), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    bool b0_started = false;
+    std::string exp;
+    const Status st =
+        run_chain({Row({Value(int64_t{1}), Value(int64_t{20})})}, {}, {},
+                  {std::make_shared<FilterOp>(missing_b0_filter, b_s)}, nullptr,
+                  /*reverse_builds=*/true, nullptr, &b0_started, &exp);
+    EXPECT_FALSE(st.ok()) << exp;
+    EXPECT_TRUE(b0_started) << exp;
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+  }
+
+  // 4. Missing-column residual_predicate on J0 must NOT be short-circuited by
+  // an empty J1 inner build.
+  {
+    const Expression missing_res = BinaryExpressionExp(
+        ColumnValueExp("no_such_res_col"), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    bool probe_started = false;
+    std::string exp;
+    const Status st = run_chain(
+        {Row({Value(int64_t{1}), Value(int64_t{0})})}, {}, {}, {}, missing_res,
+        /*reverse_builds=*/false, &probe_started, nullptr, &exp);
+    EXPECT_FALSE(st.ok()) << exp;
+    EXPECT_TRUE(probe_started) << exp;
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+  }
+
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
+}
+
 }  // namespace
 }  // namespace tinylamb
