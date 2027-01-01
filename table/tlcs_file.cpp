@@ -1912,6 +1912,25 @@ struct StreamReader {
     constexpr size_t kMaxGap = 64U << 10;
     if (misses.empty() || misses.size() > kMaxBuffer / (3 * sizeof(Span)))
       return;
+    // A single stream can never form a merged window (`i != first + 1` below);
+    // return before reserving/allocating scratch metadata.
+    size_t non_empty_streams = 0;
+    for (size_t i : misses) {
+      const auto& m = blk.columns[cols[i]];
+      non_empty_streams +=
+          static_cast<size_t>(m.has_null && m.nulls_size > 0 &&
+                              InWindow(m.nulls_offset, m.nulls_size, fsize)) +
+          static_cast<size_t>(m.data_size > 0 &&
+                              InWindow(m.data_offset, m.data_size, fsize)) +
+          static_cast<size_t>(m.aux_size > 0 &&
+                              InWindow(m.aux_offset, m.aux_size, fsize));
+      if (non_empty_streams > 1) {
+        break;
+      }
+    }
+    if (non_empty_streams < 2) {
+      return;
+    }
     ReadWindows plan;
     size_t limit = kMaxBuffer;
     const size_t capacity = 3 * misses.size();
@@ -5894,6 +5913,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
     uint64_t req_min = std::numeric_limits<uint64_t>::max();
     uint64_t req_max = 0;
     uint64_t req_bytes = 0;
+    size_t req_streams = 0;
     for (size_t i : misses) {
       const auto& cm = blk.columns[column_ids[i]];
       auto add = [&](uint64_t o, uint64_t sz) noexcept {
@@ -5901,6 +5921,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
           req_min = std::min(req_min, o);
           req_max = std::max(req_max, o + sz);
           req_bytes += sz;
+          ++req_streams;
         }
       };
       if (cm.has_null) {
@@ -5934,7 +5955,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       sr.extent_data = extent_pin.data;
       sr.extent_off = extent_pin.off;
       sr.extent_len = extent_pin.len;
-    } else {
+    } else if (req_streams > 1) {
       sr.PlanWindows(blk, column_ids, misses);
     }
   }
