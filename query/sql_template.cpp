@@ -660,8 +660,19 @@ Str FormatValueAsSqlLiteral(const Value& value) {
       Str out = ec == std::errc{} ? Str(buf.data(), ptr) : "0.0";
       return out.find_first_of(".eE") == kNpos ? out + ".0" : out;
     }
-    case VT::kVarChar:
-      return QuoteSqlLiteral(value.value.varchar_value, false);
+    case VT::kVarChar: {
+      const Str lit = QuoteSqlLiteral(value.value.varchar_value, false);
+      switch (value.Collation()) {
+        case 1:
+          return "COLLATE(" + lit + ", 'binary')";
+        case 2:
+          return "COLLATE(" + lit + ", 'und:ci')";
+        case 5:
+          return "PARSE_JSON(" + lit + ")";
+        default:
+          return lit;
+      }
+    }
     case VT::kBytes: {
       const SV raw = value.value.varchar_value;
       if (uint16_t dim = 0;
@@ -913,7 +924,15 @@ struct SqlScanner {
     }
     out.required_parameter_count = std::max(out.required_parameter_count, num);
     const Value& val = (*dollar_params)[num - 1];
-    const Str expanded_lit = FormatValueAsSqlLiteral(val);
+    const bool is_typed_kw_arg =
+        val.type == VT::kVarChar &&
+        EndsWithAnyKeyword(last_non_trivia_end,
+                           {"DATE", "TIMESTAMP", "DATETIME", "TIME", "NUMERIC",
+                            "DECIMAL", "BIGNUMERIC", "BIGDECIMAL"});
+    const Str expanded_lit =
+        is_typed_kw_arg ? QuoteSqlLiteral(val.value.varchar_value, false)
+                        : FormatValueAsSqlLiteral(val);
+    Str parse_lit_buf;
     SV parse_lit = expanded_lit, fp_lit = expanded_lit;
     optional<Value> bind_default;
     const bool can_bind =
@@ -937,6 +956,10 @@ struct SqlScanner {
         if (sv.find('\0') == kNpos &&
             (!EndsWithKeyword(last_non_trivia_end, "TIMESTAMP") ||
              ParseTimestampText(sv).has_value())) {
+          if (val.Collation() != 0 && !is_typed_kw_arg) {
+            parse_lit_buf = QuoteSqlLiteral(sv, false);
+            parse_lit = parse_lit_buf;
+          }
           fp_lit = "'?'";
           bind_default = Value(Str());
         }

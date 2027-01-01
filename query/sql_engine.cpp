@@ -8912,7 +8912,11 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
   }
   AppendTemplateFingerprintSuffixes(
       expanded.parse_sql, true, for_update_wait_mode_, &expanded.fingerprint);
-  const bool need_rebind = expanded.parse_sql != expanded.expanded_sql;
+  const bool need_rebind =
+      expanded.parse_sql != expanded.expanded_sql ||
+      std::ranges::any_of(parameters, [](const Value& v) {
+        return !v.IsNull() && !v.IsVector() && v.Collation() != 0;
+      });
   const string parse_sql = expanded.parse_sql;
   return bind_and_prepare(expanded, parse_sql, need_rebind, [&] {
     if (!bypass_plan_cache_) {

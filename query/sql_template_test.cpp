@@ -2647,5 +2647,112 @@ TEST(SqlTemplateTest, Opt27DecimalAndNumericAliasesPreserveCasing) {
   db->DeleteAll();
 }
 
+TEST(SqlTemplateTest, Opt27TaggedVarCharColdVsWarmAndNonTemplatableParity) {
+  const auto exp_ci =
+      ExpandDollarParameters("SELECT $1 = 'A';", {Value("a").WithCollation(2)});
+  const auto exp_bin =
+      ExpandDollarParameters("SELECT $1 = 'A';", {Value("a").WithCollation(1)});
+  const auto exp_json = ExpandDollarParameters(
+      "SELECT TO_JSON_STRING($1);", {Value("{\"k\":\"a'b\"}").WithJson()});
+  const auto exp_ts = ExpandDollarParameters(
+      "SELECT TIMESTAMP $1;", {Value("2026-01-01").WithCollation(2)});
+
+  ASSERT_TRUE(exp_ci.HasValue());
+  EXPECT_TRUE(exp_ci.Value().templatable);
+  EXPECT_EQ(exp_ci.Value().expanded_sql,
+            "SELECT COLLATE('a', 'und:ci') = 'A';");
+  EXPECT_EQ(exp_ci.Value().parse_sql, "SELECT 'a' = 'A';");
+  ASSERT_TRUE(exp_bin.HasValue());
+  EXPECT_TRUE(exp_bin.Value().templatable);
+  EXPECT_EQ(exp_bin.Value().expanded_sql,
+            "SELECT COLLATE('a', 'binary') = 'A';");
+  EXPECT_EQ(exp_bin.Value().parse_sql, "SELECT 'a' = 'A';");
+  ASSERT_TRUE(exp_json.HasValue());
+  EXPECT_TRUE(exp_json.Value().templatable);
+  EXPECT_EQ(exp_json.Value().expanded_sql,
+            "SELECT TO_JSON_STRING(PARSE_JSON('{\"k\":\"a\\'b\"}'));");
+  EXPECT_EQ(exp_json.Value().parse_sql,
+            "SELECT TO_JSON_STRING('{\"k\":\"a\\'b\"}');");
+  ASSERT_TRUE(exp_ts.HasValue());
+  EXPECT_EQ(exp_ts.Value().expanded_sql, "SELECT TIMESTAMP '2026-01-01';");
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  auto db_or = Database::Create("sql_template_opt27_tag-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+  const std::string tag = RandomString();
+  auto run_one = [&](std::string_view sql, const Value& p) -> Value {
+    auto res = engine.ExecuteParameterized(ctx, sql, {p});
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    if (!res.HasValue()) {
+      return Value();
+    }
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess) << sql << ": " << q.GetStatus();
+    EXPECT_EQ(rows.size(), 1U) << sql;
+    return rows.empty() ? Value() : rows[0][0];
+  };
+  auto run_fails = [&](std::string_view sql, const Value& p) -> bool {
+    auto res = engine.ExecuteParameterized(ctx, sql, {p});
+    if (!res.HasValue()) {
+      return true;
+    }
+    auto q = res.MoveValue();
+    (void)q.Collect();
+    return q.GetStatus() != Status::kSuccess;
+  };
+
+  // Fresh unique SQL strings guarantee Call 1 hits a cold spec cache.
+  const std::string ci_sql = "SELECT $1 = 'A' AS ci_" + tag + ";";
+  const Value ci_cold = run_one(ci_sql, Value("a").WithCollation(2));
+  const Value ci_warm = run_one(ci_sql, Value("a").WithCollation(2));
+  const Value ci_plain = run_one(ci_sql, Value("a"));
+  EXPECT_EQ(ci_cold, Value(int64_t{1}));
+  EXPECT_EQ(ci_warm, Value(int64_t{1}));
+  EXPECT_EQ(ci_plain, Value(int64_t{0}));
+
+  const std::string bin_eq_sql = "SELECT $1 = 'A' AS bin_" + tag + ";";
+  EXPECT_EQ(run_one(bin_eq_sql, Value("a").WithCollation(1)),
+            Value(int64_t{0}));
+  EXPECT_EQ(run_one(bin_eq_sql, Value("a").WithCollation(1)),
+            Value(int64_t{0}));
+
+  const std::string bin_conflict_sql =
+      "SELECT $1 = COLLATE('A', 'und:ci') AS bc_" + tag + ";";
+  EXPECT_TRUE(run_fails(bin_conflict_sql, Value("a").WithCollation(1)));
+  EXPECT_TRUE(run_fails(bin_conflict_sql, Value("a").WithCollation(1)));
+
+  const std::string json_sql = "SELECT TO_JSON_STRING($1) AS j_" + tag + ";";
+  const Value j_cold = run_one(json_sql, Value("{\"k\":1}").WithJson());
+  const Value j_warm = run_one(json_sql, Value("{\"k\":2}").WithJson());
+  ASSERT_EQ(j_cold.type, ValueType::kVarChar);
+  EXPECT_EQ(j_cold.AsStringView(), "{\"k\":1}");
+  ASSERT_EQ(j_warm.type, ValueType::kVarChar);
+  EXPECT_EQ(j_warm.AsStringView(), "{\"k\":2}");
+
+  // Non-templatable fallback paths execute FormatValueAsSqlLiteral output.
+  EXPECT_EQ(run_one("SELECT $1 = 'A' AND 0x10 = 16 AS nci_" + tag + ";",
+                    Value("a").WithCollation(2)),
+            Value(int64_t{1}));
+  EXPECT_TRUE(run_fails(
+      "SELECT $1 = COLLATE('A', 'und:ci') AND 0x10 = 16 AS nbc_" + tag + ";",
+      Value("a").WithCollation(1)));
+  const Value j_nt =
+      run_one("SELECT TO_JSON_STRING($1) FROM (SELECT 1) WHERE 0x10 = 16;",
+              Value("{\"k\":\"a'b\"}").WithJson());
+  ASSERT_EQ(j_nt.type, ValueType::kVarChar);
+  EXPECT_EQ(j_nt.AsStringView(), "{\"k\":\"a'b\"}");
+
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb
