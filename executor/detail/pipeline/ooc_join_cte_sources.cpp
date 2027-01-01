@@ -3738,8 +3738,36 @@ struct ScalarWorkerScratch {
   std::vector<uint32_t> gather_right;
   std::vector<uint8_t> truth;
   std::optional<BatchExpression> three_val_expr;
+  TileArena staged_arena{MakePipelineWireArena()};
+  BufferPin staged_pin;
+  TileView staged_tile;
+  size_t staged_offset{0};
   bool local_matched_right{false};
   bool eof_accounted{false};
+
+  void ResetStaged(const PipelineContext* ctx, bool release = false) noexcept {
+    staged_offset = 0;
+    staged_tile.Reset();
+    staged_pin.Reset();
+    if (release || (ctx != nullptr && ctx->grant.SpillRequested())) {
+      staged_arena.ReleaseAll();
+    } else {
+      staged_arena.Reset();
+    }
+  }
+
+  void ReleaseScratch() noexcept {
+    staged_offset = 0;
+    staged_tile.Reset();
+    staged_pin.Reset();
+    staged_arena.ReleaseAll();
+    std::vector<uint32_t>().swap(sel);
+    std::vector<uint32_t>().swap(comp);
+    std::vector<uint32_t>().swap(gather_left);
+    std::vector<uint32_t>().swap(gather_right);
+    std::vector<uint8_t>().swap(truth);
+    three_val_expr.reset();
+  }
 };
 
 struct MultiRowWorkerCursor {
@@ -4299,6 +4327,92 @@ void EnsureScalarPlan(std::unique_ptr<ScalarPredicatePlan>* slot,
     slot->reset();
   }
 }
+
+// Applies `ApplyScalarJoinToTile` to `[ws->staged_offset, ws->staged_offset +
+// take)` of `ws->staged_tile`, preserving `ws->staged_tile` and its backing
+// wire arena/pin on any error so `HandleFailedPullOom` retries never drop rows.
+StatusOr<bool> EmitStagedScalarTile(
+    PipelineContext* ctx, const OocCrossJoinContext& cross_ctx,
+    bool scalar_is_left, bool has_scalar_row, const Row& scalar_row,
+    RowPosition scalar_pos, ScalarPredicatePlan* plan, ScalarWorkerScratch* ws,
+    size_t jit_threshold, size_t jit_early_threshold, size_t cap,
+    TileArena& arena, TileArena::Watermark mark, TileView* out,
+    std::atomic<size_t>* jit_batches_out) {
+  const size_t total = ws->staged_tile.Size();
+  const size_t remaining =
+      ws->staged_offset < total ? (total - ws->staged_offset) : 0;
+  if (remaining == 0) {
+    ws->ResetStaged(ctx);
+    return false;
+  }
+  const size_t take = std::min(cap, remaining);
+  const bool partial = ws->staged_offset > 0 || take < total;
+  TileView tile_copy;
+  const Status copy_st = RunAllocSafe(
+      [&]() -> Status {
+        tile_copy = ws->staged_tile;
+        return Status::kSuccess;
+      },
+      "lazy cross join staged tile copy failed");
+  if (!copy_st.ok()) {
+    out->Reset();
+    arena.Rewind(mark);
+    return copy_st;
+  }
+  if (partial) {
+    const Status slice_st =
+        tile_copy.SliceInPlace(static_cast<uint32_t>(ws->staged_offset),
+                               static_cast<uint32_t>(take), arena);
+    if (!slice_st.ok()) {
+      out->Reset();
+      arena.Rewind(mark);
+      return slice_st;
+    }
+  }
+  const StatusOr<bool> produced_or = ApplyScalarJoinToTile(
+      ctx, cross_ctx, std::move(tile_copy), scalar_is_left, has_scalar_row,
+      scalar_row, scalar_pos, plan, ws, jit_threshold, jit_early_threshold,
+      arena, out, nullptr, jit_batches_out);
+  if (!produced_or.HasValue()) {
+    out->Reset();
+    arena.Rewind(mark);
+    return produced_or.GetStatus();
+  }
+  if (!produced_or.Value()) {
+    ws->staged_offset += take;
+    if (ws->staged_offset >= total) {
+      ws->ResetStaged(ctx);
+    }
+    return false;
+  }
+  if (!ws->staged_pin) {
+    StatusOr<BufferPin> pin_or = ws->staged_arena.FreezeToPin();
+    if (!pin_or.HasValue()) {
+      out->Reset();
+      arena.Rewind(mark);
+      return pin_or.GetStatus();
+    }
+    ws->staged_pin = std::move(pin_or.Value());
+  }
+  if (ws->staged_pin) {
+    const Status pin_st = RunAllocSafe(
+        [&]() -> Status {
+          out->AddPin(ws->staged_pin);
+          return Status::kSuccess;
+        },
+        "lazy cross join output pin allocation failed");
+    if (!pin_st.ok()) {
+      out->Reset();
+      arena.Rewind(mark);
+      return pin_st;
+    }
+  }
+  ws->staged_offset += take;
+  if (ws->staged_offset >= total) {
+    ws->ResetStaged(ctx);
+  }
+  return true;
+}
 // Returns true if `src` can reach an unbound `OnDemand` DeferredPipelineSource
 // (whose Open triggers `ctx->publish_stage` -> `ExecuteBlockingStages`), so an
 // enclosing `OocLazyCrossJoinSource` must stay serial rather than invoke
@@ -4370,6 +4484,7 @@ struct OocScalarCrossState {
   std::optional<size_t> last_multi_worker;
   bool use_multi_worker_pull{false};
   size_t multi_worker_id_for_pull{0};
+  bool force_serial_right{false};
 
   struct ParallelSingleProbe {
     std::condition_variable cv;
@@ -4382,9 +4497,11 @@ struct OocScalarCrossState {
     Row captured;
     size_t captured_bytes{0};
     Status error{Status::kSuccess};
+    Status final_status{Status::kSuccess};
     bool initialized{false};
+    bool finished{false};
   };
-  std::unique_ptr<ParallelSingleProbe> parallel_probe;
+  std::shared_ptr<ParallelSingleProbe> parallel_probe;
 };
 
 void OocCrossJoinContext::BindResidual(Expression predicate) {
@@ -5359,6 +5476,7 @@ void OocLazyCrossJoinSource::ResetState(PipelineContext* ctx) {
   } else {
     scalar_state_.reset();
   }
+  single_right_row_ = Row();
   ReleaseCacheBytes(single_grant_cache_, single_right_bytes_);
   if (serial_single_broadcast_) {
     ResetGrantCache(ctx, single_grant_guard_, single_grant_cache_,
@@ -5384,7 +5502,6 @@ void OocLazyCrossJoinSource::ResetState(PipelineContext* ctx) {
                                 std::memory_order_relaxed);
   single_broadcast_error_ = Status::kSuccess;
   single_right_rows_ = 0;
-  single_right_row_ = Row();
   left_prefetch_.clear();
   left_prefetch_idx_ = 0;
   parallel_left_tile_.Reset();
@@ -5446,8 +5563,138 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
                                   std::memory_order_release);
     return st;
   };
+  auto run_serial_single = [&]() -> Status {
+    TileArena pull_arena = MakePipelineWireArena();
+    TileView tile;
+    uint8_t seen = 0;
+    Row captured;
+    size_t captured_bytes = 0;
+    std::vector<TileView> pulled_tiles;
+    auto release_locals = [&]() {
+      pulled_tiles.clear();
+      captured = Row();
+      ResetWireTile(ctx, pull_arena, tile, /*release=*/true);
+      ReleaseCacheBytes(single_grant_cache_, captured_bytes);
+    };
+    ScopeExit cleanup([&]() { release_locals(); });
+    auto fail_serial = [&](Status st) -> Status {
+      release_locals();
+      if (st.GetCode() == StatusCode::kMemoryLimitExceeded &&
+          right_.source != nullptr && right_.source->CanReset() &&
+          (right_cache_ == nullptr || right_cache_->Empty())) {
+        if (scalar_state_ != nullptr) {
+          scalar_state_->force_serial_right = true;
+        }
+        if (single_grant_cache_.has_value()) {
+          single_grant_cache_->FlushUnusedCache();
+        }
+        const Status rst = right_.source->Reset(ctx);
+        right_opened_ = false;
+        right_stream_eof_ = false;
+        if (!rst.ok()) {
+          return fail(rst);
+        }
+        return st;
+      }
+      return fail(st);
+    };
+    if (const Status open_st = EnsureRightOpened(ctx); !open_st.ok()) {
+      return fail_serial(open_st);
+    }
+    auto handoff_multi_row = [&](const TileView& cur_tile) -> Status {
+      for (const TileView& pt : pulled_tiles) {
+        if (const Status ast = right_cache_->AppendTile(pt); !ast.ok()) {
+          return fail_serial(ast);
+        }
+      }
+      if (!cur_tile.Empty()) {
+        if (const Status ast = right_cache_->AppendTile(cur_tile); !ast.ok()) {
+          return fail_serial(ast);
+        }
+      }
+      single_right_rows_ = 2;
+      if (scalar_state_ != nullptr) {
+        scalar_state_->right_state.store(OocScalarCrossState::kStateMultiRow,
+                                         std::memory_order_release);
+      }
+      single_broadcast_state_.store(SingleBroadcastState::kReady,
+                                    std::memory_order_release);
+      return Status::kSuccess;
+    };
+    while (!right_stream_eof_) {
+      if (const Status cancel_st = CheckOocCancel(ctx); !cancel_st.ok()) {
+        return fail_serial(cancel_st);
+      }
+      ResetWireTile(ctx, pull_arena, tile);
+      const StatusOr<bool> got_or = PullStreamTile(
+          ctx, right_.source.get(), right_.operators, pull_arena, &tile,
+          /*max_rows=*/2, &right_stream_eof_);
+      if (!got_or.HasValue()) {
+        return fail_serial(got_or.GetStatus());
+      }
+      if (!got_or.Value() || tile.Empty()) {
+        continue;
+      }
+      const size_t sz = tile.Size();
+      if (sz > static_cast<size_t>(1 - seen)) {
+        if (strict_single) {
+          return fail(InvalidArg("single join matched more than one row"));
+        }
+        return handoff_multi_row(tile);
+      }
+      if (const Status row_st = RunAllocSafe(
+              [&]() -> Status {
+                captured = tile.RowAt(0);
+                return Status::kSuccess;
+              },
+              "cross join single row allocation failed");
+          !row_st.ok()) {
+        return fail_serial(row_st);
+      }
+      const size_t row_bytes = EstimateRowMemoryBytes(captured);
+      if (single_grant_cache_.has_value() &&
+          !single_grant_cache_->Reserve(row_bytes)) {
+        if (strict_single) {
+          return fail_serial(
+              StatusError(StatusCode::kMemoryLimitExceeded,
+                          "cross join single row exceeds operator grant"));
+        }
+        return handoff_multi_row(tile);
+      }
+      if (!strict_single && !right_stream_eof_) {
+        TileView pinned_first;
+        const Status cst = CloneTileToPinned(tile, &pinned_first);
+        if (!cst.ok()) {
+          return fail_serial(cst);
+        }
+        const Status push_st = RunAllocSafe(
+            [&]() -> Status {
+              pulled_tiles.push_back(std::move(pinned_first));
+              return Status::kSuccess;
+            },
+            "cross join right tile buffer allocation failed");
+        if (!push_st.ok()) {
+          return fail_serial(push_st);
+        }
+      }
+      captured_bytes = row_bytes;
+      seen = 1;
+    }
+    single_right_rows_ = seen;
+    single_right_row_ = std::move(captured);
+    single_right_bytes_ = captured_bytes;
+    captured_bytes = 0;
+    if (scalar_state_ != nullptr) {
+      scalar_state_->right_state.store(OocScalarCrossState::kStateReady,
+                                       std::memory_order_release);
+    }
+    single_broadcast_state_.store(SingleBroadcastState::kReady,
+                                  std::memory_order_release);
+    return Status::kSuccess;
+  };
   if (scalar_state_ != nullptr && strict_single) {
-    if (scalar_state_->parallel_probe == nullptr && !right_opened_ &&
+    if (scalar_state_->parallel_probe == nullptr &&
+        !scalar_state_->force_serial_right && !right_opened_ &&
         ctx != nullptr && ctx->permitted_dop > 1 && right_.source != nullptr &&
         right_.source->SupportsParallelPull() &&
         std::ranges::all_of(right_.operators, [](const auto& op) {
@@ -5490,9 +5737,13 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
           }
         }
         if (right_dop > 1) {
-          std::unique_ptr<OocScalarCrossState::ParallelSingleProbe> probe;
+          std::shared_ptr<OocScalarCrossState::ParallelSingleProbe> probe;
+          bool called_open_parallel = false;
           bool opened_parallel = false;
+          bool init_committed = false;
           ScopeExit release_on_fail([&]() {
+            if (init_committed) return;
+            probe.reset();
             if (opened_parallel) {
               for (size_t s = 0; s < right_dop; ++s) {
                 right_.source->ReleaseParallelWorker(s);
@@ -5501,13 +5752,14 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
           });
           const Status init_st = RunExceptionSafe(
               [&]() -> Status {
-                probe = std::make_unique<
+                probe = std::make_shared<
                     OocScalarCrossState::ParallelSingleProbe>();
                 probe->slot_count = right_dop;
                 probe->worker_ops.resize(right_dop);
                 for (size_t w = 0; w < right_dop; ++w) {
                   probe->worker_ops[w].reserve(right_.operators.size());
                 }
+                called_open_parallel = true;
                 right_opened_ = true;
                 RETURN_IF_FAIL(right_.source->OpenParallel(ctx, right_dop));
                 opened_parallel = true;
@@ -5532,23 +5784,51 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
               },
               "cross join parallel scalar right open failed unexpectedly");
           if (!init_st.ok()) {
-            return fail(init_st);
+            probe.reset();
+            if (opened_parallel) {
+              for (size_t s = 0; s < right_dop; ++s) {
+                right_.source->ReleaseParallelWorker(s);
+              }
+              opened_parallel = false;
+            }
+            if (init_st.GetCode() == StatusCode::kMemoryLimitExceeded &&
+                (!called_open_parallel || right_.source->CanReset())) {
+              scalar_state_->force_serial_right = true;
+              if (single_grant_cache_.has_value()) {
+                single_grant_cache_->FlushUnusedCache();
+              }
+              if (called_open_parallel) {
+                const Status rst = right_.source->Reset(ctx);
+                right_opened_ = false;
+                right_stream_eof_ = false;
+                if (!rst.ok()) {
+                  return fail(rst);
+                }
+              }
+            } else {
+              return fail(init_st);
+            }
+          } else {
+            init_committed = true;
+            scalar_state_->parallel_probe = std::move(probe);
           }
-          opened_parallel = false;
-          scalar_state_->parallel_probe = std::move(probe);
         }
       }
     }
     if (scalar_state_->parallel_probe != nullptr &&
         scalar_state_->parallel_probe->initialized) {
-      OocScalarCrossState::ParallelSingleProbe* probe =
-          scalar_state_->parallel_probe.get();
+      std::shared_ptr<OocScalarCrossState::ParallelSingleProbe> local_probe =
+          scalar_state_->parallel_probe;
+      OocScalarCrossState::ParallelSingleProbe* probe = local_probe.get();
       auto drain_helper = [&]() {
         TileArena pull_arena = MakePipelineWireArena();
         TileView tile;
         ScopeExit cleanup(
             [&]() { ResetWireTile(ctx, pull_arena, tile, /*release=*/true); });
         while (true) {
+          if (probe->stop.load(std::memory_order_acquire)) {
+            break;
+          }
           const size_t slot =
               probe->next_slot.fetch_add(1, std::memory_order_relaxed);
           if (slot >= probe->slot_count) {
@@ -5628,60 +5908,82 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
           }
         }
       };
-      ++probe->active_helpers;
-      lk.unlock();
-      if (parallel_left_single_) {
-        const Status hst = RunExceptionSafe(
-            [&]() {
-              drain_helper();
-              return Status::kSuccess;
-            },
-            "cross join parallel scalar right failed unexpectedly");
-        lk.lock();
-        if (!hst.ok()) {
-          probe->stop.store(true, std::memory_order_release);
-          if (probe->error.ok()) probe->error = hst;
-        }
-      } else {
-        const auto deadline = Transaction::ThreadStatementDeadlineNs();
-        const Status run_st = RunParallelTasks(probe->slot_count, [&](size_t) {
-          Transaction::ScopedThreadStatementDeadline deadline_guard(deadline);
-          ScopedStatementAsyncTierSubmits submits_guard(
-              &ctx->async_tier_submits);
-          jit_detail::ScopedThreadJitCompileSink jit_guard(&ctx->jit_compile_ns,
-                                                           &ctx->jit_compiles);
-          OocQueryScope scope(&ctx->ooc_metrics, &ctx->grant);
+      const bool join_drain =
+          !probe->stop.load(std::memory_order_acquire) &&
+          probe->next_slot.load(std::memory_order_relaxed) < probe->slot_count;
+      if (join_drain) {
+        ++probe->active_helpers;
+        lk.unlock();
+        if (parallel_left_single_) {
           const Status hst = RunExceptionSafe(
               [&]() {
                 drain_helper();
                 return Status::kSuccess;
               },
               "cross join parallel scalar right failed unexpectedly");
+          lk.lock();
           if (!hst.ok()) {
             probe->stop.store(true, std::memory_order_release);
-            std::scoped_lock err_lk(single_broadcast_mu_);
             if (probe->error.ok()) probe->error = hst;
           }
-        });
-        lk.lock();
-        if (!run_st.ok() && probe->error.ok()) {
-          probe->error = run_st;
+        } else {
+          const auto deadline = Transaction::ThreadStatementDeadlineNs();
+          const Status run_st =
+              RunParallelTasks(probe->slot_count, [&](size_t) {
+                Transaction::ScopedThreadStatementDeadline deadline_guard(
+                    deadline);
+                ScopedStatementAsyncTierSubmits submits_guard(
+                    &ctx->async_tier_submits);
+                jit_detail::ScopedThreadJitCompileSink jit_guard(
+                    &ctx->jit_compile_ns, &ctx->jit_compiles);
+                OocQueryScope scope(&ctx->ooc_metrics, &ctx->grant);
+                const Status hst = RunExceptionSafe(
+                    [&]() {
+                      drain_helper();
+                      return Status::kSuccess;
+                    },
+                    "cross join parallel scalar right failed unexpectedly");
+                if (!hst.ok()) {
+                  probe->stop.store(true, std::memory_order_release);
+                  std::scoped_lock err_lk(single_broadcast_mu_);
+                  if (probe->error.ok()) probe->error = hst;
+                }
+              });
+          lk.lock();
+          if (!run_st.ok() && probe->error.ok()) {
+            probe->error = run_st;
+          }
         }
+        --probe->active_helpers;
       }
-      --probe->active_helpers;
-      if (probe->active_helpers == 0 &&
-          single_broadcast_state_.load(std::memory_order_relaxed) ==
-              SingleBroadcastState::kUnchecked) {
+      if (probe->active_helpers == 0 && !probe->finished) {
         const size_t claimed = probe->next_slot.load(std::memory_order_relaxed);
         for (size_t s = claimed; s < probe->slot_count; ++s) {
           right_.source->ReleaseParallelWorker(s);
         }
         probe->worker_ops.clear();
+        scalar_state_->parallel_probe.reset();
         if (!probe->error.ok()) {
           probe->captured = Row();
           ReleaseCacheBytes(single_grant_cache_, probe->captured_bytes);
+          if (single_grant_cache_.has_value()) {
+            single_grant_cache_->FlushUnusedCache();
+          }
           const Status err = probe->error;
-          (void)fail(err);
+          if (err.GetCode() == StatusCode::kMemoryLimitExceeded &&
+              right_.source->CanReset()) {
+            scalar_state_->force_serial_right = true;
+            const Status rst = right_.source->Reset(ctx);
+            right_opened_ = false;
+            right_stream_eof_ = false;
+            if (!rst.ok()) {
+              probe->final_status = fail(rst);
+            } else {
+              probe->final_status = run_serial_single();
+            }
+          } else {
+            probe->final_status = fail(err);
+          }
         } else {
           right_stream_eof_ = true;
           right_.source->MarkObservedComplete();
@@ -5696,124 +5998,25 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
                                            std::memory_order_release);
           single_broadcast_state_.store(SingleBroadcastState::kReady,
                                         std::memory_order_release);
+          probe->final_status = Status::kSuccess;
         }
+        probe->finished = true;
         probe->cv.notify_all();
       } else {
-        probe->cv.wait(lk, [&]() {
-          return single_broadcast_state_.load(std::memory_order_relaxed) !=
-                 SingleBroadcastState::kUnchecked;
-        });
+        probe->cv.wait(lk, [&]() { return probe->finished; });
       }
-      return single_broadcast_state_.load(std::memory_order_relaxed) ==
-                     SingleBroadcastState::kReady
-                 ? Status::kSuccess
-                 : single_broadcast_error_;
+      const auto cur_st =
+          single_broadcast_state_.load(std::memory_order_relaxed);
+      if (cur_st == SingleBroadcastState::kReady) {
+        return Status::kSuccess;
+      }
+      if (cur_st == SingleBroadcastState::kError) {
+        return single_broadcast_error_;
+      }
+      return probe->final_status;
     }
   }
-  if (const Status open_st = EnsureRightOpened(ctx); !open_st.ok()) {
-    return fail(open_st);
-  }
-  TileArena pull_arena = MakePipelineWireArena();
-  TileView tile;
-  uint8_t seen = 0;
-  Row captured;
-  size_t captured_bytes = 0;
-  std::vector<TileView> pulled_tiles;
-  ScopeExit cleanup([&]() {
-    pulled_tiles.clear();
-    ResetWireTile(ctx, pull_arena, tile, /*release=*/true);
-    ReleaseCacheBytes(single_grant_cache_, captured_bytes);
-  });
-  auto handoff_multi_row = [&](const TileView& cur_tile) -> Status {
-    for (const TileView& pt : pulled_tiles) {
-      if (const Status ast = right_cache_->AppendTile(pt); !ast.ok()) {
-        return fail(ast);
-      }
-    }
-    if (!cur_tile.Empty()) {
-      if (const Status ast = right_cache_->AppendTile(cur_tile); !ast.ok()) {
-        return fail(ast);
-      }
-    }
-    single_right_rows_ = 2;
-    if (scalar_state_ != nullptr) {
-      scalar_state_->right_state.store(OocScalarCrossState::kStateMultiRow,
-                                       std::memory_order_release);
-    }
-    single_broadcast_state_.store(SingleBroadcastState::kReady,
-                                  std::memory_order_release);
-    return Status::kSuccess;
-  };
-  while (!right_stream_eof_) {
-    if (const Status cancel_st = CheckOocCancel(ctx); !cancel_st.ok()) {
-      return fail(cancel_st);
-    }
-    ResetWireTile(ctx, pull_arena, tile);
-    const StatusOr<bool> got_or = PullStreamTile(
-        ctx, right_.source.get(), right_.operators, pull_arena, &tile,
-        /*max_rows=*/2, &right_stream_eof_);
-    if (!got_or.HasValue()) {
-      return fail(got_or.GetStatus());
-    }
-    if (!got_or.Value() || tile.Empty()) {
-      continue;
-    }
-    const size_t sz = tile.Size();
-    if (sz > static_cast<size_t>(1 - seen)) {
-      if (strict_single) {
-        return fail(InvalidArg("single join matched more than one row"));
-      }
-      return handoff_multi_row(tile);
-    }
-    if (const Status row_st = RunAllocSafe(
-            [&]() -> Status {
-              captured = tile.RowAt(0);
-              return Status::kSuccess;
-            },
-            "cross join single row allocation failed");
-        !row_st.ok()) {
-      return fail(row_st);
-    }
-    const size_t row_bytes = EstimateRowMemoryBytes(captured);
-    if (single_grant_cache_.has_value() &&
-        !single_grant_cache_->Reserve(row_bytes)) {
-      if (strict_single) {
-        return fail(
-            StatusError(StatusCode::kMemoryLimitExceeded,
-                        "cross join single row exceeds operator grant"));
-      }
-      return handoff_multi_row(tile);
-    }
-    if (!strict_single && !right_stream_eof_) {
-      TileView pinned_first;
-      const Status cst = CloneTileToPinned(tile, &pinned_first);
-      if (!cst.ok()) {
-        return fail(cst);
-      }
-      const Status push_st = RunAllocSafe(
-          [&]() -> Status {
-            pulled_tiles.push_back(std::move(pinned_first));
-            return Status::kSuccess;
-          },
-          "cross join right tile buffer allocation failed");
-      if (!push_st.ok()) {
-        return fail(push_st);
-      }
-    }
-    captured_bytes = row_bytes;
-    seen = 1;
-  }
-  single_right_rows_ = seen;
-  single_right_row_ = std::move(captured);
-  single_right_bytes_ = captured_bytes;
-  captured_bytes = 0;
-  if (scalar_state_ != nullptr) {
-    scalar_state_->right_state.store(OocScalarCrossState::kStateReady,
-                                     std::memory_order_release);
-  }
-  single_broadcast_state_.store(SingleBroadcastState::kReady,
-                                std::memory_order_release);
-  return Status::kSuccess;
+  return run_serial_single();
 }
 
 Status OocLazyCrossJoinSource::Open(PipelineContext* ctx) {
@@ -6089,7 +6292,8 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
       return InvalidArg("lazy cross join worker_id out of range");
     }
     ParallelRightWorker& pw = *parallel_workers_[worker_id];
-    auto run_multi = [&](std::optional<TileView> first_left) -> StatusOr<bool> {
+    ScalarWorkerScratch& ws = *scalar_state_->worker_scratch[worker_id];
+    auto run_multi = [&]() -> StatusOr<bool> {
       std::scoped_lock lk(parallel_fallback_mu_);
       if (scalar_state_->multi_workers.empty()) {
         RETURN_IF_FAIL(RunAllocSafe(
@@ -6104,10 +6308,33 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
             "lazy cross join multi-row worker allocation failed"));
       }
       MultiRowWorkerCursor& mw = *scalar_state_->multi_workers[worker_id];
-      if (first_left.has_value()) {
-        RETURN_IF_FAIL(CloneTileToPinned(*first_left, &mw.left_tile));
+      if (!ws.staged_tile.Empty()) {
+        const TileArena::Watermark handoff_mark = arena.Mark();
+        TileView staged_slice;
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() -> Status {
+              staged_slice = ws.staged_tile;
+              return Status::kSuccess;
+            },
+            "lazy cross join multi-row handoff copy failed"));
+        if (ws.staged_offset > 0) {
+          const Status slice_st = staged_slice.SliceInPlace(
+              static_cast<uint32_t>(ws.staged_offset),
+              static_cast<uint32_t>(ws.staged_tile.Size() - ws.staged_offset),
+              arena);
+          if (!slice_st.ok()) {
+            arena.Rewind(handoff_mark);
+            return slice_st;
+          }
+        }
+        const Status clone_st = CloneTileToPinned(staged_slice, &mw.left_tile);
+        arena.Rewind(handoff_mark);
+        if (!clone_st.ok()) {
+          return clone_st;
+        }
         mw.left_idx = 0;
         mw.left_eof = pw.eof;
+        ws.ResetStaged(ctx, /*release=*/true);
       }
       auto swap_cursor = [&]() {
         std::swap(in_left_arena_, mw.left_arena);
@@ -6164,47 +6391,70 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
     };
     uint8_t st = scalar_state_->right_state.load(std::memory_order_acquire);
     if (st == OocScalarCrossState::kStateMultiRow) {
-      return run_multi(std::nullopt);
+      return run_multi();
     }
     if (st == OocScalarCrossState::kStateError) {
+      ws.ResetStaged(ctx, /*release=*/true);
       return single_broadcast_error_;
     }
     const size_t cap = std::min(max_rows, kDefaultVectorSize);
     const TileArena::Watermark mark = arena.Mark();
-    ScalarWorkerScratch& ws = *scalar_state_->worker_scratch[worker_id];
     const JoinKind kind = cross_ctx_->kind;
     while (true) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       out->Reset();
       arena.Rewind(mark);
-      if (pw.eof) {
+      if (st == OocScalarCrossState::kStateReady && single_right_rows_ == 0 &&
+          (kind == JoinKind::kInner || kind == JoinKind::kSemi)) {
+        ws.ResetStaged(ctx, /*release=*/true);
+        pw.eof = true;
         return false;
+      }
+      if (ws.staged_tile.Empty()) {
+        if (pw.eof) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          return false;
+        }
+        ws.ResetStaged(ctx);
+        const StatusOr<bool> got_or =
+            PullStreamTile(ctx, left_.source.get(), pw.ops, ws.staged_arena,
+                           &ws.staged_tile, cap, &pw.eof, worker_id);
+        if (!got_or.HasValue()) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          return got_or.GetStatus();
+        }
+        if (!got_or.Value() || ws.staged_tile.Empty()) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          pw.eof = true;
+          return false;
+        }
+        if (ws.staged_tile.ColumnCount() != cross_ctx_->left_width) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          return InvalidArg("lazy cross join scalar left tile width mismatch");
+        }
+      }
+      if (st == OocScalarCrossState::kStateUnchecked) {
+        const Status r_st = EnsureSingleBroadcastRight(ctx);
+        st = scalar_state_->right_state.load(std::memory_order_acquire);
+        if (!r_st.ok()) {
+          if (st == OocScalarCrossState::kStateError) {
+            ws.ResetStaged(ctx, /*release=*/true);
+          }
+          return r_st;
+        }
+        if (st == OocScalarCrossState::kStateMultiRow) {
+          return run_multi();
+        }
+        if (st == OocScalarCrossState::kStateError) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          return single_broadcast_error_;
+        }
       }
       if (st == OocScalarCrossState::kStateReady && single_right_rows_ == 0 &&
           (kind == JoinKind::kInner || kind == JoinKind::kSemi)) {
+        ws.ResetStaged(ctx, /*release=*/true);
         pw.eof = true;
         return false;
-      }
-      TileView left_tile;
-      ASSIGN_OR_RETURN(bool, got,
-                       PullStreamTile(ctx, left_.source.get(), pw.ops, arena,
-                                      &left_tile, cap, &pw.eof, worker_id));
-      if (!got || left_tile.Empty()) {
-        pw.eof = true;
-        return false;
-      }
-      if (left_tile.ColumnCount() != cross_ctx_->left_width) {
-        return InvalidArg("lazy cross join scalar left tile width mismatch");
-      }
-      if (st == OocScalarCrossState::kStateUnchecked) {
-        RETURN_IF_FAIL(EnsureSingleBroadcastRight(ctx));
-        st = scalar_state_->right_state.load(std::memory_order_acquire);
-        if (st == OocScalarCrossState::kStateMultiRow) {
-          return run_multi(std::move(left_tile));
-        }
-        if (st == OocScalarCrossState::kStateError) {
-          return single_broadcast_error_;
-        }
       }
       if (single_right_rows_ == 1) {
         std::call_once(scalar_state_->right_plan_once, [&]() {
@@ -6214,12 +6464,12 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
       }
       ASSIGN_OR_RETURN(
           bool, produced,
-          ApplyScalarJoinToTile(
-              ctx, *cross_ctx_, std::move(left_tile), /*scalar_is_left=*/false,
-              single_right_rows_ == 1, single_right_row_, RowPosition{},
-              scalar_state_->right_plan.get(), &ws,
-              scalar_state_->jit_threshold, scalar_state_->jit_early_threshold,
-              arena, out, nullptr, &residual_jit_batches_));
+          EmitStagedScalarTile(ctx, *cross_ctx_, /*scalar_is_left=*/false,
+                               single_right_rows_ == 1, single_right_row_,
+                               RowPosition{}, scalar_state_->right_plan.get(),
+                               &ws, scalar_state_->jit_threshold,
+                               scalar_state_->jit_early_threshold, cap, arena,
+                               mark, out, &residual_jit_batches_));
       if (produced) {
         return true;
       }
@@ -6250,28 +6500,37 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       out->Reset();
       arena.Rewind(mark);
-      if (pw.eof) {
-        return false;
-      }
-      TileView right_tile;
-      ASSIGN_OR_RETURN(bool, got,
-                       PullStreamTile(ctx, right_.source.get(), pw.ops, arena,
-                                      &right_tile, cap, &pw.eof, worker_id));
-      if (!got || right_tile.Empty()) {
-        pw.eof = true;
-        return false;
-      }
-      if (right_tile.ColumnCount() != cross_ctx_->right_width) {
-        return InvalidArg("lazy cross join scalar right tile width mismatch");
+      if (ws.staged_tile.Empty()) {
+        if (pw.eof) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          return false;
+        }
+        ws.ResetStaged(ctx);
+        const StatusOr<bool> got_or =
+            PullStreamTile(ctx, right_.source.get(), pw.ops, ws.staged_arena,
+                           &ws.staged_tile, cap, &pw.eof, worker_id);
+        if (!got_or.HasValue()) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          return got_or.GetStatus();
+        }
+        if (!got_or.Value() || ws.staged_tile.Empty()) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          pw.eof = true;
+          return false;
+        }
+        if (ws.staged_tile.ColumnCount() != cross_ctx_->right_width) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          return InvalidArg("lazy cross join scalar right tile width mismatch");
+        }
       }
       ASSIGN_OR_RETURN(
           bool, produced,
-          ApplyScalarJoinToTile(
-              ctx, *cross_ctx_, std::move(right_tile), /*scalar_is_left=*/true,
+          EmitStagedScalarTile(
+              ctx, *cross_ctx_, /*scalar_is_left=*/true,
               /*has_scalar_row=*/true, scalar_state_->probe_right_row,
               scalar_state_->probe_right_pos,
               scalar_state_->left_row_plan.get(), &ws, eff_threshold,
-              eff_threshold, arena, out, nullptr, &residual_jit_batches_));
+              eff_threshold, cap, arena, mark, out, &residual_jit_batches_));
       if (produced) {
         return true;
       }
@@ -6465,15 +6724,57 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
       right_phase_ == RightScanPhase::kIdle) {
     const bool strict_single = cross_ctx_->kind == JoinKind::kSingle &&
                                IsConstantTruthyPredicate(cross_ctx_->residual);
-    uint8_t st = scalar_state_->right_state.load(std::memory_order_relaxed);
-    if (max_rows == 1 && !strict_single &&
-        st == OocScalarCrossState::kStateUnchecked) {
+    ScalarWorkerScratch& ws = scalar_state_->serial_scratch;
+    uint8_t st = scalar_state_->right_state.load(std::memory_order_acquire);
+    if (st == OocScalarCrossState::kStateError) {
+      ws.ResetStaged(ctx, /*release=*/true);
+      return single_broadcast_error_;
+    }
+    const TileArena::Watermark mark = arena.Mark();
+    auto handoff_staged_multi = [&]() -> Status {
+      if (!ws.staged_tile.Empty()) {
+        TileView staged_slice;
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() -> Status {
+              staged_slice = ws.staged_tile;
+              return Status::kSuccess;
+            },
+            "lazy cross join multi-row handoff copy failed"));
+        if (ws.staged_offset > 0) {
+          const Status slice_st = staged_slice.SliceInPlace(
+              static_cast<uint32_t>(ws.staged_offset),
+              static_cast<uint32_t>(ws.staged_tile.Size() - ws.staged_offset),
+              arena);
+          if (!slice_st.ok()) {
+            out->Reset();
+            arena.Rewind(mark);
+            return slice_st;
+          }
+        }
+        const Status clone_st = CloneTileToPinned(staged_slice, &in_left_tile_);
+        out->Reset();
+        arena.Rewind(mark);
+        if (!clone_st.ok()) {
+          return clone_st;
+        }
+        in_left_idx_ = 0;
+        ws.ResetStaged(ctx, /*release=*/true);
+      }
       serial_single_broadcast_ = false;
+      out->Reset();
+      arena.Rewind(mark);
+      return Status::kSuccess;
+    };
+    if (max_rows == 1 && !strict_single &&
+        st == OocScalarCrossState::kStateUnchecked && ws.staged_tile.Empty()) {
+      serial_single_broadcast_ = false;
+    } else if (st == OocScalarCrossState::kStateMultiRow) {
+      RETURN_IF_FAIL(handoff_staged_multi());
     } else {
       const size_t cap = std::min(max_rows, kDefaultVectorSize);
-      const TileArena::Watermark mark = arena.Mark();
       const JoinKind kind = cross_ctx_->kind;
-      auto pull_next_left_tile = [&](TileView* tile_out) -> StatusOr<bool> {
+      auto pull_next_left_tile = [&]() -> StatusOr<bool> {
+        ws.ResetStaged(ctx);
         while (left_prefetch_idx_ < left_prefetch_.size()) {
           const TileView& pref = left_prefetch_[left_prefetch_idx_];
           const size_t off = scalar_state_->prefetch_offset;
@@ -6483,12 +6784,20 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
             continue;
           }
           const size_t take = std::min(cap, pref.Size() - off);
-          *tile_out = pref;
+          TileView slice;
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                slice = pref;
+                return Status::kSuccess;
+              },
+              "lazy cross join prefetch copy failed"));
           if (off != 0 || take != pref.Size()) {
-            RETURN_IF_FAIL(tile_out->SliceInPlace(static_cast<uint32_t>(off),
-                                                  static_cast<uint32_t>(take),
-                                                  arena));
+            RETURN_IF_FAIL(slice.SliceInPlace(static_cast<uint32_t>(off),
+                                              static_cast<uint32_t>(take),
+                                              ws.staged_arena));
           }
+          ws.staged_tile = std::move(slice);
+          ws.staged_offset = 0;
           scalar_state_->prefetch_offset = off + take;
           if (scalar_state_->prefetch_offset >= pref.Size()) {
             scalar_state_->prefetch_offset = 0;
@@ -6500,8 +6809,9 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
           }
           return true;
         }
-        return PullStreamTile(ctx, left_.source.get(), left_.operators, arena,
-                              tile_out, cap, &left_eof_);
+        return PullStreamTile(ctx, left_.source.get(), left_.operators,
+                              ws.staged_arena, &ws.staged_tile, cap,
+                              &left_eof_);
       };
       while (true) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -6509,27 +6819,51 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
         arena.Rewind(mark);
         if (st == OocScalarCrossState::kStateReady && single_right_rows_ == 0 &&
             (kind == JoinKind::kInner || kind == JoinKind::kSemi)) {
+          ws.ResetStaged(ctx, /*release=*/true);
           return false;
         }
-        TileView left_tile;
-        ASSIGN_OR_RETURN(bool, got, pull_next_left_tile(&left_tile));
-        if (!got || left_tile.Empty()) {
-          return false;
-        }
-        if (left_tile.ColumnCount() != cross_ctx_->left_width) {
-          return InvalidArg("lazy cross join scalar left tile width mismatch");
+        if (ws.staged_tile.Empty()) {
+          if (left_eof_ && left_prefetch_idx_ >= left_prefetch_.size()) {
+            ws.ResetStaged(ctx, /*release=*/true);
+            return false;
+          }
+          const StatusOr<bool> got_or = pull_next_left_tile();
+          if (!got_or.HasValue()) {
+            ws.ResetStaged(ctx, /*release=*/true);
+            return got_or.GetStatus();
+          }
+          if (!got_or.Value() || ws.staged_tile.Empty()) {
+            ws.ResetStaged(ctx, /*release=*/true);
+            return false;
+          }
+          if (ws.staged_tile.ColumnCount() != cross_ctx_->left_width) {
+            ws.ResetStaged(ctx, /*release=*/true);
+            return InvalidArg(
+                "lazy cross join scalar left tile width mismatch");
+          }
         }
         if (st == OocScalarCrossState::kStateUnchecked) {
-          RETURN_IF_FAIL(EnsureSingleBroadcastRight(ctx));
-          st = scalar_state_->right_state.load(std::memory_order_relaxed);
+          const Status r_st = EnsureSingleBroadcastRight(ctx);
+          st = scalar_state_->right_state.load(std::memory_order_acquire);
+          if (!r_st.ok()) {
+            if (st == OocScalarCrossState::kStateError) {
+              ws.ResetStaged(ctx, /*release=*/true);
+            }
+            return r_st;
+          }
+          if (st == OocScalarCrossState::kStateError) {
+            ws.ResetStaged(ctx, /*release=*/true);
+            return single_broadcast_error_;
+          }
           if (st == OocScalarCrossState::kStateMultiRow) {
-            RETURN_IF_FAIL(CloneTileToPinned(left_tile, &in_left_tile_));
-            in_left_idx_ = 0;
-            serial_single_broadcast_ = false;
-            out->Reset();
-            arena.Rewind(mark);
+            RETURN_IF_FAIL(handoff_staged_multi());
             break;
           }
+        }
+        if (st == OocScalarCrossState::kStateReady && single_right_rows_ == 0 &&
+            (kind == JoinKind::kInner || kind == JoinKind::kSemi)) {
+          ws.ResetStaged(ctx, /*release=*/true);
+          return false;
         }
         if (single_right_rows_ == 1 && scalar_state_->right_plan == nullptr) {
           EnsureScalarPlan(&scalar_state_->right_plan, *cross_ctx_,
@@ -6537,14 +6871,12 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
         }
         ASSIGN_OR_RETURN(
             bool, produced,
-            ApplyScalarJoinToTile(
-                ctx, *cross_ctx_, std::move(left_tile),
-                /*scalar_is_left=*/false, single_right_rows_ == 1,
-                single_right_row_, RowPosition{},
-                scalar_state_->right_plan.get(), &scalar_state_->serial_scratch,
-                scalar_state_->jit_threshold,
-                scalar_state_->jit_early_threshold, arena, out, nullptr,
-                &residual_jit_batches_));
+            EmitStagedScalarTile(ctx, *cross_ctx_, /*scalar_is_left=*/false,
+                                 single_right_rows_ == 1, single_right_row_,
+                                 RowPosition{}, scalar_state_->right_plan.get(),
+                                 &ws, scalar_state_->jit_threshold,
+                                 scalar_state_->jit_early_threshold, cap, arena,
+                                 mark, out, &residual_jit_batches_));
         if (produced) {
           return true;
         }

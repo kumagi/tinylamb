@@ -39935,5 +39935,502 @@ TEST(PipelineP3bTest, FreeJoinFallbackPinOomCombineSpillPrePassAndCancel) {
   }
 }
 
+TEST(PipelineP3bTest, OocLazyCrossJoinScalarOomRetryAndFallback) {
+  const Schema ls(
+      "l", {Column("a", ValueType::kInt64), Column("ls", ValueType::kVarChar)});
+  const Schema rs(
+      "r", {Column("b", ValueType::kInt64), Column("rs", ValueType::kVarChar)});
+  const Schema out_s(
+      "o", {Column("a", ValueType::kInt64), Column("ls", ValueType::kVarChar),
+            Column("b", ValueType::kInt64), Column("rs", ValueType::kVarChar)});
+
+  class BatchTrackingLeftSource final : public PipelineSource {
+   public:
+    BatchTrackingLeftSource(Schema schema,
+                            std::vector<std::vector<Row>> batches,
+                            bool parallel = false)
+        : schema_(std::move(schema)),
+          batches_(std::move(batches)),
+          parallel_(parallel) {}
+
+    Status Open(PipelineContext* /*ctx*/) override {
+      serial_idx_ = 0;
+      return Status::kSuccess;
+    }
+    [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+      return parallel_;
+    }
+    [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+        PipelineContext* /*ctx*/) override {
+      return parallel_
+                 ? std::optional<size_t>(std::max<size_t>(1, batches_.size()))
+                 : std::nullopt;
+    }
+    Status OpenParallel(PipelineContext* /*ctx*/,
+                        size_t worker_count) override {
+      worker_done_.assign(worker_count, 0);
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& arena,
+                            TileView* out, size_t /*max_rows*/) override {
+      out->Reset();
+      if (serial_idx_ >= batches_.size()) return false;
+      const auto& batch = batches_[serial_idx_++];
+      pulled_batches.fetch_add(1, std::memory_order_relaxed);
+      return PackBatch(batch, arena, out);
+    }
+    StatusOr<bool> NextTileParallel(PipelineContext* /*ctx*/, size_t worker_id,
+                                    TileArena& arena, TileView* out,
+                                    size_t /*max_rows*/) override {
+      out->Reset();
+      if (worker_id >= worker_done_.size() || worker_done_[worker_id] != 0) {
+        return false;
+      }
+      worker_done_[worker_id] = 1;
+      if (worker_id >= batches_.size() || batches_[worker_id].empty()) {
+        return false;
+      }
+      pulled_batches.fetch_add(1, std::memory_order_relaxed);
+      return PackBatch(batches_[worker_id], arena, out);
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "BatchTrackingLeftSource";
+    }
+
+    std::atomic<size_t> pulled_batches{0};
+
+   private:
+    StatusOr<bool> PackBatch(const std::vector<Row>& rows, TileArena& arena,
+                             TileView* out) {
+      TileBuilder b;
+      ScopeExit abort_b([&]() { b.Abort(); });
+      b.Reset(arena, schema_, static_cast<uint32_t>(rows.size()), false, true);
+      for (const Row& r : rows) RETURN_IF_FAIL(b.AppendRow(r));
+      RETURN_IF_FAIL(b.Finish(out));
+      return true;
+    }
+    Schema schema_;
+    std::vector<std::vector<Row>> batches_;
+    bool parallel_{false};
+    size_t serial_idx_{0};
+    std::vector<uint8_t> worker_done_;
+  };
+
+  class OomInjectingRightSource final : public PipelineSource {
+   public:
+    OomInjectingRightSource(Schema schema, Row row, bool can_reset,
+                            bool parallel, size_t fail_open_parallel,
+                            size_t fail_next_parallel, size_t fail_next_serial)
+        : schema_(std::move(schema)),
+          row_(std::move(row)),
+          can_reset_(can_reset),
+          parallel_(parallel),
+          fail_open_parallel_(fail_open_parallel),
+          fail_next_parallel_(fail_next_parallel),
+          fail_next_serial_(fail_next_serial) {}
+
+    [[nodiscard]] bool CanReset() const noexcept override { return can_reset_; }
+    Status Reset(PipelineContext* /*ctx*/) override {
+      if (!can_reset_) {
+        return StatusError(StatusCode::kNotImplemented, "not resettable");
+      }
+      reset_count.fetch_add(1, std::memory_order_relaxed);
+      serial_done_ = false;
+      worker_done_.clear();
+      return Status::kSuccess;
+    }
+    Status Open(PipelineContext* /*ctx*/) override {
+      open_serial_count.fetch_add(1, std::memory_order_relaxed);
+      serial_done_ = false;
+      return Status::kSuccess;
+    }
+    [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+      return parallel_;
+    }
+    [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+        PipelineContext* /*ctx*/) override {
+      return parallel_ ? std::optional<size_t>(4) : std::nullopt;
+    }
+    [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+        const noexcept override {
+      return parallel_ ? std::optional<uint64_t>(4096) : std::nullopt;
+    }
+    Status OpenParallel(PipelineContext* /*ctx*/,
+                        size_t worker_count) override {
+      open_parallel_count.fetch_add(1, std::memory_order_relaxed);
+      size_t rem = fail_open_parallel_.load(std::memory_order_relaxed);
+      while (rem > 0 && !fail_open_parallel_.compare_exchange_weak(
+                            rem, rem - 1, std::memory_order_acq_rel)) {
+      }
+      if (rem > 0) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "injected right OpenParallel OOM");
+      }
+      open_parallel_workers.fetch_add(worker_count, std::memory_order_relaxed);
+      worker_done_.assign(worker_count, 0);
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& arena,
+                            TileView* out, size_t /*max_rows*/) override {
+      out->Reset();
+      if (serial_done_) return false;
+      size_t rem = fail_next_serial_.load(std::memory_order_relaxed);
+      while (rem > 0 && !fail_next_serial_.compare_exchange_weak(
+                            rem, rem - 1, std::memory_order_acq_rel)) {
+      }
+      if (rem > 0) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "injected right serial OOM");
+      }
+      serial_done_ = true;
+      TileBuilder b;
+      ScopeExit abort_b([&]() { b.Abort(); });
+      b.Reset(arena, schema_, 1, false, true);
+      RETURN_IF_FAIL(b.AppendRow(row_));
+      RETURN_IF_FAIL(b.Finish(out));
+      return true;
+    }
+    StatusOr<bool> NextTileParallel(PipelineContext* /*ctx*/, size_t worker_id,
+                                    TileArena& arena, TileView* out,
+                                    size_t /*max_rows*/) override {
+      out->Reset();
+      if (worker_id >= worker_done_.size() || worker_done_[worker_id] != 0) {
+        return false;
+      }
+      worker_done_[worker_id] = 1;
+      if (worker_id == 1) {
+        size_t rem = fail_next_parallel_.load(std::memory_order_relaxed);
+        while (rem > 0 && !fail_next_parallel_.compare_exchange_weak(
+                              rem, rem - 1, std::memory_order_acq_rel)) {
+        }
+        if (rem > 0) {
+          return StatusError(StatusCode::kMemoryLimitExceeded,
+                             "injected right parallel pull OOM");
+        }
+      }
+      if (worker_id != 0) return false;
+      TileBuilder b;
+      ScopeExit abort_b([&]() { b.Abort(); });
+      b.Reset(arena, schema_, 1, false, true);
+      RETURN_IF_FAIL(b.AppendRow(row_));
+      RETURN_IF_FAIL(b.Finish(out));
+      return true;
+    }
+    void ReleaseParallelWorker(size_t /*worker_id*/) noexcept override {
+      released_workers.fetch_add(1, std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "OomInjectingRightSource";
+    }
+
+    std::atomic<size_t> reset_count{0};
+    std::atomic<size_t> open_serial_count{0};
+    std::atomic<size_t> open_parallel_count{0};
+    std::atomic<size_t> open_parallel_workers{0};
+    std::atomic<size_t> released_workers{0};
+
+   private:
+    Schema schema_;
+    Row row_;
+    bool can_reset_{false};
+    bool parallel_{false};
+    std::atomic<size_t> fail_open_parallel_{0};
+    std::atomic<size_t> fail_next_parallel_{0};
+    std::atomic<size_t> fail_next_serial_{0};
+    bool serial_done_{false};
+    std::vector<uint8_t> worker_done_;
+  };
+
+  auto make_ctx = [&]() {
+    auto ctx = std::make_shared<OocCrossJoinContext>();
+    ctx->kind = JoinKind::kSingle;
+    ctx->left_width = 2;
+    ctx->right_width = 2;
+    ctx->left_schema = ls;
+    ctx->right_schema = rs;
+    ctx->combined_schema = out_s;
+    ctx->output_schema = out_s;
+    return ctx;
+  };
+  auto& coord = QueryMemoryCoordinator::Global();
+  const size_t avail = ParallelWorkerCount(4);
+
+  // 1. Serial NextTile with non-resettable right OOM: retry MUST keep returning
+  //    kMemoryLimitExceeded instead of dropping batch 0 or emitting NULLs.
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(size_t{4} << 20, 0));
+    PipelineContext pctx(nullptr, std::move(g), 1);
+    auto lsrc = std::make_shared<BatchTrackingLeftSource>(
+        ls, std::vector<std::vector<Row>>{
+                {Row({Value(int64_t{1}), Value("left_batch_0_payload")}),
+                 Row({Value(int64_t{2}), Value("left_batch_0_second")})},
+                {Row({Value(int64_t{3}), Value("left_batch_1_payload")})}});
+    auto rsrc = std::make_shared<OomInjectingRightSource>(
+        rs, Row({Value(int64_t{99}), Value("rhs")}), /*can_reset=*/false,
+        /*parallel=*/false, 0, 0, /*fail_next_serial=*/1);
+    {
+      OocLazyCrossJoinSource join(make_ctx(),
+                                  {.source = lsrc,
+                                   .operators = {},
+                                   .schema = ls,
+                                   .provably_null_cols = {}},
+                                  {.source = rsrc,
+                                   .operators = {},
+                                   .schema = rs,
+                                   .provably_null_cols = {}});
+      ASSERT_SUCCESS(join.Open(&pctx));
+      TileArena a = MakePipelineWireArena();
+      TileView t;
+
+      const auto first = join.NextTile(&pctx, a, &t, 16);
+      ASSERT_FALSE(first.HasValue());
+      EXPECT_EQ(first.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+
+      a.ReleaseAll();
+      const auto retry = join.NextTile(&pctx, a, &t, 16);
+      ASSERT_FALSE(retry.HasValue());
+      EXPECT_EQ(retry.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+      EXPECT_EQ(lsrc->pulled_batches.load(), 1U);
+    }
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+  }
+
+  // 2. Serial NextTile with resettable right hitting grant OOM on single-row
+  //    reservation: after arena.ReleaseAll() + grant.TryGrow(), retry preserves
+  //    batch 0 and emits every left row cleanly.
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(size_t{160} << 10, 0));
+    PipelineContext pctx(nullptr, std::move(g), 1);
+    const std::string big_rhs(size_t{200} << 10, 'r');
+    auto lsrc = std::make_shared<BatchTrackingLeftSource>(
+        ls,
+        std::vector<std::vector<Row>>{
+            {Row({Value(int64_t{10}), Value("staged_left_batch_0_row_0")}),
+             Row({Value(int64_t{11}), Value("staged_left_batch_0_row_1")})},
+            {Row({Value(int64_t{12}), Value("staged_left_batch_1_row_0")})}});
+    auto rsrc = std::make_shared<OomInjectingRightSource>(
+        rs, Row({Value(int64_t{42}), Value(std::string(big_rhs))}),
+        /*can_reset=*/true, /*parallel=*/false, 0, 0, 0);
+    std::vector<Row> actual;
+    {
+      OocLazyCrossJoinSource join(make_ctx(),
+                                  {.source = lsrc,
+                                   .operators = {},
+                                   .schema = ls,
+                                   .provably_null_cols = {}},
+                                  {.source = rsrc,
+                                   .operators = {},
+                                   .schema = rs,
+                                   .provably_null_cols = {}});
+      ASSERT_SUCCESS(join.Open(&pctx));
+      TileArena a = MakePipelineWireArena();
+      TileView t;
+
+      const auto first = join.NextTile(&pctx, a, &t, 16);
+      ASSERT_FALSE(first.HasValue());
+      EXPECT_EQ(first.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+      EXPECT_EQ(rsrc->reset_count.load(), 1U);
+      EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+
+      a.ReleaseAll();
+      ASSERT_TRUE(pctx.grant.TryGrow(size_t{2} << 20));
+      while (true) {
+        a.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, got, join.NextTile(&pctx, a, &t, 16));
+        if (!got) break;
+        for (uint32_t r = 0; r < t.Size(); ++r) {
+          actual.push_back(t.RowAt(r));
+        }
+      }
+    }
+    ASSERT_EQ(actual.size(), 3U);
+    EXPECT_EQ(actual[0][0].AsInt64(), 10);
+    EXPECT_EQ(actual[0][1].AsStringView(), "staged_left_batch_0_row_0");
+    EXPECT_EQ(actual[0][2].AsInt64(), 42);
+    EXPECT_EQ(actual[0][3].AsStringView(), big_rhs);
+    EXPECT_EQ(actual[1][0].AsInt64(), 11);
+    EXPECT_EQ(actual[2][0].AsInt64(), 12);
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+  }
+
+  // 3. ApplyScalarJoinToTile OOM in caller's output arena (both serial and
+  //    parallel-left): destroying caller's arena and retrying (even with a
+  //    smaller max_rows cap) preserves staged batch 0 with zero dropped rows.
+  for (const bool parallel_left : {false, true}) {
+    SCOPED_TRACE(parallel_left);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(size_t{4} << 20, 0));
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny_g,
+                          coord.AcquireGrant(size_t{160} << 10, 0));
+    PipelineContext pctx(nullptr, std::move(g), parallel_left ? 2 : 1);
+    const std::string big_rhs(size_t{200} << 10, 's');
+    auto lsrc = std::make_shared<BatchTrackingLeftSource>(
+        ls,
+        std::vector<std::vector<Row>>{
+            {Row({Value(int64_t{100}), Value("worker0_staged_row_0")}),
+             Row({Value(int64_t{101}), Value("worker0_staged_row_1")})},
+            {Row({Value(int64_t{102}), Value("worker1_staged_row_0")}),
+             Row({Value(int64_t{103}), Value("worker1_staged_row_1")})}},
+        /*parallel=*/parallel_left);
+    auto rsrc = std::make_shared<RowVectorSource>(std::vector<Row>{
+        Row({Value(int64_t{7}), Value(std::string(big_rhs))})});
+    std::vector<Row> actual;
+    {
+      OocLazyCrossJoinSource join(make_ctx(),
+                                  {.source = lsrc,
+                                   .operators = {},
+                                   .schema = ls,
+                                   .provably_null_cols = {}},
+                                  {.source = rsrc,
+                                   .operators = {},
+                                   .schema = rs,
+                                   .provably_null_cols = {}});
+      if (parallel_left) {
+        ASSERT_SUCCESS(join.OpenParallel(&pctx, 2));
+        for (size_t wid : {size_t{0}, size_t{1}}) {
+          TileArena tiny_arena(&tiny_g, TileArenaBilling::kGrantOrGlobal);
+          TileView t;
+          const auto failed =
+              join.NextTileParallel(&pctx, wid, tiny_arena, &t, 16);
+          ASSERT_FALSE(failed.HasValue());
+          EXPECT_EQ(failed.GetStatus().GetCode(),
+                    StatusCode::kMemoryLimitExceeded);
+          tiny_arena.ReleaseAll();
+
+          TileArena ok_arena = MakePipelineWireArena();
+          while (true) {
+            ok_arena.Reset();
+            ASSIGN_OR_ASSERT_FAIL(
+                bool, got, join.NextTileParallel(&pctx, wid, ok_arena, &t, 1));
+            if (!got) break;
+            for (uint32_t r = 0; r < t.Size(); ++r) {
+              actual.push_back(t.RowAt(r));
+            }
+          }
+        }
+      } else {
+        ASSERT_SUCCESS(join.Open(&pctx));
+        TileArena tiny_arena(&tiny_g, TileArenaBilling::kGrantOrGlobal);
+        TileView t;
+        const auto failed = join.NextTile(&pctx, tiny_arena, &t, 16);
+        ASSERT_FALSE(failed.HasValue());
+        EXPECT_EQ(failed.GetStatus().GetCode(),
+                  StatusCode::kMemoryLimitExceeded);
+        tiny_arena.ReleaseAll();
+
+        TileArena ok_arena = MakePipelineWireArena();
+        while (true) {
+          ok_arena.Reset();
+          ASSIGN_OR_ASSERT_FAIL(bool, got,
+                                join.NextTile(&pctx, ok_arena, &t, 1));
+          if (!got) break;
+          for (uint32_t r = 0; r < t.Size(); ++r) {
+            actual.push_back(t.RowAt(r));
+          }
+        }
+      }
+    }
+    std::ranges::sort(actual, [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    ASSERT_EQ(actual.size(), 4U);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(actual[i][0].AsInt64(), static_cast<int64_t>(100 + i));
+      EXPECT_EQ(actual[i][2].AsInt64(), 7);
+      EXPECT_EQ(actual[i][3].AsStringView(), big_rhs);
+    }
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(tiny_g.UsedBytes(), 0U);
+  }
+
+  // 4. Parallel EnsureSingleBroadcastRight OOM falls back cleanly to right_dop
+  //    = 1 on OpenParallel OOM, parallel pull OOM, and retryable serial OOM
+  //    across concurrent NextTileParallel callers without dropping batch 0.
+  for (const int mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(size_t{4} << 20, 0));
+    PipelineContext pctx(nullptr, std::move(g), 4);
+    std::vector<std::vector<Row>> batches(4);
+    for (size_t w = 0; w < 4; ++w) {
+      for (int64_t i = 0; i < 4; ++i) {
+        const int64_t id = static_cast<int64_t>(w * 4 + i);
+        batches[w].push_back(
+            Row({Value(id), Value("par_left_" + std::to_string(id))}));
+      }
+    }
+    auto lsrc = std::make_shared<BatchTrackingLeftSource>(ls, batches,
+                                                          /*parallel=*/true);
+    const size_t fail_open_par = mode == 0 ? 1U : 0U;
+    const size_t fail_pull_par = (mode == 1 || mode == 2) ? 1U : 0U;
+    const size_t fail_serial = mode == 2 ? 1U : 0U;
+    auto rsrc = std::make_shared<OomInjectingRightSource>(
+        rs, Row({Value(int64_t{55}), Value("fallback_scalar_rhs")}),
+        /*can_reset=*/true, /*parallel=*/true, fail_open_par, fail_pull_par,
+        fail_serial);
+    std::vector<Row> actual;
+    std::mutex actual_mu;
+    {
+      OocLazyCrossJoinSource join(make_ctx(),
+                                  {.source = lsrc,
+                                   .operators = {},
+                                   .schema = ls,
+                                   .provably_null_cols = {}},
+                                  {.source = rsrc,
+                                   .operators = {},
+                                   .schema = rs,
+                                   .provably_null_cols = {}});
+      ASSERT_SUCCESS(join.OpenParallel(&pctx, 4));
+      std::vector<Status> statuses(4, Status::kSuccess);
+      ASSERT_SUCCESS(RunParallelTasks(4, [&](size_t wid) {
+        TileArena a = MakePipelineWireArena();
+        TileView t;
+        for (int retries = 0; retries < 16; ++retries) {
+          a.Reset();
+          const auto got = join.NextTileParallel(&pctx, wid, a, &t, 16);
+          if (!got.HasValue()) {
+            if (got.GetStatus().GetCode() == StatusCode::kMemoryLimitExceeded) {
+              a.ReleaseAll();
+              continue;
+            }
+            statuses[wid] = got.GetStatus();
+            return;
+          }
+          if (!got.Value()) return;
+          std::scoped_lock lk(actual_mu);
+          for (uint32_t r = 0; r < t.Size(); ++r) {
+            actual.push_back(t.RowAt(r));
+          }
+        }
+        statuses[wid] =
+            StatusError(StatusCode::kRuntimeError, "retry limit exceeded");
+      }));
+      for (const Status& st : statuses) {
+        ASSERT_SUCCESS(st);
+      }
+    }
+    std::ranges::sort(actual, [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    ASSERT_EQ(actual.size(), 16U);
+    for (size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(actual[i][0].AsInt64(), static_cast<int64_t>(i));
+      EXPECT_EQ(actual[i][1].AsStringView(), "par_left_" + std::to_string(i));
+      EXPECT_EQ(actual[i][2].AsInt64(), 55);
+      EXPECT_EQ(actual[i][3].AsStringView(), "fallback_scalar_rhs");
+    }
+    EXPECT_EQ(rsrc->released_workers.load(),
+              rsrc->open_parallel_workers.load());
+    if (avail >= 2) {
+      EXPECT_EQ(rsrc->open_parallel_count.load(), 1U);
+      EXPECT_GE(rsrc->reset_count.load(), mode == 2 ? 2U : 1U);
+      EXPECT_GE(rsrc->open_serial_count.load(), mode == 2 ? 2U : 1U);
+    }
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
