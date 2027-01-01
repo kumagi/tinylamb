@@ -15,6 +15,7 @@
 
 #include "expression/expression.hpp"
 #include "expression/function_registry.hpp"
+#include "type/column.hpp"
 
 namespace tinylamb {
 
@@ -89,6 +90,11 @@ class FunctionCallExpression;
 [[nodiscard]] StatusOr<Value> ExecuteFunctionById(
     ScalarFunctionId id, const std::string& name,
     const std::vector<Value>& values, EvaluationContext* context = nullptr);
+
+// Evaluates a column's declared DEFAULT (either a constant value or a standard
+// niladic context expression such as CURRENT_DATE / CURRENT_USER), or returns
+// NULL if the column declares no default.
+[[nodiscard]] Value EvaluateColumnDefaultValue(const Column& col);
 
 using ExprEvalFn = StatusOr<Value> (*)(void* ctx, const Expression& expr);
 

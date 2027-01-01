@@ -231,7 +231,7 @@ StatusOr<bool> EvalCond(const Expr& e, const Scope& sc, Txn& ctx) {
   ASSIGN_OR_RETURN(Value, v, EvalExpr(e, sc, ctx));
   return rd::Truthy(v);
 }
-Value ColDefault(const Column& c) { return c.DefaultValue().value_or(Value()); }
+Value ColDefault(const Column& c) { return EvaluateColumnDefaultValue(c); }
 vector<Value> SeedDefaultRow(const Schema& s) {
   vector<Value> row(s.ColumnCount());
   for (size_t i = 0; i < row.size(); ++i) {

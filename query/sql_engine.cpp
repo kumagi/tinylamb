@@ -1639,10 +1639,11 @@ SqlEngine::SqlEngine(Database& database) : database_(&database) {
     for (const auto& e : shared.exact_entries) {
       dst.exact_entries.push_back(feedback::CeFeedbackSnapshot::ExactEntry{
           .key = feedback::FeedbackKey{e.plan_signature, e.layout_generation},
-          .obs = feedback::CardinalityObservation{
-              .observed_rows = e.observed_rows,
-              .estimated_rows = e.estimated_rows,
-              .sample_count = e.sample_count},
+          .obs =
+              feedback::CardinalityObservation{
+                  .observed_rows = e.observed_rows,
+                  .estimated_rows = e.estimated_rows,
+                  .sample_count = e.sample_count},
           .tables = e.tables});
     }
     dst.template_entries.reserve(shared.template_entries.size());
@@ -1651,9 +1652,10 @@ SqlEngine::SqlEngine(Database& database) : database_(&database) {
           feedback::CeFeedbackSnapshot::TemplateEntry{
               .key =
                   feedback::FeedbackKey{e.plan_signature, e.layout_generation},
-              .obs = feedback::TemplateObservation{
-                  .log_ratio_ema = e.log_ratio_ema,
-                  .sample_count = e.sample_count},
+              .obs =
+                  feedback::TemplateObservation{
+                      .log_ratio_ema = e.log_ratio_ema,
+                      .sample_count = e.sample_count},
               .tables = e.tables});
     }
     const bool has_drift_events = database_->CeFeedbackDriftEvents() != 0;
@@ -3775,14 +3777,15 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
         }
         specs_out->push_back(CompiledPlan::SelectShape::CeFeedbackNodeSpec{
             .resource_id = rid,
-            .spec = CompiledPlan::SelectShape::CeFeedbackSpec{
-                .root_op = kCeFeedbackSpecTreeTag,
-                .aliases = std::move(spec_aliases),
-                .phys_tables = std::move(spec_phys),
-                .conjuncts = std::move(spec_tokens),
-                .estimated_rows = est,
-                .raw_estimated_rows = raw_est,
-            },
+            .spec =
+                CompiledPlan::SelectShape::CeFeedbackSpec{
+                    .root_op = kCeFeedbackSpecTreeTag,
+                    .aliases = std::move(spec_aliases),
+                    .phys_tables = std::move(spec_phys),
+                    .conjuncts = std::move(spec_tokens),
+                    .estimated_rows = est,
+                    .raw_estimated_rows = raw_est,
+                },
             .exact_params_only = node_exact_only,
         });
       }
@@ -3847,14 +3850,15 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
         }
         specs_out->push_back(CompiledPlan::SelectShape::CeFeedbackNodeSpec{
             .resource_id = rid,
-            .spec = CompiledPlan::SelectShape::CeFeedbackSpec{
-                .root_op = op_tag,
-                .aliases = std::move(spec_aliases),
-                .phys_tables = std::move(spec_phys),
-                .conjuncts = exp_exprs,
-                .estimated_rows = est,
-                .raw_estimated_rows = raw_est,
-            },
+            .spec =
+                CompiledPlan::SelectShape::CeFeedbackSpec{
+                    .root_op = op_tag,
+                    .aliases = std::move(spec_aliases),
+                    .phys_tables = std::move(spec_phys),
+                    .conjuncts = exp_exprs,
+                    .estimated_rows = est,
+                    .raw_estimated_rows = raw_est,
+                },
             .exact_params_only = !effective_slots_preserved,
         });
       }
@@ -13721,6 +13725,14 @@ Star ModifyStar(const StarModifiers& modifiers, Star star) {
       return nullopt;
     }
   }
+  if (!modifiers.column_aliases.empty()) {
+    if (star->size() != modifiers.column_aliases.size()) {
+      return nullopt;
+    }
+    for (size_t i = 0; i < star->size(); ++i) {
+      (*star)[i].name = modifiers.column_aliases[i];
+    }
+  }
   return star;
 }
 
@@ -14187,7 +14199,8 @@ class RepeatedColumnSeparator {
     };
     if (rg::any_of(item.star_modifiers->except_columns, unmatched(except)) ||
         rg::any_of(item.star_modifiers->replace_items, unmatched(replace),
-                   &StarReplaceItem::column)) {
+                   &StarReplaceItem::column) ||
+        !ApplyStarColumnAliases(*item.star_modifiers, 0, &out).ok()) {
       return nullopt;
     }
     return out;
@@ -15523,6 +15536,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
               make_shared<const StarModifiers>(std::move(bound_mods));
         }
       }
+      const size_t star_begin = select_items.size();
       unordered_set<string> resolved_except, resolved_replace;
       for (size_t i = 0; i < leaves.size(); ++i) {
         if (!qualifier.empty() && !EqCi(relation_name(*leaves[i]), qualifier) &&
@@ -15621,10 +15635,17 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
           select_items.emplace_back(display, ColumnValueExp(name));
         }
       }
-      if (item.star_modifiers &&
-          !CheckStarModifiers(*item.star_modifiers, resolved_except,
-                              resolved_replace, &last_error_)) {
-        return Status::kInvalidArgument;
+      if (item.star_modifiers) {
+        if (!CheckStarModifiers(*item.star_modifiers, resolved_except,
+                                resolved_replace, &last_error_)) {
+          return Status::kInvalidArgument;
+        }
+        if (const Status st = ApplyStarColumnAliases(*item.star_modifiers,
+                                                     star_begin, &select_items);
+            !st.ok()) {
+          last_error_ = st.GetMessage();
+          return st;
+        }
       }
     }
     ClearResultMeta(result_column_names_, result_column_types_,
@@ -16773,6 +16794,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           expanded.push_back(item);
           continue;
         }
+        const size_t star_begin = expanded.size();
         unordered_set<string> res_ex, res_rep;
         bool matched = false;
         for (const SelSrc* leaf : leaves) {
@@ -16804,10 +16826,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           ok = false;
           break;
         }
-        if (item.star_modifiers &&
-            !CheckStarModifiers(*item.star_modifiers, res_ex, res_rep,
-                                &last_error_)) {
-          return Status::kInvalidArgument;
+        if (item.star_modifiers) {
+          if (!CheckStarModifiers(*item.star_modifiers, res_ex, res_rep,
+                                  &last_error_)) {
+            return Status::kInvalidArgument;
+          }
+          if (const Status st = ApplyStarColumnAliases(*item.star_modifiers,
+                                                       star_begin, &expanded);
+              !st.ok()) {
+            last_error_ = st.GetMessage();
+            return st;
+          }
         }
       }
       if (ok && !expanded.empty()) {
@@ -20061,6 +20090,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     };
     struct UsingSubtree {
       unordered_map<string, Expr> coalesced;
+      unordered_map<string, Expr> qualified_coalesced;
       Star star = vector<NamedExpr>{};
       vector<pair<string, const Schema*>> leaves;
       unordered_set<string> ambiguous;
@@ -20291,10 +20321,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           } else {
             merged = lhs;
           }
+          if (!list[i].using_alias.empty()) {
+            out->qualified_coalesced[AsciiToLower(list[i].using_alias) + "." +
+                                     key] = merged;
+          }
           coalesced[key] = std::move(merged);
         }
         list[i].join_condition = std::move(new_cond);
         list[i].using_columns.clear();
+        list[i].using_alias.clear();
       }
       out->coalesced = std::move(coalesced);
       out->star = std::move(star);
@@ -20312,6 +20347,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       for (auto& p : parts) {
         out->open |= p.open;
         out->ambiguous.insert(p.ambiguous.begin(), p.ambiguous.end());
+        for (auto& [qk, ex] : p.qualified_coalesced) {
+          out->qualified_coalesced.emplace(qk, std::move(ex));
+        }
         out->leaves.insert(out->leaves.end(), p.leaves.begin(), p.leaves.end());
       }
       return true;
@@ -20339,6 +20377,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                   it != using_coalesced.end()) {
                 return it->second;
               }
+            }
+          } else if (!resolved.qualified_coalesced.empty()) {
+            const string qk =
+                AsciiToLower(cn.schema) + "." + AsciiToLower(cn.name);
+            if (auto it = resolved.qualified_coalesced.find(qk);
+                it != resolved.qualified_coalesced.end()) {
+              return it->second;
             }
           }
           return e;
@@ -21035,6 +21080,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       const CN& column = AsCol(star_expr);
       has_star = true;
       bool matched_relation = false;
+      const size_t star_begin = expanded.size();
       unordered_set<string> res_ex, res_rep;
       for (const string& relation : query.from_) {
         const auto aliased = query.aliases_.find(relation);
@@ -21195,10 +21241,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
         append_weight();
       }
-      if (item.star_modifiers &&
-          !CheckStarModifiers(*item.star_modifiers, res_ex, res_rep,
-                              &last_error_)) {
-        return Status::kInvalidArgument;
+      if (item.star_modifiers) {
+        if (!CheckStarModifiers(*item.star_modifiers, res_ex, res_rep,
+                                &last_error_)) {
+          return Status::kInvalidArgument;
+        }
+        if (const Status st = ApplyStarColumnAliases(*item.star_modifiers,
+                                                     star_begin, &expanded);
+            !st.ok()) {
+          last_error_ = st.GetMessage();
+          return st;
+        }
       }
       if (!column.schema.empty() && !matched_relation &&
           unknown_star_qualifier.empty()) {

@@ -59,6 +59,11 @@ void ExpandStarWithModifiers(const NamedExpression& item,
                              std::vector<NamedExpression>* out,
                              std::unordered_set<std::string>* resolved_except,
                              std::unordered_set<std::string>* resolved_replace);
+
+// Applies positional ISO SQL `SELECT [rel.]* AS (c1, c2, ...)` column aliases
+// to the slice `(*out)[start_idx..]` produced by expanding a star item.
+Status ApplyStarColumnAliases(const StarModifiers& mods, size_t start_idx,
+                              std::vector<NamedExpression>* out);
 bool MergeCompatibleUnionBranches(SelectStatement* outer,
                                   TransactionContext& ctx);
 bool DecorrelateSingleTableLaterals(SelectStatement* outer,

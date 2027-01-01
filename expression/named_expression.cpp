@@ -48,6 +48,16 @@ std::ostream& operator<<(std::ostream& o, const NamedExpression& ne) {
       }
       o << ")";
     }
+    if (!ne.star_modifiers->column_aliases.empty()) {
+      o << " AS (";
+      for (size_t i = 0; i < ne.star_modifiers->column_aliases.size(); ++i) {
+        if (i != 0) {
+          o << ", ";
+        }
+        o << ne.star_modifiers->column_aliases[i];
+      }
+      o << ")";
+    }
   }
   return o;
 }

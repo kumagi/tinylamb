@@ -177,8 +177,9 @@ BuildScalarFunctionTraitsTable() {
   set_vol(kGenerateUuid, Volatility::kVolatile);
   set_vol(kError, Volatility::kVolatile);
   for (ScalarFunctionId id :
-       {kCurrentDate, kCurrentDatetime, kCurrentTime, kCurrentTimestamp,
-        kCurrentUser, kSessionUser, kUser}) {
+       {kCurrentCatalog, kCurrentDate, kCurrentDatetime, kCurrentRole,
+        kCurrentSchema, kCurrentTime, kCurrentTimestamp, kCurrentUser,
+        kLocalTime, kLocalTimestamp, kSessionUser, kUser}) {
     set_vol(id, Volatility::kStable);
   }
 

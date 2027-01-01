@@ -967,6 +967,9 @@ struct UsingBindings {
   // Maps lowercase bare USING column name to its internal-aliased expression
   // (`l.k` for INNER/LEFT, `r.k` for RIGHT, `COALESCE(l.k, r.k)` for FULL).
   std::unordered_map<std::string, Expression> coalesced;
+  // Maps lowercase "<using_alias>.<col>" from ISO SQL `USING (...) AS alias`
+  // to its internal-aliased coalesced expression.
+  std::unordered_map<std::string, Expression> qualified_coalesced;
   // Lowercase USING column names made ambiguous by a later non-USING source.
   std::unordered_set<std::string> ambiguous;
 };
@@ -983,7 +986,18 @@ using OuterScopeFrames = std::vector<GwScopeFrame>;
 
 Expression LookupUsingBinding(const UsingBindings* ub, const ColumnName& col,
                               bool* blocked_ambiguous = nullptr) {
-  if (ub == nullptr || !col.schema.empty() || col.name.empty()) {
+  if (ub == nullptr || col.name.empty()) {
+    return {};
+  }
+  if (!col.schema.empty()) {
+    if (!ub->qualified_coalesced.empty()) {
+      const std::string qk =
+          AsciiToLower(col.schema) + "." + AsciiToLower(col.name);
+      if (const auto it = ub->qualified_coalesced.find(qk);
+          it != ub->qualified_coalesced.end()) {
+        return it->second;
+      }
+    }
     return {};
   }
   const std::string low = AsciiToLower(col.name);
@@ -2578,6 +2592,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   };
   struct UsingSubtree {
     std::unordered_map<std::string, UsingExprPair> coalesced;
+    std::unordered_map<std::string, UsingExprPair> qualified_coalesced;
     // Ordered columns for unqualified `*` (USING columns first, then remaining
     // left columns, then remaining right columns), using user-aliased
     // expressions so downstream rewriting resolves them like explicit items.
@@ -2644,8 +2659,14 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           const std::vector<UsingSubtree>& parts_u) -> UsingBindings {
     UsingBindings out;
     out.ambiguous = acc_u.ambiguous;
+    for (const auto& [qk, pair] : acc_u.qualified_coalesced) {
+      out.qualified_coalesced.emplace(qk, pair.internal_expr);
+    }
     for (const UsingSubtree& p : parts_u) {
       out.ambiguous.insert(p.ambiguous.begin(), p.ambiguous.end());
+      for (const auto& [qk, pair] : p.qualified_coalesced) {
+        out.qualified_coalesced.emplace(qk, pair.internal_expr);
+      }
     }
     for (const auto& [k, pair] : acc_u.coalesced) {
       if (out.ambiguous.contains(k)) {
@@ -2861,6 +2882,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                 .internal_expr = FunctionCallExp(
                     "COALESCE", {lhs->internal_expr, rhs->internal_expr})};
           }
+          if (!src.using_alias.empty()) {
+            acc_using.qualified_coalesced.insert_or_assign(
+                AsciiToLower(src.using_alias) + "." + key, merged);
+          }
           acc_using.coalesced.insert_or_assign(key, std::move(merged));
         }
         auto take_star = [](std::vector<NamedExpression>* from,
@@ -2904,6 +2929,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           acc_using.coalesced.emplace(k, pair);
           key_sources[k].insert(si);
         }
+      }
+      for (const auto& [qk, pair] : part.qualified_coalesced) {
+        acc_using.qualified_coalesced.insert_or_assign(qk, pair);
       }
       parts.push_back(std::move(part));
       const UsingBindings on_using =
@@ -5177,6 +5205,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                   "star modifier column not present in any FROM relation");
             }
           }
+          RETURN_IF_FAIL(
+              ApplyStarColumnAliases(*ne.star_modifiers, 0, &star_cols));
         }
         expanded_select.insert(expanded_select.end(),
                                std::make_move_iterator(star_cols.begin()),
@@ -5184,6 +5214,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         continue;
       }
       size_t matched_srcs = 0;
+      const size_t star_start = expanded_select.size();
       std::unordered_set<std::string> resolved_except;
       std::unordered_set<std::string> resolved_replace;
       for (const GwSourceSchema& src : sources) {
@@ -5211,13 +5242,17 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       if (matched_srcs == 0) {
         return Status::kNotImplemented;
       }
-      if (ne.star_modifiers != nullptr &&
-          (resolved_except.size() != ne.star_modifiers->except_columns.size() ||
-           resolved_replace.size() !=
-               ne.star_modifiers->replace_items.size())) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "star modifier column not present in any FROM relation");
+      if (ne.star_modifiers != nullptr) {
+        if (resolved_except.size() !=
+                ne.star_modifiers->except_columns.size() ||
+            resolved_replace.size() !=
+                ne.star_modifiers->replace_items.size()) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "star modifier column not present in any FROM relation");
+        }
+        RETURN_IF_FAIL(ApplyStarColumnAliases(*ne.star_modifiers, star_start,
+                                              &expanded_select));
       }
       continue;
     }

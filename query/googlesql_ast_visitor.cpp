@@ -1690,6 +1690,33 @@ StatusOr<SelectSource> VisitTableSource(const Node& node, JoinType join_type,
   if (const Node* sample = node.Child("SampleClause")) {
     RETURN_IF_FAIL(SetFrom(VisitTableSample(*sample), &updated.sample));
   }
+  if (const Node* alias_node = node.Child("Alias")) {
+    if (const Node* cal = alias_node->Child("ColumnAliasList")) {
+      ASSIGN_OR_RETURN(StrVec, col_aliases, CollectIdentifiers(*cal));
+      if (!col_aliases.empty()) {
+        SelectSource inner = std::move(updated);
+        const JoinType outer_join = inner.join_type;
+        Expression outer_cond = std::move(inner.join_condition);
+        const bool outer_lateral = inner.is_lateral;
+        const string outer_alias = inner.alias;
+        inner.join_type = JoinType::kCross;
+        inner.join_condition = nullptr;
+        inner.is_lateral = false;
+        inner.alias = inner.table.empty() ? "__col_alias_src" : inner.table;
+
+        auto mods = std::make_shared<StarModifiers>();
+        mods->column_aliases = std::move(col_aliases);
+        NamedExpression star_item(ColumnName("*"));
+        star_item.star_modifiers = std::move(mods);
+        auto wrapped_sel = std::make_shared<SelectStatement>();
+        wrapped_sel->SetSelectList(NamedVec{std::move(star_item)});
+        wrapped_sel->SetSources(std::vector<SelectSource>{std::move(inner)});
+        updated = SelectSource(string{}, outer_alias, std::move(wrapped_sel),
+                               outer_join, std::move(outer_cond));
+        updated.is_lateral = outer_lateral;
+      }
+    }
+  }
   return updated;
 }
 
@@ -1737,6 +1764,7 @@ Status AppendSources(const Node& node, JoinType incoming, Expression condition,
       AppendSources(*operands[0], incoming, std::move(condition), sources));
   Expression join_expr;
   StrVec using_columns;
+  string using_alias;
   if (on != nullptr && !on->children.empty()) {
     RETURN_IF_FAIL(VisitInto(*on->children[0], &join_expr));
   } else if (using_clause != nullptr) {
@@ -1744,12 +1772,18 @@ Status AppendSources(const Node& node, JoinType incoming, Expression condition,
         BuildUsingCondition(*using_clause, &using_columns,
                             "GoogleSQL AST: unsupported join USING clause"),
         &join_expr));
+    if (const Node* ua = using_clause->Child("UsingAlias")) {
+      using_alias = ua->detail;
+    }
   }
   const size_t right_idx = sources->size();
   RETURN_IF_FAIL(AppendSources(*operands[1], ParseJoinType(node.detail),
                                std::move(join_expr), sources));
   if (!using_columns.empty() && right_idx < sources->size()) {
     (*sources)[right_idx].using_columns = std::move(using_columns);
+    if (!using_alias.empty()) {
+      (*sources)[right_idx].using_alias = std::move(using_alias);
+    }
   }
   return Status::kSuccess;
 }
@@ -3335,21 +3369,34 @@ StatusOr<SelectPtr> VisitQueryBody(const Node& query, bool hoisted) {
   projs.reserve(scols.size());
   pnodes.reserve(scols.size());
   for (const Node* col : scols) {
-    const Node* en = FirstChildExcept(*col, {"Alias"});
+    const Node* en = FirstChildExcept(*col, {"Alias", "StarColumnAliasList"});
     if (en == nullptr) {
       return AstErr("empty column");
     }
+    const size_t before_push = projs.size();
     if (en->kind == "DotStar" && en->Child("PathExpression") == nullptr) {
       RETURN_IF_FAIL(ExpandDotStarCall(*en, &projs, &pnodes));
-      continue;
-    }
-    if (en->kind == "StarWithModifiers" || en->kind == "DotStarWithModifiers") {
+    } else if (en->kind == "StarWithModifiers" ||
+               en->kind == "DotStarWithModifiers") {
       RETURN_IF_FAIL(VisitStarWithModifiers(*col, *en, &projs, &pnodes));
-      continue;
+    } else {
+      RETURN_IF_FAIL(
+          PushFrom(VisitNamedSelectExpr(*col, *en, "missing SELECT expression"),
+                   &projs));
+      pnodes.push_back(en);
     }
-    RETURN_IF_FAIL(PushFrom(
-        VisitNamedSelectExpr(*col, *en, "missing SELECT expression"), &projs));
-    pnodes.push_back(en);
+    if (const Node* scal = col->Child("StarColumnAliasList");
+        scal != nullptr && projs.size() == before_push + 1) {
+      ASSIGN_OR_RETURN(StrVec, col_aliases, CollectIdentifiers(*scal));
+      if (!col_aliases.empty()) {
+        auto mods =
+            projs.back().star_modifiers
+                ? std::make_shared<StarModifiers>(*projs.back().star_modifiers)
+                : std::make_shared<StarModifiers>();
+        mods->column_aliases = std::move(col_aliases);
+        projs.back().star_modifiers = std::move(mods);
+      }
+    }
   }
 
   const string u_sel = UpperCopy(sel->detail);
@@ -3363,7 +3410,7 @@ StatusOr<SelectPtr> VisitQueryBody(const Node& query, bool hoisted) {
   }
   const bool vstar =
       !as_val && projs.size() == 1 && pnodes.size() == 1 &&
-      pnodes.front()->kind == "DotStar" &&
+      !projs.front().star_modifiers && pnodes.front()->kind == "DotStar" &&
       projs.front().expression->Type() == TypeTag::kColumnValue &&
       projs.front().expression->AsColumnValue().GetColumnName().name == "*";
   if (as_val || (vstar && !as_struct)) {

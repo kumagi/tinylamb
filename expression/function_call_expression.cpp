@@ -4183,28 +4183,34 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
   *handled = true;
   RET_IF(id >= SF::kExtractDate && id <= SF::kExtractOther,
          EvalExtractTemporal(id, name_view, av));
-  if (id == SF::kCurrentTimestamp) {
-    FAIL_IF(av.size() > 1, "CURRENT_TIMESTAMP takes at most 1 argument");
+  if (In(id, SF::kCurrentTimestamp, SF::kLocalTimestamp)) {
+    const char* lbl =
+        id == SF::kLocalTimestamp ? "LOCALTIMESTAMP" : "CURRENT_TIMESTAMP";
+    FAIL_IF(av.size() > 1, string(lbl) + " takes at most 1 argument");
     if (av.size() == 1) {
       NULL_IF(av[0].IsNull());
-      FAIL_IF(!IsInt(av[0]), "CURRENT_TIMESTAMP precision must be an integer");
+      FAIL_IF(!IsInt(av[0]), string(lbl) + " precision must be an integer");
       const int64_t prec = Iv(av[0]);
       FAIL_IF(prec < 0 || prec > 9,
-              "CURRENT_TIMESTAMP precision out of range (0..9)");
+              string(lbl) + " precision out of range (0..9)");
     }
     const auto now =
         chrono::system_clock::to_time_t(chrono::system_clock::now());
     return Value::TryTimestamp(ToI64(now), 0);
   }
-  if (In(id, SF::kCurrentDatetime, SF::kCurrentDate, SF::kCurrentTime)) {
+  if (In(id, SF::kCurrentDatetime, SF::kCurrentDate, SF::kCurrentTime,
+         SF::kLocalTime)) {
     const char* lbl =
         id == SF::kCurrentDatetime
             ? "CURRENT_DATETIME"
-            : (id == SF::kCurrentDate ? "CURRENT_DATE" : "CURRENT_TIME");
-    if (id == SF::kCurrentTime && av.size() == 1 && IsInt(av[0])) {
+            : (id == SF::kCurrentDate
+                   ? "CURRENT_DATE"
+                   : (id == SF::kLocalTime ? "LOCALTIME" : "CURRENT_TIME"));
+    if (In(id, SF::kCurrentTime, SF::kLocalTime) && av.size() == 1 &&
+        IsInt(av[0])) {
       const int64_t prec = Iv(av[0]);
       FAIL_IF(prec < 0 || prec > 9,
-              "CURRENT_TIME precision out of range (0..9)");
+              string(lbl) + " precision out of range (0..9)");
       std::tm t{};
       LET(bool, ok, ResolveCurrentLocalTm({}, lbl, &t));
       NULL_IF(!ok);
@@ -4698,6 +4704,18 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
       return (u && *u) ? string(u) : string("tinylamb");
     }();
     return Value(string(kUser));
+  }
+  if (id == SF::kCurrentCatalog) {
+    FAIL_IF(!av.empty(), "CURRENT_CATALOG takes no arguments");
+    return Value(string("tinylamb"));
+  }
+  if (id == SF::kCurrentSchema) {
+    FAIL_IF(!av.empty(), "CURRENT_SCHEMA takes no arguments");
+    return Value(string("public"));
+  }
+  if (id == SF::kCurrentRole) {
+    FAIL_IF(!av.empty(), "CURRENT_ROLE takes no arguments");
+    return Value(string("tinylamb"));
   }
   if (In(id, SF::kParseJson, SF::kToJson)) {
     PREP(1, name);
@@ -6558,6 +6576,71 @@ bool FunctionCallExpression::IsSafeForSampleEval(int max_depth) const {
     }
   }
   return true;
+}
+
+Value EvaluateColumnDefaultValue(const Column& col) {
+  const DefaultExprKind kind = col.DefaultExpr();
+  if (kind != DefaultExprKind::kNone) {
+    ScalarFunctionId fn_id = ScalarFunctionId::kUnknown;
+    const char* fn_name = "";
+    switch (kind) {
+      case DefaultExprKind::kCurrentDate:
+        fn_id = ScalarFunctionId::kCurrentDate;
+        fn_name = "current_date";
+        break;
+      case DefaultExprKind::kCurrentTime:
+        fn_id = ScalarFunctionId::kCurrentTime;
+        fn_name = "current_time";
+        break;
+      case DefaultExprKind::kCurrentTimestamp:
+        fn_id = ScalarFunctionId::kCurrentTimestamp;
+        fn_name = "current_timestamp";
+        break;
+      case DefaultExprKind::kLocalTime:
+        fn_id = ScalarFunctionId::kLocalTime;
+        fn_name = "localtime";
+        break;
+      case DefaultExprKind::kLocalTimestamp:
+        fn_id = ScalarFunctionId::kLocalTimestamp;
+        fn_name = "localtimestamp";
+        break;
+      case DefaultExprKind::kCurrentUser:
+        fn_id = ScalarFunctionId::kCurrentUser;
+        fn_name = "current_user";
+        break;
+      case DefaultExprKind::kSessionUser:
+        fn_id = ScalarFunctionId::kSessionUser;
+        fn_name = "session_user";
+        break;
+      case DefaultExprKind::kUser:
+        fn_id = ScalarFunctionId::kUser;
+        fn_name = "user";
+        break;
+      case DefaultExprKind::kCurrentSchema:
+        fn_id = ScalarFunctionId::kCurrentSchema;
+        fn_name = "current_schema";
+        break;
+      case DefaultExprKind::kCurrentCatalog:
+        fn_id = ScalarFunctionId::kCurrentCatalog;
+        fn_name = "current_catalog";
+        break;
+      case DefaultExprKind::kCurrentRole:
+        fn_id = ScalarFunctionId::kCurrentRole;
+        fn_name = "current_role";
+        break;
+      case DefaultExprKind::kNone:
+        break;
+    }
+    if (fn_id != ScalarFunctionId::kUnknown) {
+      StatusOr<Value> ev = ExecuteFunctionById(fn_id, fn_name, {});
+      if (ev.HasValue()) {
+        Value v = ev.MoveValue();
+        (void)col.ValidateAndCoerceValue(&v);
+        return v;
+      }
+    }
+  }
+  return col.DefaultValue().value_or(Value());
 }
 
 #undef RET_IF

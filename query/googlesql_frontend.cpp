@@ -2531,11 +2531,53 @@ string StandardSpelling(string_view sql) {
       i = open + 9;
       continue;
     }
-    if ((w == "character" || w == "char") &&
-        MatchWordAt(mask, open, "varying")) {
-      replace(b, open + 7, "VARCHAR");
-      i = open + 7;
-      continue;
+    if (w == "character" || w == "char" || w == "varchar") {
+      size_t type_end = i;
+      const bool is_varying = (w == "character" || w == "char") &&
+                              MatchWordAt(mask, open, "varying");
+      if (is_varying) {
+        type_end = open + 7;
+      }
+      const size_t lp = next(type_end);
+      size_t unit_start = kNpos;
+      size_t unit_end = kNpos;
+      size_t close_paren = kNpos;
+      if (lp < mask.size() && mask[lp] == '(') {
+        const size_t cl = ScanBalanced(mask, lp, '(', ')');
+        if (cl != kNpos) {
+          size_t p_len = next(lp + 1);
+          if (p_len < cl - 1 &&
+              std::isdigit(static_cast<unsigned char>(mask[p_len])) != 0) {
+            while (p_len < cl - 1 &&
+                   std::isdigit(static_cast<unsigned char>(mask[p_len])) != 0) {
+              ++p_len;
+            }
+            const size_t u = next(p_len);
+            if (MatchWordAt(mask, u, "characters") && next(u + 10) == cl - 1) {
+              unit_start = p_len;
+              unit_end = u + 10;
+              close_paren = cl;
+            } else if (MatchWordAt(mask, u, "octets") &&
+                       next(u + 6) == cl - 1) {
+              unit_start = p_len;
+              unit_end = u + 6;
+              close_paren = cl;
+            }
+          }
+        }
+      }
+      if (is_varying || unit_start != kNpos) {
+        if (is_varying) {
+          replace(b, type_end, "VARCHAR");
+        }
+        if (unit_start != kNpos) {
+          replace(unit_start, unit_end, "");
+          i = close_paren;
+        } else {
+          i = type_end;
+        }
+        continue;
+      }
     }
     if (w == "timestamp" || w == "time") {
       size_t tz = open;
@@ -2603,6 +2645,26 @@ string StandardSpelling(string_view sql) {
       copied = i = end;
       continue;
     }
+    if (w == "character_length" || w == "char_length") {
+      const size_t end = ScanBalanced(mask, open, '(', ')');
+      if (end != kNpos) {
+        const size_t u = top(open + 1, end - 1, "using");
+        if (u < end - 1) {
+          const size_t unit = next(u + 5);
+          const bool is_chars = MatchWordAt(mask, unit, "characters") &&
+                                next(unit + 10) == end - 1;
+          const bool is_octets =
+              MatchWordAt(mask, unit, "octets") && next(unit + 6) == end - 1;
+          if (is_chars || is_octets) {
+            replace(b, end, is_octets ? "OCTET_LENGTH(" : "CHAR_LENGTH(");
+            out.append(sql.substr(open + 1, u - open - 1));
+            out.push_back(')');
+            i = end;
+            continue;
+          }
+        }
+      }
+    }
     if (w != "substring" && w != "position" && w != "trim" && w != "listagg")
       continue;
     const size_t end = ScanBalanced(mask, open, '(', ')');
@@ -2628,18 +2690,62 @@ string StandardSpelling(string_view sql) {
     const size_t sep = top(open + 1, end - 1, w == "position" ? "in" : "from");
     if (sep == end - 1) continue;
     if (w == "substring") {
-      const size_t count = top(sep + 4, end - 1, "for");
-      replace(b, end, "SUBSTR(");
-      out.append(sql.substr(open + 1, sep - open - 1))
-          .append(",")
-          .append(sql.substr(sep + 4, count - sep - 4));
-      if (count < end - 1)
-        out.append(",").append(sql.substr(count + 3, end - 1 - count - 3));
+      size_t body_end = end - 1;
+      bool use_octets = false;
+      if (const size_t u = top(sep + 4, end - 1, "using"); u < end - 1) {
+        const size_t unit = next(u + 5);
+        if (MatchWordAt(mask, unit, "characters") &&
+            next(unit + 10) == end - 1) {
+          body_end = u;
+        } else if (MatchWordAt(mask, unit, "octets") &&
+                   next(unit + 6) == end - 1) {
+          body_end = u;
+          use_octets = true;
+        }
+      }
+      const size_t count = top(sep + 4, body_end, "for");
+      if (use_octets) {
+        replace(b, end, "CAST(SUBSTR(CAST(");
+        out.append(sql.substr(open + 1, sep - open - 1))
+            .append(" AS BYTES),")
+            .append(sql.substr(sep + 4, count - sep - 4));
+        if (count < body_end)
+          out.append(",").append(sql.substr(count + 3, body_end - count - 3));
+        out.append(") AS STRING");
+      } else {
+        replace(b, end, "SUBSTR(");
+        out.append(sql.substr(open + 1, sep - open - 1))
+            .append(",")
+            .append(sql.substr(sep + 4, count - sep - 4));
+        if (count < body_end)
+          out.append(",").append(sql.substr(count + 3, body_end - count - 3));
+      }
     } else if (w == "position") {
-      replace(b, end, "STRPOS(");
-      out.append(sql.substr(sep + 2, end - 1 - sep - 2))
-          .append(",")
-          .append(sql.substr(open + 1, sep - open - 1));
+      size_t body_end = end - 1;
+      bool use_octets = false;
+      if (const size_t u = top(sep + 2, end - 1, "using"); u < end - 1) {
+        const size_t unit = next(u + 5);
+        if (MatchWordAt(mask, unit, "characters") &&
+            next(unit + 10) == end - 1) {
+          body_end = u;
+        } else if (MatchWordAt(mask, unit, "octets") &&
+                   next(unit + 6) == end - 1) {
+          body_end = u;
+          use_octets = true;
+        }
+      }
+      if (use_octets) {
+        replace(b, end, "STRPOS(CAST(");
+        out.append(sql.substr(sep + 2, body_end - sep - 2))
+            .append(" AS BYTES),CAST(")
+            .append(sql.substr(open + 1, sep - open - 1))
+            .append(" AS BYTES)");
+      } else {
+        replace(b, end, "STRPOS(");
+        out.append(sql.substr(sep + 2, body_end - sep - 2))
+            .append(",")
+            .append(sql.substr(open + 1, sep - open - 1));
+      }
     } else {
       auto first = next(open + 1);
       string_view fn = "TRIM(";
@@ -2664,7 +2770,173 @@ string StandardSpelling(string_view sql) {
     cur = std::move(out);
   }
   const string_view base = cur.empty() ? sql : string_view(cur);
-  string next_sql = NormalizeLikeEscape(NormalizeBetweenSymmetric(base));
+  // Desugars SQL:2011 Simple CASE comma-separated WHEN lists:
+  // `CASE x WHEN v1, v2 THEN r ... END` -> `CASE x WHEN v1 THEN r WHEN v2 THEN
+  // r ... END`.
+  auto normalize_simple_case = [](string_view s) -> string {
+    const SqlMasks cm(s);
+    const auto& cmask = cm.lower_mask;
+    const auto cnext = [&](size_t pos) {
+      return SkipChars(cm.comment_mask, pos, kSqlWs);
+    };
+    string res;
+    size_t ccopied = 0;
+    for (size_t idx = 0; idx < cmask.size();) {
+      if (!IsIdent(cmask[idx])) {
+        ++idx;
+        continue;
+      }
+      const size_t wb = idx;
+      idx = ScanIdentEnd(cmask, idx);
+      if (string_view(cmask).substr(wb, idx - wb) != "case") {
+        continue;
+      }
+      const size_t after_case = cnext(idx);
+      if (after_case >= cmask.size() ||
+          MatchWordAt(cmask, after_case, "when")) {
+        continue;  // Searched CASE: never has comma-separated WHEN lists.
+      }
+      // Scan top-level WHEN ... THEN ... clauses of this Simple CASE.
+      int paren = 0;
+      int nested_case = 0;
+      size_t p = after_case;
+      while (p < cmask.size()) {
+        if (cmask[p] == '(') {
+          ++paren;
+          ++p;
+          continue;
+        }
+        if (cmask[p] == ')') {
+          if (paren > 0) --paren;
+          ++p;
+          continue;
+        }
+        if (!IsIdent(cmask[p])) {
+          ++p;
+          continue;
+        }
+        const size_t tb = p;
+        p = ScanIdentEnd(cmask, p);
+        const string_view tw(cmask.data() + tb, p - tb);
+        if (paren > 0) continue;
+        if (tw == "case") {
+          ++nested_case;
+          continue;
+        }
+        if (tw == "end") {
+          if (nested_case == 0) break;
+          --nested_case;
+          continue;
+        }
+        if (nested_case > 0) continue;
+        if (tw == "else") break;
+        if (tw != "when") continue;
+        // Collect top-level commas between WHEN and THEN.
+        const size_t vals_start = p;
+        std::vector<std::pair<size_t, size_t>> vals;
+        size_t seg_start = vals_start;
+        size_t then_pos = kNpos;
+        size_t then_end = kNpos;
+        int wp = 0;
+        int wc = 0;
+        for (size_t q = vals_start; q < cmask.size();) {
+          if (cmask[q] == '(') {
+            ++wp;
+            ++q;
+            continue;
+          }
+          if (cmask[q] == ')') {
+            if (wp > 0) --wp;
+            ++q;
+            continue;
+          }
+          if (wp == 0 && wc == 0 && cmask[q] == ',') {
+            vals.emplace_back(seg_start, q);
+            seg_start = q + 1;
+            ++q;
+            continue;
+          }
+          if (!IsIdent(cmask[q])) {
+            ++q;
+            continue;
+          }
+          const size_t qb = q;
+          q = ScanIdentEnd(cmask, q);
+          const string_view qw(cmask.data() + qb, q - qb);
+          if (wp > 0) continue;
+          if (qw == "case") {
+            ++wc;
+          } else if (qw == "end") {
+            if (wc == 0) break;
+            --wc;
+          } else if (wc == 0 && qw == "then") {
+            vals.emplace_back(seg_start, qb);
+            then_pos = qb;
+            then_end = q;
+            break;
+          }
+        }
+        if (then_pos == kNpos) break;
+        if (vals.size() < 2) {
+          p = then_end;
+          continue;
+        }
+        // Find end of THEN result expression (next top-level WHEN/ELSE/END).
+        size_t res_end = cmask.size();
+        int rp = 0;
+        int rc = 0;
+        for (size_t q = then_end; q < cmask.size();) {
+          if (cmask[q] == '(') {
+            ++rp;
+            ++q;
+            continue;
+          }
+          if (cmask[q] == ')') {
+            if (rp > 0) --rp;
+            ++q;
+            continue;
+          }
+          if (!IsIdent(cmask[q])) {
+            ++q;
+            continue;
+          }
+          const size_t qb = q;
+          q = ScanIdentEnd(cmask, q);
+          const string_view qw(cmask.data() + qb, q - qb);
+          if (rp > 0) continue;
+          if (qw == "case") {
+            ++rc;
+          } else if (qw == "end") {
+            if (rc == 0) {
+              res_end = qb;
+              break;
+            }
+            --rc;
+          } else if (rc == 0 && (qw == "when" || qw == "else")) {
+            res_end = qb;
+            break;
+          }
+        }
+        const string_view then_body = s.substr(then_end, res_end - then_end);
+        res.append(s.substr(ccopied, tb - ccopied));
+        for (size_t vi = 0; vi < vals.size(); ++vi) {
+          if (vi != 0) res.push_back(' ');
+          res.append("WHEN")
+              .append(
+                  s.substr(vals[vi].first, vals[vi].second - vals[vi].first))
+              .append(" THEN")
+              .append(then_body);
+        }
+        ccopied = res_end;
+        p = res_end;
+      }
+    }
+    if (ccopied == 0) return string(s);
+    res.append(s.substr(ccopied));
+    return res;
+  };
+  string next_sql = normalize_simple_case(
+      NormalizeLikeEscape(NormalizeBetweenSymmetric(base)));
   if (next_sql != base) {
     return next_sql;
   }
@@ -2989,6 +3261,253 @@ void InjectUniqueConstraints(
   ast->insert(insert_at, block);
 }
 
+struct ExtractedSelectExtensions {
+  struct ColAliasInjection {
+    size_t pos_in_rewritten{0};
+    std::vector<string> columns;
+  };
+  struct UsingAliasInjection {
+    size_t pos_in_rewritten{0};
+    string alias;
+  };
+  std::vector<ColAliasInjection> star_aliases;
+  std::vector<ColAliasInjection> from_col_aliases;
+  std::vector<UsingAliasInjection> using_aliases;
+
+  [[nodiscard]] bool Empty() const {
+    return star_aliases.empty() && from_col_aliases.empty() &&
+           using_aliases.empty();
+  }
+};
+
+// Strips ISO SQL alias clauses that GoogleSQL's parser rejects and records
+// their positions in the rewritten SQL so AST injection can re-attach them:
+//  - `SELECT [rel.]* AS (c1, c2, ...)` -> `SELECT [rel.]*`
+//  - `FROM/JOIN ... AS alias (c1, c2, ...)` -> `FROM/JOIN ... AS alias`
+//  - `JOIN ... USING (cols...) AS alias` -> `JOIN ... USING (cols...)`
+bool ExtractStandardSelectExtensions(string_view sql, string* rewritten,
+                                     ExtractedSelectExtensions* exts) {
+  const SqlMasks m(sql);
+  const auto& mask = m.lower_mask;
+  const auto next = [&](size_t pos) {
+    return SkipChars(m.comment_mask, pos, kSqlWs);
+  };
+  auto read_ident = [&](size_t pos, string* out_ident,
+                        size_t* out_end) -> bool {
+    pos = next(pos);
+    if (pos >= sql.size()) return false;
+    if (sql[pos] == '`') {
+      const size_t cl = sql.find('`', pos + 1);
+      if (cl == kNpos || cl == pos + 1) return false;
+      *out_ident = string(sql.substr(pos + 1, cl - pos - 1));
+      *out_end = cl + 1;
+      return true;
+    }
+    if (!IsIdent(mask[pos])) return false;
+    const size_t end = ScanIdentEnd(mask, pos);
+    *out_ident = string(sql.substr(pos, end - pos));
+    *out_end = end;
+    return true;
+  };
+  auto parse_ident_list = [&](size_t lparen, std::vector<string>* cols,
+                              size_t* out_close) -> bool {
+    if (lparen >= mask.size() || mask[lparen] != '(') return false;
+    const size_t close = ScanBalanced(mask, lparen, '(', ')');
+    if (close == kNpos) return false;
+    std::vector<string> parsed;
+    size_t p = next(lparen + 1);
+    while (p < close - 1) {
+      string col;
+      size_t end = p;
+      if (!read_ident(p, &col, &end)) return false;
+      const string low = AsciiToLower(col);
+      if (low == "select" || low == "with" || low == "from" || low == "where") {
+        return false;
+      }
+      parsed.push_back(std::move(col));
+      p = next(end);
+      if (p == close - 1) break;
+      if (mask[p] != ',') return false;
+      p = next(p + 1);
+    }
+    if (parsed.empty()) return false;
+    *cols = std::move(parsed);
+    *out_close = close;
+    return true;
+  };
+
+  string out;
+  size_t copied = 0;
+  for (size_t i = 0; i < mask.size();) {
+    if (mask[i] == '*') {
+      const size_t after_star = next(i + 1);
+      if (MatchWordAt(mask, after_star, "as")) {
+        const size_t lp = next(after_star + 2);
+        std::vector<string> cols;
+        size_t close = 0;
+        if (parse_ident_list(lp, &cols, &close)) {
+          out.append(sql.substr(copied, after_star - copied));
+          const size_t star_pos = out.size() - (after_star - i);
+          exts->star_aliases.push_back({star_pos, std::move(cols)});
+          copied = i = close;
+          continue;
+        }
+      }
+      ++i;
+      continue;
+    }
+    if (!IsIdent(mask[i])) {
+      ++i;
+      continue;
+    }
+    const size_t b = i;
+    i = ScanIdentEnd(mask, i);
+    const string_view w(mask.data() + b, i - b);
+    if (w == "using") {
+      const size_t lp = next(i);
+      std::vector<string> ucols;
+      size_t close = 0;
+      if (parse_ident_list(lp, &ucols, &close)) {
+        const size_t after_close = next(close);
+        if (MatchWordAt(mask, after_close, "as")) {
+          string alias;
+          size_t aend = 0;
+          if (read_ident(after_close + 2, &alias, &aend)) {
+            const string low_a = AsciiToLower(alias);
+            if (low_a != "select" && low_a != "with" && low_a != "from") {
+              out.append(sql.substr(copied, close - copied));
+              const size_t using_pos = out.size() - (close - b);
+              exts->using_aliases.push_back({using_pos, std::move(alias)});
+              copied = i = aend;
+              continue;
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (w == "as") {
+      string alias;
+      size_t aend = 0;
+      if (!read_ident(i, &alias, &aend)) continue;
+      const string low_a = AsciiToLower(alias);
+      if (low_a == "struct" || low_a == "array" || low_a == "table" ||
+          low_a == "values" || low_a == "select" || low_a == "with" ||
+          low_a == "enum" || low_a == "cast") {
+        continue;
+      }
+      const size_t lp = next(aend);
+      std::vector<string> cols;
+      size_t close = 0;
+      if (parse_ident_list(lp, &cols, &close)) {
+        out.append(sql.substr(copied, aend - copied));
+        const size_t alias_pos = out.size() - (aend - b);
+        exts->from_col_aliases.push_back({alias_pos, std::move(cols)});
+        copied = i = close;
+        continue;
+      }
+    }
+  }
+  if (exts->Empty()) return false;
+  out.append(sql.substr(copied));
+  *rewritten = std::move(out);
+  return true;
+}
+
+void InjectChildIntoSpanNode(string* ast, string_view node_kind,
+                             size_t target_pos,
+                             const std::function<string(size_t)>& make_block) {
+  size_t best_indent = kNpos;
+  size_t best_span_len = kNpos;
+  size_t best_line_end = kNpos;
+  for (size_t pos = 0; pos < ast->size();) {
+    const size_t nl = ast->find('\n', pos);
+    const size_t end = nl == kNpos ? ast->size() : nl;
+    const size_t ind = ast->find_first_not_of(' ', pos);
+    if (ind != kNpos && ind < end) {
+      const string_view trimmed(ast->data() + ind, end - ind);
+      if (trimmed.starts_with(node_kind) && trimmed.size() > node_kind.size() &&
+          (trimmed[node_kind.size()] == ' ' ||
+           trimmed[node_kind.size()] == '(')) {
+        const size_t lb = trimmed.rfind('[');
+        const size_t rb = trimmed.rfind(']');
+        if (lb != kNpos && rb != kNpos && rb > lb + 1) {
+          const string_view span = trimmed.substr(lb + 1, rb - lb - 1);
+          const size_t dash = span.find('-');
+          if (dash != kNpos) {
+            size_t s = 0, e = 0;
+            const auto r1 = std::from_chars(span.data(), span.data() + dash, s);
+            const auto r2 = std::from_chars(span.data() + dash + 1,
+                                            span.data() + span.size(), e);
+            if (r1.ec == std::errc{} && r2.ec == std::errc{} &&
+                s <= target_pos && target_pos < e && (e - s) < best_span_len) {
+              best_span_len = e - s;
+              best_indent = ind - pos;
+              best_line_end = nl == kNpos ? ast->size() : nl + 1;
+            }
+          }
+        }
+      }
+    }
+    pos = nl == kNpos ? ast->size() : nl + 1;
+  }
+  if (best_indent == kNpos) return;
+  size_t insert_at = ast->size();
+  for (size_t pos = best_line_end; pos < ast->size();) {
+    const size_t nl = ast->find('\n', pos);
+    const size_t end = nl == kNpos ? ast->size() : nl;
+    const size_t ind = ast->find_first_not_of(' ', pos);
+    if (ind != kNpos && ind < end && (ind - pos) <= best_indent) {
+      insert_at = pos;
+      break;
+    }
+    pos = nl == kNpos ? ast->size() : nl + 1;
+  }
+  if (insert_at == ast->size() && !ast->empty() && ast->back() != '\n') {
+    ast->push_back('\n');
+    insert_at = ast->size();
+  }
+  ast->insert(insert_at, make_block(best_indent));
+}
+
+void InjectStandardSelectExtensions(string* ast,
+                                    const ExtractedSelectExtensions& exts) {
+  for (const auto& sa : exts.star_aliases) {
+    InjectChildIntoSpanNode(
+        ast, "SelectColumn", sa.pos_in_rewritten, [&](size_t ind) {
+          string block;
+          const string pad0(ind + 2, ' ');
+          const string pad1(ind + 4, ' ');
+          block.append(pad0).append("StarColumnAliasList [0-0]\n");
+          for (const string& c : sa.columns) {
+            block.append(pad1)
+                .append("Identifier(")
+                .append(c)
+                .append(") [0-0]\n");
+          }
+          return block;
+        });
+  }
+  for (const auto& fa : exts.from_col_aliases) {
+    InjectChildIntoSpanNode(ast, "Alias", fa.pos_in_rewritten, [&](size_t ind) {
+      string block;
+      const string pad0(ind + 2, ' ');
+      const string pad1(ind + 4, ' ');
+      block.append(pad0).append("ColumnAliasList [0-0]\n");
+      for (const string& c : fa.columns) {
+        block.append(pad1).append("Identifier(").append(c).append(") [0-0]\n");
+      }
+      return block;
+    });
+  }
+  for (const auto& ua : exts.using_aliases) {
+    InjectChildIntoSpanNode(
+        ast, "UsingClause", ua.pos_in_rewritten, [&](size_t ind) {
+          return string(ind + 2, ' ') + "UsingAlias(" + ua.alias + ") [0-0]\n";
+        });
+  }
+}
+
 Result ParseViaSubprocess(string_view sql, size_t depth = 0) {
   constexpr const char* kDepthErr =
       "ERROR: DISTINCT ON nesting depth exceeds limit";
@@ -3051,12 +3570,22 @@ Result ParseViaSubprocess(string_view sql, size_t depth = 0) {
     std::vector<ExtractedUniqueConstraint> uniques;
     const bool has_ddl =
         ExtractCreateTableStandardConstraints(base, &ddl_rewritten, &uniques);
-    string standard = has_ddl ? std::move(ddl_rewritten) : std::move(candidate);
+    const string_view sel_base = has_ddl ? string_view(ddl_rewritten) : base;
+    string sel_rewritten;
+    ExtractedSelectExtensions sel_exts;
+    const bool has_sel_ext =
+        ExtractStandardSelectExtensions(sel_base, &sel_rewritten, &sel_exts);
+    string standard = has_sel_ext ? std::move(sel_rewritten)
+                                  : (has_ddl ? std::move(ddl_rewritten)
+                                             : std::move(candidate));
     if (!standard.empty()) {
       auto converted = ParseRawWithWindowExclude(standard);
       if (converted.ok || converted.retryable) {
         if (converted.ok && !uniques.empty()) {
           InjectUniqueConstraints(&converted.ast, uniques);
+        }
+        if (converted.ok && !sel_exts.Empty()) {
+          InjectStandardSelectExtensions(&converted.ast, sel_exts);
         }
         target = std::move(standard);
         res = std::move(converted);

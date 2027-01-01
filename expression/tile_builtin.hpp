@@ -281,7 +281,7 @@ class TileBuiltinRegistry {
       }();
 };
 
-static_assert(TileBuiltinRegistry::kTotalDeclaredCount == 288);
+static_assert(TileBuiltinRegistry::kTotalDeclaredCount == 293);
 static_assert(TileBuiltinRegistry::CountByKind(TileBuiltinKind::kUnsupported) ==
               0);
 static_assert(
@@ -293,8 +293,8 @@ static_assert(
 static_assert(
     TileBuiltinRegistry::CountByKind(TileBuiltinKind::kNeedsRowSchema) == 1);
 static_assert(TileBuiltinRegistry::CountByKind(TileBuiltinKind::kDirect) ==
-              267);
-static_assert(TileBuiltinRegistry::SupportedCount() == 281);
+              272);
+static_assert(TileBuiltinRegistry::SupportedCount() == 286);
 
 // Generic tile-level dispatch over the AST FunctionCallExpression
 // implementation. Evaluates only rows where `active_mask` is null or has bit r

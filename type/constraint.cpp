@@ -13,7 +13,7 @@ namespace {
 
 constexpr bool HasValue(Constraint::ConstraintType t) noexcept {
   return t == Constraint::kDefault || t == Constraint::kForeign ||
-         t == Constraint::kCheck;
+         t == Constraint::kCheck || t == Constraint::kDefaultExpr;
 }
 
 }  // namespace
@@ -30,9 +30,9 @@ bool Constraint::operator==(const Constraint& rhs) const {
 }
 
 std::ostream& operator<<(std::ostream& o, const Constraint& c) {
-  static constexpr std::array<std::string_view, 8> kNames = {
-      "(No constraint)", "NOT NULL", "DEFAULT", "UNIQUE",
-      "PRIMARY KEY",     "FOREIGN",  "CHECK",   "INDEX"};
+  static constexpr std::array<std::string_view, 9> kNames = {
+      "(No constraint)", "NOT NULL", "DEFAULT", "UNIQUE",      "PRIMARY KEY",
+      "FOREIGN",         "CHECK",    "INDEX",   "DEFAULT_EXPR"};
   const auto idx = static_cast<size_t>(c.ctype);
   if (idx < kNames.size()) {
     o << kNames[idx];
@@ -50,7 +50,7 @@ Encoder& operator<<(Encoder& a, const Constraint& c) {
 Decoder& operator>>(Decoder& e, Constraint& c) {
   uint8_t tag = 0;
   e >> tag;
-  if (tag > static_cast<uint8_t>(Constraint::kIndex)) {
+  if (tag > static_cast<uint8_t>(Constraint::kDefaultExpr)) {
     e.Fail();
     c = Constraint();
     return e;

@@ -389,7 +389,7 @@ Status ApplyOnConflictUpdates(const Schema& target_schema,
     if (value_expr && value_expr->Type() == TypeTag::kFunctionCallExp &&
         value_expr->AsFunctionCallExpression().FuncName() ==
             "__column_default") {
-      val = col.DefaultValue().value_or(Value());
+      val = EvaluateColumnDefaultValue(col);
     } else {
       ASSIGN_OR_RETURN(Value, ev, eval(value_expr));
       val = std::move(ev);

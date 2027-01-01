@@ -36,6 +36,10 @@ struct StarModifiers {
   // REPLACE substitutions, in query order.  Duplicate targets are rejected at
   // visit time, and a target must name a column of the star target.
   std::vector<StarReplaceItem> replace_items;
+  // Optional ISO SQL `SELECT [rel.]* AS (c1, c2, ...)` output column aliases.
+  // Applied positionally after EXCEPT / REPLACE; count must match the expanded
+  // column count.
+  std::vector<std::string> column_aliases;
 };
 
 struct NamedExpression {

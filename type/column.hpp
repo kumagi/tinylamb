@@ -219,7 +219,30 @@ class Column {
   }
   [[nodiscard]] bool HasDefault() const {
     return default_value_.has_value() ||
-           constraint_.ctype == Constraint::kDefault;
+           constraint_.ctype == Constraint::kDefault ||
+           constraint_.ctype == Constraint::kDefaultExpr;
+  }
+  [[nodiscard]] DefaultExprKind DefaultExpr() const {
+    if (constraint_.ctype == Constraint::kDefaultExpr &&
+        constraint_.value.type == ValueType::kInt64) {
+      const int64_t raw = constraint_.value.value.int_value;
+      if (raw >= static_cast<int64_t>(DefaultExprKind::kNone) &&
+          raw <= static_cast<int64_t>(DefaultExprKind::kCurrentRole)) {
+        return static_cast<DefaultExprKind>(raw);
+      }
+    }
+    return DefaultExprKind::kNone;
+  }
+  void SetDefaultExpr(DefaultExprKind kind) {
+    if (kind == DefaultExprKind::kNone) {
+      if (constraint_.ctype == Constraint::kDefaultExpr) {
+        constraint_ = Constraint(Constraint::kNothing);
+      }
+      return;
+    }
+    default_value_.reset();
+    constraint_ =
+        Constraint(Constraint::kDefaultExpr, Value(static_cast<int64_t>(kind)));
   }
   [[nodiscard]] std::optional<Value> DefaultValue() const {
     if (default_value_.has_value()) {

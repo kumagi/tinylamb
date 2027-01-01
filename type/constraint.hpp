@@ -13,6 +13,23 @@
 
 namespace tinylamb {
 
+// Standard SQL:2016 niladic context expressions allowed in column DEFAULT
+// clauses and evaluated at statement/INSERT time.
+enum class DefaultExprKind : uint8_t {
+  kNone = 0,
+  kCurrentDate = 1,
+  kCurrentTime = 2,
+  kCurrentTimestamp = 3,
+  kLocalTime = 4,
+  kLocalTimestamp = 5,
+  kCurrentUser = 6,
+  kSessionUser = 7,
+  kUser = 8,
+  kCurrentSchema = 9,
+  kCurrentCatalog = 10,
+  kCurrentRole = 11,
+};
+
 struct Constraint {
  public:
   enum ConstraintType : uint8_t {
@@ -24,6 +41,7 @@ struct Constraint {
     kForeign,
     kCheck,
     kIndex,
+    kDefaultExpr,
   };
 
   Constraint() = default;

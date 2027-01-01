@@ -445,9 +445,11 @@ optional<vector<NE>> ExpandSingleTableStars(const vector<NE>& list,
     }
     if (item.star_modifiers) {
       StrSet rx, rr;
+      const size_t start = out.size();
       ExpandStarWithModifiers(item, rel, schema, &out, &rx, &rr);
       if (rx.size() != item.star_modifiers->except_columns.size() ||
-          rr.size() != item.star_modifiers->replace_items.size()) {
+          rr.size() != item.star_modifiers->replace_items.size() ||
+          !ApplyStarColumnAliases(*item.star_modifiers, start, &out).ok()) {
         return nullopt;
       }
       continue;
@@ -1242,6 +1244,25 @@ void ExpandStarWithModifiers(const NE& item, const Str& relation,
       out->emplace_back(CN(relation, cn));
     }
   }
+}
+
+Status ApplyStarColumnAliases(const StarModifiers& mods, size_t start_idx,
+                              vector<NE>* out) {
+  if (mods.column_aliases.empty()) {
+    return Status::kSuccess;
+  }
+  const size_t count = out->size() - start_idx;
+  if (count != mods.column_aliases.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "column alias count (" +
+                           std::to_string(mods.column_aliases.size()) +
+                           ") does not match expanded column count (" +
+                           std::to_string(count) + ")");
+  }
+  for (size_t i = 0; i < count; ++i) {
+    (*out)[start_idx + i].name = mods.column_aliases[i];
+  }
+  return Status::kSuccess;
 }
 
 bool InlineSingleUseCtes(Stmt* outer) {

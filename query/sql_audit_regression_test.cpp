@@ -978,4 +978,138 @@ TEST_F(SqlAuditRegressionTest,
   }
 }
 
+TEST_F(SqlAuditRegressionTest, Sql2016StandardFeaturesEndToEnd) {
+  // E051-09: FROM table AS alias (c1, c2)
+  Rows("CREATE TABLE e051_09 (a INT, b INT)");
+  Rows("INSERT INTO e051_09 VALUES (1, 10), (2, 20), (2, 20)");
+  EXPECT_EQ(
+      Rows("SELECT ALL mytemp.x, y FROM e051_09 AS mytemp (x, y) ORDER BY x"),
+      (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                        Row({Value(int64_t{2}), Value(int64_t{20})}),
+                        Row({Value(int64_t{2}), Value(int64_t{20})})}));
+  EXPECT_EQ(Rows("SELECT DISTINCT mytemp.x, y FROM e051_09 AS mytemp (x, y) "
+                 "ORDER BY x"),
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                              Row({Value(int64_t{2}), Value(int64_t{20})})}));
+  EXPECT_EQ(Rows("SELECT mytemp.x, y FROM e051_09 AS mytemp (x, y) "
+                 "WHERE mytemp.x = 1"),
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})}));
+
+  // E051-07 / E051-08: SELECT [ALL|DISTINCT] [t.]* AS (c1, c2)
+  {
+    TransactionContext ctx = database_->BeginContext();
+    SqlEngine engine(*database_);
+    for (const char* q : {
+             "SELECT * AS (c, d) FROM e051_09 ORDER BY a",
+             "SELECT ALL * AS (c, d) FROM e051_09 ORDER BY a",
+             "SELECT ALL e051_09.* AS (c, d) FROM e051_09 ORDER BY a",
+             "SELECT DISTINCT * AS (c, d) FROM e051_09 ORDER BY a",
+             "SELECT DISTINCT e051_09.* AS (c, d) FROM e051_09 ORDER BY a",
+             "SELECT e051_09.* AS (c, d) FROM e051_09 ORDER BY a",
+             "SELECT * AS (c, d) FROM e051_09 AS mytemp ORDER BY a",
+             "SELECT mytemp.* AS (c, d) FROM e051_09 AS mytemp ORDER BY a",
+         }) {
+      auto res = engine.Execute(ctx, q);
+      ASSERT_TRUE(res.HasValue()) << q << ": " << engine.LastError();
+      EXPECT_EQ(engine.ResultColumnNames(),
+                (std::vector<std::string>{"c", "d"}))
+          << q;
+      const auto rows = res.Value().Collect();
+      EXPECT_TRUE(res.Value().GetStatus().ok()) << q;
+      EXPECT_FALSE(rows.empty()) << q;
+    }
+    auto bad = engine.Execute(ctx, "SELECT * AS (only_one) FROM e051_09");
+    EXPECT_FALSE(bad.HasValue());
+    ASSERT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+  }
+
+  // F041-01/02/03/04/07: JOIN ... USING (a) AS foo
+  Rows("CREATE TABLE f041_l (a INT, lv INT)");
+  Rows("CREATE TABLE f041_r (a INT, rv INT)");
+  Rows("INSERT INTO f041_l VALUES (1, 100), (2, 200)");
+  Rows("INSERT INTO f041_r VALUES (2, 20), (3, 30)");
+  EXPECT_EQ(Rows("SELECT f041_l.a, f041_r.a, foo.a "
+                 "FROM f041_l JOIN f041_r USING (a) AS foo"),
+            (std::vector<Row>{Row(
+                {Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{2})})}));
+  EXPECT_EQ(
+      Rows("SELECT f041_l.a, f041_r.a, foo.a "
+           "FROM f041_l LEFT OUTER JOIN f041_r USING (a) AS foo "
+           "ORDER BY f041_l.a"),
+      (std::vector<Row>{
+          Row({Value(int64_t{1}), Value(), Value(int64_t{1})}),
+          Row({Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{2})})}));
+  EXPECT_EQ(Rows("SELECT f041_l.a, f041_r.a, foo.a "
+                 "FROM f041_l RIGHT OUTER JOIN f041_r USING (a) AS foo "
+                 "ORDER BY f041_r.a"),
+            (std::vector<Row>{
+                Row({Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{2})}),
+                Row({Value(), Value(int64_t{3}), Value(int64_t{3})})}));
+
+  // E141-07: non-constant standard DEFAULT expressions + NAME type
+  Rows(
+      "CREATE TABLE e141_07 ("
+      "id INT, "
+      "cat NAME DEFAULT CURRENT_CATALOG, "
+      "d DATE DEFAULT CURRENT_DATE, "
+      "rl NAME DEFAULT CURRENT_ROLE, "
+      "sc NAME DEFAULT CURRENT_SCHEMA, "
+      "cu NAME DEFAULT CURRENT_USER, "
+      "su NAME DEFAULT SESSION_USER, "
+      "u NAME DEFAULT USER, "
+      "tm TIME WITH TIME ZONE DEFAULT CURRENT_TIME, "
+      "ts TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP, "
+      "ltm TIME WITH TIME ZONE DEFAULT LOCALTIME, "
+      "lts TIMESTAMP WITH TIME ZONE DEFAULT LOCALTIMESTAMP)");
+  Rows("INSERT INTO e141_07 (id) VALUES (1)");
+  const auto def_rows = Rows(
+      "SELECT id, cat, d, rl, sc, cu, su, u, tm, ts, "
+      "ltm, lts FROM e141_07");
+  ASSERT_EQ(def_rows.size(), 1U);
+  EXPECT_EQ(def_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(def_rows[0][1], Value("tinylamb"));
+  EXPECT_EQ(def_rows[0][2].type, ValueType::kDate);
+  EXPECT_EQ(def_rows[0][3], Value("tinylamb"));
+  EXPECT_EQ(def_rows[0][4], Value("public"));
+  EXPECT_EQ(def_rows[0][5].type, ValueType::kVarChar);
+  EXPECT_EQ(def_rows[0][6].type, ValueType::kVarChar);
+  EXPECT_EQ(def_rows[0][7].type, ValueType::kVarChar);
+  EXPECT_EQ(def_rows[0][8].type, ValueType::kTime);
+  EXPECT_EQ(def_rows[0][9].type, ValueType::kTimestamp);
+  EXPECT_EQ(def_rows[0][10].type, ValueType::kTime);
+  EXPECT_EQ(def_rows[0][11].type, ValueType::kTimestamp);
+
+  // E021-01/02/04/06/11: CHARACTERS / OCTETS units
+  Rows(
+      "CREATE TABLE e021_units ("
+      "a CHAR (8 CHARACTERS), "
+      "b CHAR (8 OCTETS), "
+      "c CHARACTER (8 CHARACTERS), "
+      "d CHARACTER VARYING (8 CHARACTERS), "
+      "e VARCHAR (8 OCTETS))");
+  EXPECT_EQ(Rows("SELECT CHARACTER_LENGTH('あa' USING CHARACTERS), "
+                 "CHARACTER_LENGTH('あa' USING OCTETS), "
+                 "CHAR_LENGTH('あa' USING CHARACTERS), "
+                 "CHAR_LENGTH('あa' USING OCTETS)"),
+            (std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{4}),
+                                   Value(int64_t{2}), Value(int64_t{4})})}));
+  EXPECT_EQ(Rows("SELECT SUBSTRING('foo' FROM 1 FOR 2 USING CHARACTERS), "
+                 "SUBSTRING('foo' FROM 1 FOR 2 USING OCTETS), "
+                 "SUBSTRING('foo' FROM 2 USING CHARACTERS), "
+                 "SUBSTRING('foo' FROM 2 USING OCTETS)"),
+            (std::vector<Row>{
+                Row({Value("fo"), Value("fo"), Value("oo"), Value("oo")})}));
+  EXPECT_EQ(Rows("SELECT POSITION('a' IN 'あa' USING CHARACTERS), "
+                 "POSITION('a' IN 'あa' USING OCTETS)"),
+            (std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{4})})}));
+
+  // F261-01: Simple CASE comma-separated WHEN lists
+  EXPECT_EQ(Rows("SELECT CASE 0 WHEN 2, 2 THEN 1 ELSE 9 END, "
+                 "CASE 2 WHEN 1, 2, 3 THEN 42 ELSE 0 END, "
+                 "CASE 0 WHEN 2, 2 THEN 1 END, "
+                 "CASE 3 WHEN 1, 2 THEN 10 WHEN 3, 4 THEN 30 ELSE 0 END"),
+            (std::vector<Row>{Row({Value(int64_t{9}), Value(int64_t{42}),
+                                   Value(), Value(int64_t{30})})}));
+}
+
 }  // namespace tinylamb

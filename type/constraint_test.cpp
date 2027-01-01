@@ -31,7 +31,7 @@
 namespace tinylamb {
 
 TEST(ConstraintAuditTest, DecodersRejectUnknownDiscriminants) {
-  for (unsigned tag : {8U, 127U, 255U}) {
+  for (unsigned tag : {9U, 127U, 255U}) {
     std::string bytes(1, static_cast<char>(tag));
     bytes.push_back(static_cast<char>(ValueType::kNull));
     EXPECT_FALSE(Decode<Constraint>(bytes).HasValue()) << tag;

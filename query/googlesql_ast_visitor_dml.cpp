@@ -620,7 +620,7 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
                     NK k = NK::kNone)
         : name(n), type(ty), bits(b), flags(f), nk(k) {}
   };
-  static constexpr std::array<Entry, 37> kTypes = {{
+  static constexpr std::array<Entry, 38> kTypes = {{
       {"bool", VT::kInt64, 64, 2},
       {"boolean", VT::kInt64, 64, 2},
       {"int", VT::kInt64},
@@ -652,6 +652,7 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
       {"varchar", VT::kVarChar},
       {"char", VT::kVarChar},
       {"character", VT::kVarChar},
+      {"name", VT::kVarChar},
       {"timestamp", VT::kTimestamp},
       {"bytes", VT::kBytes},
       {"vector", VT::kBytes},
@@ -2689,6 +2690,42 @@ StatusOr<SelectSource> ExpandUnpivotSource(const SelectSource& base,
                          base.alias.empty() ? "unpivot_table" : base.alias);
 }
 
+DefaultExprKind TryMatchStandardDefaultExpr(const Expression& de) {
+  if (!de) {
+    return DefaultExprKind::kNone;
+  }
+  string name;
+  if (de->Type() == TypeTag::kFunctionCallExp) {
+    const auto& fn = de->AsFunctionCallExpression();
+    if (!fn.Args().empty()) {
+      return DefaultExprKind::kNone;
+    }
+    name = Lower(fn.FuncName());
+  } else if (de->Type() == TypeTag::kColumnValue) {
+    const auto& cn = de->AsColumnValue().GetColumnName();
+    if (!cn.schema.empty()) {
+      return DefaultExprKind::kNone;
+    }
+    name = Lower(cn.name);
+  } else {
+    return DefaultExprKind::kNone;
+  }
+  static constexpr std::array<std::pair<SV, DefaultExprKind>, 11> kMap = {{
+      {"current_date", DefaultExprKind::kCurrentDate},
+      {"current_time", DefaultExprKind::kCurrentTime},
+      {"current_timestamp", DefaultExprKind::kCurrentTimestamp},
+      {"localtime", DefaultExprKind::kLocalTime},
+      {"localtimestamp", DefaultExprKind::kLocalTimestamp},
+      {"current_user", DefaultExprKind::kCurrentUser},
+      {"session_user", DefaultExprKind::kSessionUser},
+      {"user", DefaultExprKind::kUser},
+      {"current_schema", DefaultExprKind::kCurrentSchema},
+      {"current_catalog", DefaultExprKind::kCurrentCatalog},
+      {"current_role", DefaultExprKind::kCurrentRole},
+  }};
+  return Lookup(kMap, name).value_or(DefaultExprKind::kNone);
+}
+
 StatusOr<StmtPtr> VisitCreate(const Node& root) {
   ASSIGN_OR_RETURN(const Node*, path,
                    ReqChildAst(root, "PathExpression", "bad CREATE"));
@@ -2730,12 +2767,15 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
     ASSIGN_OR_RETURN(ColumnTypeInfo, info, ColumnType(cs));
     ASSIGN_OR_RETURN(string, col_name, Identifier(*nn));
     std::optional<Value> def_val;
+    DefaultExprKind def_expr = DefaultExprKind::kNone;
     std::optional<Collation> coll;
     bool saw_def = false;
     if (cs != nullptr) {
+      const Node* type_path = cs->Child("PathExpression");
       for (const auto& c : cs->children) {
         const string& k = c->kind;
-        if (In(k, {"PathExpression", "TypeParameterList", "ColumnAttributeList",
+        if (c.get() == type_path ||
+            In(k, {"TypeParameterList", "ColumnAttributeList",
                    "StructColumnField"}) ||
             k.ends_with("ColumnSchema")) {
           continue;
@@ -2753,14 +2793,19 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
         }
         saw_def = true;
         ASSIGN_OR_RETURN(Expression, de, VisitExpression(*c));
-        StatusOr<Value> ev = SafeToReduceEvaluationCount(de)
-                                 ? de->TryEvaluate(Row(), Schema())
-                                 : StatusOr<Value>(Status::kInvalidArgument);
-        if (!ev.HasValue()) {
-          return AstStatus("column DEFAULT must be a constant expression");
-        }
-        if (!ev.Value().IsNull()) {
-          def_val = ev.MoveValue();
+        if (const DefaultExprKind dk = TryMatchStandardDefaultExpr(de);
+            dk != DefaultExprKind::kNone) {
+          def_expr = dk;
+        } else {
+          StatusOr<Value> ev = SafeToReduceEvaluationCount(de)
+                                   ? de->TryEvaluate(Row(), Schema())
+                                   : StatusOr<Value>(Status::kInvalidArgument);
+          if (!ev.HasValue()) {
+            return AstStatus("column DEFAULT must be a constant expression");
+          }
+          if (!ev.Value().IsNull()) {
+            def_val = ev.MoveValue();
+          }
         }
       }
     }
@@ -2839,6 +2884,14 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
     }
     if (def_val.has_value()) {
       cols.back().SetDefaultValue(def_val);
+    } else if (def_expr != DefaultExprKind::kNone) {
+      if (!cols.back().GetConstraint().IsNothing()) {
+        return AstErr(
+            "cannot combine dynamic DEFAULT with PRIMARY KEY constraint");
+      }
+      cols.back().SetDefaultExpr(def_expr);
+      Value sample = EvaluateColumnDefaultValue(cols.back());
+      RETURN_IF_FAIL(cols.back().ValidateAndCoerceValue(&sample));
     }
   }
 
@@ -3237,13 +3290,16 @@ StatusOr<StmtPtr> VisitAlterTable(const Node& root) {
       ASSIGN_OR_RETURN(ColumnTypeInfo, info, ColumnType(cs));
       ASSIGN_OR_RETURN(string, col_name, Identifier(*nn));
       std::optional<Value> def_val;
+      DefaultExprKind def_expr = DefaultExprKind::kNone;
       std::optional<Collation> coll;
       bool saw_def = false;
       if (cs != nullptr) {
+        const Node* type_path = cs->Child("PathExpression");
         for (const auto& c : cs->children) {
           const string& k = c->kind;
-          if (In(k, {"PathExpression", "TypeParameterList",
-                     "ColumnAttributeList", "StructColumnField"}) ||
+          if (c.get() == type_path ||
+              In(k, {"TypeParameterList", "ColumnAttributeList",
+                     "StructColumnField"}) ||
               k.ends_with("ColumnSchema")) {
             continue;
           }
@@ -3267,14 +3323,20 @@ StatusOr<StmtPtr> VisitAlterTable(const Node& root) {
           }
           saw_def = true;
           ASSIGN_OR_RETURN(Expression, de, VisitExpression(*c));
-          StatusOr<Value> ev = SafeToReduceEvaluationCount(de)
-                                   ? de->TryEvaluate(Row(), Schema())
-                                   : StatusOr<Value>(Status::kInvalidArgument);
-          if (!ev.HasValue()) {
-            return AstStatus("column DEFAULT must be a constant expression");
-          }
-          if (!ev.Value().IsNull()) {
-            def_val = ev.MoveValue();
+          if (const DefaultExprKind dk = TryMatchStandardDefaultExpr(de);
+              dk != DefaultExprKind::kNone) {
+            def_expr = dk;
+          } else {
+            StatusOr<Value> ev =
+                SafeToReduceEvaluationCount(de)
+                    ? de->TryEvaluate(Row(), Schema())
+                    : StatusOr<Value>(Status::kInvalidArgument);
+            if (!ev.HasValue()) {
+              return AstStatus("column DEFAULT must be a constant expression");
+            }
+            if (!ev.Value().IsNull()) {
+              def_val = ev.MoveValue();
+            }
           }
         }
       }
@@ -3305,6 +3367,10 @@ StatusOr<StmtPtr> VisitAlterTable(const Node& root) {
       }
       if (def_val.has_value()) {
         col.SetDefaultValue(def_val);
+      } else if (def_expr != DefaultExprKind::kNone) {
+        col.SetDefaultExpr(def_expr);
+        Value sample = EvaluateColumnDefaultValue(col);
+        RETURN_IF_FAIL(col.ValidateAndCoerceValue(&sample));
       }
       parsed = AlterTableAction{};
       parsed.kind = AlterTableAction::Kind::kAddColumn;

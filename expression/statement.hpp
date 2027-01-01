@@ -134,6 +134,7 @@ struct SelectSource {
   bool from_nested_join{false};
   std::vector<SelectSource> nested_sources;
   std::vector<std::string> using_columns;
+  std::string using_alias;
   std::optional<TableSampleSpec> sample;
   std::optional<VectorSearchSpec> vector_search;
 };
