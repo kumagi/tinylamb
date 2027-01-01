@@ -2227,4 +2227,293 @@ TEST_F(SqlGroupingSetsTest,
   EXPECT_EQ(unnest_struct_alias[1][2], Value(int64_t{1}));
 }
 
+TEST_F(SqlGroupingSetsTest,
+       GroupingSetsStarModifiersUnnestAndNestedJoinEdgeCases) {
+  Run("CREATE TABLE gs_mod (a INT64, v INT64, z INT64)");
+  Run("INSERT INTO gs_mod VALUES (1, 10, 100), (3, 20, 200)");
+  Run("CREATE TABLE gs_arr (id INT64, arr ARRAY<INT64>)");
+  Run("INSERT INTO gs_arr VALUES (1, ARRAY<INT64>[1, 3])");
+  Run("CREATE TABLE gs_pair (id INT64, w INT64)");
+  Run("INSERT INTO gs_pair VALUES (1, 10), (3, 20)");
+  Run("CREATE TABLE gs_j1 (k INT64)");
+  Run("CREATE TABLE gs_j2 (k INT64)");
+  Run("INSERT INTO gs_j1 VALUES (1)");
+  Run("INSERT INTO gs_j2 VALUES (1)");
+
+  auto parse_select = [](const std::string& sql) -> std::unique_ptr<Statement> {
+    const auto parsed = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(parsed.ok) << sql;
+    if (!parsed.ok) {
+      return nullptr;
+    }
+    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+    EXPECT_TRUE(ast.HasValue()) << sql;
+    if (!ast.HasValue()) {
+      return nullptr;
+    }
+    auto stmt_or = GoogleSqlAstVisitor::Visit(*ast.Value());
+    EXPECT_TRUE(stmt_or.HasValue()) << stmt_or.GetStatus().GetMessage();
+    return stmt_or.HasValue() ? stmt_or.MoveValue() : nullptr;
+  };
+
+  // SELECT * EXCEPT / REPLACE preserve completeness and remove EXCEPTed names.
+  const auto except_alias =
+      Run("SELECT 1 AS k, COUNT(*) AS c "
+          "FROM (SELECT * EXCEPT (z) FROM gs_mod) sub "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  const auto except_dropped_col =
+      Run("SELECT 1 AS z, COUNT(*) AS c "
+          "FROM (SELECT * EXCEPT (z) FROM gs_mod) sub "
+          "GROUP BY ROLLUP(z) ORDER BY z NULLS LAST");
+  const auto replace_alias =
+      Run("SELECT 1 AS k, COUNT(*) AS c "
+          "FROM (SELECT * REPLACE (a + 10 AS a) FROM gs_mod) sub "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  const auto replace_shadowed =
+      Run("SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM (SELECT * REPLACE (a + 10 AS a) FROM gs_mod) sub "
+          "GROUP BY ROLLUP(a) ORDER BY s");
+  ASSERT_EQ(except_alias.size(), 2U);
+  EXPECT_EQ(except_alias[0], Row({Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(except_alias[1][0].IsNull());
+  EXPECT_EQ(except_alias[1][1], Value(int64_t{2}));
+  ASSERT_EQ(except_dropped_col.size(), 2U);
+  EXPECT_EQ(except_dropped_col[0], Row({Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(except_dropped_col[1][0].IsNull());
+  EXPECT_EQ(except_dropped_col[1][1], Value(int64_t{2}));
+  ASSERT_EQ(replace_alias.size(), 2U);
+  EXPECT_EQ(replace_alias[0], Row({Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(replace_alias[1][0].IsNull());
+  EXPECT_EQ(replace_alias[1][1], Value(int64_t{2}));
+  ASSERT_EQ(replace_shadowed.size(), 3U);
+  EXPECT_EQ(replace_shadowed[0],
+            Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{3})}));
+  EXPECT_EQ(replace_shadowed[1],
+            Row({Value(int64_t{1}), Value(int64_t{20}), Value(int64_t{2})}));
+  EXPECT_TRUE(replace_shadowed[2][0].IsNull());
+  EXPECT_EQ(replace_shadowed[2][1], Value(int64_t{30}));
+  EXPECT_EQ(replace_shadowed[2][2], Value(int64_t{1}));
+
+  // Schema-backed scalar ARRAY<INT64> column UNNEST preserves completeness.
+  const auto arr_col_alias =
+      Run("SELECT 1 AS k, COUNT(*) AS c FROM gs_arr, UNNEST(gs_arr.arr) AS u "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  const auto arr_col_win =
+      Run("SELECT MOD(u, 2) AS k, COUNT(*) AS c, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM gs_arr, UNNEST(gs_arr.arr) AS u "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  ASSERT_EQ(arr_col_alias.size(), 2U);
+  EXPECT_EQ(arr_col_alias[0], Row({Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(arr_col_alias[1][0].IsNull());
+  EXPECT_EQ(arr_col_alias[1][1], Value(int64_t{2}));
+  ASSERT_EQ(arr_col_win.size(), 2U);
+  EXPECT_EQ(arr_col_win[0],
+            Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{1})}));
+  EXPECT_TRUE(arr_col_win[1][0].IsNull());
+  EXPECT_EQ(arr_col_win[1][1], Value(int64_t{2}));
+  EXPECT_EQ(arr_col_win[1][2], Value(int64_t{1}));
+
+  // Truly opaque FROM source (UNION ALL BY NAME) fails closed cleanly when an
+  // unqualified grouping key matches a non-identity SELECT alias.
+  for (const std::string& opaque_sql : {
+           std::string("SELECT 1 AS k, COUNT(*) AS c "
+                       "FROM (SELECT a, v FROM gs_mod UNION ALL BY NAME "
+                       "      SELECT v, a FROM gs_mod) d GROUP BY ROLLUP(k)"),
+           std::string("SELECT 1 AS k, COUNT(*) AS c, "
+                       "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+                       "FROM (SELECT a, v FROM gs_mod UNION ALL BY NAME "
+                       "      SELECT v, a FROM gs_mod) d GROUP BY ROLLUP(k)"),
+       }) {
+    try {
+      (void)Run(opaque_sql);
+      FAIL() << "expected fail-closed error for: " << opaque_sql;
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("cannot disambiguate"),
+                std::string::npos)
+          << e.what();
+    }
+  }
+
+  // STRUCT UNNEST range-variable alias `u` is omitted from unqualified
+  // `SELECT *` (matching UnnestStarSchema), so outer `AS u` is a pure alias.
+  const auto struct_star_win =
+      Run("SELECT a + 1 AS u, COUNT(*) AS cnt, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM (SELECT * FROM gs_pair, "
+          "      UNNEST([STRUCT(gs_pair.id AS a, gs_pair.w AS b)]) AS u) sub "
+          "GROUP BY ROLLUP(u) ORDER BY u NULLS LAST");
+  const auto struct_star_const =
+      Run("SELECT 1 AS u, COUNT(*) AS cnt "
+          "FROM (SELECT * FROM gs_pair, "
+          "      UNNEST([STRUCT(gs_pair.id AS a, gs_pair.w AS b)]) AS u) sub "
+          "GROUP BY ROLLUP(u) ORDER BY u NULLS LAST");
+  ASSERT_EQ(struct_star_win.size(), 3U);
+  EXPECT_EQ(struct_star_win[0],
+            Row({Value(int64_t{2}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_EQ(struct_star_win[1],
+            Row({Value(int64_t{4}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(struct_star_win[2][0].IsNull());
+  EXPECT_EQ(struct_star_win[2][1], Value(int64_t{2}));
+  EXPECT_EQ(struct_star_win[2][2], Value(int64_t{1}));
+  ASSERT_EQ(struct_star_const.size(), 2U);
+  EXPECT_EQ(struct_star_const[0], Row({Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(struct_star_const[1][0].IsNull());
+  EXPECT_EQ(struct_star_const[1][1], Value(int64_t{2}));
+  {
+    auto raw = parse_select(
+        "SELECT 1 AS u, COUNT(*) AS c "
+        "FROM (SELECT * FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) AS u) sub "
+        "GROUP BY ROLLUP(u)");
+    auto* sel = dynamic_cast<SelectStatement*>(raw.get());
+    ASSERT_NE(sel, nullptr);
+    ASSERT_EQ(ExpandStoredGroupingSets(sel, context_.get()), Status::kSuccess);
+    ASSERT_EQ(sel->UnionAll().size(), 1U);
+    ASSERT_FALSE(sel->UnionAll()[0]->SelectList().empty());
+    const Expression& grand_u = sel->UnionAll()[0]->SelectList()[0].expression;
+    ASSERT_NE(grand_u, nullptr);
+    EXPECT_EQ(grand_u->Type(), TypeTag::kConstantValue);
+    EXPECT_TRUE(grand_u->AsConstantValue().GetValue().IsNull());
+  }
+
+  // ARRAY<STRUCT<x INT64>>[NULL] retains struct field `x` rather than treating
+  // NULL as a scalar element, keeping COALESCE(x, 99) -> 99 on the rollup row.
+  const auto null_struct_arr =
+      Run("SELECT COALESCE(CAST(x AS INT64), 99) AS x, COUNT(*) AS c "
+          "FROM UNNEST(ARRAY<STRUCT<x INT64>>[CAST(NULL AS STRUCT<x INT64>)]) "
+          "GROUP BY ROLLUP(x)");
+  ASSERT_EQ(null_struct_arr.size(), 2U);
+  EXPECT_EQ(null_struct_arr[0], Row({Value(int64_t{99}), Value(int64_t{1})}));
+  EXPECT_EQ(null_struct_arr[1], Row({Value(int64_t{99}), Value(int64_t{1})}));
+  {
+    auto raw = parse_select(
+        "SELECT COALESCE(x, 99) AS x, COUNT(*) AS c "
+        "FROM UNNEST(ARRAY<STRUCT<x INT64>>[NULL]) GROUP BY ROLLUP(x)");
+    auto* sel = dynamic_cast<SelectStatement*>(raw.get());
+    ASSERT_NE(sel, nullptr);
+    ASSERT_EQ(ExpandStoredGroupingSets(sel, context_.get()), Status::kSuccess);
+    ASSERT_EQ(sel->UnionAll().size(), 1U);
+    ASSERT_FALSE(sel->UnionAll()[0]->SelectList().empty());
+    const Expression& grand_x = sel->UnionAll()[0]->SelectList()[0].expression;
+    ASSERT_NE(grand_x, nullptr);
+    EXPECT_NE(grand_x->Type(), TypeTag::kConstantValue);
+  }
+
+  // Parenthesized right-hand join with deferred single-set windowed grouping
+  // set expands inside `src.nested_sources` during ExpandStoredGroupingSets.
+  const std::string nested_join_sql =
+      "SELECT sub.a, sub.s, sub.r FROM gs_j1 JOIN ("
+      "  gs_j2 JOIN ("
+      "    SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+      "    RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+      "    FROM gs_mod GROUP BY GROUPING SETS ((a))"
+      "  ) sub ON gs_j2.k = sub.a"
+      ") ON gs_j1.k = gs_j2.k ORDER BY sub.s";
+  {
+    auto raw = parse_select(nested_join_sql);
+    auto* sel = dynamic_cast<SelectStatement*>(raw.get());
+    ASSERT_NE(sel, nullptr);
+    ASSERT_EQ(sel->Sources().size(), 2U);
+    ASSERT_EQ(sel->Sources()[1].nested_sources.size(), 2U);
+    const auto& sub_q = sel->Sources()[1].nested_sources[1].query;
+    ASSERT_NE(sub_q, nullptr);
+    EXPECT_FALSE(sub_q->GroupingSets().empty());
+    ASSERT_EQ(ExpandStoredGroupingSets(sel, context_.get()), Status::kSuccess);
+    EXPECT_TRUE(sub_q->GroupingSets().empty());
+  }
+  const auto nested_join_rows = Run(nested_join_sql);
+  ASSERT_EQ(nested_join_rows.size(), 2U);
+  EXPECT_EQ(nested_join_rows[0],
+            Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{2})}));
+  EXPECT_EQ(nested_join_rows[1],
+            Row({Value(int64_t{1}), Value(int64_t{20}), Value(int64_t{1})}));
+
+  // Unnamed-field ARRAY<STRUCT<INT64, STRING>>[STRUCT(1, 'a')] falls through
+  // to element fields (f1, f2), keeping COALESCE(f1, 99) -> 99 on grand total.
+  const auto anon_struct_shadowed =
+      Run("SELECT COALESCE(f1, 99) AS f1, COUNT(*) AS c "
+          "FROM UNNEST(ARRAY<STRUCT<INT64, STRING>>[STRUCT(1, 'a')]) "
+          "GROUP BY ROLLUP(f1) ORDER BY f1");
+  const auto anon_struct_alias =
+      Run("SELECT 1 AS k, COUNT(*) AS c "
+          "FROM UNNEST(ARRAY<STRUCT<INT64, STRING>>[STRUCT(1, 'a')]) "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  ASSERT_EQ(anon_struct_shadowed.size(), 2U);
+  EXPECT_EQ(anon_struct_shadowed[0],
+            Row({Value(int64_t{1}), Value(int64_t{1})}));
+  EXPECT_EQ(anon_struct_shadowed[1],
+            Row({Value(int64_t{99}), Value(int64_t{1})}));
+  ASSERT_EQ(anon_struct_alias.size(), 2U);
+  EXPECT_EQ(anon_struct_alias[0], Row({Value(int64_t{1}), Value(int64_t{1})}));
+  EXPECT_TRUE(anon_struct_alias[1][0].IsNull());
+  EXPECT_EQ(anon_struct_alias[1][1], Value(int64_t{1}));
+
+  // Unnamed STRUCT UNNEST does not bind bare `unnest` in FROM scope, so
+  // `1 AS \`unnest\`` is a pure SELECT alias (both plain and windowed).
+  const auto unnamed_struct_plain =
+      Run("SELECT 1 AS `unnest`, COUNT(*) AS c "
+          "FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) "
+          "GROUP BY ROLLUP(`unnest`) ORDER BY `unnest` NULLS LAST");
+  const auto unnamed_struct_win =
+      Run("SELECT 1 AS `unnest`, COUNT(*) AS c, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) "
+          "GROUP BY ROLLUP(`unnest`) ORDER BY `unnest` NULLS LAST");
+  ASSERT_EQ(unnamed_struct_plain.size(), 2U);
+  EXPECT_EQ(unnamed_struct_plain[0],
+            Row({Value(int64_t{1}), Value(int64_t{1})}));
+  EXPECT_TRUE(unnamed_struct_plain[1][0].IsNull());
+  EXPECT_EQ(unnamed_struct_plain[1][1], Value(int64_t{1}));
+  ASSERT_EQ(unnamed_struct_win.size(), 2U);
+  EXPECT_EQ(unnamed_struct_win[0],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{1})}));
+  EXPECT_TRUE(unnamed_struct_win[1][0].IsNull());
+  EXPECT_EQ(unnamed_struct_win[1][1], Value(int64_t{1}));
+  EXPECT_EQ(unnamed_struct_win[1][2], Value(int64_t{1}));
+
+  // Qualified EXCEPT (t1.a) on unqualified `SELECT *` erases `a` from
+  // guaranteed FROM names and marks `complete = false`, failing closed cleanly.
+  {
+    auto raw = parse_select(
+        "SELECT 1 AS a, COUNT(*) AS c "
+        "FROM (SELECT * EXCEPT (a) FROM gs_mod t1, gs_j1 t2) sub "
+        "GROUP BY ROLLUP(a)");
+    auto* sel = dynamic_cast<SelectStatement*>(raw.get());
+    ASSERT_NE(sel, nullptr);
+    ASSERT_EQ(sel->Sources().size(), 1U);
+    ASSERT_NE(sel->Sources()[0].query, nullptr);
+    auto sub_list = sel->Sources()[0].query->SelectList();
+    ASSERT_EQ(sub_list.size(), 1U);
+    auto mods = std::make_shared<StarModifiers>();
+    mods->except_columns = {"t1.a"};
+    sub_list[0].star_modifiers = std::move(mods);
+    sel->Sources()[0].query->SetSelectList(std::move(sub_list));
+    const Status st = ExpandStoredGroupingSets(sel, context_.get());
+    EXPECT_NE(st, Status::kSuccess);
+    EXPECT_NE(st.GetMessage().find("cannot disambiguate"), std::string::npos)
+        << st.GetMessage();
+  }
+
+  // ExpandStoredGroupingSets descends into kLambdaExp bodies.
+  {
+    auto inner_raw = parse_select(
+        "SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+        "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+        "FROM gs_mod GROUP BY GROUPING SETS ((a))");
+    auto inner_sel = std::shared_ptr<SelectStatement>(
+        dynamic_cast<SelectStatement*>(inner_raw.release()));
+    ASSERT_NE(inner_sel, nullptr);
+    ASSERT_FALSE(inner_sel->GroupingSets().empty());
+    SelectStatement outer;
+    outer.SetSelectList(
+        {NamedExpression("lam", std::make_shared<LambdaExpression>(
+                                    std::vector<std::string>{"e"},
+                                    QueryExpressionExp(inner_sel)))});
+    ASSERT_EQ(ExpandStoredGroupingSets(&outer, context_.get()),
+              Status::kSuccess);
+    EXPECT_TRUE(inner_sel->GroupingSets().empty());
+  }
+}
+
 }  // namespace tinylamb

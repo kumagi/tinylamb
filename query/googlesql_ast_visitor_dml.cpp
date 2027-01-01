@@ -9,6 +9,7 @@
 #include "common/constants.hpp"
 #include "common/set_operation.hpp"
 #include "common/value_type.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -21,6 +22,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/lambda_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
@@ -198,6 +200,9 @@ StatusOr<Expression> RewireWindowInputs(
 string BranchCol(size_t i) { return "$gsc" + std::to_string(i); }
 string HiddenCol(size_t i) { return "$gsw" + std::to_string(i); }
 
+bool ExprReferencesUnqualifiedCol(  // NOLINT(misc-no-recursion)
+    const Expression& e, SV target_lower);
+
 Status RewriteGroupingSetBranchStmt(SelectStatement& branch,
                                     const NamedVec& src_list,
                                     const std::vector<ExprVec>& all_sets,
@@ -206,6 +211,43 @@ Status RewriteGroupingSetBranchStmt(SelectStatement& branch,
                                     const ExprVec* window_inputs,
                                     const FromInputColumns& from_cols) {
   const GroupingSetBranchContext ctx = key_texts.ForBranch(active);
+  const bool windowed = window_inputs != nullptr;
+  // When FROM columns cannot be resolved completely (opaque source such as
+  // UNION BY NAME, VECTOR_SEARCH, untyped ARRAY UNNEST, or AS STRUCT), fail
+  // closed if any unqualified grouping key matches a non-identity SELECT alias
+  // absent from known FROM columns (and not self-referencing that name), rather
+  // than skipping inactive-branch alias nulling or leaving GROUP BY dangling.
+  // Single-set non-windowed queries keep original SELECT names and have no
+  // inactive branches, so runtime binding enforces FROM-first precedence.
+  if (!from_cols.complete && (all_sets.size() > 1 || windowed)) {
+    StrSet all_unqual_keys;
+    for (const auto& set : all_sets) {
+      for (const Expression& k : set) {
+        if (k && k->Type() == TypeTag::kColumnValue &&
+            k->AsColumnValue().GetColumnName().schema.empty()) {
+          all_unqual_keys.insert(Lower(key_texts.TextOf(k)));
+        }
+      }
+    }
+    for (const NamedExpression& item : src_list) {
+      if (!item.expression || item.name.empty()) {
+        continue;
+      }
+      const string lname = Lower(item.name);
+      if (!all_unqual_keys.contains(lname) || from_cols.names.contains(lname) ||
+          ExprReferencesUnqualifiedCol(item.expression, lname)) {
+        continue;
+      }
+      if (item.expression->Type() == TypeTag::kColumnValue &&
+          item.expression->AsColumnValue().GetColumnName().schema.empty() &&
+          Lower(item.expression->AsColumnValue().GetColumnName().name) ==
+              lname) {
+        continue;
+      }
+      return AstStatus("cannot disambiguate grouping set key '" + item.name +
+                       "' against SELECT alias over an opaque FROM source");
+    }
+  }
   StrSet inactive_aliases, active_aliases;
   auto add_unqualified = [&](const Expression& k, StrSet* dst,
                              bool only_inact) {
@@ -231,7 +273,6 @@ Status RewriteGroupingSetBranchStmt(SelectStatement& branch,
   for (const Expression& k : active) {
     add_unqualified(k, &active_aliases, false);
   }
-  const bool windowed = window_inputs != nullptr;
   // Windowed branches rename projected aliases to internal `$gscN` slots, so
   // record active SELECT-list alias definitions (strictly when FROM columns
   // are completely resolved and do not shadow the alias) to substitute into
@@ -1628,13 +1669,21 @@ bool IsKnownScalarSqlTypeName(SV lower_type) {
   return std::ranges::find(kScalarTypes, lower_type) != kScalarTypes.end();
 }
 
+enum class StarExpandMode : uint8_t {
+  kFromScope,
+  kUnqualifiedStar,
+  kQualifiedStar,
+};
+
 bool IsProvablyNonStructScalarExpr(const Expression& elem) {
   if (!elem) {
     return false;
   }
   switch (elem->Type()) {
-    case TypeTag::kConstantValue:
-      return elem->AsConstantValue().GetValue().type != ValueType::kStruct;
+    case TypeTag::kConstantValue: {
+      const ValueType vt = elem->AsConstantValue().GetValue().type;
+      return vt != ValueType::kStruct && vt != ValueType::kNull;
+    }
     case TypeTag::kIntervalExp:
     case TypeTag::kUnaryExp:
     case TypeTag::kBinaryExp:
@@ -1648,22 +1697,80 @@ bool IsProvablyNonStructScalarExpr(const Expression& elem) {
   }
 }
 
+bool TryCollectValueStructFields(const Value& v, std::vector<string>* fields) {
+  if (v.type != ValueType::kStruct || v.StructFields().empty()) {
+    return false;
+  }
+  std::vector<string> local;
+  local.reserve(v.StructFields().size());
+  for (const auto& [fname, _] : v.StructFields()) {
+    if (fname.empty()) {
+      return false;
+    }
+    local.push_back(Lower(fname));
+  }
+  fields->insert(fields->end(), std::make_move_iterator(local.begin()),
+                 std::make_move_iterator(local.end()));
+  return true;
+}
+
+bool TryCollectDeclaredStructFields(SV sql_type, std::vector<string>* fields) {
+  const string lower = Lower(sql_type);
+  if (!lower.starts_with("struct<")) {
+    return false;
+  }
+  if (auto parsed = Column::OfRuntimeSqlTypeName(sql_type);
+      parsed.has_value() && parsed->Type() == ValueType::kStruct &&
+      parsed->HasNestedType()) {
+    const auto& cols = parsed->NestedColumns();
+    if (cols.empty()) {
+      return false;
+    }
+    std::vector<string> local;
+    local.reserve(cols.size());
+    for (const Column& c : cols) {
+      if (c.Name().name.empty()) {
+        return false;
+      }
+      local.push_back(Lower(c.Name().name));
+    }
+    fields->insert(fields->end(), std::make_move_iterator(local.begin()),
+                   std::make_move_iterator(local.end()));
+    return true;
+  }
+  SelectSource tmp;
+  tmp.alias = "$infer";
+  const auto rel = relational_detail::UnnestValueToRelation(
+      tmp, Value::Array({}, string(sql_type)));
+  if (rel.schema.ColumnCount() <= 1) {
+    return false;
+  }
+  std::vector<string> local;
+  local.reserve(rel.schema.ColumnCount() - 1);
+  for (size_t i = 0; i + 1 < rel.schema.ColumnCount(); ++i) {
+    const string& nm = rel.schema.GetColumn(i).Name().name;
+    if (nm.empty()) {
+      return false;
+    }
+    local.push_back(Lower(nm));
+  }
+  fields->insert(fields->end(), std::make_move_iterator(local.begin()),
+                 std::make_move_iterator(local.end()));
+  return true;
+}
+
 bool TryCollectStructConstructorFields(const Expression& elem,
                                        std::vector<string>* fields) {
   if (!elem) {
     return false;
   }
   if (elem->Type() == TypeTag::kConstantValue) {
-    const Value& v = elem->AsConstantValue().GetValue();
-    if (v.type != ValueType::kStruct) {
-      return false;
-    }
-    for (const auto& [fname, _] : v.StructFields()) {
-      if (!fname.empty()) {
-        fields->push_back(Lower(fname));
-      }
-    }
-    return true;
+    return TryCollectValueStructFields(elem->AsConstantValue().GetValue(),
+                                       fields);
+  }
+  if (elem->Type() == TypeTag::kCastExp) {
+    return TryCollectDeclaredStructFields(
+        elem->AsCastExpression().TargetTypeName(), fields);
   }
   if (elem->Type() != TypeTag::kFunctionCallExp) {
     return false;
@@ -1685,133 +1792,251 @@ bool TryCollectStructConstructorFields(const Expression& elem,
       return false;
     }
     const Value& nv = name_arg->AsConstantValue().GetValue();
-    if (nv.type != ValueType::kVarChar) {
+    if (nv.type != ValueType::kVarChar || nv.value.varchar_value.empty()) {
       return false;
     }
-    if (!nv.value.varchar_value.empty()) {
-      local.push_back(Lower(nv.value.varchar_value));
-    }
+    local.push_back(Lower(nv.value.varchar_value));
   }
   fields->insert(fields->end(), std::make_move_iterator(local.begin()),
                  std::make_move_iterator(local.end()));
   return true;
 }
 
-void CollectUnnestColumns(const SelectSource& src, FromInputColumns* out,
-                          bool star_fields_only) {
-  if (!star_fields_only) {
-    out->names.insert(src.alias.empty() ? "unnest" : Lower(src.alias));
-    if (!src.offset_alias.empty()) {
-      out->names.insert(Lower(src.offset_alias));
-    }
-  }
+void CollectUnnestColumns(
+    const SelectSource& src, StarExpandMode mode,
+    const std::vector<std::pair<string, Schema>>& preceding_schemas,
+    FromInputColumns* out) {
+  enum class UnnestElemKind : uint8_t { kUnknown, kScalar, kStruct };
+  UnnestElemKind kind = UnnestElemKind::kUnknown;
+  std::vector<string> struct_fields;
+
   const Expression& ue = src.unnest;
-  if (!ue) {
-    out->complete = false;
-    return;
-  }
-  if (ue->Type() == TypeTag::kConstantValue) {
-    const Value& v = ue->AsConstantValue().GetValue();
-    if (v.type != ValueType::kArray) {
-      out->complete = false;
-      return;
-    }
-    bool saw_struct = false;
-    bool all_struct_or_null = true;
-    for (const Value& elem : v.ArrayElements()) {
-      if (elem.IsNull()) {
-        continue;
-      }
-      if (elem.type == ValueType::kStruct) {
-        saw_struct = true;
-      } else {
-        all_struct_or_null = false;
-      }
-    }
-    if (saw_struct) {
-      if (!all_struct_or_null) {
-        out->complete = false;
-        return;
-      }
-      for (const Value& elem : v.ArrayElements()) {
-        if (elem.type == ValueType::kStruct) {
-          for (const auto& [fname, _] : elem.StructFields()) {
-            if (!fname.empty()) {
-              out->names.insert(Lower(fname));
-            }
+  if (ue) {
+    if (ue->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = ue->AsColumnValue().GetColumnName();
+      const string col_low = Lower(col.name);
+      const string qual_low = Lower(col.schema);
+      const Column* matched = nullptr;
+      size_t match_count = 0;
+      for (const auto& [src_qual, sc] : preceding_schemas) {
+        if (!qual_low.empty() && src_qual != qual_low) {
+          continue;
+        }
+        for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+          if (Lower(sc.GetColumn(i).Name().name) == col_low) {
+            matched = &sc.GetColumn(i);
+            ++match_count;
           }
         }
       }
-      return;
+      if (match_count == 1 && matched != nullptr &&
+          matched->Type() == ValueType::kArray && matched->HasNestedType() &&
+          matched->NestedColumns().size() == 1) {
+        const Column& elem = matched->NestedColumns()[0];
+        if (elem.Type() == ValueType::kStruct) {
+          if (elem.HasNestedType() && !elem.NestedColumns().empty()) {
+            std::vector<string> local;
+            local.reserve(elem.NestedColumns().size());
+            bool all_named = true;
+            for (const Column& f : elem.NestedColumns()) {
+              if (f.Name().name.empty()) {
+                all_named = false;
+                break;
+              }
+              local.push_back(Lower(f.Name().name));
+            }
+            if (all_named) {
+              struct_fields.insert(struct_fields.end(),
+                                   std::make_move_iterator(local.begin()),
+                                   std::make_move_iterator(local.end()));
+              kind = UnnestElemKind::kStruct;
+            }
+          }
+        } else if (elem.Type() != ValueType::kNull &&
+                   elem.Type() != ValueType::kArray) {
+          kind = UnnestElemKind::kScalar;
+        }
+      }
+    } else if (ue->Type() == TypeTag::kConstantValue) {
+      const Value& v = ue->AsConstantValue().GetValue();
+      if (v.type == ValueType::kArray) {
+        const string et = Lower(v.ArrayElementSqlType());
+        std::vector<string> elem_fields;
+        bool saw_struct = false;
+        bool all_struct_or_null = true;
+        for (const Value& elem : v.ArrayElements()) {
+          if (elem.IsNull()) {
+            continue;
+          }
+          if (elem.type == ValueType::kStruct &&
+              TryCollectValueStructFields(elem, &elem_fields)) {
+            saw_struct = true;
+          } else {
+            all_struct_or_null = false;
+          }
+        }
+        if (et.find("struct") != string::npos) {
+          const bool parsed = TryCollectDeclaredStructFields(
+              v.ArrayElementSqlType(), &struct_fields);
+          if (saw_struct && all_struct_or_null) {
+            struct_fields.insert(struct_fields.end(),
+                                 std::make_move_iterator(elem_fields.begin()),
+                                 std::make_move_iterator(elem_fields.end()));
+          }
+          if (parsed || (saw_struct && all_struct_or_null)) {
+            kind = UnnestElemKind::kStruct;
+          }
+        } else if (saw_struct) {
+          if (all_struct_or_null) {
+            struct_fields = std::move(elem_fields);
+            kind = UnnestElemKind::kStruct;
+          }
+        } else if (!et.empty()) {
+          if (IsKnownScalarSqlTypeName(et)) {
+            kind = UnnestElemKind::kScalar;
+          }
+        } else if (std::ranges::all_of(v.ArrayElements(), [](const Value& e) {
+                     return e.type != ValueType::kStruct;
+                   })) {
+          kind = UnnestElemKind::kScalar;
+        }
+      }
+    } else if (ue->Type() == TypeTag::kArrayExp) {
+      const auto& arr = ue->AsArrayExpression();
+      const string et = Lower(arr.ElementSqlType());
+      if (et.find("struct") != string::npos) {
+        const bool parsed = TryCollectDeclaredStructFields(arr.ElementSqlType(),
+                                                           &struct_fields);
+        if (parsed) {
+          kind = UnnestElemKind::kStruct;
+        } else {
+          bool saw_struct = false;
+          bool all_struct_or_null = true;
+          for (const Expression& elem : arr.Elements()) {
+            if (elem && elem->Type() == TypeTag::kConstantValue &&
+                elem->AsConstantValue().GetValue().IsNull()) {
+              continue;
+            }
+            if (!TryCollectStructConstructorFields(elem, &struct_fields)) {
+              all_struct_or_null = false;
+              break;
+            }
+            saw_struct = true;
+          }
+          if (all_struct_or_null && saw_struct) {
+            kind = UnnestElemKind::kStruct;
+          }
+        }
+      } else if (!et.empty()) {
+        if (IsKnownScalarSqlTypeName(et)) {
+          kind = UnnestElemKind::kScalar;
+        }
+      } else if (arr.Elements().empty()) {
+        kind = UnnestElemKind::kScalar;
+      } else {
+        bool saw_scalar = false;
+        bool all_scalar_or_null = true;
+        bool saw_struct = false;
+        bool all_struct_or_null = true;
+        for (const Expression& elem : arr.Elements()) {
+          if (elem && elem->Type() == TypeTag::kConstantValue &&
+              elem->AsConstantValue().GetValue().IsNull()) {
+            continue;
+          }
+          if (IsProvablyNonStructScalarExpr(elem)) {
+            saw_scalar = true;
+            all_struct_or_null = false;
+          } else if (TryCollectStructConstructorFields(elem, &struct_fields)) {
+            saw_struct = true;
+            all_scalar_or_null = false;
+          } else {
+            all_scalar_or_null = false;
+            all_struct_or_null = false;
+          }
+        }
+        if (all_struct_or_null && saw_struct) {
+          kind = UnnestElemKind::kStruct;
+        } else if (all_scalar_or_null && (saw_scalar || !saw_struct)) {
+          kind = UnnestElemKind::kScalar;
+        }
+      }
+    } else if (ue->Type() == TypeTag::kCastExp) {
+      const SV raw_target = ue->AsCastExpression().TargetTypeName();
+      const string target = Lower(raw_target);
+      if (target.starts_with("array<") && target.ends_with(">")) {
+        const SV raw_inner = raw_target.substr(6, raw_target.size() - 7);
+        const string inner = Lower(raw_inner);
+        if (inner.find("struct") != string::npos) {
+          if (TryCollectDeclaredStructFields(raw_inner, &struct_fields)) {
+            kind = UnnestElemKind::kStruct;
+          }
+        } else if (IsKnownScalarSqlTypeName(inner)) {
+          kind = UnnestElemKind::kScalar;
+        }
+      }
+    } else if (ue->Type() == TypeTag::kFunctionCallExp) {
+      const string fn = Lower(ue->AsFunctionCallExpression().FuncName());
+      if (fn == "generate_array" || fn == "generate_date_array" ||
+          fn == "generate_timestamp_array" || fn == "split" ||
+          fn == "regexp_extract_all") {
+        kind = UnnestElemKind::kScalar;
+      }
     }
-    const string et = Lower(v.ArrayElementSqlType());
-    if (et.find("struct") != string::npos || star_fields_only) {
-      out->complete = false;
-    }
-    return;
   }
-  if (ue->Type() == TypeTag::kArrayExp) {
-    const auto& arr = ue->AsArrayExpression();
-    const string et = Lower(arr.ElementSqlType());
-    if (!et.empty() && IsKnownScalarSqlTypeName(et)) {
-      if (star_fields_only) {
-        out->complete = false;
+
+  const string elem_alias = src.alias.empty() ? "unnest" : Lower(src.alias);
+  const string off_alias = Lower(src.offset_alias);
+  // UnnestStructElements (scan_filter.cpp) keeps the struct element alias
+  // only when an explicit non-`unnest` alias is present; unnamed struct UNNEST
+  // does not bind bare `unnest` in FROM scope.
+  const bool has_struct_elem_alias =
+      !src.alias.empty() && elem_alias != "unnest";
+  switch (kind) {
+    case UnnestElemKind::kStruct:
+      // UnnestStarSchema erases the struct element's range-variable alias from
+      // unqualified `SELECT *`, emitting only struct fields (+ offset_alias);
+      // qualified `u.*` emits only struct fields.
+      if (mode == StarExpandMode::kFromScope && has_struct_elem_alias) {
+        out->names.insert(elem_alias);
       }
-      return;
-    }
-    if (arr.Elements().empty()) {
-      if (et.find("struct") != string::npos || star_fields_only) {
-        out->complete = false;
+      if (mode != StarExpandMode::kQualifiedStar && !off_alias.empty()) {
+        out->names.insert(off_alias);
       }
-      return;
-    }
-    if (std::ranges::all_of(arr.Elements(), IsProvablyNonStructScalarExpr)) {
-      if (star_fields_only) {
-        out->complete = false;
-      }
-      return;
-    }
-    std::vector<string> struct_fields;
-    bool saw_struct = false;
-    bool all_struct_or_null = true;
-    for (const Expression& elem : arr.Elements()) {
-      if (elem && elem->Type() == TypeTag::kConstantValue &&
-          elem->AsConstantValue().GetValue().IsNull()) {
-        continue;
-      }
-      if (!TryCollectStructConstructorFields(elem, &struct_fields)) {
-        all_struct_or_null = false;
-        break;
-      }
-      saw_struct = true;
-    }
-    if (all_struct_or_null && saw_struct) {
       for (string& f : struct_fields) {
         out->names.insert(std::move(f));
       }
       return;
-    }
-    out->complete = false;
-    return;
-  }
-  if (ue->Type() == TypeTag::kFunctionCallExp) {
-    const string fn = Lower(ue->AsFunctionCallExpression().FuncName());
-    if (fn == "generate_array" || fn == "generate_date_array" ||
-        fn == "generate_timestamp_array" || fn == "split" ||
-        fn == "regexp_extract_all") {
-      if (star_fields_only) {
+    case UnnestElemKind::kScalar:
+      if (mode == StarExpandMode::kQualifiedStar) {
         out->complete = false;
+        return;
+      }
+      out->names.insert(elem_alias);
+      if (!off_alias.empty()) {
+        out->names.insert(off_alias);
       }
       return;
-    }
+    case UnnestElemKind::kUnknown:
+      if (mode == StarExpandMode::kFromScope && has_struct_elem_alias) {
+        out->names.insert(elem_alias);
+      }
+      if (mode == StarExpandMode::kFromScope) {
+        for (string& f : struct_fields) {
+          out->names.insert(std::move(f));
+        }
+      }
+      if (mode != StarExpandMode::kQualifiedStar && !off_alias.empty()) {
+        out->names.insert(off_alias);
+      }
+      out->complete = false;
+      return;
   }
-  out->complete = false;
 }
 
 FromInputColumns CollectFromInputColumnsImpl(  // NOLINT(misc-no-recursion)
     const SelectStatement& stmt, const LatticeTypeEnv* env,
     const LocalCteOverlay* overlay, size_t env_limit, int depth,
-    std::unordered_set<const SelectStatement*>* active,
+    std::unordered_set<const SelectStatement*>* active, StarExpandMode mode,
     std::optional<SV> target_qual_lower);
 
 FromInputColumns CollectSelectOutputColumnNames(  // NOLINT(misc-no-recursion)
@@ -1859,7 +2084,7 @@ FromInputColumns CollectSelectOutputColumnNames(  // NOLINT(misc-no-recursion)
     return out;
   }
   for (const NamedExpression& item : stmt.SelectList()) {
-    if (!item.expression || item.star_modifiers != nullptr) {
+    if (!item.expression) {
       out.complete = false;
       continue;
     }
@@ -1891,12 +2116,46 @@ FromInputColumns CollectSelectOutputColumnNames(  // NOLINT(misc-no-recursion)
       if (!schema.empty()) {
         qual_lower = Lower(schema);
       }
+      const StarExpandMode star_mode = qual_lower.has_value()
+                                           ? StarExpandMode::kQualifiedStar
+                                           : StarExpandMode::kUnqualifiedStar;
       FromInputColumns star = CollectFromInputColumnsImpl(
-          stmt, env, overlay, env_limit, depth + 1, active,
+          stmt, env, overlay, env_limit, depth + 1, active, star_mode,
           qual_lower.has_value() ? std::optional<SV>(*qual_lower)
                                  : std::nullopt);
+      if (item.star_modifiers != nullptr) {
+        for (const string& ex : item.star_modifiers->except_columns) {
+          const size_t dot = ex.rfind('.');
+          const SV ex_col =
+              dot != string::npos ? SV(ex).substr(dot + 1) : SV(ex);
+          if (dot != string::npos) {
+            if (!qual_lower.has_value()) {
+              // Qualified EXCEPT on an unqualified star may drop the only copy
+              // of `ex_col` or leave another relation's copy; erase it from
+              // guaranteed FROM names AND fail closed.
+              star.names.erase(Lower(ex_col));
+              star.complete = false;
+              continue;
+            }
+            if (Lower(SV(ex).substr(0, dot)) != *qual_lower) {
+              star.complete = false;
+              continue;
+            }
+          }
+          star.names.erase(Lower(ex_col));
+        }
+        for (const StarReplaceItem& rep : item.star_modifiers->replace_items) {
+          if (!rep.column.empty()) {
+            star.names.insert(Lower(rep.column));
+          }
+        }
+      }
       out.names.insert(star.names.begin(), star.names.end());
       out.complete = out.complete && star.complete;
+      continue;
+    }
+    if (item.star_modifiers != nullptr) {
+      out.complete = false;
       continue;
     }
     if (const string out_name = ProjectionOutputName(item); !out_name.empty()) {
@@ -1909,7 +2168,7 @@ FromInputColumns CollectSelectOutputColumnNames(  // NOLINT(misc-no-recursion)
 FromInputColumns CollectFromInputColumnsImpl(  // NOLINT(misc-no-recursion)
     const SelectStatement& stmt, const LatticeTypeEnv* env,
     const LocalCteOverlay* overlay, size_t env_limit, int depth,
-    std::unordered_set<const SelectStatement*>* active,
+    std::unordered_set<const SelectStatement*>* active, StarExpandMode mode,
     std::optional<SV> target_qual_lower) {
   FromInputColumns out;
   if (depth > 16) {
@@ -1992,6 +2251,7 @@ FromInputColumns CollectFromInputColumnsImpl(  // NOLINT(misc-no-recursion)
       }
     }
   };
+  std::vector<std::pair<string, Schema>> preceding_schemas;
   bool matched_qual = false;
   const auto visit_sources =
       [&](auto&& self, const std::vector<SelectSource>& srcs) -> void {
@@ -2000,79 +2260,97 @@ FromInputColumns CollectFromInputColumnsImpl(  // NOLINT(misc-no-recursion)
         self(self, src.nested_sources);
         continue;
       }
-      if (target_qual_lower.has_value()) {
-        string eff_qual;
-        if (!src.alias.empty()) {
-          eff_qual = Lower(src.alias);
-        } else if (!src.table.empty()) {
-          eff_qual = Lower(src.table);
-        } else if (src.unnest != nullptr) {
-          eff_qual = "unnest";
-        }
-        if (eff_qual != *target_qual_lower) {
-          continue;
-        }
+      string eff_qual;
+      if (!src.alias.empty()) {
+        eff_qual = Lower(src.alias);
+      } else if (!src.table.empty()) {
+        eff_qual = Lower(src.table);
+      } else if (src.unnest != nullptr) {
+        eff_qual = "unnest";
+      }
+      const bool qual_matches =
+          !target_qual_lower.has_value() || eff_qual == *target_qual_lower;
+      if (target_qual_lower.has_value() && qual_matches) {
         matched_qual = true;
       }
       if (src.unnest != nullptr) {
-        CollectUnnestColumns(
-            src, &out,
-            /*star_fields_only=*/target_qual_lower.has_value());
+        if (qual_matches) {
+          CollectUnnestColumns(src, mode, preceding_schemas, &out);
+        }
         continue;
       }
       if (src.query != nullptr) {
-        FromInputColumns sub = CollectSelectOutputColumnNames(
-            *src.query, env, cur_overlay, env_limit, depth + 1, active);
-        out.names.insert(sub.names.begin(), sub.names.end());
-        out.complete = out.complete && sub.complete;
+        if (qual_matches) {
+          FromInputColumns sub = CollectSelectOutputColumnNames(
+              *src.query, env, cur_overlay, env_limit, depth + 1, active);
+          out.names.insert(sub.names.begin(), sub.names.end());
+          out.complete = out.complete && sub.complete;
+        }
         continue;
       }
       if (src.vector_search.has_value()) {
         if (env != nullptr && env->ctx != nullptr) {
           if (auto tbl = env->ctx->GetTable(src.vector_search->table);
               tbl.HasValue() && tbl.Value() != nullptr) {
-            add_schema(tbl.Value()->GetSchema());
+            preceding_schemas.emplace_back(eff_qual, tbl.Value()->GetSchema());
+            if (qual_matches) {
+              add_schema(tbl.Value()->GetSchema());
+            }
           }
         }
-        out.complete = false;
+        if (qual_matches) {
+          out.complete = false;
+        }
         continue;
       }
       if (src.table.empty()) {
-        out.complete = false;
+        if (qual_matches) {
+          out.complete = false;
+        }
         continue;
       }
       const string tlow = Lower(src.table);
       if (const auto cte = lookup_cte(tlow); cte.has_value()) {
-        if (cte->body == nullptr) {
-          out.complete = false;
-          continue;
-        }
-        const LocalCteOverlay* next_ov =
-            cte->from_overlay ? &cte->next_overlay : nullptr;
-        FromInputColumns sub = CollectSelectOutputColumnNames(
-            *cte->body, env, next_ov, cte->next_env_limit, depth + 1, active);
-        out.names.insert(sub.names.begin(), sub.names.end());
-        out.complete = out.complete && sub.complete;
-        if (!cte->depth_col.empty()) {
-          out.names.insert(Lower(cte->depth_col));
+        if (qual_matches) {
+          if (cte->body == nullptr) {
+            out.complete = false;
+            continue;
+          }
+          const LocalCteOverlay* next_ov =
+              cte->from_overlay ? &cte->next_overlay : nullptr;
+          FromInputColumns sub = CollectSelectOutputColumnNames(
+              *cte->body, env, next_ov, cte->next_env_limit, depth + 1, active);
+          out.names.insert(sub.names.begin(), sub.names.end());
+          out.complete = out.complete && sub.complete;
+          if (!cte->depth_col.empty()) {
+            out.names.insert(Lower(cte->depth_col));
+          }
         }
         continue;
       }
       if (env != nullptr && env->visible_ctes == nullptr &&
           env->shadowed_ctes != nullptr && env->shadowed_ctes->contains(tlow)) {
-        out.complete = false;
+        if (qual_matches) {
+          out.complete = false;
+        }
         continue;
       }
       bool resolved = false;
       if (env != nullptr && env->inherited_ctes != nullptr) {
         if (const auto it = env->inherited_ctes->find(src.table);
             it != env->inherited_ctes->end() && it->second != nullptr) {
-          add_schema(it->second->GetSchema());
+          preceding_schemas.emplace_back(eff_qual, it->second->GetSchema());
+          if (qual_matches) {
+            add_schema(it->second->GetSchema());
+          }
           resolved = true;
         } else {
           for (const auto& [k, p] : *env->inherited_ctes) {
             if (p != nullptr && Lower(k) == tlow) {
-              add_schema(p->GetSchema());
+              preceding_schemas.emplace_back(eff_qual, p->GetSchema());
+              if (qual_matches) {
+                add_schema(p->GetSchema());
+              }
               resolved = true;
               break;
             }
@@ -2082,11 +2360,14 @@ FromInputColumns CollectFromInputColumnsImpl(  // NOLINT(misc-no-recursion)
       if (!resolved && env != nullptr && env->ctx != nullptr) {
         if (auto tbl = env->ctx->GetTable(src.table);
             tbl.HasValue() && tbl.Value() != nullptr) {
-          add_schema(tbl.Value()->GetSchema());
+          preceding_schemas.emplace_back(eff_qual, tbl.Value()->GetSchema());
+          if (qual_matches) {
+            add_schema(tbl.Value()->GetSchema());
+          }
           resolved = true;
         }
       }
-      if (!resolved) {
+      if (!resolved && qual_matches) {
         out.complete = false;
       }
     }
@@ -2105,7 +2386,8 @@ FromInputColumns CollectFromInputColumns(const SelectStatement& stmt,
                                ? env->visible_ctes->size()
                                : 0;
   return CollectFromInputColumnsImpl(stmt, env, /*overlay=*/nullptr, env_limit,
-                                     /*depth=*/0, &active, std::nullopt);
+                                     /*depth=*/0, &active,
+                                     StarExpandMode::kFromScope, std::nullopt);
 }
 
 struct ResolvedLatticeSource {
@@ -4309,6 +4591,9 @@ Status ExpandStoredGroupingSets(
       }
       return Status::kSuccess;
     }
+    if (e->Type() == TypeTag::kLambdaExp) {
+      return self(self, visit_stmt, e->AsLambdaExpression().Body());
+    }
     for (const Expression& c : ExpressionChildren(e)) {
       RETURN_IF_FAIL(self(self, visit_stmt, c));
     }
@@ -4358,16 +4643,48 @@ Status ExpandStoredGroupingSets(
         }
       }
     }
-    for (const SelectSource& src : stmt->Sources()) {
-      RETURN_IF_FAIL(
-          self(self, src.query.get(), in_correlated_scope || src.is_lateral));
-      RETURN_IF_FAIL(visit_expr(visit_expr, self, src.join_condition));
-      RETURN_IF_FAIL(visit_expr(visit_expr, self, src.unnest));
-    }
+    const auto visit_sources = [&](auto&& sself,
+                                   const std::vector<SelectSource>& srcs,
+                                   bool corr) -> Status {
+      for (const SelectSource& src : srcs) {
+        const bool child_corr = corr || src.is_lateral;
+        if (!src.nested_sources.empty()) {
+          RETURN_IF_FAIL(sself(sself, src.nested_sources, child_corr));
+        }
+        RETURN_IF_FAIL(self(self, src.query.get(), child_corr));
+        RETURN_IF_FAIL(visit_expr(visit_expr, self, src.join_condition));
+        RETURN_IF_FAIL(visit_expr(visit_expr, self, src.unnest));
+        if (src.vector_search.has_value()) {
+          RETURN_IF_FAIL(
+              visit_expr(visit_expr, self, src.vector_search->query));
+          RETURN_IF_FAIL(
+              visit_expr(visit_expr, self, src.vector_search->top_k));
+          RETURN_IF_FAIL(
+              visit_expr(visit_expr, self, src.vector_search->ef_search));
+        }
+      }
+      return Status::kSuccess;
+    };
+    RETURN_IF_FAIL(
+        visit_sources(visit_sources, stmt->Sources(), in_correlated_scope));
     for (const auto& item : stmt->SelectList()) {
       RETURN_IF_FAIL(visit_expr(visit_expr, self, item.expression));
+      if (item.star_modifiers != nullptr) {
+        for (const auto& rep : item.star_modifiers->replace_items) {
+          RETURN_IF_FAIL(visit_expr(visit_expr, self, rep.expression));
+        }
+      }
     }
     RETURN_IF_FAIL(visit_expr(visit_expr, self, stmt->WhereClause()));
+    for (const Expression& d : stmt->DistinctOn()) {
+      RETURN_IF_FAIL(visit_expr(visit_expr, self, d));
+    }
+    for (const Expression& g : stmt->GroupBy()) {
+      RETURN_IF_FAIL(visit_expr(visit_expr, self, g));
+    }
+    for (const Expression& gk : stmt->GroupingSetKeys()) {
+      RETURN_IF_FAIL(visit_expr(visit_expr, self, gk));
+    }
     RETURN_IF_FAIL(visit_expr(visit_expr, self, stmt->Having()));
     RETURN_IF_FAIL(visit_expr(visit_expr, self, stmt->Qualify()));
     for (const auto& ord : stmt->OrderBy()) {
