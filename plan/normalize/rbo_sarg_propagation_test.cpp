@@ -5845,3 +5845,71 @@ TEST(RboSargPropagationTest, EquiFilterPropagationChecksCrossedDemandGuards) {
 
 }  // namespace
 }  // namespace tinylamb
+
+namespace tinylamb {
+namespace {
+
+TEST(RboSargPropagationTest, EquiFilterPropagationChecksCrossedGroupingKeys) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  const auto col = [](const char* r, const char* c) {
+    return ColumnValueExp(ColumnName(r, c));
+  };
+  const auto run = [&](bool unsafe_key) {
+    cascades::Memo memo;
+    memo.SetTableSchemas(
+        {{"l", Schema("l", {Column(ColumnName("l", "k"), ValueType::kInt64)})},
+         {"r",
+          Schema("r", {Column(ColumnName("r", "k"), ValueType::kInt64),
+                       Column(ColumnName("r", "x"), ValueType::kInt64)})}});
+    NodePtr l = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "l"}, {}, {"l"});
+    l->scan_filter = BinaryExpressionExp(
+        col("l", "k"), BO::kEquals, ConstantValueExp(Value(int64_t{4242})));
+    NodePtr r = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "r"}, {}, {"r"});
+    // Every input row evaluates the grouping keys; `1 / r.x` may divide by
+    // zero on a row the propagated filter would drop (GROUP BY r.k, 1 / r.v).
+    const Expression second_key =
+        unsafe_key ? BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                         BO::kDivide, col("r", "x"))
+                   : col("r", "x");
+    NodePtr agg = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression("k", col("r", "k"))},
+           .grouping_sets = {col("r", "k"), second_key}},
+        std::move(r));
+    std::vector<NodePtr> jkids;
+    jkids.push_back(std::move(l));
+    jkids.push_back(std::move(agg));
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate =
+               BinaryExpressionExp(col("l", "k"), BO::kEquals, col("r", "k")),
+           .join_type = 0},
+        std::move(jkids), {"l", "r"});
+    normalize::LogicalTree tree{.root = std::move(join), .context_memo = &memo};
+
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const normalize::LogicalNode* n =
+        tree.root->kids.size() == 2 ? tree.root->kids[1].get() : nullptr;
+    while (n != nullptr && n->expr.operation != LO::kScan && !n->kids.empty()) {
+      n = n->kids[0].get();
+    }
+    return n != nullptr && n->scan_filter != nullptr &&
+           n->scan_filter->ToString().find("4242") != std::string::npos;
+  };
+
+  const bool safe_pushed = run(/*unsafe_key=*/false);
+  const bool unsafe_pushed = run(/*unsafe_key=*/true);
+
+  EXPECT_TRUE(safe_pushed);
+  EXPECT_FALSE(unsafe_pushed);
+}
+
+}  // namespace
+}  // namespace tinylamb

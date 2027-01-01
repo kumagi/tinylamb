@@ -6876,6 +6876,16 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
           rhs_walk_ok = false;
           break;
         }
+        // Grouping keys are evaluated on every input row, so a key that can
+        // raise (`GROUP BY k, 1 / v`) must not lose rows to the filter.
+        const auto unsafe_key = [&](const Expr& g) {
+          return g && !rd::IsCol(g) && !rd::SafePlannerExpression(m, g);
+        };
+        if (rg::any_of(re.grouping_sets, unsafe_key) ||
+            rg::any_of(re.partition_by, unsafe_key)) {
+          rhs_walk_ok = false;
+          break;
+        }
         const LogicalNode& agg_in = *(*rhs_target)->kids[0];
         // The propagated filter drops whole groups the join would only have
         // left unmatched, so every aggregate must be total. AVG over
