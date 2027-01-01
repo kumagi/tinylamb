@@ -199,8 +199,10 @@ Volatility GetFunctionVolatility(SV func_name) {
     return GetScalarFunctionTraits(id).volatility;
   }
   if (json_doc::family::IsJsonFamilyFunction(name) ||
-      name.starts_with("kll_quantiles.extract_") ||
-      WordIn(" regexp_like array_flatten like ilike ", name)) {
+      WordIn(" kll_quantiles.extract_int64 kll_quantiles.extract_uint64 "
+             "kll_quantiles.extract_double regexp_like array_flatten like "
+             "ilike ",
+             name)) {
     return Volatility::kImmutable;
   }
   // Built-in window and aggregate names are also queried via

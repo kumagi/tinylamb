@@ -4512,4 +4512,50 @@ TEST(KllQuantilesExtractTest, RejectsUnsupportedExtractVariants) {
   EXPECT_FALSE(bogus.HasValue());
 }
 
+TEST(KllQuantilesExtractTest, RejectsMismatchedSketchTypeCode) {
+  const Value i64_sketch(KllTestSketchHex(1, {int64_t{10}, int64_t{30}}));
+  const Value u64_sketch(KllTestSketchHex(2, {int64_t{10}, int64_t{30}}));
+  // IEEE-754 bit patterns for 1.5 and 3.0.
+  const Value dbl_sketch(KllTestSketchHex(
+      3, {int64_t{0x3ff8000000000000LL}, int64_t{0x4008000000000000LL}}));
+  const Value date_sketch(KllTestSketchHex(6, {int64_t{1}, int64_t{2}}));
+  const Value number(int64_t{2});
+
+  EXPECT_TRUE(
+      ExecuteFunction("kll_quantiles.extract_int64", {i64_sketch, number})
+          .HasValue());
+  EXPECT_TRUE(
+      ExecuteFunction("kll_quantiles.extract_uint64", {u64_sketch, number})
+          .HasValue());
+  EXPECT_TRUE(
+      ExecuteFunction("kll_quantiles.extract_double", {dbl_sketch, number})
+          .HasValue());
+
+  for (const Value& wrong : {u64_sketch, dbl_sketch, date_sketch}) {
+    EXPECT_EQ(ExecuteFunction("kll_quantiles.extract_int64", {wrong, number})
+                  .GetStatus()
+                  .GetCode(),
+              StatusCode::kInvalidArgument);
+  }
+  for (const Value& wrong : {i64_sketch, dbl_sketch, date_sketch}) {
+    EXPECT_EQ(ExecuteFunction("kll_quantiles.extract_uint64", {wrong, number})
+                  .GetStatus()
+                  .GetCode(),
+              StatusCode::kInvalidArgument);
+  }
+  for (const Value& wrong : {i64_sketch, u64_sketch, date_sketch}) {
+    EXPECT_EQ(ExecuteFunction("kll_quantiles.extract_double", {wrong, number})
+                  .GetStatus()
+                  .GetCode(),
+              StatusCode::kInvalidArgument);
+  }
+  for (const char* fn :
+       {"kll_quantiles.extract_int64", "kll_quantiles.extract_uint64",
+        "kll_quantiles.extract_double"}) {
+    const auto null_res = ExecuteFunction(fn, {Value(), number});
+    ASSERT_TRUE(null_res.HasValue()) << fn << ": " << null_res.GetStatus();
+    EXPECT_TRUE(null_res.Value().IsNull()) << fn;
+  }
+}
+
 }  // namespace tinylamb

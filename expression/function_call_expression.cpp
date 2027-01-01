@@ -4896,6 +4896,9 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
   return Value();
 }
 
+StatusOr<Value> TryExtractSketchQuantilesImpl(
+    const Value& sketch, int64_t number, std::optional<uint8_t> expected_tc);
+
 ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
                      EvaluationContext* context = nullptr) {
   bool handled = false;
@@ -4964,6 +4967,9 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
   if (name == "kll_quantiles.extract_int64" ||
       name == "kll_quantiles.extract_uint64" ||
       name == "kll_quantiles.extract_double") {
+    const uint8_t expected_tc = name == "kll_quantiles.extract_int64"    ? 1U
+                                : name == "kll_quantiles.extract_uint64" ? 2U
+                                                                         : 3U;
     if (av.size() != 2) {
       return ErrArg("KLL_QUANTILES.EXTRACT requires 2 arguments");
     }
@@ -4987,9 +4993,10 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
             "The second argument to KLL_QUANTILES.EXTRACT cannot be greater "
             "than 100000");
       }
-      return TryExtractSketchQuantiles(av[0], static_cast<int64_t>(u));
+      return TryExtractSketchQuantilesImpl(av[0], static_cast<int64_t>(u),
+                                           expected_tc);
     }
-    return TryExtractSketchQuantiles(av[0], Iv(number));
+    return TryExtractSketchQuantilesImpl(av[0], Iv(number), expected_tc);
   }
   RET_IF(auto udf = TryEvaluateSqlScalarFunction(name, av, context),
          std::move(*udf));
@@ -6482,7 +6489,10 @@ bool FunctionCallExpression::IsSafeForSampleEval(int max_depth) const {
   return true;
 }
 
-StatusOr<Value> TryExtractSketchQuantiles(const Value& sketch, int64_t number) {
+namespace {
+
+StatusOr<Value> TryExtractSketchQuantilesImpl(
+    const Value& sketch, int64_t number, std::optional<uint8_t> expected_tc) {
   if (number < 1) {
     return ErrArg(
         "The second argument to KLL_QUANTILES.EXTRACT must be positive");
@@ -6523,6 +6533,9 @@ StatusOr<Value> TryExtractSketchQuantiles(const Value& sketch, int64_t number) {
   sv.remove_prefix(5);
   const uint8_t tc = static_cast<uint8_t>(sv[0]);
   sv.remove_prefix(1);
+  if (expected_tc.has_value() && tc != *expected_tc) {
+    return ErrArg("Invalid or incompatible sketch");
+  }
   uint64_t p_le = 0, cnt_le = 0;
   std::memcpy(&p_le, sv.data(), 8);
   sv.remove_prefix(8);
@@ -6634,6 +6647,12 @@ StatusOr<Value> TryExtractSketchQuantiles(const Value& sketch, int64_t number) {
                    : tc == 10 ? "INTERVAL"
                               : "STRING";
   return Value::Array(std::move(picked), et);
+}
+
+}  // namespace
+
+StatusOr<Value> TryExtractSketchQuantiles(const Value& sketch, int64_t number) {
+  return TryExtractSketchQuantilesImpl(sketch, number, std::nullopt);
 }
 
 #undef RET_IF
