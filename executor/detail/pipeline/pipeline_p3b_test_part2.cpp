@@ -39317,9 +39317,12 @@ TEST(PipelineP3bTest,
      GroupAggExec06CompactStateSourceRetryPreservesGroupsAndPublishesCount) {
   class InjectOnceHavingExpr final : public ExpressionBase {
    public:
-    InjectOnceHavingExpr(std::shared_ptr<std::atomic<size_t>> remaining_fails,
+    InjectOnceHavingExpr(std::shared_ptr<std::atomic<bool>> armed,
+                         std::shared_ptr<std::atomic<size_t>> remaining_fails,
                          StatusCode fail_code)
-        : remaining_fails_(std::move(remaining_fails)), fail_code_(fail_code) {}
+        : armed_(std::move(armed)),
+          remaining_fails_(std::move(remaining_fails)),
+          fail_code_(fail_code) {}
 
     [[nodiscard]] TypeTag NodeKind() const override {
       return TypeTag::kInvalid;
@@ -39330,6 +39333,9 @@ TEST(PipelineP3bTest,
     }
     [[nodiscard]] StatusOr<Value> TryEvaluate(
         const Row& /*row*/, const Schema& /*schema*/) const override {
+      if (!armed_->load(std::memory_order_acquire)) {
+        return Value(true);
+      }
       size_t cur = remaining_fails_->load(std::memory_order_relaxed);
       while (cur > 0) {
         if (remaining_fails_->compare_exchange_weak(
@@ -39345,23 +39351,31 @@ TEST(PipelineP3bTest,
     void Dump(std::ostream& o) const override { o << ToString(); }
 
    private:
+    std::shared_ptr<std::atomic<bool>> armed_;
     std::shared_ptr<std::atomic<size_t>> remaining_fails_;
     StatusCode fail_code_;
   };
 
-  constexpr size_t kWorkers = 4;
+  // 8 workers x 6000 overlapping groups (dense 32 KiB/worker, ~2.39 MiB base
+  // with permutation): 3 MiB holds all workers and dynamic streaming waves
+  // (~2.73 MiB peak) while denying the ~3.32 MiB materialized output buffer,
+  // guaranteeing Finalize returns CompactStateSource.
+  constexpr size_t kWorkers = 8;
   constexpr int64_t kGroups = 6000;
+  constexpr int64_t kWorkerSumOffset =
+      static_cast<int64_t>(kWorkers * (kWorkers - 1) / 2);
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
   const Schema out_schema(
       "o", {Column("k", ValueType::kInt64), Column("sv", ValueType::kInt64)});
-  const TestKnobsGuard knobs(size_t{2} << 20, /*always_spill=*/false);
+  const TestKnobsGuard knobs(size_t{3} << 20, /*always_spill=*/false);
   QueryMemoryCoordinator coord(nullptr);
 
   std::vector<std::string> expect_rows;
   for (int64_t g = 0; g < kGroups; ++g) {
-    if (4 * g + 6 > 10000) {
-      expect_rows.push_back(Row({Value(g), Value(4 * g + 6)}).ToString());
+    const int64_t sum = static_cast<int64_t>(kWorkers) * g + kWorkerSumOffset;
+    if (sum > 10000) {
+      expect_rows.push_back(Row({Value(g), Value(sum)}).ToString());
     }
   }
   std::ranges::sort(expect_rows);
@@ -39373,10 +39387,12 @@ TEST(PipelineP3bTest,
     const bool drop_all = (mode == 4);
     const StatusCode inject_code = mode == 3 ? StatusCode::kQueryCanceled
                                              : StatusCode::kMemoryLimitExceeded;
+    auto armed = std::make_shared<std::atomic<bool>>(false);
     auto remaining_fails = std::make_shared<std::atomic<size_t>>(1);
     const int64_t threshold = drop_all ? 1000000 : 10000;
     const Expression having = BinaryExpressionExp(
-        std::make_shared<InjectOnceHavingExpr>(remaining_fails, inject_code),
+        std::make_shared<InjectOnceHavingExpr>(armed, remaining_fails,
+                                               inject_code),
         BinaryOperation::kAnd,
         BinaryExpressionExp(ColumnValueExp("sv"), BinaryOperation::kGreaterThan,
                             ConstantValueExp(Value(threshold))));
@@ -39409,6 +39425,7 @@ TEST(PipelineP3bTest,
                           sink.Finalize(&ctx));
     ASSERT_TRUE(sink.HasDeferredGroupCount());
     ASSERT_EQ(src->SupportsParallelPull(), !has_limit);
+    armed->store(true, std::memory_order_release);
 
     std::vector<std::string> got_rows;
     bool saw_injected = false;
