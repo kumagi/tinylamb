@@ -2403,8 +2403,15 @@ TEST_F(AggregateShapeTest, EagerAggOneSidedScaledWeightedParityAndDenseMerge) {
   const std::string dense2_sql =
       "SELECT id1, id2, COUNT(*) AS n, SUM(v1) AS s, AVG(v1) AS a "
       "FROM x GROUP BY id1, id2 ORDER BY id1, id2";
+  const std::string ungrouped_cnt_sql =
+      "SELECT COUNT(*) FROM x JOIN y ON x.id4 = y.id4";
+  const std::string grouped_cnt_sql =
+      "SELECT x.id1, COUNT(*) AS n FROM x JOIN y ON x.id4 = y.id4 "
+      "GROUP BY x.id1 ORDER BY x.id1";
   const auto join_rows = run(ro, join_sql);
   const auto dense2_rows = run(ro, dense2_sql);
+  const auto ungrouped_cnt_rows = run(ro, ungrouped_cnt_sql);
+  const auto grouped_cnt_rows = run(ro, grouped_cnt_sql);
   std::vector<Row> spill_join_rows;
   {
     struct AlwaysSpillGuard {
@@ -2445,6 +2452,14 @@ TEST_F(AggregateShapeTest, EagerAggOneSidedScaledWeightedParityAndDenseMerge) {
   EXPECT_EQ(dense2_rows[0][0], Value(int64_t{1}));
   EXPECT_EQ(dense2_rows[0][1], Value(int64_t{0}));
   EXPECT_EQ(dense2_rows[0][2], Value(int64_t{4}));
+  // Ungrouped and grouped COUNT(*)-only joins exercise eager_1s_join with
+  // COUNT(*) on the pre-aggregated side (must reference pre_names, not empty
+  // cnt_names).
+  ASSERT_EQ(ungrouped_cnt_rows.size(), 1U);
+  EXPECT_EQ(ungrouped_cnt_rows[0][0], Value(int64_t{4002 * 30}));
+  ASSERT_EQ(grouped_cnt_rows.size(), 40U);
+  EXPECT_EQ(grouped_cnt_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(grouped_cnt_rows[0][1], Value(int64_t{102 * 30}));
 }
 
 }  // namespace tinylamb

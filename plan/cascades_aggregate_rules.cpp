@@ -974,10 +974,7 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         const Str fin_name =
             needs_out_coalesce ? fresh_name("$ea_fin_") : item.out_name;
         std::shared_ptr<AggregateExpression> fa;
-        if (agg_side[i] < 0 ||
-            (item.type == AT::kCount &&
-             (!item.raw->Child() || (IsCol(item.raw->Child()) &&
-                                     ColOf(item.raw->Child()).name == "*")))) {
+        if (agg_side[i] < 0) {
           fa = std::make_shared<AggregateExpression>(
               AT::kSum, ColumnValueExp(Col("", cnt_names[s])), false);
         } else if (agg_side[i] == s) {
@@ -988,6 +985,12 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
             fa->SetPartialMode(PartialAggMode::kFinal);
           }
           fa->SetArrayElementSqlType(item.array_elem_type);
+        } else if (item.type == AT::kCount &&
+                   (!item.raw->Child() ||
+                    (IsCol(item.raw->Child()) &&
+                     ColOf(item.raw->Child()).name == "*"))) {
+          fa = std::make_shared<AggregateExpression>(
+              AT::kSum, ColumnValueExp(Col("", cnt_names[s])), false);
         } else {
           fa = CloneAggregate(*item.raw, false);
           if (!OneOf(item.type, AT::kMin, AT::kMax)) {
