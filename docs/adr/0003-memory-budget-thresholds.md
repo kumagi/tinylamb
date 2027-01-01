@@ -75,16 +75,19 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
 呼び出し元ごとの回収範囲は次のとおり。
 
 - `(kColumnar, kNormal)`: プール上限不足時は `{kColumnar, kQueryMetadataCache}`、
-  ソフト上限/RSS 超過時は `{kColumnar, kQueryMetadataCache, kCleanStorage}`。
+  ソフト上限/RSS 超過時は `{kColumnar, kQueryMetadataCache, kCleanStorage}`
+  （ただし非 RSS 超過時かつ `kStorage` 下限が正のときは、`kCleanStorage` の回収目標を
+  `SatSub(StorageUsed(), PoolFloorBytes(kStorage))` に抑え、`kColumnar` が稼働中の
+  `kStorage` を下限未満へ押し下げないようにする）。
   **`kCodegen` および `kSpillableQuery` は絶対に回収しない。**
 - `(kColumnar, kHigh)`: プール上限不足時は `{kColumnar, kQueryMetadataCache, kCodegen}`、
-  ソフト上限/RSS 超過時は `{kColumnar, kQueryMetadataCache, kCleanStorage, kCodegen}`、
-  さらに `soft_exceeded || !check_rss_pressure_` のとき `kSpillableQuery` を追加する
-  （MB-2 により純 RSS 超過では `kSpillableQuery` をスキップする）。
+  ソフト上限/RSS 超過時は `{kColumnar, kQueryMetadataCache, kCleanStorage, kCodegen, kSpillableQuery}`。
 - `kQuery` / `kStorage` / `kTx`: プール上限不足時は当該プールを解放できるステージ
-  （`kStorage` は `kCleanStorage` のみ）、ソフト上限/RSS 超過時は全 5 ステージ
-  （ただし MB-2 により純 RSS 超過では `kSpillableQuery` をスキップする:
-  `soft_exceeded || !check_rss_pressure_`）。
+  （`kStorage` は `kCleanStorage` のみ）、ソフト上限/RSS 超過時は全 5 ステージ。
+- **純 RSS 超過時の `kSpillableQuery`（`stage_from_rss && live_tracked_need == 0`）**:
+  未使用付与クレジットの削減では RSS が下がらないため Phase 0（`kTrimUnused`）のみをスキップし、
+  Phase 1（`kRequestSpill`）を実行して常駐使用量のある演算子（`used_bytes > 0`）へスピルを要求する
+  （末尾の `ReleaseFreeHeapToOs()` と組み合わせて実 RSS を下げる。未使用クエリはトリムもスピルもしない）。
 
 純 RSS 超過時の回収と `resident_mmap_` 返却:
 
@@ -149,18 +152,27 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
   `TlcsFile`（各キャッシュ合算、`meta_reserved_bytes_` と未追跡 `resident_mmap_` は除外）と `TableIncarnation` がこのヒントを維持する。
   未指定フックやピン留め済み領域、未追跡 `resident_mmap_` は `0` として扱う。
 
-未使用 OLTP 下限の可逆貸出（`QueryMemoryGrant` 専用）と固有枠保護:
+未使用下限の可逆貸出（`QueryMemoryGrant` および回収可能 `kColumnar`）と固有枠保護:
 
-- `QueryMemoryGrant` の付与クレジット（`TryReserveGrantBytes` / `TryReserveGrantBytesWithReclaim` / `GrantPoolMaxBytes` / `GrantReserveHeadroom`）に限り、
+- `QueryMemoryGrant` の付与クレジット（`TryReserveGrantBytes` / `TryReserveGrantBytesWithReclaim` / `GrantPoolMaxBytes` / `GrantReserveHeadroom`）は、
   未使用の `kStorage` / `kTx` 下限を借用できる。`kColumnar` 下限と未使用 `kHigh` 保護枠は絶対に貸し出さない。
-  公開 API（`EffectivePoolMaxBytes` 等）およびプランキャッシュが参照する `MaxGrantFromEnv()` の意味は変更しない。
-- **制約（ADR-0003 適用範囲の注意点）**: 貸し出された `kStorage` / `kTx` 下限クレジットがクエリにより**実際に使用中**のあいだ、
-  非回収の `kStorage` / `kTx` `TryReserve` / `TryReserveNoFault` および `CanReserve` は自身の固有枠内であっても失敗しうる。
-  回復は `TryReserveWithReclaim` を通じた協調回収で行う:
+  `kQuery` / `kStorage` / `kTx` の `EffectivePoolMaxBytes` およびプランキャッシュが参照する `MaxGrantFromEnv()` の意味は変更しない。
+- `(kColumnar, kNormal)` は、**`ReclaimStage::kColumnar` の非空回収フックが 1 件以上登録されているあいだ**に限り、
+  未使用の `kStorage` / `kQuery` / `kTx` 下限を `SoftLimit()` および `ColumnarPoolLimit()` の範囲内で可逆借用できる
+  （`kHigh` 保護枠は差し引き、`kHigh` 予約自体は他プール下限を借用しない。フック未登録時は従来の固定下限差し引きを維持する）。
+  この間 `EffectivePoolMaxBytes(kColumnar)` は他プールの `min(PoolFloorBytes(k), PoolUsed(k))` のみを差し引き
+  （他プールが下限を超えて一時バーストしても `SoftLimit() - sum(other_floors)` 未満には落ちない）、
+  実予約時は `SoftLimit()` と未使用 `kHigh` 保護枠を厳守する。
+- 各プール自身の未使用固有枠内（または `(kColumnar, kHigh)` の未使用保護枠内）の予約は、
+  `total_used + 未使用下限` を変えないため貸出対象 3 プール（`kStorage` / `kQuery` / `kTx`）の未使用下限を二重計上しない。
+- **制約（ADR-0003 適用範囲の注意点）**: 貸し出された下限がクエリまたは `kColumnar` キャッシュにより**使用中**のあいだ、
+  非回収の `kStorage` / `kQuery` / `kTx` `TryReserve` / `TryReserveNoFault` および `CanReserve` は自身の固有枠内であっても失敗しうる。
+  回復は `TryReserveWithReclaim`（または `QueryMemoryGrant` の `TryReserveReclaimingColumnar`）を通じた協調回収で行う:
   - `!columnar_only` の `ReserveReclaiming` 先頭で `RevokeLentFloor` を実行し（RSS 超過時は早期 return）、
     `ReclaimCallContext::revoke_lent_floor = true` のもと `kSpillableQuery` Phase 0（`kTrimUnused`）のみを呼んで
     未使用付与クレジットを `64 KiB` 下限なしに **`0` バイトまで**トリムして再試行する（スピルやキャッシュ追い出しは行わない）。
-  - それでも足りない場合のみ通常のステージ回収へ進み、最終的に `kSpillableQuery` Phase 1（`kRequestSpill`）でクエリがスピルして下限を返還する。
+  - それでも足りない場合のみ通常のステージ回収へ進み、`ReclaimStage::kColumnar` で `kColumnar` キャッシュを追い出し、
+    最終的に `kSpillableQuery` Phase 1（`kRequestSpill`）でクエリがスピルして下限を返還する。
 - `kHigh` / `kNormal` 固有枠保護の無競合化:
   - `columnar_high_prio_used_` に加えて `kNormal` 分の `columnar_normal_used_` を管理する
     （予約時は `share_claims_` 解放前に publish、解放時は `pool_used_` 減算前に saturating 減算）。
@@ -208,7 +220,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
 OS の OOM Killer を確実に避けることは保証しない。RSS のサンプリングは間引かれており
 （256 回に 1 回、または 2 ms ごと）、cgroup の下ではページキャッシュも数えられる。
 保証するのは通常の `respect_soft_limit=true` 予約が `M_t`（`0.80 M`）を超えないことまでであり、`respect_soft_limit=false` 経路（storage / tx / recovery の必須課金、上限 `M`、RSS ハード上限 `0.9375 M`）や emergency / untracked 台帳を含めた追跡合計は `M_t` を超え `M`（および予備枠分）まで達しうる。
-また、`QueryMemoryGrant` へ貸し出された `kStorage` / `kTx` 下限クレジットが使用中のあいだ、非回収の `TryReserve` / `CanReserve` は失敗しうるため、固有枠の回収には `TryReserveWithReclaim` を用いる（上記「未使用 OLTP 下限の可逆貸出」を参照）。
+また、`QueryMemoryGrant` や回収可能な `(kColumnar, kNormal)` キャッシュへ貸し出された下限が使用中のあいだ、非回収の `TryReserve` / `CanReserve` は失敗しうるため、固有枠の回収には `TryReserveWithReclaim`（または `TryReserveReclaimingColumnar`）を用いる（上記「未使用下限の可逆貸出」を参照）。
 
 ## 検討した案
 

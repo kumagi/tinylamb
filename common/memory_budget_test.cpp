@@ -1507,19 +1507,24 @@ TEST(MemoryBudgetTest, PureRssOvershootTargetsOvershootAndResamplesRss) {
   StageRecorder rec;
   std::vector<char> ballast;
   bool saw_rss_pressure = false;
+  bool record_ballast = true;
   size_t columnar_target = 0;
   uint64_t rss_at_columnar = 0;
   uint64_t rss_at_metadata = 0;
+  std::vector<ProcessMemoryBudget::ReclaimPhase> spill_phases;
   rec.reclaimer = [&](ReclaimStage stage, size_t target) -> size_t {
-    if (stage == ReclaimStage::kColumnar) {
+    if (stage == ReclaimStage::kColumnar && record_ballast) {
       saw_rss_pressure =
           ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure;
       columnar_target = target;
       rss_at_columnar = b.CachedRssBytes();
       // Resident pages appear while the hook reports 0 tracked bytes.
       ballast.assign(kBallast, 1);
-    } else if (stage == ReclaimStage::kQueryMetadataCache) {
+    } else if (stage == ReclaimStage::kQueryMetadataCache && record_ballast) {
       rss_at_metadata = b.CachedRssBytes();
+    } else if (stage == ReclaimStage::kSpillableQuery) {
+      spill_phases.push_back(
+          ProcessMemoryBudget::CurrentReclaimContext().phase);
     }
     return 0;
   };
@@ -1534,21 +1539,23 @@ TEST(MemoryBudgetTest, PureRssOvershootTargetsOvershootAndResamplesRss) {
   EXPECT_GE(rss_at_metadata, rss_at_columnar + kBallast / 2)
       << "RSS was not re-sampled after the kColumnar stage";
   EXPECT_EQ(b.ColumnarReleaseEpoch(), epoch);
-  // Trimming query credit cannot lower RSS: no spill on pure RSS pressure,
-  // including for kHigh kColumnar requests.
-  EXPECT_EQ(rec.order,
-            (Stages{ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
-                    ReclaimStage::kCleanStorage, ReclaimStage::kCodegen}));
+  // Pure RSS pressure skips Phase 0 (kTrimUnused) and runs Phase 1
+  // (kRequestSpill) only, for both kQuery and kHigh kColumnar requests.
+  const std::vector<ProcessMemoryBudget::ReclaimPhase> kSpillOnly = {
+      ProcessMemoryBudget::ReclaimPhase::kRequestSpill};
+  EXPECT_EQ(rec.order, kAllReclaimStages);
+  EXPECT_EQ(spill_phases, kSpillOnly);
   EXPECT_FALSE(ProcessMemoryBudget::CurrentReclaimContext().from_rss_pressure);
+  record_ballast = false;
   ballast.clear();
   ballast.shrink_to_fit();
-  rec.reclaimer = nullptr;
   rec.order.clear();
+  spill_phases.clear();
   EXPECT_FALSE(
       b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kBytes, kHigh));
-  EXPECT_EQ(rec.order,
-            (Stages{ReclaimStage::kColumnar, ReclaimStage::kQueryMetadataCache,
-                    ReclaimStage::kCleanStorage, ReclaimStage::kCodegen}));
+  EXPECT_EQ(rec.order, kAllReclaimStages);
+  EXPECT_EQ(spill_phases, kSpillOnly);
+  rec.reclaimer = nullptr;
   rec.order.clear();
   EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, kBytes));
   EXPECT_EQ(rec.order, kTableCacheStages);
@@ -2446,6 +2453,200 @@ TEST(MemoryBudgetTest, ImpossibleRequestsNeverBlockOwnShareClaims) {
   EXPECT_EQ(failures, 0);
   EXPECT_EQ(b.TotalUsed(), 800U);
   b.Release(MemoryPoolKind::kQuery, 800);
+}
+
+TEST(MemoryBudgetTest, ColumnarBorrowsUnusedFloorsWhenReclaimHookRegistered) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  constexpr size_t kLimit = size_t{24} << 30;
+  constexpr size_t kMiB = size_t{1} << 20;
+  constexpr size_t kHighReserve = 64 * kMiB;
+  b.ResetForTest(kLimit, kLimit / 4, kLimit, /*check_rss_pressure=*/false);
+  const size_t soft = b.SoftLimit();
+  const size_t storage_floor = soft / 4;
+  const size_t query_floor = soft / 4;
+  const size_t tx_floor = soft / 20;
+  const size_t static_max = soft - storage_floor - query_floor - tx_floor;
+  b.SetPoolFloorsForTest(storage_floor, 0, query_floor, tx_floor);
+  b.SetColumnarHighPriorityReserveForTest(kHighReserve);
+
+  // Without a kColumnar reclaim hook, other pools' floors stay unborrowed.
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar), static_max);
+  EXPECT_FALSE(b.CanReserve(MemoryPoolKind::kColumnar, static_max + 1));
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, static_max + 1));
+
+  {
+    const ScopedReclaimHook hook(ReclaimStage::kColumnar,
+                                 [](size_t) { return size_t{0}; });
+
+    // With idle pools and a reclaim hook, kColumnar scales up to SoftLimit()
+    // (still clamped by ColumnarPoolLimit() and holding back kHigh reserve).
+    EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar), soft);
+    EXPECT_EQ(b.ReserveHeadroom(MemoryPoolKind::kColumnar),
+              soft - kHighReserve);
+    b.SetColumnarPoolLimitForTest(kLimit / 2);
+    EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar), kLimit / 2);
+    b.SetColumnarPoolLimitForTest(kLimit);
+
+    ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, soft - kHighReserve));
+    EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1));
+    EXPECT_FALSE(b.CanReserve(MemoryPoolKind::kColumnar, 1));
+    ASSERT_TRUE(
+        b.TryReserve(MemoryPoolKind::kColumnar, kHighReserve, true, kHigh));
+    EXPECT_EQ(b.TotalUsed(), soft);
+    EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kColumnar, 1, true, kHigh));
+    b.Release(MemoryPoolKind::kColumnar, kHighReserve, kHigh);
+    b.Release(MemoryPoolKind::kColumnar, soft - kHighReserve);
+
+    // kHigh reservations never borrow unused floors past their own reserve.
+    ASSERT_TRUE(
+        b.TryReserve(MemoryPoolKind::kColumnar, static_max - kHighReserve));
+    EXPECT_FALSE(
+        b.TryReserve(MemoryPoolKind::kColumnar, kHighReserve + 1, true, kHigh));
+    b.Release(MemoryPoolKind::kColumnar, static_max - kHighReserve);
+  }
+
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar), static_max);
+  EXPECT_EQ(b.TotalUsed(), 0U);
+}
+
+TEST(MemoryBudgetTest,
+     GrowingPoolsReclaimBorrowedColumnarFloorsWithoutExceedingSoftLimit) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/10000, 0, 0, /*check_rss_pressure=*/false);
+  constexpr size_t kSoft = 8000;
+  constexpr size_t kStorageFloor = 2000;
+  constexpr size_t kQueryFloor = 2000;
+  constexpr size_t kTxFloor = 400;
+  constexpr size_t kHighReserve = 400;
+  ASSERT_EQ(b.SoftLimit(), kSoft);
+  b.SetPoolFloorsForTest(kStorageFloor, 0, kQueryFloor, kTxFloor);
+  b.SetColumnarHighPriorityReserveForTest(kHighReserve);
+  std::atomic<size_t> evictable{0};
+  std::atomic<size_t> last_col_target{0};
+  std::atomic<int> clean_storage_calls{0};
+  const ScopedReclaimHook col_hook(ReclaimStage::kColumnar, [&](size_t target) {
+    last_col_target.store(target, std::memory_order_relaxed);
+    size_t cur = evictable.load(std::memory_order_acquire);
+    while (cur > 0) {
+      const size_t drop = std::min(cur, target);
+      if (evictable.compare_exchange_weak(cur, cur - drop,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+        b.Release(MemoryPoolKind::kColumnar, drop);
+        return drop;
+      }
+    }
+    return size_t{0};
+  });
+  const ScopedReclaimHook st_hook(ReclaimStage::kCleanStorage, [&](size_t) {
+    clean_storage_calls.fetch_add(1, std::memory_order_relaxed);
+    return size_t{0};
+  });
+
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, kSoft - kHighReserve));
+  evictable.store(kSoft - kHighReserve, std::memory_order_release);
+
+  // Plain TryReserve stays non-reclaiming; TryReserveWithReclaim evicts only
+  // the caller's own floor deficit without double-charging other idle floors.
+  EXPECT_FALSE(b.TryReserve(MemoryPoolKind::kStorage, kStorageFloor));
+  ASSERT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kStorage, kStorageFloor));
+  EXPECT_EQ(last_col_target.load(), kStorageFloor);
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar),
+            kSoft - kStorageFloor);
+  EXPECT_LE(b.TotalUsed(), kSoft);
+
+  ASSERT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, kQueryFloor));
+  EXPECT_EQ(last_col_target.load(), kQueryFloor);
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar),
+            kSoft - kStorageFloor - kQueryFloor);
+  EXPECT_LE(b.TotalUsed(), kSoft);
+
+  ASSERT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kTx, kTxFloor));
+  EXPECT_EQ(last_col_target.load(), kTxFloor);
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar),
+            kSoft - kStorageFloor - kQueryFloor - kTxFloor);
+  EXPECT_EQ(b.TotalUsed(), kSoft - kHighReserve);
+
+  // kNormal kColumnar must not evict kStorage below its floor to grow.
+  const size_t pinned_col = evictable.exchange(0, std::memory_order_acq_rel);
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 100));
+  EXPECT_EQ(clean_storage_calls.load(), 0);
+  b.Release(MemoryPoolKind::kColumnar, pinned_col);
+  b.Release(MemoryPoolKind::kTx, kTxFloor);
+
+  // A query burst above its floor does not pull EffectivePoolMaxBytes below
+  // the floor-subtracted ceiling, while ReserveHeadroom still honors SoftLimit.
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, kQueryFloor));
+  EXPECT_EQ(b.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar),
+            kSoft - kStorageFloor - kQueryFloor);
+  EXPECT_EQ(b.ReserveHeadroom(MemoryPoolKind::kColumnar),
+            kSoft - kStorageFloor - (2 * kQueryFloor) - kHighReserve);
+  b.Release(MemoryPoolKind::kQuery, 2 * kQueryFloor);
+  b.Release(MemoryPoolKind::kStorage, kStorageFloor);
+
+  // Concurrent borrowing and floor reclamation never exceed SoftLimit().
+  std::atomic<bool> stop{false};
+  std::thread cache_writer([&] {
+    while (!stop.load(std::memory_order_acquire)) {
+      if (b.TryReserve(MemoryPoolKind::kColumnar, 250)) {
+        evictable.fetch_add(250, std::memory_order_acq_rel);
+      }
+      EXPECT_LE(b.TotalUsed(), kSoft);
+    }
+  });
+  for (int i = 0; i < 400; ++i) {
+    const MemoryPoolKind pool =
+        (i % 2) == 0 ? MemoryPoolKind::kStorage : MemoryPoolKind::kQuery;
+    if (b.TryReserveWithReclaim(pool, 500)) {
+      EXPECT_LE(b.TotalUsed(), kSoft);
+      b.Release(pool, 500);
+    }
+  }
+  stop.store(true, std::memory_order_release);
+  cache_writer.join();
+  const size_t rem = evictable.exchange(0, std::memory_order_acq_rel);
+  b.Release(MemoryPoolKind::kColumnar, rem);
+  EXPECT_EQ(b.TotalUsed(), 0U);
+}
+
+TEST(MemoryBudgetTest, PureRssReclaimRunsSpillPhaseOnlyAndSparesIdleGrants) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  (void)platform::ReleaseFreeHeapToOs();
+  const uint64_t rss0 = platform::CurrentProcessRssBytes();
+  constexpr size_t kMiB = size_t{1} << 20;
+  if (rss0 < 16 * kMiB) {
+    GTEST_SKIP() << "RSS reporting unavailable: " << rss0;
+  }
+  const size_t limit = ((static_cast<size_t>(rss0) + 64 * kMiB) / 7U + 1U) * 8U;
+  b.ResetForTest(limit, 0, 0, /*check_rss_pressure=*/true);
+  QueryMemoryCoordinator coord(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, idle_grant,
+                        coord.AcquireGrant(2 * kMiB, 2 * kMiB, 0));
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, active_grant,
+                        coord.AcquireGrant(2 * kMiB, 2 * kMiB, 0));
+  ASSERT_TRUE(active_grant.TryConsume(kMiB));
+  std::vector<char> ballast(128 * kMiB, 1);
+  if (platform::CurrentProcessRssBytes() <= b.RssWarnLimit() + kMiB) {
+    active_grant.ReleaseConsumed(kMiB);
+    GTEST_SKIP() << "RSS did not cross the warn line";
+  }
+  (void)b.SampledRssBytes(/*force_refresh=*/true);
+  ASSERT_LT(b.TotalUsed() + 4096U, b.SoftLimit());
+
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, 4096U));
+
+  EXPECT_EQ(idle_grant.GrantedBytes(), 2 * kMiB);
+  EXPECT_FALSE(idle_grant.SpillRequested());
+  EXPECT_EQ(active_grant.GrantedBytes(), 2 * kMiB);
+  EXPECT_TRUE(active_grant.SpillRequested());
+  volatile char keep = ballast[kMiB];
+  EXPECT_EQ(keep, 1);
+  active_grant.ReleaseConsumed(kMiB);
+  active_grant.ReleaseGrant();
+  idle_grant.ReleaseGrant();
 }
 
 }  // namespace tinylamb

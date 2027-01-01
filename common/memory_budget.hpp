@@ -586,28 +586,48 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   [[nodiscard]] size_t AutoHighPriorityReserve(
       size_t storage_cap, size_t columnar_cap) const noexcept;
   void RecordRssObservation(uint64_t rss_bytes) const noexcept;
-  // lend_oltp: leave out the kStorage and kTx floors, which QueryMemoryGrant
-  // credit may borrow (see TryReserveGrantBytes).
+  enum class FloorLend : uint8_t {
+    kNone = 0,         // Protect all other pools' unused floors (and kHigh).
+    kOltp = 1,         // Omit kStorage and kTx (for QueryMemoryGrant credit).
+    kAllLendable = 2,  // Omit kStorage, kQuery, and kTx (reclaimable kNormal
+                       // kColumnar caches and reservations within their own
+                       // unused share). Never omits kColumnar floor or kHigh.
+  };
+  enum class SpillReclaimMode : uint8_t {
+    kBoth = 0,       // Phase 0 (kTrimUnused), then Phase 1 (kRequestSpill).
+    kTrimOnly = 1,   // Phase 0 (kTrimUnused) only (RevokeLentFloor).
+    kSpillOnly = 2,  // Phase 1 (kRequestSpill) only (pure RSS pressure).
+  };
+  // True when a kNormal kColumnar request may borrow unused kStorage, kQuery,
+  // and kTx floor headroom because at least one kColumnar reclaim hook is
+  // registered to return it on demand.
+  [[nodiscard]] bool CanColumnarBorrowFloors(
+      MemoryPoolKind pool, MemoryReservePriority priority) const noexcept {
+    return pool == MemoryPoolKind::kColumnar &&
+           priority == MemoryReservePriority::kNormal &&
+           columnar_reclaim_hook_count_.load(std::memory_order_acquire) > 0;
+  }
   [[nodiscard]] size_t SumOtherPoolFloors(
       MemoryPoolKind pool, bool only_unused,
-      bool lend_oltp = false) const noexcept;
+      FloorLend lend = FloorLend::kNone) const noexcept;
   [[nodiscard]] size_t RssHeadroom(bool respect_soft) const noexcept;
   [[nodiscard]] size_t ReserveHeadroomImpl(MemoryPoolKind pool,
                                            MemoryReservePriority priority,
-                                           bool lend_oltp) const noexcept;
-  // TryReserveNoFault; lend_oltp as above. A soft-limit reservation against
-  // an own share (its pool floor, or the kHigh reserve for kHigh kColumnar)
-  // registers in share_claims_; within the unused share it also lends the
-  // OLTP floors, beyond it it holds back the other in-flight claims.
+                                           FloorLend lend) const noexcept;
+  // TryReserveNoFault; lend as above. A soft-limit reservation against an own
+  // share (its pool floor, or the kHigh reserve for kHigh kColumnar) registers
+  // in share_claims_; within the unused share it skips lendable floors, beyond
+  // it it holds back the other in-flight claims. Reclaimable kNormal kColumnar
+  // requests borrow unused kStorage/kQuery/kTx floors directly.
   [[nodiscard]] bool ReserveNoFaultImpl(MemoryPoolKind pool, size_t bytes,
                                         bool respect_soft_limit,
                                         MemoryReservePriority priority,
-                                        bool lend_oltp) noexcept;
+                                        FloorLend lend) noexcept;
   // extra_prot: further bytes to leave free below the soft limit.
   [[nodiscard]] bool ReserveNoFaultBody(MemoryPoolKind pool, size_t bytes,
                                         bool respect_soft_limit,
                                         MemoryReservePriority priority,
-                                        bool lend_oltp,
+                                        FloorLend lend,
                                         size_t extra_prot = 0) noexcept;
   static constexpr size_t kHighShareSlot = 4;
   [[nodiscard]] static size_t OwnShareSlot(
@@ -638,20 +658,20 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   [[nodiscard]] bool TryReserveWithReclaimImpl(MemoryPoolKind pool,
                                                size_t bytes, Status* status_out,
                                                MemoryReservePriority priority,
-                                               bool lend_oltp);
+                                               FloorLend lend);
   // Body of TryReserveWithReclaim (without fault injection or status) and of
   // TryReserveReclaimingColumnar (columnar_only: the kColumnar stage alone).
   [[nodiscard]] bool ReserveReclaiming(MemoryPoolKind pool, size_t bytes,
                                        MemoryReservePriority priority,
                                        bool columnar_only,
-                                       bool lend_oltp) noexcept;
-  // trim_only: kSpillableQuery runs Phase 0 (kTrimUnused) and stops.
-  size_t InvokeReclaimStageUnlocked(ReclaimStage stage, size_t target_bytes,
-                                    bool* hooks_ran = nullptr,
-                                    bool trim_only = false) noexcept;
-  size_t InvokeReclaimStage(ReclaimStage stage, size_t target_bytes,
-                            bool* hooks_ran = nullptr,
-                            bool trim_only = false) noexcept;
+                                       FloorLend lend) noexcept;
+  // spill_mode selects which kSpillableQuery phase(s) execute.
+  size_t InvokeReclaimStageUnlocked(
+      ReclaimStage stage, size_t target_bytes, bool* hooks_ran = nullptr,
+      SpillReclaimMode spill_mode = SpillReclaimMode::kBoth) noexcept;
+  size_t InvokeReclaimStage(
+      ReclaimStage stage, size_t target_bytes, bool* hooks_ran = nullptr,
+      SpillReclaimMode spill_mode = SpillReclaimMode::kBoth) noexcept;
 
   // QueryMemoryGrant credit only (friends): kQuery reservations that may
   // borrow the unused kStorage and kTx floors. The lent floor is revocable
@@ -675,6 +695,7 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void NotifyReleaseListeners();
   void PublishReleaseListenerView();
   void PublishReclaimHookView();
+  void UpdateColumnarReclaimHookCountLocked() noexcept;
   struct ReclaimHookEntry;
   void StoreReclaimView(
       std::shared_ptr<const std::vector<ReclaimHookEntry>> ptr) noexcept;
@@ -750,6 +771,9 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   ReleaseViewPtr release_view_;
 #endif
   std::atomic<bool> reclaim_view_dirty_{false};
+  // Number of registered non-empty ReclaimStage::kColumnar hooks; gates
+  // revocable floor borrowing for kNormal kColumnar reservations.
+  std::atomic<size_t> columnar_reclaim_hook_count_{0};
 
   alignas(64) OocQueryMetrics telemetry_{};
 };
