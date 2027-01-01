@@ -14984,7 +14984,14 @@ bool CteSubtreeHasHardThrow(  // NOLINT(misc-no-recursion)
   const auto hard = [&](const Expr& x) {
     return CteExprHasHardThrow(m, x, 0, pp);
   };
-  if (hard(n.scan_filter) || (rd::HasPred(n.expr) && hard(*n.expr.predicate)) ||
+  // An aggregation's HAVING predicate reads the node's own output, where an
+  // output alias may shadow a base column of `input`, so it takes the strict
+  // gate rather than `input`'s column bounds.
+  const bool pred_reads_output = n.expr.operation == LO::kAggregation;
+  if (hard(n.scan_filter) ||
+      (rd::HasPred(n.expr) &&
+       CteExprHasHardThrow(m, *n.expr.predicate, 0,
+                           pred_reads_output ? nullptr : pp)) ||
       (n.expr.demand_guard && *n.expr.demand_guard &&
        hard(*n.expr.demand_guard))) {
     return true;
