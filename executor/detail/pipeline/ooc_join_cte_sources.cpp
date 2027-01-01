@@ -5445,6 +5445,9 @@ OocLazyCrossJoinSource::OocLazyCrossJoinSource(
       right_(std::move(right_stream)) {}
 
 OocLazyCrossJoinSource::~OocLazyCrossJoinSource() {
+  for (size_t w = 0; w < parallel_workers_.size(); ++w) {
+    ReleaseParallelWorker(w);
+  }
   parallel_workers_.clear();
   scalar_state_.reset();
   right_cache_.reset();
@@ -5455,6 +5458,12 @@ OocLazyCrossJoinSource::~OocLazyCrossJoinSource() {
 }
 
 void OocLazyCrossJoinSource::ResetState(PipelineContext* ctx) {
+  for (size_t w = 0; w < parallel_workers_.size(); ++w) {
+    ReleaseParallelWorker(w);
+  }
+  parallel_workers_.clear();
+  parallel_serial_fallback_ = false;
+  parallel_left_single_ = false;
   budget_bytes_ = JoinBudget(ctx);
   const bool use_single_broadcast =
       cross_ctx_ != nullptr && !AlwaysSpill() &&
@@ -6113,6 +6122,20 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
           }
           parallel_left_single_ = true;
           const size_t nworkers = std::max<size_t>(1, worker_count);
+          bool left_opened_parallel = false;
+          bool committed = false;
+          ScopeExit rollback([&]() {
+            if (committed) return;
+            parallel_workers_.clear();
+            if (scalar_state_ != nullptr) {
+              scalar_state_->worker_scratch.clear();
+            }
+            if (left_opened_parallel && left_.source != nullptr) {
+              for (size_t w = 0; w < nworkers; ++w) {
+                left_.source->ReleaseParallelWorker(w);
+              }
+            }
+          });
           parallel_workers_.reserve(nworkers);
           scalar_state_->worker_scratch.reserve(nworkers);
           for (size_t w = 0; w < nworkers; ++w) {
@@ -6122,6 +6145,7 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
                 std::make_unique<ScalarWorkerScratch>());
           }
           RETURN_IF_FAIL(left_.source->OpenParallel(ctx, nworkers));
+          left_opened_parallel = true;
           for (const auto& op : left_.operators) {
             bool opened_shared = false;
             for (size_t w = 0; w < nworkers; ++w) {
@@ -6138,6 +6162,7 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
               }
             }
           }
+          committed = true;
           return Status::kSuccess;
         },
         "lazy cross join scalar-right open parallel failed unexpectedly");
@@ -6237,6 +6262,20 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
           return Status::kSuccess;
         }
         const size_t nworkers = std::max<size_t>(1, worker_count);
+        bool right_opened_parallel = false;
+        bool committed = false;
+        ScopeExit rollback([&]() {
+          if (committed) return;
+          parallel_workers_.clear();
+          if (use_left_scalar_plan && scalar_state_ != nullptr) {
+            scalar_state_->worker_scratch.clear();
+          }
+          if (right_opened_parallel && right_.source != nullptr) {
+            for (size_t w = 0; w < nworkers; ++w) {
+              right_.source->ReleaseParallelWorker(w);
+            }
+          }
+        });
         parallel_workers_.reserve(nworkers);
         if (use_left_scalar_plan && scalar_state_ != nullptr) {
           scalar_state_->worker_scratch.reserve(nworkers);
@@ -6257,6 +6296,7 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
         residual_early_threshold_ =
             disabled ? SIZE_MAX : JitEarlyPromotionRows();
         RETURN_IF_FAIL(right_.source->OpenParallel(ctx, nworkers));
+        right_opened_parallel = true;
         for (const auto& op : right_.operators) {
           bool opened_shared = false;
           for (size_t w = 0; w < nworkers; ++w) {
@@ -6273,9 +6313,72 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
             }
           }
         }
+        committed = true;
         return Status::kSuccess;
       },
       "lazy cross join source open parallel failed unexpectedly");
+}
+
+void OocLazyCrossJoinSource::ReleaseParallelWorker(size_t worker_id) noexcept {
+  if (parallel_serial_fallback_) {
+    return;
+  }
+  std::unique_ptr<ParallelRightWorker> pw;
+  std::unique_ptr<ScalarWorkerScratch> ws;
+  std::unique_ptr<MultiRowWorkerCursor> mw;
+  try {
+    std::scoped_lock lk(parallel_fallback_mu_);
+    if (worker_id >= parallel_workers_.size() ||
+        !parallel_workers_[worker_id]) {
+      return;
+    }
+    pw = std::move(parallel_workers_[worker_id]);
+    if (scalar_state_ != nullptr) {
+      if (worker_id < scalar_state_->worker_scratch.size()) {
+        ws = std::move(scalar_state_->worker_scratch[worker_id]);
+      }
+      if (worker_id < scalar_state_->multi_workers.size()) {
+        mw = std::move(scalar_state_->multi_workers[worker_id]);
+      }
+    }
+  } catch (...) {
+    return;
+  }
+  if (ws != nullptr) {
+    ws->ReleaseScratch();
+    ws.reset();
+  }
+  if (mw != nullptr) {
+    mw->left_tile.Reset();
+    mw->left_arena.ReleaseAll();
+    mw->cur_left_row = Row();
+    mw->pending_out.Release();
+    mw.reset();
+  }
+  pw->right_tile.Reset();
+  pw->right_arena.ReleaseAll();
+  std::vector<uint32_t>().swap(pw->left_sel);
+  std::vector<uint32_t>().swap(pw->right_sel);
+  pw->residual.reset();
+  const OpVec& orig_ops =
+      parallel_left_single_ ? left_.operators : right_.operators;
+  for (size_t i = 0; i < pw->ops.size(); ++i) {
+    if (pw->ops[i] != nullptr &&
+        (i >= orig_ops.size() || pw->ops[i].get() != orig_ops[i].get())) {
+      pw->ops[i]->ReleaseScratch();
+    }
+  }
+  pw->ops.clear();
+  pw.reset();
+  if (parallel_left_single_) {
+    // Only forward to `left_.source`: `right_.source` lifecycle is owned by
+    // `EnsureSingleBroadcastRight` and may still be active on sibling lanes.
+    if (left_.source != nullptr) {
+      left_.source->ReleaseParallelWorker(worker_id);
+    }
+  } else if (right_.source != nullptr) {
+    right_.source->ReleaseParallelWorker(worker_id);
+  }
 }
 
 StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
@@ -6290,6 +6393,11 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
     }
     if (worker_id >= parallel_workers_.size()) {
       return InvalidArg("lazy cross join worker_id out of range");
+    }
+    if (!parallel_workers_[worker_id] ||
+        worker_id >= scalar_state_->worker_scratch.size() ||
+        !scalar_state_->worker_scratch[worker_id]) {
+      return false;
     }
     ParallelRightWorker& pw = *parallel_workers_[worker_id];
     ScalarWorkerScratch& ws = *scalar_state_->worker_scratch[worker_id];
@@ -6486,13 +6594,17 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
   if (worker_id >= parallel_workers_.size()) {
     return InvalidArg("lazy cross join worker_id out of range");
   }
+  if (!parallel_workers_[worker_id]) {
+    return false;
+  }
   ParallelRightWorker& pw = *parallel_workers_[worker_id];
   const size_t lcount = parallel_left_tile_.Size();
   const size_t cap = std::min(max_rows, kDefaultVectorSize);
   const TileArena::Watermark mark = arena.Mark();
   if (lcount == 1 && scalar_state_ != nullptr &&
       scalar_state_->left_row_plan != nullptr &&
-      worker_id < scalar_state_->worker_scratch.size()) {
+      worker_id < scalar_state_->worker_scratch.size() &&
+      scalar_state_->worker_scratch[worker_id] != nullptr) {
     ScalarWorkerScratch& ws = *scalar_state_->worker_scratch[worker_id];
     const size_t eff_threshold =
         std::min(residual_threshold_, residual_early_threshold_);

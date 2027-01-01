@@ -3698,6 +3698,7 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
                                   TileArena& arena, TileView* out,
                                   size_t max_rows) override;
+  void ReleaseParallelWorker(size_t worker_id) noexcept override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }

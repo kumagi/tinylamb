@@ -40432,5 +40432,409 @@ TEST(PipelineP3bTest, OocLazyCrossJoinScalarOomRetryAndFallback) {
   }
 }
 
+TEST(PipelineP3bTest, OocLazyCrossJoinReleaseParallelWorkerLifecycle) {
+  const Schema ls("l", {Column("a", ValueType::kInt64)});
+  const Schema rs("r", {Column("b", ValueType::kInt64)});
+  const Schema out_s(
+      "o", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+
+  class TrackingParallelSource final : public PipelineSource {
+   public:
+    TrackingParallelSource(Schema schema,
+                           std::vector<std::vector<std::vector<Row>>> batches,
+                           bool parallel, std::optional<uint64_t> est_rows)
+        : schema_(std::move(schema)),
+          batches_(std::move(batches)),
+          parallel_(parallel),
+          est_rows_(est_rows) {}
+
+    Status Open(PipelineContext* /*ctx*/) override {
+      serial_w_ = 0;
+      serial_b_ = 0;
+      return Status::kSuccess;
+    }
+    [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+      return parallel_;
+    }
+    [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+        PipelineContext* /*ctx*/) override {
+      return parallel_
+                 ? std::optional<size_t>(std::max<size_t>(1, batches_.size()))
+                 : std::nullopt;
+    }
+    [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+        const noexcept override {
+      return est_rows_;
+    }
+    Status OpenParallel(PipelineContext* /*ctx*/,
+                        size_t worker_count) override {
+      open_parallel_count.fetch_add(1, std::memory_order_relaxed);
+      open_parallel_workers.fetch_add(worker_count, std::memory_order_relaxed);
+      worker_cursor_.assign(worker_count, 0);
+      released_per_worker.clear();
+      released_per_worker.reserve(worker_count);
+      for (size_t i = 0; i < worker_count; ++i) {
+        released_per_worker.push_back(std::make_unique<std::atomic<size_t>>(0));
+      }
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& arena,
+                            TileView* out, size_t /*max_rows*/) override {
+      out->Reset();
+      while (serial_w_ < batches_.size()) {
+        if (serial_b_ < batches_[serial_w_].size()) {
+          const auto& rows = batches_[serial_w_][serial_b_++];
+          if (rows.empty()) continue;
+          return PackRows(rows, arena, out);
+        }
+        ++serial_w_;
+        serial_b_ = 0;
+      }
+      return false;
+    }
+    StatusOr<bool> NextTileParallel(PipelineContext* /*ctx*/, size_t worker_id,
+                                    TileArena& arena, TileView* out,
+                                    size_t /*max_rows*/) override {
+      out->Reset();
+      if (worker_id >= worker_cursor_.size() || worker_id >= batches_.size()) {
+        return false;
+      }
+      while (worker_cursor_[worker_id] < batches_[worker_id].size()) {
+        const auto& rows = batches_[worker_id][worker_cursor_[worker_id]++];
+        if (rows.empty()) continue;
+        return PackRows(rows, arena, out);
+      }
+      return false;
+    }
+    void ReleaseParallelWorker(size_t worker_id) noexcept override {
+      total_releases.fetch_add(1, std::memory_order_relaxed);
+      if (worker_id < released_per_worker.size()) {
+        released_per_worker[worker_id]->fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "TrackingParallelSource";
+    }
+
+    std::atomic<size_t> open_parallel_count{0};
+    std::atomic<size_t> open_parallel_workers{0};
+    std::atomic<size_t> total_releases{0};
+    std::vector<std::unique_ptr<std::atomic<size_t>>> released_per_worker;
+
+   private:
+    StatusOr<bool> PackRows(const std::vector<Row>& rows, TileArena& arena,
+                            TileView* out) {
+      TileBuilder b;
+      ScopeExit abort_b([&]() { b.Abort(); });
+      b.Reset(arena, schema_, static_cast<uint32_t>(rows.size()), false, true);
+      for (const Row& r : rows) RETURN_IF_FAIL(b.AppendRow(r));
+      RETURN_IF_FAIL(b.Finish(out));
+      return true;
+    }
+    Schema schema_;
+    std::vector<std::vector<std::vector<Row>>> batches_;
+    bool parallel_{false};
+    std::optional<uint64_t> est_rows_;
+    size_t serial_w_{0};
+    size_t serial_b_{0};
+    std::vector<size_t> worker_cursor_;
+  };
+
+  class TrackingCloneOp final : public PipelineOperator {
+   public:
+    explicit TrackingCloneOp(std::shared_ptr<std::atomic<size_t>> releases,
+                             std::shared_ptr<std::atomic<size_t>> open_budget)
+        : releases_(std::move(releases)),
+          open_budget_(std::move(open_budget)) {}
+
+    Status Open(PipelineContext* /*ctx*/) override {
+      if (open_budget_ != nullptr) {
+        size_t rem = open_budget_->load(std::memory_order_relaxed);
+        while (rem > 0 && !open_budget_->compare_exchange_weak(
+                              rem, rem - 1, std::memory_order_acq_rel)) {
+        }
+        if (rem == 0) {
+          return StatusError(StatusCode::kMemoryLimitExceeded,
+                             "injected op open failure");
+        }
+      }
+      return Status::kSuccess;
+    }
+    Status ProcessTile(PipelineContext* /*ctx*/, const TileView& in,
+                       TileArena& /*arena*/, TileView* out,
+                       bool* /*exhausted*/) override {
+      *out = in;
+      return Status::kSuccess;
+    }
+    [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+    std::unique_ptr<PipelineOperator> CloneForWorker() const override {
+      return std::make_unique<TrackingCloneOp>(releases_, open_budget_);
+    }
+    void ReleaseScratch() noexcept override {
+      if (releases_ != nullptr) {
+        releases_->fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "TrackingCloneOp";
+    }
+
+   private:
+    std::shared_ptr<std::atomic<size_t>> releases_;
+    std::shared_ptr<std::atomic<size_t>> open_budget_;
+  };
+
+  auto make_ctx = [&](JoinKind kind) {
+    auto ctx = std::make_shared<OocCrossJoinContext>();
+    ctx->kind = kind;
+    ctx->left_width = 1;
+    ctx->right_width = 1;
+    ctx->left_schema = ls;
+    ctx->right_schema = rs;
+    ctx->combined_schema = out_s;
+    ctx->output_schema = out_s;
+    return ctx;
+  };
+  auto& coord = QueryMemoryCoordinator::Global();
+
+  // 1. Mode 2 (parallel_left_single_): early-stop ReleaseParallelWorker(0)
+  //    releases staged tile and cloned op, forwards once to left_.source, is
+  //    idempotent + OOB-safe, and NEVER over-releases right_.source.
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(size_t{4} << 20, 0));
+    PipelineContext pctx(nullptr, std::move(g), 4);
+    std::vector<std::vector<std::vector<Row>>> lbatches(4);
+    for (size_t w = 0; w < 4; ++w) {
+      lbatches[w].push_back({Row({Value(static_cast<int64_t>(w * 10 + 0))}),
+                             Row({Value(static_cast<int64_t>(w * 10 + 1))}),
+                             Row({Value(static_cast<int64_t>(w * 10 + 2))})});
+      lbatches[w].push_back({Row({Value(static_cast<int64_t>(w * 10 + 3))})});
+    }
+    std::vector<std::vector<std::vector<Row>>> rbatches(4);
+    rbatches[0].push_back({Row({Value(int64_t{777})})});
+    auto lsrc = std::make_shared<TrackingParallelSource>(
+        ls, std::move(lbatches), /*parallel=*/true, std::nullopt);
+    auto rsrc = std::make_shared<TrackingParallelSource>(
+        rs, std::move(rbatches), /*parallel=*/true, uint64_t{4096});
+    auto op_releases = std::make_shared<std::atomic<size_t>>(0);
+    auto left_op = std::make_shared<TrackingCloneOp>(op_releases, nullptr);
+    {
+      OocLazyCrossJoinSource join(make_ctx(JoinKind::kSingle),
+                                  {.source = lsrc,
+                                   .operators = {left_op},
+                                   .schema = ls,
+                                   .provably_null_cols = {}},
+                                  {.source = rsrc,
+                                   .operators = {},
+                                   .schema = rs,
+                                   .provably_null_cols = {}});
+      ASSERT_SUCCESS(join.OpenParallel(&pctx, 4));
+
+      TileArena a0 = MakePipelineWireArena();
+      TileView t0;
+      ASSIGN_OR_ASSERT_FAIL(bool, got0,
+                            join.NextTileParallel(&pctx, 0, a0, &t0, 1));
+      ASSERT_TRUE(got0);
+      ASSERT_EQ(t0.Size(), 1U);
+      EXPECT_EQ(t0.RowAt(0)[0].AsInt64(), 0);
+      EXPECT_EQ(t0.RowAt(0)[1].AsInt64(), 777);
+
+      join.ReleaseParallelWorker(0);
+      join.ReleaseParallelWorker(0);
+      join.ReleaseParallelWorker(99);
+      // Previously emitted tile remains valid after worker lane teardown.
+      EXPECT_EQ(t0.RowAt(0)[0].AsInt64(), 0);
+      EXPECT_EQ(t0.RowAt(0)[1].AsInt64(), 777);
+      EXPECT_EQ(lsrc->released_per_worker[0]->load(), 1U);
+      EXPECT_EQ(lsrc->released_per_worker[1]->load(), 0U);
+      EXPECT_EQ(op_releases->load(), 1U);
+      EXPECT_EQ(rsrc->total_releases.load(),
+                rsrc->open_parallel_workers.load());
+
+      // Post-release pull on lane 0 returns clean EOF.
+      ASSIGN_OR_ASSERT_FAIL(bool, after_rel,
+                            join.NextTileParallel(&pctx, 0, a0, &t0, 4));
+      EXPECT_FALSE(after_rel);
+
+      // Sibling lane 1 drains all 4 of its rows unaffected.
+      size_t w1_rows = 0;
+      TileArena a1 = MakePipelineWireArena();
+      TileView t1;
+      while (true) {
+        a1.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, got1,
+                              join.NextTileParallel(&pctx, 1, a1, &t1, 4));
+        if (!got1) break;
+        w1_rows += t1.Size();
+      }
+      EXPECT_EQ(w1_rows, 4U);
+      join.ReleaseParallelWorker(1);
+      EXPECT_EQ(lsrc->released_per_worker[1]->load(), 1U);
+    }
+    // Destructor releases remaining lanes (2 and 3) once each, never right.
+    ASSERT_EQ(lsrc->released_per_worker.size(), 4U);
+    for (size_t w = 0; w < 4; ++w) {
+      EXPECT_EQ(lsrc->released_per_worker[w]->load(), 1U);
+    }
+    EXPECT_EQ(op_releases->load(), 4U);
+    EXPECT_EQ(rsrc->total_releases.load(), rsrc->open_parallel_workers.load());
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+  }
+
+  // 2. Mode 3 (broadcast-left, parallel-right): early-stop releases right
+  //    worker lane once (never left), idempotent + OOB-safe + dtor cleanup.
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(size_t{4} << 20, 0));
+    PipelineContext pctx(nullptr, std::move(g), 4);
+    std::vector<std::vector<std::vector<Row>>> lbatches(1);
+    lbatches[0].push_back({Row({Value(int64_t{1})}), Row({Value(int64_t{2})})});
+    std::vector<std::vector<std::vector<Row>>> rbatches(4);
+    for (size_t w = 0; w < 4; ++w) {
+      rbatches[w].push_back({Row({Value(static_cast<int64_t>(w * 10 + 1))}),
+                             Row({Value(static_cast<int64_t>(w * 10 + 2))})});
+    }
+    auto lsrc = std::make_shared<TrackingParallelSource>(
+        ls, std::move(lbatches), /*parallel=*/false, uint64_t{2});
+    auto rsrc = std::make_shared<TrackingParallelSource>(
+        rs, std::move(rbatches), /*parallel=*/true, uint64_t{8});
+    {
+      OocLazyCrossJoinSource join(make_ctx(JoinKind::kInner),
+                                  {.source = lsrc,
+                                   .operators = {},
+                                   .schema = ls,
+                                   .provably_null_cols = {}},
+                                  {.source = rsrc,
+                                   .operators = {},
+                                   .schema = rs,
+                                   .provably_null_cols = {}});
+      ASSERT_SUCCESS(join.OpenParallel(&pctx, 4));
+      ASSERT_EQ(rsrc->open_parallel_count.load(), 1U);
+
+      TileArena a0 = MakePipelineWireArena();
+      TileView t0;
+      ASSIGN_OR_ASSERT_FAIL(bool, got0,
+                            join.NextTileParallel(&pctx, 0, a0, &t0, 1));
+      ASSERT_TRUE(got0);
+      ASSERT_EQ(t0.Size(), 1U);
+
+      join.ReleaseParallelWorker(0);
+      join.ReleaseParallelWorker(0);
+      join.ReleaseParallelWorker(99);
+      EXPECT_EQ(rsrc->released_per_worker[0]->load(), 1U);
+      EXPECT_EQ(rsrc->released_per_worker[1]->load(), 0U);
+      EXPECT_EQ(lsrc->total_releases.load(), 0U);
+
+      size_t w1_rows = 0;
+      TileArena a1 = MakePipelineWireArena();
+      TileView t1;
+      while (true) {
+        a1.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, got1,
+                              join.NextTileParallel(&pctx, 1, a1, &t1, 8));
+        if (!got1) break;
+        w1_rows += t1.Size();
+      }
+      EXPECT_EQ(w1_rows, 4U);
+      join.ReleaseParallelWorker(1);
+    }
+    ASSERT_EQ(rsrc->released_per_worker.size(), 4U);
+    for (size_t w = 0; w < 4; ++w) {
+      EXPECT_EQ(rsrc->released_per_worker[w]->load(), 1U);
+    }
+    EXPECT_EQ(lsrc->total_releases.load(), 0U);
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+  }
+
+  // 3. Mode 1 (serial fallback) and empty-LHS Mode 3: ReleaseParallelWorker is
+  //    a safe no-op and never touches unopened child sources.
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(size_t{4} << 20, 0));
+    PipelineContext pctx(nullptr, std::move(g), 2);
+    std::vector<std::vector<std::vector<Row>>> big_l(1);
+    std::vector<Row> twenty;
+    for (int64_t i = 0; i < 20; ++i) twenty.push_back(Row({Value(i)}));
+    big_l[0].push_back(std::move(twenty));
+    std::vector<std::vector<std::vector<Row>>> rbatches(2);
+    rbatches[0].push_back({Row({Value(int64_t{1})})});
+    auto lsrc = std::make_shared<TrackingParallelSource>(
+        ls, std::move(big_l), /*parallel=*/false, uint64_t{20});
+    auto rsrc = std::make_shared<TrackingParallelSource>(
+        rs, std::move(rbatches), /*parallel=*/true, uint64_t{2});
+    OocLazyCrossJoinSource join(make_ctx(JoinKind::kInner),
+                                {.source = lsrc,
+                                 .operators = {},
+                                 .schema = ls,
+                                 .provably_null_cols = {}},
+                                {.source = rsrc,
+                                 .operators = {},
+                                 .schema = rs,
+                                 .provably_null_cols = {}});
+    ASSERT_SUCCESS(join.OpenParallel(&pctx, 2));
+    join.ReleaseParallelWorker(0);
+    join.ReleaseParallelWorker(99);
+    EXPECT_EQ(lsrc->total_releases.load(), 0U);
+    EXPECT_EQ(rsrc->total_releases.load(), 0U);
+
+    // Empty-LHS Mode 3: right_.source->OpenParallel is never invoked.
+    auto empty_l = std::make_shared<TrackingParallelSource>(
+        ls, std::vector<std::vector<std::vector<Row>>>{}, /*parallel=*/false,
+        uint64_t{0});
+    auto lazy_r = std::make_shared<TrackingParallelSource>(
+        rs, std::vector<std::vector<std::vector<Row>>>(2), /*parallel=*/true,
+        uint64_t{8});
+    OocLazyCrossJoinSource empty_join(make_ctx(JoinKind::kInner),
+                                      {.source = empty_l,
+                                       .operators = {},
+                                       .schema = ls,
+                                       .provably_null_cols = {}},
+                                      {.source = lazy_r,
+                                       .operators = {},
+                                       .schema = rs,
+                                       .provably_null_cols = {}});
+    ASSERT_SUCCESS(empty_join.OpenParallel(&pctx, 2));
+    empty_join.ReleaseParallelWorker(0);
+    EXPECT_EQ(lazy_r->open_parallel_count.load(), 0U);
+    EXPECT_EQ(lazy_r->total_releases.load(), 0U);
+  }
+
+  // 4. OpenParallel rollback on operator Open failure releases every opened
+  //    child lane once without double-release on destruction.
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                          coord.AcquireGrant(size_t{4} << 20, 0));
+    PipelineContext pctx(nullptr, std::move(g), 2);
+    auto lsrc = std::make_shared<TrackingParallelSource>(
+        ls, std::vector<std::vector<std::vector<Row>>>(2), /*parallel=*/true,
+        std::nullopt);
+    auto rsrc = std::make_shared<TrackingParallelSource>(
+        rs, std::vector<std::vector<std::vector<Row>>>(1), /*parallel=*/false,
+        uint64_t{1});
+    auto op_budget = std::make_shared<std::atomic<size_t>>(1);
+    auto failing_op = std::make_shared<TrackingCloneOp>(nullptr, op_budget);
+    {
+      OocLazyCrossJoinSource join(make_ctx(JoinKind::kSingle),
+                                  {.source = lsrc,
+                                   .operators = {failing_op},
+                                   .schema = ls,
+                                   .provably_null_cols = {}},
+                                  {.source = rsrc,
+                                   .operators = {},
+                                   .schema = rs,
+                                   .provably_null_cols = {}});
+      const Status st = join.OpenParallel(&pctx, 2);
+      EXPECT_EQ(st.GetCode(), StatusCode::kMemoryLimitExceeded);
+      ASSERT_EQ(lsrc->released_per_worker.size(), 2U);
+      EXPECT_EQ(lsrc->released_per_worker[0]->load(), 1U);
+      EXPECT_EQ(lsrc->released_per_worker[1]->load(), 1U);
+    }
+    EXPECT_EQ(lsrc->released_per_worker[0]->load(), 1U);
+    EXPECT_EQ(lsrc->released_per_worker[1]->load(), 1U);
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
