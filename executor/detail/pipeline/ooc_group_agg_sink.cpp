@@ -8479,8 +8479,9 @@ struct OocGroupAggSink::CompactState {
     for (size_t i = 0; i < ng; ++i) {
       keys.push_back(kvals[i]);
     }
-    // Dense domains hold integer keys only; VARCHAR slots stay NULL.
-    str_keys.resize(str_keys.size() + num_str_keys);
+    if (num_str_keys > 0) {
+      str_keys.resize(str_keys.size() + num_str_keys);
+    }
     key_nulls.push_back(null_mask);
     key_hashes.push_back(MixKey(kvals, null_mask, ng));
     ResizeGroups(num_groups);
@@ -24374,14 +24375,17 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
   };
   const ScopeExit release_tile_credit([&]() noexcept { settle_tile_credit(); });
-  if (!always_spill && !compact_->dense_active && sum_slots_per_group == 0 &&
-      !defer_int_pair_prefetch && !defer_single_varchar_prefetch &&
-      !defer_mixed_varchar_prefetch && !defer_int_multi_prefetch &&
-      active_rows > 0 && (compact_hashes_ready || !use_varchar_keys) &&
+  if (!always_spill && sum_slots_per_group == 0 &&
+      (compact_->dense_active ||
+       (!defer_int_pair_prefetch && !defer_single_varchar_prefetch &&
+        !defer_mixed_varchar_prefetch && !defer_int_multi_prefetch &&
+        (compact_hashes_ready || !use_varchar_keys))) &&
+      active_rows > 0 &&
       PipelineGroupTable::FitsGroupIds(compact_->Size(), active_rows)) {
     const size_t target_groups = compact_->num_groups + active_rows;
-    size_t next_buckets = compact_->buckets.size();
-    if (target_groups * 10 >= next_buckets * 7) {
+    size_t next_buckets =
+        compact_->dense_active ? size_t{1} : compact_->buckets.size();
+    if (!compact_->dense_active && target_groups * 10 >= next_buckets * 7) {
       if (next_buckets == 0) next_buckets = 16;
       while (target_groups * 10 >= next_buckets * 7) {
         if (next_buckets > (SIZE_MAX / 2)) {
@@ -24393,7 +24397,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     if (next_buckets > 0) {
       const size_t rehash_delta =
-          next_buckets > compact_->buckets.size()
+          (!compact_->dense_active && next_buckets > compact_->buckets.size())
               ? (next_buckets - compact_->buckets.size()) *
                     CompactState::kBucketEntryBytes
               : 0;
@@ -25106,8 +25110,16 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         bool used_tile_credit_row = false;
         if (gid == CompactState::kEmptyBucket) {
           inserted_new_group = true;
-          if (!compact_->dense_active && tile_credit_remaining >= group_cost &&
-              compact_->NextRehashDeltaBytes() == 0) {
+          if (compact_->dense_active && in_domain &&
+              tile_credit_remaining >= group_cost) {
+            gid = compact_->DenseInsertInDomain(kvals.data(), null_mask);
+            tile_credit_remaining -= group_cost;
+            tile_credit_used += group_cost;
+            ++tile_credit_new_groups;
+            used_tile_credit_row = true;
+          } else if (!compact_->dense_active &&
+                     tile_credit_remaining >= group_cost &&
+                     compact_->NextRehashDeltaBytes() == 0) {
             gid = compact_->InsertMissing(loc.bucket, kvals.data(), null_mask,
                                           khash, nullptr);
             tile_credit_remaining -= group_cost;
@@ -27654,65 +27666,151 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                         }
                       }
                     } else {
-                      std::vector<const uint32_t*> row_ptrs(num_active,
-                                                            nullptr);
+                      std::vector<uint32_t> slot_to_dst(
+                          u_s1 + 1, CompactState::kEmptyBucket);
+                      const size_t u_width = local->layout.updates.size();
+                      const AggregateExpression* single_agg =
+                          u_width == 1 ? aggregates_[local->layout.updates[0]]
+                                       : nullptr;
+                      const bool fast_single_count =
+                          single_agg != nullptr &&
+                          single_agg->GetType() == AT::kCount;
+                      const bool fast_single_sum_avg =
+                          single_agg != nullptr &&
+                          (single_agg->GetType() == AT::kSum ||
+                           single_agg->GetType() == AT::kAvg);
+                      const AggFieldLayout single_df =
+                          u_width == 1 ? local->state_layout.fields[0]
+                                       : AggFieldLayout{};
                       size_t cancel_tick = 0;
                       for (size_t i0 = i0_lo; i0 < i0_hi; ++i0) {
                         const bool null0 = (i0 == u_s0);
                         const int64_t k0 = u_b0 + static_cast<int64_t>(i0);
+                        std::fill(slot_to_dst.begin(), slot_to_dst.end(),
+                                  CompactState::kEmptyBucket);
                         for (size_t ai = 0; ai < num_active; ++ai) {
+                          if ((cancel_tick++ & 255U) == 0) {
+                            RETURN_IF_FAIL(CheckOocCancel(ctx));
+                          }
                           const CompactState& src =
                               *workers_[active_indices[ai]]->compact_;
+                          const uint32_t* rp = nullptr;
                           if (null0) {
-                            row_ptrs[ai] = src.dense_gids.data() +
-                                           src.dense_span0 * src.dense_stride1;
+                            rp = src.dense_gids.data() +
+                                 src.dense_span0 * src.dense_stride1;
                           } else if (all_same_dense) {
-                            row_ptrs[ai] =
-                                src.dense_gids.data() + i0 * src.dense_stride1;
+                            rp = src.dense_gids.data() + i0 * src.dense_stride1;
                           } else if (k0 >= src.dense_base) {
                             const uint64_t o0 =
                                 static_cast<uint64_t>(k0) -
                                 static_cast<uint64_t>(src.dense_base);
-                            row_ptrs[ai] = o0 < src.dense_span0
-                                               ? (src.dense_gids.data() +
-                                                  o0 * src.dense_stride1)
-                                               : nullptr;
-                          } else {
-                            row_ptrs[ai] = nullptr;
+                            if (o0 < src.dense_span0) {
+                              rp = src.dense_gids.data() +
+                                   o0 * src.dense_stride1;
+                            }
                           }
-                        }
-                        for (size_t i1 = 0; i1 <= u_s1; ++i1) {
-                          if ((cancel_tick++ & 4095U) == 0) {
-                            RETURN_IF_FAIL(CheckOocCancel(ctx));
+                          if (rp == nullptr) continue;
+                          const AggFieldLayout single_sf =
+                              u_width == 1 ? src.state_layout.fields[0]
+                                           : AggFieldLayout{};
+                          size_t i1_begin = 0;
+                          size_t i1_end = u_s1;
+                          int64_t shift1 = 0;
+                          if (!all_same_dense) {
+                            const int64_t lo1 = std::max(u_b1, src.dense_base1);
+                            const int64_t hi1 = std::min(
+                                u_b1 + static_cast<int64_t>(u_s1),
+                                src.dense_base1 +
+                                    static_cast<int64_t>(src.dense_span1));
+                            i1_begin = lo1 < hi1
+                                           ? static_cast<size_t>(lo1 - u_b1)
+                                           : u_s1;
+                            i1_end = lo1 < hi1 ? static_cast<size_t>(hi1 - u_b1)
+                                               : u_s1;
+                            shift1 = u_b1 - src.dense_base1;
                           }
-                          const bool null1 = (i1 == u_s1);
-                          const int64_t k1 = u_b1 + static_cast<int64_t>(i1);
-                          uint32_t dst_gid = CompactState::kEmptyBucket;
-                          for (size_t ai = 0; ai < num_active; ++ai) {
-                            const uint32_t* rp = row_ptrs[ai];
-                            if (rp == nullptr) continue;
-                            const CompactState& src =
-                                *workers_[active_indices[ai]]->compact_;
-                            uint32_t sg = CompactState::kEmptyBucket;
-                            if (null1) {
-                              sg = rp[src.dense_span1];
-                            } else if (all_same_dense) {
-                              sg = rp[i1];
-                            } else if (k1 >= src.dense_base1) {
-                              const uint64_t o1 =
-                                  static_cast<uint64_t>(k1) -
-                                  static_cast<uint64_t>(src.dense_base1);
-                              if (o1 < src.dense_span1) {
-                                sg = rp[o1];
+                          auto merge_one = [&](size_t i1,
+                                               uint32_t sg) -> Status {
+                            uint32_t dg = slot_to_dst[i1];
+                            if (dg == CompactState::kEmptyBucket) {
+                              slot_to_dst[i1] = append_from(src, sg);
+                              return Status::kSuccess;
+                            }
+                            if (fast_single_count) {
+                              uint8_t* drec = local->GroupPtr(dg);
+                              const uint8_t* srec = src.GroupPtr(sg);
+                              const int64_t sc = AggStateLayout::LoadI64(
+                                  srec, single_sf.count_offset);
+                              const int64_t dc = AggStateLayout::LoadI64(
+                                  drec, single_df.count_offset);
+                              if (sc < 0 || dc > INT64_MAX - sc) {
+                                return StatusError(SC::kIsInfinity,
+                                                   "aggregate count overflow");
+                              }
+                              AggStateLayout::StoreI64(
+                                  drec, single_df.count_offset, dc + sc);
+                              return Status::kSuccess;
+                            }
+                            if (fast_single_sum_avg) {
+                              uint8_t* drec = local->GroupPtr(dg);
+                              const uint8_t* srec = src.GroupPtr(sg);
+                              const uint8_t sk = src.GetKind(srec, single_sf);
+                              if (sk == CompactState::kKindEmpty &&
+                                  (!single_sf.has_count ||
+                                   AggStateLayout::LoadI64(
+                                       srec, single_sf.count_offset) == 0)) {
+                                return Status::kSuccess;
+                              }
+                              if (sk == CompactState::kKindInt64) {
+                                const uint8_t dk =
+                                    local->GetKind(drec, single_df);
+                                if (dk == CompactState::kKindInt64) {
+                                  AggStateLayout::StoreInt128(
+                                      drec, single_df,
+                                      AggStateLayout::LoadInt128(drec,
+                                                                 single_df) +
+                                          AggStateLayout::LoadInt128(
+                                              srec, single_sf));
+                                  if (single_df.has_count) {
+                                    const int64_t sc = src.GetEffectiveCount(
+                                        srec, single_sf,
+                                        CompactState::kKindInt64);
+                                    const int64_t dc = AggStateLayout::LoadI64(
+                                        drec, single_df.count_offset);
+                                    if (sc < 0 || dc > INT64_MAX - sc) {
+                                      return StatusError(
+                                          SC::kIsInfinity,
+                                          "aggregate count overflow");
+                                    }
+                                    AggStateLayout::StoreI64(
+                                        drec, single_df.count_offset, dc + sc);
+                                  }
+                                  return Status::kSuccess;
+                                }
                               }
                             }
-                            if (sg == CompactState::kEmptyBucket) continue;
-                            if (dst_gid == CompactState::kEmptyBucket) {
-                              dst_gid = append_from(src, sg);
-                            } else {
-                              RETURN_IF_FAIL(local->MergeGroupSlots(
-                                  src, sg, dst_gid, aggregates_));
+                            return local->MergeGroupSlots(src, sg, dg,
+                                                          aggregates_);
+                          };
+                          if (all_same_dense) {
+                            for (size_t i1 = 0; i1 < u_s1; ++i1) {
+                              const uint32_t sg = rp[i1];
+                              if (sg != CompactState::kEmptyBucket) {
+                                RETURN_IF_FAIL(merge_one(i1, sg));
+                              }
                             }
+                          } else {
+                            for (size_t i1 = i1_begin; i1 < i1_end; ++i1) {
+                              const uint32_t sg = rp[static_cast<size_t>(
+                                  static_cast<int64_t>(i1) + shift1)];
+                              if (sg != CompactState::kEmptyBucket) {
+                                RETURN_IF_FAIL(merge_one(i1, sg));
+                              }
+                            }
+                          }
+                          if (const uint32_t sg_null = rp[src.dense_span1];
+                              sg_null != CompactState::kEmptyBucket) {
+                            RETURN_IF_FAIL(merge_one(u_s1, sg_null));
                           }
                         }
                       }
