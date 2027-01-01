@@ -15191,5 +15191,334 @@ TEST(PipelineP3bTest, NumericWindowOverflowAndFallbackParity) {
   db->DeleteAll();
 }
 
+TEST(PipelineP3bTest,
+     Exec01PartitionChainOomRetryPreservesRowsAndStickyParallelFatal) {
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+  const size_t par_dop = ParallelWorkerCount(4);
+
+  // Subtest A: Parallel root JoinPartitionChain with a pass-through post-join
+  // operator that injects a retryable kMemoryLimitExceeded on each worker's
+  // second tile (after tile 0 is already buffered in root_outputs_, triggering
+  // ForceSpill + run_once() retry). Every row must be preserved without loss,
+  // including when draining with sub-vector max_rows through TileSegmentReader.
+  {
+    class InjectOomOnSecondTileOp final : public PipelineOperator {
+     public:
+      explicit InjectOomOnSecondTileOp(
+          std::shared_ptr<std::atomic<size_t>> injected)
+          : injected_(std::move(injected)) {}
+
+      [[nodiscard]] bool IsPassThrough() const noexcept override {
+        return true;
+      }
+      [[nodiscard]] bool IsParallelSafe() const noexcept override {
+        return true;
+      }
+      [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+        return false;
+      }
+      [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
+          const override {
+        return std::make_unique<InjectOomOnSecondTileOp>(injected_);
+      }
+      Status ProcessTile(PipelineContext* /*ctx*/, const TileView& in,
+                         TileArena& /*arena*/, TileView* out,
+                         bool* exhausted) override {
+        *exhausted = false;
+        if (in.Empty()) {
+          out->Reset();
+          return Status::kSuccess;
+        }
+        if (seen_tiles_ == 1 && !failed_once_) {
+          failed_once_ = true;
+          injected_->fetch_add(1, std::memory_order_relaxed);
+          out->Reset();
+          return StatusError(StatusCode::kMemoryLimitExceeded,
+                             "injected retryable post-join OOM");
+        }
+        ++seen_tiles_;
+        *out = in;
+        return Status::kSuccess;
+      }
+      Status ProcessTilePassThrough(PipelineContext* ctx, const TileView& in,
+                                    TileArena& arena, TileView* out,
+                                    bool* exhausted, bool* passed) override {
+        *passed = false;
+        if (!in.Empty() && seen_tiles_ == 1 && !failed_once_) {
+          failed_once_ = true;
+          injected_->fetch_add(1, std::memory_order_relaxed);
+          out->Reset();
+          return StatusError(StatusCode::kMemoryLimitExceeded,
+                             "injected retryable post-join OOM");
+        }
+        if (!in.Empty()) ++seen_tiles_;
+        *exhausted = false;
+        *passed = true;
+        (void)ctx;
+        (void)arena;
+        return Status::kSuccess;
+      }
+      [[nodiscard]] std::string Describe() const override {
+        return "InjectOomOnSecondTileOp";
+      }
+
+     private:
+      std::shared_ptr<std::atomic<size_t>> injected_;
+      size_t seen_tiles_{0};
+      bool failed_once_{false};
+    };
+
+    const Schema a_s("a", {Column("k", ValueType::kInt64),
+                           Column("va", ValueType::kVarChar)});
+    const Schema b_s("b", {Column("kb", ValueType::kInt64),
+                           Column("vb", ValueType::kInt64)});
+    const Schema c_s("c", {Column("kc", ValueType::kInt64),
+                           Column("vc", ValueType::kInt64)});
+    const Schema ab_s = a_s + b_s;
+    const Schema abc_s = ab_s + c_s;
+    std::vector<Row> probe_rows;
+    probe_rows.reserve(4096);
+    for (int64_t i = 0; i < 4096; ++i) {
+      probe_rows.push_back(
+          Row({Value(i % 128), Value("payload_string_" + std::to_string(i))}));
+    }
+    std::vector<Row> b0_rows;
+    std::vector<Row> b1_rows;
+    for (int64_t k = 0; k < 128; ++k) {
+      b0_rows.push_back(Row({Value(k), Value(k * 3)}));
+      b1_rows.push_back(Row({Value(k), Value(k * 7)}));
+    }
+
+    auto run_join = [&](size_t dop, bool inject_oom, size_t max_rows,
+                        size_t* injected_out, std::string* exp_out) {
+      OocHashJoinSpec sp0;
+      sp0.kind = JoinKind::kInner;
+      sp0.left_schema = a_s;
+      sp0.right_schema = b_s;
+      sp0.left_cols = {0};
+      sp0.right_cols = {0};
+      sp0.estimated_build_bytes = size_t{16} << 20;
+      OocHashJoinSpec sp1;
+      sp1.kind = JoinKind::kInner;
+      sp1.left_schema = ab_s;
+      sp1.right_schema = c_s;
+      sp1.left_cols = {0};
+      sp1.right_cols = {0};
+      sp1.estimated_build_bytes = size_t{16} << 20;
+      auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+      auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+      auto probe_src = std::make_shared<Exec01ParallelTestSource>(
+          probe_rows, dop, uint64_t{probe_rows.size()});
+      auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+          jc0, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{},
+          "J0");
+      auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+          jc1, p0, std::vector<std::shared_ptr<PipelineOperator>>{}, "J1");
+      auto injected = std::make_shared<std::atomic<size_t>>(0);
+      std::vector<std::shared_ptr<PipelineOperator>> post_ops;
+      if (inject_oom) {
+        post_ops.push_back(std::make_shared<InjectOomOnSecondTileOp>(injected));
+      }
+      PipelineGraph g;
+      g.capture_explain = true;
+      g.output_schema = abc_s;
+      g.requested_dop = dop;
+      g.estimated_grant_bytes = size_t{4} << 20;
+      g.stages.push_back(PipelineStage{
+          .id = 0,
+          .name = "B0",
+          .source = std::make_shared<Exec01ParallelTestSource>(b0_rows, dop),
+          .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+          .ready_after = 0,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 1,
+          .name = "B1",
+          .source = std::make_shared<Exec01ParallelTestSource>(b1_rows, dop),
+          .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+          .ready_after = 0,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 2,
+          .name = "P",
+          .source = p1,
+          .operators = std::move(post_ops),
+          .ready_after = 2,
+      });
+      TestKnobsGuard guard(size_t{4} << 20, /*always_spill=*/false);
+      PipelineExecutor exec(nullptr, std::move(g));
+      std::vector<Row> out;
+      DataChunk chunk;
+      while (exec.NextBatch(&chunk, max_rows) > 0) {
+        for (size_t r = 0; r < chunk.Size(); ++r) out.push_back(chunk.RowAt(r));
+      }
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+      if (injected_out != nullptr) {
+        *injected_out = injected->load(std::memory_order_relaxed);
+      }
+      if (exp_out != nullptr) *exp_out = exec.ExplainPipeline();
+      return Exec01SortedStrings(out);
+    };
+
+    const auto ref = run_join(1, /*inject_oom=*/false, 1024, nullptr, nullptr);
+    ASSERT_EQ(ref.size(), 4096U);
+
+    size_t injected = 0;
+    std::string exp;
+    const auto par =
+        run_join(par_dop, /*inject_oom=*/true, 1024, &injected, &exp);
+    EXPECT_EQ(par, ref);
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+    if (par_dop >= 2) {
+      EXPECT_GE(injected, 1U);
+    }
+
+    size_t injected_small = 0;
+    const auto par_small =
+        run_join(par_dop, /*inject_oom=*/true, 64, &injected_small, nullptr);
+    EXPECT_EQ(par_small, ref);
+    if (par_dop >= 2) {
+      EXPECT_GE(injected_small, 1U);
+    }
+  }
+
+  // Subtest B: Parallel PartitionWiseChain where one partition's post-open
+  // source fails with kMemoryLimitExceeded while sibling lanes complete other
+  // partitions (making wave progress). Subsequent retries must see the sticky
+  // parallel fatal status rather than EOF (`false`), so execution fails closed
+  // with kMemoryLimitExceeded instead of silently truncating rows.
+  if (par_dop >= 2) {
+    class FailOnceAfterOpenSource final : public PipelineSource {
+     public:
+      FailOnceAfterOpenSource(std::shared_ptr<PipelineSource> inner,
+                              bool fail_once)
+          : inner_(std::move(inner)), fail_once_(fail_once) {}
+
+      Status Open(PipelineContext* ctx) override { return inner_->Open(ctx); }
+      StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena,
+                              TileView* out, size_t max_rows) override {
+        if (fail_once_ && !failed_) {
+          failed_ = true;
+          out->Reset();
+          return StatusError(StatusCode::kMemoryLimitExceeded,
+                             "injected post-open partition OOM");
+        }
+        return inner_->NextTile(ctx, arena, out, max_rows);
+      }
+      [[nodiscard]] std::string Describe() const override {
+        return "FailOnceAfterOpenSource";
+      }
+
+     private:
+      std::shared_ptr<PipelineSource> inner_;
+      bool fail_once_{false};
+      bool failed_{false};
+    };
+
+    class WrappingDistinctSink final : public PipelineSink {
+     public:
+      WrappingDistinctSink(Schema schema, bool fail_once)
+          : inner_(std::move(schema), std::vector<slot_t>{0, 1}, "WrapDist"),
+            fail_once_(fail_once) {}
+
+      Status Init(PipelineContext* ctx, size_t dop) override {
+        return inner_.Init(ctx, dop);
+      }
+      Status ConsumeTile(PipelineContext* ctx, size_t w,
+                         const TileView& tile) override {
+        return inner_.ConsumeTile(ctx, w, tile);
+      }
+      Status OnSpillRequested(PipelineContext* ctx) override {
+        return inner_.OnSpillRequested(ctx);
+      }
+      Status Combine(PipelineContext* ctx) override {
+        return inner_.Combine(ctx);
+      }
+      StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+          PipelineContext* ctx) override {
+        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                         inner_.Finalize(ctx));
+        return std::shared_ptr<PipelineSource>(
+            std::make_shared<FailOnceAfterOpenSource>(std::move(src),
+                                                      fail_once_));
+      }
+      [[nodiscard]] std::string Describe() const override {
+        return "WrappingDistinctSink";
+      }
+
+     private:
+      OocDistinctSink inner_;
+      bool fail_once_{false};
+    };
+
+    const Schema in_s(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema agg_s(
+        "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    std::vector<Row> rows;
+    rows.reserve(4096);
+    for (int64_t i = 0; i < 4096; ++i) {
+      rows.push_back(Row({Value(i % 256), Value(i)}));
+    }
+
+    auto chain = std::make_shared<PipelinePartitionChain>();
+    chain->stage_begin = 0;
+    chain->stage_end = 2;
+    chain->input_schema = in_s;
+    chain->key_spec = {
+        PartitionKeyColumn{.slot = 0, .type = ValueType::kInt64}};
+    chain->only_when_constrained = false;
+    chain->force_spill = true;
+    chain->estimated_working_set_bytes = size_t{8} << 20;
+    chain->telemetry = std::make_shared<PipelinePartitionChain::Telemetry>();
+    chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<OocGroupAggSink>(
+                  in_s, std::vector<Expression>{ColumnValueExp("k")},
+                  std::vector<Expression>{AggregateExpressionExp(
+                      AggregationType::kSum, ColumnValueExp("v"))},
+                  agg_s, "Agg"));
+        });
+    std::atomic<size_t> built_parts{0};
+    chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          // Fail only the second finalized partition so other workers complete
+          // partitions in Wave 1 and trigger a Wave 2 retry.
+          const bool fail_this =
+              built_parts.fetch_add(1, std::memory_order_relaxed) == 1;
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<WrappingDistinctSink>(agg_s, fail_this));
+        });
+    auto s0_out = std::make_shared<DeferredPipelineSource>("s0");
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = agg_s;
+    g.requested_dop = par_dop;
+    g.estimated_grant_bytes = size_t{4} << 20;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "S0",
+        .source = std::make_shared<Exec01ParallelTestSource>(rows, par_dop),
+        .output_binding = s0_out,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "S1",
+        .source = s0_out,
+    });
+    g.partition_chains.push_back(chain);
+    ASSERT_EQ(g.Verify(), Status::kSuccess);
+    TestKnobsGuard guard(size_t{4} << 20, /*always_spill=*/false);
+    PipelineExecutor exec(nullptr, std::move(g));
+    (void)DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
+}
+
 }  // namespace
 }  // namespace tinylamb

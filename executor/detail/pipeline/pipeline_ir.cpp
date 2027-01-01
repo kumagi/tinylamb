@@ -4937,6 +4937,10 @@ class PartitionWiseChainSource final : public PipelineSource {
       retry_groups_.reserve(groups_.size());
     }
     next_group_.store(0, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(fatal_mu_);
+      fatal_parallel_status_ = Status::kSuccess;
+    }
     failed_.store(false, std::memory_order_release);
     opened_ = true;
     parallel_opened_ = parallel;
@@ -5018,12 +5022,32 @@ class PartitionWiseChainSource final : public PipelineSource {
     return g;
   }
 
+  void RecordParallelFatal(const Status& st) noexcept {
+    {
+      std::lock_guard<std::mutex> lock(fatal_mu_);
+      if (fatal_parallel_status_.ok()) {
+        fatal_parallel_status_ = st;
+      }
+    }
+    failed_.store(true, std::memory_order_release);
+  }
+
+  [[nodiscard]] Status ParallelFatalStatus() noexcept {
+    std::lock_guard<std::mutex> lock(fatal_mu_);
+    return fatal_parallel_status_.ok()
+               ? StatusError(StatusCode::kRuntimeError,
+                             "PartitionWiseChainSource parallel pull failed")
+               : fatal_parallel_status_;
+  }
+
   void RequeueGroup(size_t g_idx) noexcept {
     try {
       std::lock_guard<std::mutex> lock(retry_mu_);
       retry_groups_.push_back(g_idx);
     } catch (...) {
-      failed_.store(true, std::memory_order_release);
+      RecordParallelFatal(
+          StatusError(StatusCode::kMemoryLimitExceeded,
+                      "PartitionWiseChainSource failed to requeue partition"));
     }
   }
 
@@ -5073,7 +5097,7 @@ class PartitionWiseChainSource final : public PipelineSource {
     }
     if (is_parallel && failed_.load(std::memory_order_acquire)) {
       ReleaseParallelWorker(worker_id);
-      return false;
+      return ParallelFatalStatus();
     }
     WorkerLane& lane = *lanes_[worker_id];
     if (lane.released.load(std::memory_order_acquire) != 0) {
@@ -5086,25 +5110,29 @@ class PartitionWiseChainSource final : public PipelineSource {
       eval_ctx.emplace(ctx);
       eval_guard.emplace(&*eval_ctx);
     }
+    auto handle_error = [&](const Status& st,
+                            bool replayable) -> StatusOr<bool> {
+      out->Reset();
+      if (is_parallel) {
+        if (!replayable || st.GetCode() != StatusCode::kMemoryLimitExceeded) {
+          RecordParallelFatal(st);
+          ReleaseParallelWorker(worker_id);
+        }
+        return st;
+      }
+      fatal_error_ = st;
+      ReleaseAll();
+      return st;
+    };
     for (;;) {
       if (!lane.active_source) {
         if (is_parallel && failed_.load(std::memory_order_acquire)) {
           ReleaseParallelWorker(worker_id);
-          return false;
+          return ParallelFatalStatus();
         }
         const Status open_st = OpenNextPartition(ctx, lane, is_parallel);
         if (!open_st.ok()) {
-          out->Reset();
-          if (is_parallel) {
-            if (open_st.GetCode() != StatusCode::kMemoryLimitExceeded) {
-              failed_.store(true, std::memory_order_release);
-              ReleaseParallelWorker(worker_id);
-            }
-            return open_st;
-          }
-          fatal_error_ = open_st;
-          ReleaseAll();
-          return open_st;
+          return handle_error(open_st, /*replayable=*/true);
         }
         if (!lane.active_source) {
           if (is_parallel && max_rows > 0) ReleaseParallelWorker(worker_id);
@@ -5112,30 +5140,16 @@ class PartitionWiseChainSource final : public PipelineSource {
         }
       }
       if (const Status cancel_st = ctx->CheckCancelled(); !cancel_st.ok()) {
-        out->Reset();
-        if (is_parallel) {
-          failed_.store(true, std::memory_order_release);
-          ReleaseParallelWorker(worker_id);
-          return cancel_st;
-        }
-        fatal_error_ = cancel_st;
-        ReleaseAll();
-        return cancel_st;
+        return handle_error(cancel_st, /*replayable=*/false);
       }
       StatusOr<bool> more =
           lane.active_source->NextTile(ctx, arena, out, max_rows);
       if (!more.HasValue()) {
-        out->Reset();
-        if (is_parallel) {
-          if (more.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
-            failed_.store(true, std::memory_order_release);
-            ReleaseParallelWorker(worker_id);
-          }
-          return more.GetStatus();
-        }
-        fatal_error_ = more.GetStatus();
-        ReleaseAll();
-        return fatal_error_;
+        // Post-open partition sources cannot safely be replayed after cursor
+        // advance (and their input leaves were already released on Open), so
+        // record a sticky fatal status rather than letting retries turn into
+        // silent truncation.
+        return handle_error(more.GetStatus(), /*replayable=*/false);
       }
       if (!more.Value()) {
         ReleaseLanePartition(lane);
@@ -5320,6 +5334,8 @@ class PartitionWiseChainSource final : public PipelineSource {
   std::vector<size_t> retry_groups_;
   std::atomic<size_t> next_group_{0};
   std::atomic<uint64_t> live_partitions_{0};
+  std::mutex fatal_mu_;
+  Status fatal_parallel_status_{Status::kSuccess};
   std::atomic<bool> failed_{false};
   bool opened_{false};
   bool parallel_opened_{false};
@@ -5342,7 +5358,24 @@ class TileSegmentReaderSource final : public PipelineSource {
   ~TileSegmentReaderSource() override {
     reader_.reset();
     leftover_.Reset();
+    leftover_pos_ = 0;
+    has_pending_frame_ = false;
     std::string().swap(scratch_);
+  }
+
+  [[nodiscard]] bool CanReset() const noexcept override {
+    return store_ != nullptr && seg_id_ != kInvalidSpillSegmentId;
+  }
+
+  Status Reset(PipelineContext* ctx) override {
+    reader_.reset();
+    leftover_.Reset();
+    leftover_pos_ = 0;
+    has_pending_frame_ = false;
+    std::string().swap(scratch_);
+    eof_ = false;
+    opened_ = false;
+    return Open(ctx);
   }
 
   Status Open(PipelineContext* /*ctx*/) override {
@@ -5375,54 +5408,107 @@ class TileSegmentReaderSource final : public PipelineSource {
       }
       return true;
     }
-    if (eof_ || !reader_) return false;
+    if (!has_pending_frame_ && (eof_ || !reader_)) return false;
     for (;;) {
       if (ctx != nullptr) RETURN_IF_FAIL(ctx->CheckCancelled());
+      ASSIGN_OR_RETURN(bool, has_frame, EnsurePendingFrame());
+      if (!has_frame) {
+        out->Reset();
+        return false;
+      }
       if (max_rows >= kDefaultVectorSize) {
-        ASSIGN_OR_RETURN(bool, ok,
-                         ReadTile(reader_.get(), arena, out, &scratch_));
-        if (!ok) {
-          eof_ = true;
-          reader_.reset();
-          std::string().swap(scratch_);
+        const TileArena::Watermark mark = arena.Mark();
+        std::string_view sv(scratch_);
+        const Status dec_st =
+            DecodeTile(&sv, arena, out, {.populate_zone_maps = false});
+        if (!dec_st.ok()) {
           out->Reset();
-          return false;
+          arena.Rewind(mark);
+          return dec_st;
         }
-        if (out->Empty()) continue;
-        if (out->Size() <= max_rows) return true;
+        if (!sv.empty()) {
+          out->Reset();
+          arena.Rewind(mark);
+          return StatusError(StatusCode::kCorrupt,
+                             "trailing unconsumed bytes in DataChunk spill "
+                             "frame");
+        }
+        if (out->Empty()) {
+          has_pending_frame_ = false;
+          continue;
+        }
+        if (out->Size() <= max_rows) {
+          has_pending_frame_ = false;
+          return true;
+        }
         TileView cloned;
-        RETURN_IF_FAIL(
-            CloneTileToPinned(*out, &cloned, ctx ? &ctx->grant : nullptr));
+        const Status pin_st =
+            CloneTileToPinned(*out, &cloned, ctx ? &ctx->grant : nullptr);
+        if (!pin_st.ok()) {
+          out->Reset();
+          arena.Rewind(mark);
+          return pin_st;
+        }
         const uint32_t take = static_cast<uint32_t>(max_rows);
         *out = cloned;
-        RETURN_IF_FAIL(out->SliceInPlace(0, take, arena));
+        const Status slice_st = out->SliceInPlace(0, take, arena);
+        if (!slice_st.ok()) {
+          out->Reset();
+          arena.Rewind(mark);
+          return slice_st;
+        }
         leftover_ = std::move(cloned);
         leftover_pos_ = take;
+        has_pending_frame_ = false;
         return true;
       }
       TileArena tmp = MakePipelineWireArena();
       TileView decoded;
-      ASSIGN_OR_RETURN(bool, ok,
-                       ReadTile(reader_.get(), tmp, &decoded, &scratch_));
-      if (!ok) {
-        eof_ = true;
-        reader_.reset();
-        std::string().swap(scratch_);
-        out->Reset();
-        return false;
+      std::string_view sv(scratch_);
+      const Status dec_st =
+          DecodeTile(&sv, tmp, &decoded, {.populate_zone_maps = false});
+      if (!dec_st.ok()) {
+        decoded.Reset();
+        tmp.ReleaseAll();
+        return dec_st;
       }
-      if (decoded.Empty()) continue;
-      ASSIGN_OR_RETURN(BufferPin, pin, tmp.FreezeToPin());
-      if (pin) decoded.AddPin(std::move(pin));
+      if (!sv.empty()) {
+        decoded.Reset();
+        tmp.ReleaseAll();
+        return StatusError(StatusCode::kCorrupt,
+                           "trailing unconsumed bytes in DataChunk spill "
+                           "frame");
+      }
+      if (decoded.Empty()) {
+        decoded.Reset();
+        tmp.ReleaseAll();
+        has_pending_frame_ = false;
+        continue;
+      }
+      StatusOr<BufferPin> pin_or = tmp.FreezeToPin();
+      if (!pin_or.HasValue()) {
+        decoded.Reset();
+        tmp.ReleaseAll();
+        return pin_or.GetStatus();
+      }
+      if (pin_or.Value()) decoded.AddPin(std::move(pin_or.Value()));
       if (decoded.Size() <= max_rows) {
         *out = std::move(decoded);
+        has_pending_frame_ = false;
         return true;
       }
       const uint32_t take = static_cast<uint32_t>(max_rows);
+      const TileArena::Watermark mark = arena.Mark();
       *out = decoded;
-      RETURN_IF_FAIL(out->SliceInPlace(0, take, arena));
+      const Status slice_st = out->SliceInPlace(0, take, arena);
+      if (!slice_st.ok()) {
+        out->Reset();
+        arena.Rewind(mark);
+        return slice_st;
+      }
       leftover_ = std::move(decoded);
       leftover_pos_ = take;
+      has_pending_frame_ = false;
       return true;
     }
   }
@@ -5440,6 +5526,38 @@ class TileSegmentReaderSource final : public PipelineSource {
   }
 
  private:
+  StatusOr<bool> EnsurePendingFrame() {
+    if (has_pending_frame_) return true;
+    if (eof_ || !reader_) return false;
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    RETURN_IF_FAIL(reader_->Open());
+    if (reader_->Eof()) {
+      eof_ = true;
+      reader_.reset();
+      std::string().swap(scratch_);
+      return false;
+    }
+    uint32_t frame_bytes = 0;
+    RETURN_IF_FAIL(reader_->ReadPod(&frame_bytes));
+    if (frame_bytes == 0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "invalid zero-length DataChunk spill frame");
+    }
+    if (frame_bytes > reader_->Remaining()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated DataChunk spill frame");
+    }
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          scratch_.resize(frame_bytes);
+          return Status::kSuccess;
+        },
+        "TileSegmentReaderSource out of memory", StatusCode::kTooBigData));
+    RETURN_IF_FAIL(reader_->ReadExact(scratch_.data(), frame_bytes));
+    has_pending_frame_ = true;
+    return true;
+  }
+
   SpillStore* store_{nullptr};
   SpillSegmentId seg_id_{kInvalidSpillSegmentId};
   uint64_t row_count_{0};
@@ -5447,6 +5565,7 @@ class TileSegmentReaderSource final : public PipelineSource {
   size_t io_buf_{4096};
   std::unique_ptr<SpillSegmentReader> reader_;
   std::string scratch_;
+  bool has_pending_frame_{false};
   TileView leftover_;
   uint32_t leftover_pos_{0};
   bool opened_{false};
@@ -5616,6 +5735,9 @@ class JoinPartitionChainSource final : public PipelineSource {
     std::shared_ptr<PipelineSource> active_source;
     std::vector<std::shared_ptr<OocHashJoinContext>> active_local_jcs;
     std::optional<size_t> active_probe_part;
+    // Pinned tile retained across retryable post-join operator OOMs so a
+    // parallel retry replays it without losing rows.
+    TileView pending_post_batch;
     // Indexed by step i (only i >= 1 populated).
     std::vector<OpVec> step_probe_ops;
     OpVec post_join_ops;
@@ -7084,6 +7206,10 @@ class JoinPartitionChainSource final : public PipelineSource {
       retry_parts_.reserve(num_parts_);
     }
     next_part_.store(0, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(fatal_mu_);
+      fatal_parallel_status_ = Status::kSuccess;
+    }
     failed_.store(false, std::memory_order_release);
     opened_ = true;
     parallel_opened_ = parallel;
@@ -7128,20 +7254,42 @@ class JoinPartitionChainSource final : public PipelineSource {
     return part_order_[pos];
   }
 
+  void RecordParallelFatal(const Status& st) noexcept {
+    {
+      std::lock_guard<std::mutex> lock(fatal_mu_);
+      if (fatal_parallel_status_.ok()) {
+        fatal_parallel_status_ = st;
+      }
+    }
+    failed_.store(true, std::memory_order_release);
+  }
+
+  [[nodiscard]] Status ParallelFatalStatus() noexcept {
+    std::lock_guard<std::mutex> lock(fatal_mu_);
+    return fatal_parallel_status_.ok()
+               ? StatusError(StatusCode::kRuntimeError,
+                             "JoinPartitionChainSource parallel pull failed")
+               : fatal_parallel_status_;
+  }
+
   void RequeuePartition(size_t p) noexcept {
     try {
       std::lock_guard<std::mutex> lock(retry_mu_);
       retry_parts_.push_back(p);
     } catch (...) {
-      failed_.store(true, std::memory_order_release);
+      RecordParallelFatal(
+          StatusError(StatusCode::kMemoryLimitExceeded,
+                      "JoinPartitionChainSource failed to requeue partition"));
     }
   }
 
   void ReleaseLanePartition(WorkerLane& lane) noexcept {
-    if (!lane.active_source && lane.active_local_jcs.empty() &&
-        !lane.active_probe_part.has_value() && !lane.has_live_partition) {
+    if (lane.pending_post_batch.Empty() && !lane.active_source &&
+        lane.active_local_jcs.empty() && !lane.active_probe_part.has_value() &&
+        !lane.has_live_partition) {
       return;
     }
+    lane.pending_post_batch.Reset();
     lane.active_source.reset();
     ReleaseLocalJcs(lane.active_local_jcs);
     if (lane.active_probe_part.has_value()) {
@@ -7223,7 +7371,7 @@ class JoinPartitionChainSource final : public PipelineSource {
     }
     if (is_parallel && failed_.load(std::memory_order_acquire)) {
       ReleaseParallelWorker(worker_id);
-      return false;
+      return ParallelFatalStatus();
     }
     WorkerLane& lane = *lanes_[worker_id];
     if (lane.released.load(std::memory_order_acquire) != 0) {
@@ -7236,11 +7384,12 @@ class JoinPartitionChainSource final : public PipelineSource {
       eval_ctx.emplace(ctx);
       eval_guard.emplace(&*eval_ctx);
     }
-    auto handle_error = [&](const Status& st) -> StatusOr<bool> {
+    auto handle_error = [&](const Status& st,
+                            bool replayable) -> StatusOr<bool> {
       out->Reset();
       if (is_parallel) {
-        if (st.GetCode() != StatusCode::kMemoryLimitExceeded) {
-          failed_.store(true, std::memory_order_release);
+        if (!replayable || st.GetCode() != StatusCode::kMemoryLimitExceeded) {
+          RecordParallelFatal(st);
           ReleaseParallelWorker(worker_id);
         }
         return st;
@@ -7253,56 +7402,110 @@ class JoinPartitionChainSource final : public PipelineSource {
       if (!lane.active_source) {
         if (is_parallel && failed_.load(std::memory_order_acquire)) {
           ReleaseParallelWorker(worker_id);
-          return false;
+          return ParallelFatalStatus();
         }
         const Status open_st = OpenNextPartition(ctx, lane, is_parallel);
-        if (!open_st.ok()) return handle_error(open_st);
+        if (!open_st.ok()) {
+          return handle_error(open_st, /*replayable=*/true);
+        }
         if (!lane.active_source) {
           if (is_parallel && max_rows > 0) ReleaseParallelWorker(worker_id);
           return false;
         }
       }
       if (const Status cancel_st = ctx->CheckCancelled(); !cancel_st.ok()) {
-        out->Reset();
-        if (is_parallel) {
-          failed_.store(true, std::memory_order_release);
-          ReleaseParallelWorker(worker_id);
-          return cancel_st;
-        }
-        fatal_error_ = cancel_st;
-        ReleaseAll();
-        return cancel_st;
+        return handle_error(cancel_st, /*replayable=*/false);
       }
       if (!sink_factory_ && !lane.post_join_ops.empty()) {
         TileView batch;
         TileView scratch;
-        StatusOr<bool> more =
-            lane.active_source->NextTile(ctx, arena, &batch, max_rows);
-        if (!more.HasValue()) return handle_error(more.GetStatus());
-        if (!more.Value()) {
-          ReleaseLanePartition(lane);
-          continue;
+        if (!lane.pending_post_batch.Empty()) {
+          batch = lane.pending_post_batch;
+        } else if (is_parallel) {
+          TileArena pull_arena = MakePipelineWireArena();
+          StatusOr<bool> more =
+              lane.active_source->NextTile(ctx, pull_arena, &batch, max_rows);
+          if (!more.HasValue()) {
+            batch.Reset();
+            pull_arena.ReleaseAll();
+            return handle_error(more.GetStatus(), /*replayable=*/false);
+          }
+          if (!more.Value()) {
+            batch.Reset();
+            pull_arena.ReleaseAll();
+            ReleaseLanePartition(lane);
+            continue;
+          }
+          if (batch.Empty()) {
+            batch.Reset();
+            pull_arena.ReleaseAll();
+            continue;
+          }
+          StatusOr<BufferPin> pin_or = pull_arena.FreezeToPin();
+          if (!pin_or.HasValue()) {
+            batch.Reset();
+            pull_arena.ReleaseAll();
+            return handle_error(pin_or.GetStatus(), /*replayable=*/false);
+          }
+          if (pin_or.Value()) batch.AddPin(std::move(pin_or.Value()));
+          lane.pending_post_batch = batch;
+        } else {
+          StatusOr<bool> more =
+              lane.active_source->NextTile(ctx, arena, &batch, max_rows);
+          if (!more.HasValue()) {
+            return handle_error(more.GetStatus(), /*replayable=*/false);
+          }
+          if (!more.Value()) {
+            ReleaseLanePartition(lane);
+            continue;
+          }
+          if (batch.Empty()) continue;
         }
-        if (batch.Empty()) continue;
         const TileView* cur = &batch;
         bool exhausted = false;
         const Status op_st = ApplyChainStageOps(
             ctx, lane.post_join_ops, arena, &batch, &scratch, &cur, &exhausted);
-        if (!op_st.ok()) return handle_error(op_st);
-        if (exhausted) {
-          ReleaseLanePartition(lane);
-          if (cur->Empty()) continue;
+        if (!op_st.ok()) {
+          if (is_parallel &&
+              op_st.GetCode() == StatusCode::kMemoryLimitExceeded) {
+            for (auto& op : lane.post_join_ops) {
+              if (op) op->ReleaseScratch();
+            }
+            return handle_error(op_st, /*replayable=*/true);
+          }
+          lane.pending_post_batch.Reset();
+          return handle_error(op_st, /*replayable=*/false);
         }
         if (!cur->Empty()) {
           *out = *cur;
+          if (is_parallel) {
+            const Status pin_st = RunAllocSafe(
+                [&]() -> Status {
+                  for (const BufferPin& pin : lane.pending_post_batch.Pins()) {
+                    out->AddPin(pin);
+                  }
+                  return Status::kSuccess;
+                },
+                "JoinPartitionChainSource pin propagation failed");
+            if (!pin_st.ok()) {
+              return handle_error(pin_st, /*replayable=*/true);
+            }
+          }
           RecordObservedRows(out->Size());
-          return true;
         }
+        lane.pending_post_batch.Reset();
+        if (exhausted) {
+          ReleaseLanePartition(lane);
+          if (out->Empty()) continue;
+        }
+        if (!out->Empty()) return true;
         continue;
       }
       StatusOr<bool> more =
           lane.active_source->NextTile(ctx, arena, out, max_rows);
-      if (!more.HasValue()) return handle_error(more.GetStatus());
+      if (!more.HasValue()) {
+        return handle_error(more.GetStatus(), /*replayable=*/false);
+      }
       if (!more.Value()) {
         ReleaseLanePartition(lane);
         continue;
@@ -7732,6 +7935,8 @@ class JoinPartitionChainSource final : public PipelineSource {
   std::vector<size_t> retry_parts_;
   std::atomic<size_t> next_part_{0};
   std::atomic<uint64_t> live_partitions_{0};
+  std::mutex fatal_mu_;
+  Status fatal_parallel_status_{Status::kSuccess};
   std::atomic<bool> failed_{false};
   bool opened_{false};
   bool parallel_opened_{false};
