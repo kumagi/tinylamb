@@ -811,6 +811,11 @@ bool FlattenGroupedDerivedJoinCore(Stmt* outer, Txn& ctx) {
                    [&](const Src& s) { return unsafe(s.join_condition); })) {
       return false;
     }
+    // Conversely the merged outer WHERE then runs on rows the inner WHERE
+    // rejects: AST 3VL still evaluates x in `NULL AND x`, so it must be total.
+    if (inner->WhereClause() && unsafe(m.where)) {
+      return false;
+    }
   }
   // Refuse flattening when substituting a derived-table column into a clause
   // that resolves SELECT-list aliases (GROUP BY, HAVING, QUALIFY, DISTINCT ON,
@@ -1249,6 +1254,13 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
                 return *e && !SafeToReduceEvaluationCountWithSchema(*e, jsc);
               });
         })) {
+      return false;
+    }
+    // Likewise an outer WHERE merged beside the inner WHERE runs on rows the
+    // inner WHERE rejects (AST 3VL evaluates x in `NULL AND x`). Inside an
+    // outer-join ON the inner WHERE leaves the rows reaching WHERE unchanged.
+    if (!where_to_on && m.where &&
+        !SafeToReduceEvaluationCountWithSchema(m.where, jsc)) {
       return false;
     }
   }

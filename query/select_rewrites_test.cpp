@@ -3938,5 +3938,41 @@ TEST_F(SelectRewritesTest, UnionBranchRestrictionRefusesFallibleSetOpCoercion) {
   EXPECT_EQ(pushes("i", "s"), 0U);
 }
 
+TEST_F(SelectRewritesTest, FlattenDerivedKeepsRaisingOuterWhereSeparate) {
+  for (const char* sql : {
+           "SELECT * FROM (SELECT id, name FROM items WHERE id = 1) q "
+           "WHERE CAST(q.name AS INT64) = 42",
+           "SELECT id FROM (SELECT id, name FROM items WHERE id = 1) q "
+           "WHERE CAST(q.name AS INT64) = 42",
+           "SELECT q.id FROM (SELECT id, name FROM items WHERE id = 1) q, "
+           "items i WHERE CAST(q.name AS INT64) = i.id",
+       }) {
+    SCOPED_TRACE(sql);
+    auto stmt = ParseSelect(sql);
+    ASSERT_NE(stmt, nullptr);
+
+    const bool flattened = FlattenDerivedSources(stmt.get(), *ctx_);
+
+    EXPECT_FALSE(flattened);
+    EXPECT_NE(stmt->Sources()[0].query, nullptr);
+  }
+
+  for (const char* sql : {
+           "SELECT id FROM (SELECT id, name FROM items WHERE id = 1) q "
+           "WHERE q.name = 'a'",
+           "SELECT * FROM (SELECT id, name FROM items WHERE id = 1) q "
+           "WHERE q.name = 'a'",
+       }) {
+    SCOPED_TRACE(sql);
+    auto stmt = ParseSelect(sql);
+    ASSERT_NE(stmt, nullptr);
+
+    const bool flattened = FlattenDerivedSources(stmt.get(), *ctx_);
+
+    EXPECT_TRUE(flattened);
+    EXPECT_EQ(stmt->Sources()[0].query, nullptr);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

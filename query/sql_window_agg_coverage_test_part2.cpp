@@ -1971,3 +1971,32 @@ TEST_F(AggSmallCov, TablesampleWithWeightExistsSemiJoin) {
 }
 
 }  // namespace tinylamb
+
+namespace tinylamb {
+
+// Flattening `WHERE a = 1` and a raising outer WHERE into one AND would
+// evaluate CAST('bad' AS INT64) for the (NULL, 'bad') row, since AST 3VL
+// evaluates x in `NULL AND x` (b7 P2-9).
+TEST_F(AggSmallCov, DerivedWhereKeepsRaisingOuterWhereSeparate) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE s9n (a INT64, s STRING);").GetStatus());
+  ASSERT_SUCCESS(
+      run("INSERT INTO s9n VALUES (NULL, 'bad'), (1, '42');").GetStatus());
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, star_rows,
+      run("SELECT * FROM (SELECT a, s FROM s9n WHERE a = 1) q "
+          "WHERE CAST(q.s AS INT64) = 42;"));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, col_rows,
+      run("SELECT a FROM (SELECT a, s FROM s9n WHERE a = 1) q "
+          "WHERE CAST(q.s AS INT64) = 42;"));
+
+  EXPECT_EQ(star_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value("42")})}));
+  EXPECT_EQ(col_rows, (std::vector<Row>{Row({Value(int64_t{1})})}));
+}
+
+}  // namespace tinylamb
