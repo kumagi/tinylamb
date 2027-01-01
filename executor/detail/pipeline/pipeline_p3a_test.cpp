@@ -17204,5 +17204,166 @@ TEST(PipelineP3aTest, StarDimDictCapsScaleWithBudgetAndGrowPast64K) {
   run_with_budget(128 * kMiB, /*warmup_groups=*/300, /*expect_fused=*/false);
 }
 
+TEST(PipelineP3aTest,
+     DirectTupleBuildAdmitsSingleKeyVarCharDynamicFilterWithoutTarget) {
+  struct DummyFilterTarget final : PipelineSource {
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView* out,
+                            size_t) override {
+      out->Reset();
+      return false;
+    }
+    bool AttachRuntimeFilter(const std::shared_ptr<const RuntimeFilterGroup>&,
+                             slot_t, ValueType) override {
+      return true;
+    }
+    std::string Describe() const override { return "DummyFilterTarget"; }
+  };
+
+  using OptStr = std::optional<std::string>;
+  using Pair = std::pair<int64_t, int64_t>;
+  const Schema str_sc(
+      "t", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  Column ci_col("k", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema ci_sc("t", {std::move(ci_col), Column("v", ValueType::kInt64)});
+  const std::string long_key = "long-varchar-key-over-12-bytes";
+  const std::vector<OptStr> build_keys = {std::string(""), std::nullopt,
+                                          std::string("alpha"), long_key};
+  const std::vector<OptStr> probe_keys = {
+      std::string(""),      std::nullopt, std::string("alpha"),
+      std::string("ALPHA"), long_key,     std::string("miss")};
+  auto make_chunk = [](const Schema& sc, const std::vector<OptStr>& keys) {
+    DataChunk ch(sc, keys.size());
+    const uint8_t coll = sc.GetColumn(0).GetCollation();
+    for (size_t i = 0; i < keys.size(); ++i) {
+      Value kv = keys[i].has_value() ? Value(std::string(*keys[i])) : Value();
+      if (keys[i].has_value() && coll != 0) kv = kv.WithCollation(coll);
+      ch.Append(Row({std::move(kv), Value(static_cast<int64_t>(i))}));
+    }
+    return ch;
+  };
+  auto run_case = [&](JoinKind kind, bool build_left, const Schema& sc,
+                      const std::vector<OptStr>& bkeys, bool attach_primary,
+                      bool attach_binding, ValueType probe_type,
+                      bool expect_direct, const std::vector<Pair>& expected,
+                      std::string_view expected_desc = {}) {
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(16U << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    bool tuple_ready = false;
+    bool build_rows_empty = false;
+    bool rf_published = false;
+    bool has_local_rf = false;
+    uint64_t build_row_conv = 0;
+    std::string rf_desc;
+    std::vector<Pair> got;
+    {
+      auto target = std::make_shared<DummyFilterTarget>();
+      OocHashJoinSpec spec;
+      spec.kind = kind;
+      spec.build_left = build_left;
+      spec.left_schema = spec.right_schema = sc;
+      spec.left_cols = spec.right_cols = {0};
+      spec.dynamic_filter = true;
+      spec.runtime_filter_probe_type = probe_type;
+      if (attach_primary) {
+        spec.runtime_filter_probe_target = target;
+        spec.runtime_filter_probe_col = slot_t{0};
+      }
+      if (attach_binding) {
+        spec.runtime_filter_bindings.push_back(
+            {0, slot_t{0}, probe_type, target});
+      }
+      auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+      OocHashBuildSink build(jc);
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      DataChunk bchunk = make_chunk(sc, bkeys);
+      OocQueryMetrics metrics;
+
+      {
+        OocQueryScope scope(&metrics);
+        ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bchunk));
+        ASSERT_SUCCESS(build.Combine(&ctx));
+        ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+      }
+      tuple_ready = jc->tuple_index_ready;
+      build_rows_empty = jc->build_rows.empty();
+      rf_published = jc->dynamic_filter_published;
+      has_local_rf = jc->runtime_filter != nullptr;
+      rf_desc = jc->dynamic_filter_description;
+      build_row_conv = metrics.Snapshot().row_conversions;
+
+      auto probe_src = MakeTestTileSource(
+          std::vector<DataChunk>{make_chunk(sc, probe_keys)}, "Probe");
+      OocAdaptiveHashProbeSource probe(jc, probe_src, {});
+      ASSERT_SUCCESS(probe.Open(&ctx));
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(probe, &ctx, &out, 64));
+        if (!more) break;
+        for (size_t r = 0; r < out.Size(); ++r) {
+          const Row row = out.RowAt(r);
+          const int64_t lv = row[1].IsNull() ? -1 : row[1].AsInt64();
+          const int64_t rv =
+              (row.Count() > 3 && !row[3].IsNull()) ? row[3].AsInt64() : -1;
+          got.emplace_back(lv, rv);
+        }
+      }
+      std::ranges::sort(got);
+      jc->ReleaseResidentMemory();
+    }
+
+    EXPECT_EQ(build_rows_empty, expect_direct);
+    if (expect_direct) {
+      EXPECT_TRUE(tuple_ready);
+      EXPECT_EQ(build_row_conv, 0U);
+      EXPECT_FALSE(rf_published);
+      EXPECT_FALSE(has_local_rf);
+      if (!expected_desc.empty()) {
+        EXPECT_EQ(rf_desc, expected_desc);
+      }
+    }
+    EXPECT_EQ(got, expected);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  };
+
+  const std::vector<Pair> inner_right = {{0, 0}, {2, 2}, {4, 3}};
+  const std::vector<Pair> inner_left = {{0, 0}, {2, 2}, {3, 4}};
+  const std::vector<Pair> semi_right = {{0, -1}, {2, -1}, {4, -1}};
+  const std::vector<Pair> anti_right = {{1, -1}, {3, -1}, {5, -1}};
+  const std::vector<Pair> left_right = {{0, 0},  {1, -1}, {2, 2},
+                                        {3, -1}, {4, 3},  {5, -1}};
+  const std::vector<Pair> right_right = {{-1, 1}, {0, 0}, {2, 2}, {4, 3}};
+  const std::vector<Pair> full_right = {{-1, 1}, {0, 0}, {1, -1}, {2, 2},
+                                        {3, -1}, {4, 3}, {5, -1}};
+  const std::vector<Pair> inner_ci = {{0, 0}, {2, 2}, {3, 2}, {4, 3}};
+
+  run_case(JoinKind::kInner, false, str_sc, build_keys, false, false,
+           ValueType::kNull, true, inner_right, "skipped=no_probe_target");
+  run_case(JoinKind::kInner, true, str_sc, build_keys, false, false,
+           ValueType::kNull, true, inner_left, "skipped=no_probe_target");
+  run_case(JoinKind::kSemi, false, str_sc, build_keys, false, false,
+           ValueType::kNull, true, semi_right, "skipped=no_probe_target");
+  run_case(JoinKind::kAnti, false, str_sc, build_keys, false, false,
+           ValueType::kNull, true, anti_right, "skipped=no_probe_target");
+  run_case(JoinKind::kLeftOuter, false, str_sc, build_keys, false, false,
+           ValueType::kNull, true, left_right, "skipped=no_probe_target");
+  run_case(JoinKind::kRightOuter, false, str_sc, build_keys, false, false,
+           ValueType::kNull, true, right_right, "skipped=no_probe_target");
+  run_case(JoinKind::kFullOuter, false, str_sc, build_keys, false, false,
+           ValueType::kNull, true, full_right, "skipped=no_probe_target");
+  run_case(JoinKind::kInner, false, str_sc, {std::nullopt, std::nullopt}, false,
+           false, ValueType::kNull, true, {}, "skipped=no_probe_target");
+  run_case(JoinKind::kInner, false, str_sc, build_keys, true, false,
+           ValueType::kInt64, false, inner_right);
+  run_case(JoinKind::kInner, false, str_sc, build_keys, false, true,
+           ValueType::kNull, false, inner_right);
+  run_case(JoinKind::kInner, false, str_sc, build_keys, false, false,
+           ValueType::kInt64, false, inner_right);
+  run_case(JoinKind::kInner, false, ci_sc, build_keys, false, false,
+           ValueType::kNull, false, inner_ci);
+}
+
 }  // namespace
 }  // namespace tinylamb

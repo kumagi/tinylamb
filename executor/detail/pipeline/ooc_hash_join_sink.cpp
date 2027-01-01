@@ -8407,14 +8407,20 @@ bool CanUseDirectTupleBuild(const OocHashJoinContext& jc) noexcept {
   const auto& pcols = ProbeCols(spec);
   const Schema& bschema = BuildSchema(spec);
   const Schema& pschema = ProbeSchema(spec);
+  const bool has_rf_target = spec.runtime_filter_probe_target != nullptr ||
+                             !spec.runtime_filter_bindings.empty();
   const bool single_key_varchar_rf =
       bcols.size() == 1 && bcols[0] < bschema.ColumnCount() &&
       bschema.GetColumn(bcols[0]).Type() == ValueType::kVarChar &&
-      spec.runtime_filter_probe_type == ValueType::kVarChar;
+      (spec.runtime_filter_probe_type == ValueType::kVarChar ||
+       (!has_rf_target && spec.runtime_filter_probe_type == ValueType::kNull));
   // TupleDataCollection::AppendTile rejects collated/mixed/heterogeneous build
   // tiles, and collated probe tiles lazily demote build_tuples to a row index.
   // Single-key dynamic filters are only supported on build_tuples for VARCHAR
-  // (built via BuildStringRuntimeFilter in PublishDynamicFilters).
+  // (built via BuildStringRuntimeFilter in PublishDynamicFilters). When a
+  // single-key VARCHAR join has no probe target and an unset probe type,
+  // PublishDynamicFilters skips with no_probe_target (staying on direct tuples
+  // instead of forcing build_rows).
   if (jc.any_null_safe || jc.semi_intake_completed ||
       (spec.dynamic_filter && bcols.size() == 1 && !single_key_varchar_rf) ||
       CanUseColumnarBuild(jc)) {
