@@ -14942,7 +14942,7 @@ TEST(PipelineP3aTest, TlcsPinFastPathSupportsNumericUnsignedBytesAndCollated) {
         if (actual[c].IsNull()) {
           continue;
         }
-        EXPECT_EQ(actual[c].type, expected[i][c].type);
+        ASSERT_EQ(actual[c].type, expected[i][c].type);
         EXPECT_EQ(actual[c].IsUnsigned(), expected[i][c].IsUnsigned());
         EXPECT_EQ(actual[c].Collation(), expected[i][c].Collation());
         if (actual[c].type == ValueType::kNumeric) {
@@ -14953,6 +14953,8 @@ TEST(PipelineP3aTest, TlcsPinFastPathSupportsNumericUnsignedBytesAndCollated) {
           EXPECT_EQ(a.Scale(), e.Scale());
         } else if (actual[c].type == ValueType::kInt64) {
           EXPECT_EQ(actual[c].AsInt64(), expected[i][c].AsInt64());
+        } else if (actual[c].type == ValueType::kBytes) {
+          EXPECT_EQ(actual[c].AsBytesView(), expected[i][c].AsBytesView());
         } else {
           EXPECT_EQ(actual[c].AsStringView(), expected[i][c].AsStringView());
         }
@@ -15041,8 +15043,8 @@ TEST(PipelineP3aTest, TlcsPinFastPathSupportsNumericUnsignedBytesAndCollated) {
                           ConstantValueExp(Value("Alpha")));
   size_t bb_want = 0;
   for (const Row& r : expected) {
-    if (!r[5].IsNull() && r[5].AsStringView() == short_bytes &&
-        !r[7].IsNull() && r[7].AsStringView() == "Alpha") {
+    if (!r[5].IsNull() && r[5].AsBytesView() == short_bytes && !r[7].IsNull() &&
+        r[7].AsStringView() == "Alpha") {
       ++bb_want;
     }
   }
@@ -15052,7 +15054,9 @@ TEST(PipelineP3aTest, TlcsPinFastPathSupportsNumericUnsignedBytesAndCollated) {
   EXPECT_EQ(bb_got, bb_want);
   EXPECT_GT(bb_want, 0U);
   for (const Row& r : bb_rows) {
-    EXPECT_EQ(r[5].AsStringView(), short_bytes);
+    ASSERT_EQ(r[5].type, ValueType::kBytes);
+    EXPECT_EQ(r[5].AsBytesView(), short_bytes);
+    ASSERT_EQ(r[7].type, ValueType::kVarChar);
     EXPECT_EQ(r[7].AsStringView(), "Alpha");
   }
 
