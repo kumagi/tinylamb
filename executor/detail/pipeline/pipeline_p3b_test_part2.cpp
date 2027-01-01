@@ -720,7 +720,8 @@ TEST(PipelineP3bTest,
   }
 
   // C7 & C10: Non-spill-capable plan forced by plan budget / tight B_op still
-  // spills cleanly via ExternalSorter AND preserves input row order.
+  // spills cleanly via ExternalSorter AND preserves input row order when
+  // requested via preserve_input_order=true.
   {
     TestKnobsGuard large_op(size_t{64} << 20);
     std::vector<Row> rev_input = input;
@@ -731,7 +732,7 @@ TEST(PipelineP3bTest,
         in_schema + Schema("ord_out", {Column("rn", ValueType::kInt64)});
     auto sink = std::make_shared<OocWindowSink>(
         in_schema, ord_schema, ord_out,
-        /*preserve_input_order=*/false,
+        /*preserve_input_order=*/true,
         /*spill_capable_plan=*/false,
         /*plan_memory_budget_bytes=*/64ULL << 10);
     Status st;

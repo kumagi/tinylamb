@@ -3708,5 +3708,191 @@ TEST_F(ParallelPartitionWindowTest, ParallelRankingTopKCombineAndFinalize) {
   }
 }
 
+TEST_F(ParallelPartitionWindowTest,
+       OrderContractUsesPreserveInputOrderAcrossNonSpillCapablePlans) {
+  auto make_sink = [&](const std::shared_ptr<WindowFunctionCallExpression>& w,
+                       bool preserve_order, bool spill_capable,
+                       bool partition_ordered,
+                       size_t budget = size_t{64} << 20) {
+    return std::make_unique<OocWindowSink>(
+        input_schema_,
+        input_schema_ + Schema("", {Column("o", ValueType::kInt64)}),
+        std::vector<NamedExpression>{{"o", w}}, preserve_order, spill_capable,
+        budget, partition_ordered);
+  };
+  const auto partitioned =
+      MakePartitionWindow("ROW_NUMBER", "", "g", true, std::nullopt);
+  auto unpartitioned =
+      MakePartitionWindow("ROW_NUMBER", "", "g", true, std::nullopt);
+  unpartitioned->partition_by.clear();
+
+  EXPECT_TRUE(
+      make_sink(partitioned, false, false, false)->SupportsParallelConsume());
+  EXPECT_TRUE(
+      make_sink(partitioned, false, false, true)->SupportsParallelConsume());
+  EXPECT_TRUE(
+      make_sink(unpartitioned, false, false, false)->SupportsParallelConsume());
+  EXPECT_TRUE(
+      make_sink(unpartitioned, false, false, true)->SupportsParallelConsume());
+  EXPECT_FALSE(
+      make_sink(partitioned, true, false, false)->SupportsParallelConsume());
+  EXPECT_FALSE(
+      make_sink(partitioned, true, false, true)->SupportsParallelConsume());
+  EXPECT_FALSE(
+      make_sink(unpartitioned, true, false, false)->SupportsParallelConsume());
+  EXPECT_FALSE(
+      make_sink(unpartitioned, true, false, true)->SupportsParallelConsume());
+
+  std::vector<Row> rows = MakeRows(400);
+  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+    const int64_t ga = a[1].IsNull() ? -1 : a[1].AsInt64();
+    const int64_t gb = b[1].IsNull() ? -1 : b[1].AsInt64();
+    if (ga != gb) return ga < gb;
+    return a[0].AsInt64() > b[0].AsInt64();
+  });
+  auto id_and_rn = [](const std::vector<Row>& rs) {
+    std::vector<std::pair<int64_t, int64_t>> out;
+    out.reserve(rs.size());
+    for (const Row& r : rs) {
+      out.emplace_back(r[0].AsInt64(), r[6].AsInt64());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  auto run_case = [&](bool preserve_order, bool partition_ordered,
+                      size_t workers, bool spill, bool* out_spilled,
+                      uint64_t* out_streamed) -> StatusOr<std::vector<Row>> {
+    const size_t budget = spill ? (size_t{48} << 10) : (size_t{64} << 20);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_RETURN(QueryMemoryGrant, grant,
+                     coord.AcquireGrant(size_t{64} << 20));
+    OocQueryMetrics metrics;
+    PipelineContext ctx(context_.get(), std::move(grant), workers);
+    OocQueryScope scope(&metrics, &ctx.grant);
+    ctx.permitted_dop = workers;
+    std::vector<Row> out;
+    {
+      auto sink = make_sink(partitioned, preserve_order,
+                            /*spill_capable=*/false, partition_ordered, budget);
+      EXPECT_EQ(sink->SupportsParallelConsume(), !preserve_order);
+      RETURN_IF_FAIL(sink->Init(&ctx, workers));
+      constexpr size_t kChunk = 64;
+      const size_t chunks = (rows.size() + kChunk - 1) / kChunk;
+      if (workers > 1 && !preserve_order) {
+        std::vector<Status> statuses(workers, Status::kSuccess);
+        RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+          TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+          for (size_t c = w; c < chunks; c += workers) {
+            const size_t off = c * kChunk;
+            const size_t cnt = std::min(kChunk, rows.size() - off);
+            DataChunk chunk(input_schema_, cnt);
+            for (size_t i = 0; i < cnt; ++i) chunk.Append(rows[off + i]);
+            arena.Reset();
+            TileView tile;
+            Status st = TileViewFromDataChunk(chunk, arena, &tile);
+            if (st.ok()) st = sink->ConsumeTile(&ctx, w, tile);
+            if (st.ok() && spill && w == 0 && c == 0) {
+              st = sink->OnSpillRequested(&ctx, 0);
+            }
+            if (!st.ok()) {
+              statuses[w] = st;
+              return;
+            }
+          }
+        }));
+        for (const Status& st : statuses) RETURN_IF_FAIL(st);
+      } else {
+        TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+        for (size_t c = 0; c < chunks; ++c) {
+          const size_t off = c * kChunk;
+          const size_t cnt = std::min(kChunk, rows.size() - off);
+          DataChunk chunk(input_schema_, cnt);
+          for (size_t i = 0; i < cnt; ++i) chunk.Append(rows[off + i]);
+          arena.Reset();
+          TileView tile;
+          RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+          RETURN_IF_FAIL(sink->ConsumeTile(&ctx, 0, tile));
+          if (spill && c == 1) {
+            RETURN_IF_FAIL(sink->OnSpillRequested(&ctx));
+          }
+        }
+      }
+      RETURN_IF_FAIL(sink->Combine(&ctx));
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                       sink->Finalize(&ctx));
+      RETURN_IF_FAIL(src->Open(&ctx));
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView batch;
+      while (true) {
+        batch.Reset();
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got, src->NextTile(&ctx, arena, &batch, 64));
+        if (!got) break;
+        for (uint32_t r = 0; r < batch.Size(); ++r) {
+          out.push_back(batch.RowAt(r));
+        }
+      }
+      *out_spilled = sink->Spilled();
+      *out_streamed = sink->StreamedPartitionCount();
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+    return out;
+  };
+
+  bool ref_spilled = false;
+  uint64_t ref_streamed = 0;
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref,
+                        run_case(/*preserve_order=*/true,
+                                 /*partition_ordered=*/false, /*workers=*/1,
+                                 /*spill=*/false, &ref_spilled, &ref_streamed));
+  const auto expected = id_and_rn(ref);
+  ASSERT_EQ(ref.size(), rows.size());
+
+  // Unordered non-spill-capable plans stay parallel-eligible with exact
+  // multiset parity in memory and on spill (no wasted restore sort).
+  for (const bool partition_ordered : {false, true}) {
+    for (const bool spill : {false, true}) {
+      bool spilled = false;
+      uint64_t streamed = 99;
+      ASSIGN_OR_ASSERT_FAIL(
+          std::vector<Row>, actual,
+          run_case(/*preserve_order=*/false, partition_ordered, /*workers=*/4,
+                   spill, &spilled, &streamed));
+      EXPECT_EQ(id_and_rn(actual), expected)
+          << "preserve=false partition_ordered=" << partition_ordered
+          << " spill=" << spill;
+      EXPECT_EQ(streamed, 0U);
+      if (spill) EXPECT_TRUE(spilled);
+    }
+  }
+
+  // Ordered non-spill-capable plans stay serial even with workers=4 and
+  // preserve exact input row order in memory and on spill.
+  for (const bool partition_ordered : {false, true}) {
+    for (const bool spill : {false, true}) {
+      bool spilled = false;
+      uint64_t streamed = 99;
+      ASSIGN_OR_ASSERT_FAIL(
+          std::vector<Row>, actual,
+          run_case(/*preserve_order=*/true, partition_ordered, /*workers=*/4,
+                   spill, &spilled, &streamed));
+      ASSERT_EQ(actual.size(), rows.size());
+      for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(actual[i][0], rows[i][0])
+            << "preserve=true partition_ordered=" << partition_ordered
+            << " spill=" << spill << " row=" << i;
+      }
+      EXPECT_EQ(id_and_rn(actual), expected);
+      if (spill) EXPECT_TRUE(spilled);
+      if (partition_ordered) {
+        EXPECT_GT(streamed, 0U);
+      } else {
+        EXPECT_EQ(streamed, 0U);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

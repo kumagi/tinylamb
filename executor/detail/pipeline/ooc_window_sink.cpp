@@ -9713,14 +9713,16 @@ bool OocWindowSink::SupportsParallelPartitionConsume() const noexcept {
   // unpartitioned windows leave `partition_spill_ok_` false (spilling to
   // `ExternalSorter` via `CombineWindowWorkers`) and finalize after `Combine`
   // via `TryFinalizeTupleWindow` or the OOC sorter chain. Arrival order across
-  // workers is arbitrary, so only a consumer that requires preserving input
-  // order stays serial; when `input_partition_ordered_` is set without
-  // `preserve_input_order_`, `Init()` picks parallel tuple consumption for
-  // `worker_count > 1` (not relying on arrival partition clustering) and keeps
-  // `partition_stream_mode_` for `worker_count == 1`. A worker that leaves the
-  // tuple path evaluates computed PARTITION BY / ORDER BY keys on its own
-  // thread, so those must be pure (no subquery needs the caller's evaluation
-  // context).
+  // workers is arbitrary, so only `preserve_input_order_` forces serial
+  // consume (matching `Finalize()`'s `restore_order`,
+  // `FlushCurrentStreamPartition()`'s `need_restore`,
+  // `SupportsParallelConsume()`, and `HighProgram::AnalyzeOrder`). When
+  // `input_partition_ordered_` is set without `preserve_input_order_`, `Init()`
+  // picks parallel tuple consumption for `worker_count > 1` (not relying on
+  // arrival partition clustering) and keeps `partition_stream_mode_` for
+  // `worker_count == 1`. A worker that leaves the tuple path evaluates computed
+  // PARTITION BY / ORDER BY keys on its own thread, so those must be pure (no
+  // subquery needs the caller's evaluation context).
   if (preserve_input_order_ || ranking_limit_.has_value() || outputs_.empty() ||
       !ooc::TupleRowLayout::CanRepresent(input_schema_)) {
     return false;
@@ -10656,7 +10658,7 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
 
   const SpecGroup& last_group = groups_.back();
   const bool need_restore =
-      (preserve_input_order_ || !spill_capable_plan_) &&
+      preserve_input_order_ &&
       (groups_.size() > 1 || !last_group.order_by.empty());
   std::unique_ptr<ExternalSorter> pre_restore_sorter;
   if (need_restore && groups_.size() >= 2 &&
@@ -17662,8 +17664,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
   const bool maybe_reordered = groups_.size() > 1 ||
                                !last_group.partition_by.empty() ||
                                !last_group.order_by.empty();
-  const bool restore_order =
-      (preserve_input_order_ || !spill_capable_plan_) && maybe_reordered;
+  const bool restore_order = preserve_input_order_ && maybe_reordered;
   std::unique_ptr<ExternalSorter> pre_restore_sorter;
   if (restore_order && groups_.size() >= 2 &&
       CanReusePartitionPrefix(groups_[groups_.size() - 2], last_group,
