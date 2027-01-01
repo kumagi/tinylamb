@@ -3877,5 +3877,33 @@ TEST_F(SelectRewritesTest, UnionBranchRestrictionRefusesThrowingOperandTypes) {
   }
 }
 
+TEST_F(SelectRewritesTest, GroupedUnionRestrictionRefusesOrderedBody) {
+  SqlEngine engine(*db_);
+  for (const char* ddl : {"CREATE TABLE ob1 (k INT64, v INT64);",
+                          "CREATE TABLE ob2 (k INT64, v INT64);"}) {
+    auto res = engine.Execute(*ctx_, ddl);
+    ASSERT_TRUE(res.HasValue()) << ddl;
+    res.Value().Drain();
+  }
+  const auto pushes = [&](const std::string& order_by) -> size_t {
+    const std::string sql =
+        "WITH c AS (SELECT u.k, MAX(u.v) AS m FROM (SELECT k, v FROM ob1 "
+        "UNION ALL SELECT k, v FROM ob2) u GROUP BY u.k" +
+        order_by +
+        ") SELECT a.m FROM c a, c b WHERE a.k = b.k AND a.k = 1 AND b.k = 2";
+    auto stmt = ParseSelect(sql);
+    EXPECT_NE(stmt, nullptr) << sql;
+    return stmt ? PushSharedCteRestrictions(stmt.get(), *ctx_) : 0U;
+  };
+
+  const size_t unordered = pushes("");
+  const size_t raising_order = pushes(" ORDER BY 1 / MAX(u.v)");
+  const size_t volatile_order = pushes(" ORDER BY RAND()");
+
+  EXPECT_EQ(unordered, 1U);
+  EXPECT_EQ(raising_order, 0U);
+  EXPECT_EQ(volatile_order, 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

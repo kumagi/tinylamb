@@ -2778,7 +2778,7 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       const bool allow_self_setop = (!use_tree && bi == 0);
       if (br->Sources().empty() || br->IsGroupAll() ||
           !br->GroupingSets().empty() || !br->GroupingSetKeys().empty() ||
-          br->SelectList().size() != ncols ||
+          br->SelectList().size() != ncols || !br->OrderBy().empty() ||
           !IsSimpleBlock(*br, true, false, false, allow_self_setop)) {
         return false;
       }
@@ -2840,6 +2840,12 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       branch_types.push_back(std::move(lookup));
     }
     if (grouped_body != nullptr) {
+      // Without LIMIT an ORDER BY only sorts, yet it still evaluates its keys
+      // (possibly raising or volatile, possibly over output aliases) on every
+      // row or group the pushed restriction would prune.
+      if (!grouped_body->OrderBy().empty()) {
+        return false;
+      }
       const Str& dalias = grouped_body->Sources().front().alias;
       std::unordered_map<Str, BranchScalarType> out_types;
       StrSet seen_out, dup_out;
