@@ -15891,5 +15891,200 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
 }
 
+TEST(
+    PipelineP3bTest,
+    Exec01ParallelPartitionWisePropagatesMergedSkewFallbackWithoutWastedSplits) {
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+  const size_t par_dop = ParallelWorkerCount(4);
+  const Schema in_s(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema agg_s(
+      "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+
+  const std::string wide_pad(300, 'x');
+  auto run_pw = [&](const std::vector<Row>& rows, size_t dop,
+                    size_t part_budget, size_t grant_bytes,
+                    std::shared_ptr<PipelinePartitionChain::Telemetry>* tel_out,
+                    size_t* factory_skew_count_out,
+                    size_t* input_par_workers_out) {
+    auto tel = std::make_shared<PipelinePartitionChain::Telemetry>();
+    auto chain = std::make_shared<PipelinePartitionChain>();
+    chain->stage_begin = 0;
+    chain->stage_end = 2;
+    chain->input_schema = in_s;
+    chain->key_spec = {
+        PartitionKeyColumn{.slot = 0, .type = ValueType::kInt64}};
+    chain->only_when_constrained = false;
+    chain->force_spill = true;
+    chain->max_depth = 4;
+    chain->partition_budget_bytes = part_budget;
+    chain->estimated_working_set_bytes = size_t{8} << 20;
+    chain->telemetry = tel;
+    std::atomic<size_t> factory_skew_seen{0};
+    chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool skew_fallback) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          if (skew_fallback) {
+            factory_skew_seen.fetch_add(1, std::memory_order_relaxed);
+          }
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<OocGroupAggSink>(
+                  in_s, std::vector<Expression>{ColumnValueExp("k")},
+                  std::vector<Expression>{AggregateExpressionExp(
+                      AggregationType::kSum, ColumnValueExp("v"))},
+                  agg_s, "Agg"));
+        });
+    chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<OocDistinctSink>(
+                  agg_s, std::vector<slot_t>{0, 1}, "Dist"));
+        });
+    auto in_src = std::make_shared<Exec01ParallelTestSource>(rows, dop);
+    auto s0_out = std::make_shared<DeferredPipelineSource>("s0");
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = agg_s;
+    g.requested_dop = dop;
+    g.estimated_grant_bytes = grant_bytes;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "S0",
+        .source = in_src,
+        .output_binding = s0_out,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "S1",
+        .source = s0_out,
+    });
+    g.partition_chains.push_back(chain);
+    EXPECT_EQ(g.Verify(), Status::kSuccess);
+    std::optional<TestKnobsGuard> guard;
+    if (grant_bytes > 0) {
+      guard.emplace(grant_bytes, /*always_spill=*/false);
+    }
+    PipelineExecutor exec(nullptr, std::move(g));
+    const auto out = DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    if (tel_out != nullptr) *tel_out = tel;
+    if (factory_skew_count_out != nullptr) {
+      *factory_skew_count_out =
+          factory_skew_seen.load(std::memory_order_relaxed);
+    }
+    if (input_par_workers_out != nullptr) {
+      *input_par_workers_out =
+          in_src->opened_parallel_workers.load(std::memory_order_relaxed);
+    }
+    return Exec01SortedStrings(out);
+  };
+
+  // Case 1: One worker's shard exceeds `worker_budget` (~330 KiB > 256 KiB),
+  // but the merged bucket fits `budget` (1 MiB): must NOT spuriously set
+  // `skew_fallback`.
+  {
+    std::vector<Row> fitting_rows;
+    fitting_rows.reserve(5120);
+    for (int64_t i = 0; i < 1024; ++i) {
+      fitting_rows.push_back(
+          Row({Value(int64_t{42}), Value(i), Value(std::string(wide_pad))}));
+    }
+    for (int64_t i = 0; i < 4096; ++i) {
+      fitting_rows.push_back(Row({Value((i % 63) + 1), Value(i),
+                                  Value("small_" + std::to_string(i))}));
+    }
+    const auto ref = run_pw(fitting_rows, 1, size_t{1} << 20, size_t{4} << 20,
+                            nullptr, nullptr, nullptr);
+    std::shared_ptr<PipelinePartitionChain::Telemetry> par_tel;
+    size_t factory_skew_count = 0;
+    size_t input_par_workers = 0;
+    const auto par =
+        run_pw(fitting_rows, par_dop, size_t{1} << 20, size_t{4} << 20,
+               &par_tel, &factory_skew_count, &input_par_workers);
+    EXPECT_EQ(par, ref);
+    ASSERT_NE(par_tel, nullptr);
+    EXPECT_EQ(par_tel->partitions_released.load(),
+              par_tel->partitions_executed.load());
+    if (par_dop >= 2) {
+      EXPECT_GE(input_par_workers, 2U);
+      EXPECT_EQ(par_tel->skew_splits.load(), 0U);
+      EXPECT_EQ(par_tel->max_depth_observed.load(), 0U);
+      EXPECT_EQ(par_tel->skew_fallbacks.load(), 0U);
+      EXPECT_EQ(factory_skew_count, 0U);
+    }
+  }
+
+  // Case 2: Heavy-hitter bucket exceeds merged `budget` (1 MiB): must set
+  // `skew_fallback = true` once for the merged group without wasted depth>0
+  // per-worker splits.
+  {
+    std::vector<Row> skew_rows;
+    skew_rows.reserve(6000);
+    for (int64_t i = 0; i < 5000; ++i) {
+      skew_rows.push_back(
+          Row({Value(int64_t{42}), Value(i), Value(std::string(wide_pad))}));
+    }
+    for (int64_t i = 0; i < 1000; ++i) {
+      skew_rows.push_back(Row({Value((i % 63) + 1), Value(i),
+                               Value("small_" + std::to_string(i))}));
+    }
+    const auto ref = run_pw(skew_rows, 1, size_t{1} << 20, size_t{4} << 20,
+                            nullptr, nullptr, nullptr);
+    ASSERT_EQ(ref.size(), 63U);
+    std::shared_ptr<PipelinePartitionChain::Telemetry> par_tel;
+    size_t factory_skew_count = 0;
+    size_t input_par_workers = 0;
+    const auto par =
+        run_pw(skew_rows, par_dop, size_t{1} << 20, size_t{4} << 20, &par_tel,
+               &factory_skew_count, &input_par_workers);
+    EXPECT_EQ(par, ref);
+    ASSERT_NE(par_tel, nullptr);
+    EXPECT_EQ(par_tel->partitions_released.load(),
+              par_tel->partitions_executed.load());
+    if (par_dop >= 2) {
+      EXPECT_GE(input_par_workers, 2U);
+      EXPECT_EQ(par_tel->skew_splits.load(), 0U);
+      EXPECT_EQ(par_tel->max_depth_observed.load(), 0U);
+      EXPECT_EQ(par_tel->skew_fallbacks.load(), 1U);
+      EXPECT_EQ(factory_skew_count, 1U);
+    }
+  }
+
+  // Case 3: Cross-worker merged skew where each worker's shard fits
+  // `worker_budget` (64 KiB) while the merged bucket exceeds `budget`
+  // (256 KiB): exercises the `any_leaf_skew == 0` merged-skew promotion path.
+  const size_t par_dop8 = ParallelWorkerCount(8);
+  if (par_dop8 >= 5) {
+    std::vector<Row> merged_skew_rows;
+    merged_skew_rows.reserve(8192);
+    for (int64_t i = 0; i < 8192; ++i) {
+      if (i % 8 == 0) {
+        merged_skew_rows.push_back(
+            Row({Value(int64_t{42}), Value(i), Value(std::string(wide_pad))}));
+      } else {
+        merged_skew_rows.push_back(
+            Row({Value((i % 63) + 1), Value(i), Value(std::string("s"))}));
+      }
+    }
+    const auto ref = run_pw(merged_skew_rows, 1, size_t{256} << 10, 0, nullptr,
+                            nullptr, nullptr);
+    std::shared_ptr<PipelinePartitionChain::Telemetry> par_tel;
+    size_t factory_skew_count = 0;
+    size_t input_par_workers = 0;
+    const auto par = run_pw(merged_skew_rows, par_dop8, size_t{256} << 10, 0,
+                            &par_tel, &factory_skew_count, &input_par_workers);
+    EXPECT_EQ(par, ref);
+    ASSERT_NE(par_tel, nullptr);
+    EXPECT_GE(input_par_workers, 5U);
+    EXPECT_EQ(par_tel->skew_splits.load(), 0U);
+    EXPECT_EQ(par_tel->max_depth_observed.load(), 0U);
+    EXPECT_EQ(par_tel->skew_fallbacks.load(), 1U);
+    EXPECT_EQ(factory_skew_count, 1U);
+  }
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
+}
+
 }  // namespace
 }  // namespace tinylamb

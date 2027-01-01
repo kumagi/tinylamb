@@ -4659,19 +4659,21 @@ class PartitionWiseChainSource final : public PipelineSource {
       for (const auto& op : input_ops_) op->MarkObservedStarted();
 
       std::vector<PartitionLeafSet> worker_leaves(part_dop);
-      std::vector<uint64_t> worker_fallbacks(part_dop, 0);
-      std::vector<uint32_t> worker_max_depth(part_dop, 0);
       std::atomic<bool> any_exhausted{false};
       std::atomic<uint64_t> observed_rows{0};
 
       const Status par_st = RunScopedParallelBranches(
           ctx, part_dop, "PartitionWiseChainSource partition worker failed",
           [&](size_t w) -> Status {
+            // Parallel workers merge leaves back by `root_bucket` below, so
+            // disable per-worker recursive sub-splits (`max_depth = 0`) to
+            // avoid wasted split I/O and propagate `skew_fallback` from the
+            // merged bucket size.
             RecursivePartitioner::Options opts{
                 .spill_store = &ctx->spill_store,
                 .memory_budget_bytes = worker_budget,
                 .grant = &ctx->grant,
-                .max_depth = chain_->max_depth,
+                .max_depth = 0,
                 .force_spill = true,
                 .fixed_root_fanout_bits = fanout_bits,
                 .initial_bit_offset = 0,
@@ -4734,8 +4736,6 @@ class PartitionWiseChainSource final : public PipelineSource {
               worker_leaves[w].DropAll();
               return fin_st;
             }
-            worker_fallbacks[w] = partitioner.SkewFallbackCount();
-            worker_max_depth[w] = partitioner.MaxObservedDepth();
             return Status::kSuccess;
           });
       if (!par_st.ok()) {
@@ -4755,26 +4755,11 @@ class PartitionWiseChainSource final : public PipelineSource {
       input_source_.reset();
       total_input_rows = observed_rows.load(std::memory_order_relaxed);
 
-      uint64_t total_fallbacks = 0;
-      uint32_t max_depth = 0;
       for (size_t w = 0; w < part_dop; ++w) {
-        total_fallbacks += worker_fallbacks[w];
-        max_depth = std::max(max_depth, worker_max_depth[w]);
         RETURN_IF_FAIL(leaves_.AdoptFrom(std::move(worker_leaves[w])));
       }
-      if (chain_->telemetry) {
-        uint64_t splits = 0;
-        for (const auto& leaf : leaves_.leaves) {
-          if (leaf.depth > 0) ++splits;
-        }
-        chain_->telemetry->skew_splits.fetch_add(splits,
-                                                 std::memory_order_relaxed);
-        chain_->telemetry->skew_fallbacks.fetch_add(total_fallbacks,
-                                                    std::memory_order_relaxed);
-        UpdateMax(chain_->telemetry->max_depth_observed,
-                  static_cast<uint64_t>(max_depth));
-      }
       std::vector<PartitionGroup> buckets(fanout);
+      std::vector<uint8_t> any_leaf_skew(fanout, 0);
       for (size_t b = 0; b < fanout; ++b) buckets[b].partition_id = b;
       for (size_t i = 0; i < leaves_.leaves.size(); ++i) {
         const auto& leaf = leaves_.leaves[i];
@@ -4790,12 +4775,26 @@ class PartitionWiseChainSource final : public PipelineSource {
         PartitionGroup& g = buckets[leaf.root_bucket];
         g.leaf_indices.push_back(i);
         g.total_bytes += leaf.estimated_bytes;
-        g.skew_fallback = g.skew_fallback || leaf.skew_fallback;
-      }
-      for (auto& g : buckets) {
-        if (!g.leaf_indices.empty()) {
-          groups_.push_back(std::move(g));
+        if (leaf.skew_fallback) {
+          any_leaf_skew[leaf.root_bucket] = 1;
         }
+      }
+      uint64_t merged_skew_fallbacks = 0;
+      for (size_t b = 0; b < fanout; ++b) {
+        PartitionGroup& g = buckets[b];
+        if (g.leaf_indices.empty()) continue;
+        g.skew_fallback = (budget > 0 && g.total_bytes > budget);
+        if (g.skew_fallback) {
+          if (any_leaf_skew[b] == 0) {
+            ProcessMemoryBudget::Global().RecordSkewFallback();
+          }
+          ++merged_skew_fallbacks;
+        }
+        groups_.push_back(std::move(g));
+      }
+      if (chain_->telemetry && merged_skew_fallbacks > 0) {
+        chain_->telemetry->skew_fallbacks.fetch_add(merged_skew_fallbacks,
+                                                    std::memory_order_relaxed);
       }
       std::sort(groups_.begin(), groups_.end(),
                 [](const PartitionGroup& a, const PartitionGroup& b) noexcept {
