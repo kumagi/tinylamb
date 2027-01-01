@@ -13674,8 +13674,7 @@ double EstimateEagerFinalAggOverhead(const Plan& in, double final_groups,
       pp->Left() == nullptr || pp->Right() == nullptr) {
     return 0.0;
   }
-  const bool effective_df = pp->PrefersDynamicFilter() &&
-                            pp->GetHashJoinMode() != HashJoinMode::kHybrid;
+  const bool effective_df = pp->PrefersDynamicFilter();
   const bool build_left = pp->BuildLeft();
   const double fin_bytes = std::max(1.0, final_groups) * group_bytes;
   const double fin_l1 =
@@ -13746,6 +13745,78 @@ double EstimateEagerFinalAggOverhead(const Plan& in, double final_groups,
     }
   }
   return (std::isfinite(overhead) && overhead > 0.0) ? overhead : 0.0;
+}
+
+// Mirrors `FusedMapPlan::kMaxFusedStarGroups` and `plan.has_numeric` bailout
+// in `OocGroupAggSink::TryConsumeStarProbeLeaf` (`ooc_group_agg_sink.cpp`)
+// without adding an upward `plan -> executor` edge.
+constexpr double kMaxFusedStarGroups = 256.0;
+
+bool SupportsFusedStarGroupAgg(const Exprs& gkeys, const NEs& targets,
+                               const Schema& csc) {
+  for (const Expr& k : gkeys) {
+    if (!IsCol(k)) {
+      return false;
+    }
+    const int off = csc.Offset(AsCol(k));
+    if (off < 0 || csc.GetColumn(ToSz(off)).Type() == VT::kNumeric) {
+      return false;
+    }
+  }
+  size_t visited = 0;
+  constexpr size_t kMaxVisitedNodes = 256;
+  std::vector<Expr> stack;
+  for (const NE& t : targets) {
+    if (!t.expression || !HasAgg(t.expression)) {
+      continue;
+    }
+    stack.clear();
+    stack.push_back(t.expression);
+    while (!stack.empty()) {
+      if (++visited > kMaxVisitedNodes) {
+        return false;
+      }
+      const Expr cur = std::move(stack.back());
+      stack.pop_back();
+      if (!cur) {
+        continue;
+      }
+      if (cur->Type() == TT::kAggregateExp) {
+        const auto& ag = cur->AsAggregateExpression();
+        const bool is_count_star =
+            ag.GetType() == AggregationType::kCount &&
+            (!ag.Child() ||
+             (IsCol(ag.Child()) && AsCol(ag.Child()).name == "*"));
+        if (is_count_star || !ag.Child()) {
+          continue;
+        }
+        const std::optional<VT> vt =
+            TryResolveAggChildValueType(ag.Child(), csc);
+        if (!vt.has_value() || *vt == VT::kNumeric) {
+          return false;
+        }
+        stack.push_back(ag.Child());
+        continue;
+      }
+      if (cur->Type() == TT::kColumnValue) {
+        const int off = csc.Offset(AsCol(cur));
+        if (off < 0 || csc.GetColumn(ToSz(off)).Type() == VT::kNumeric) {
+          return false;
+        }
+        continue;
+      }
+      if (cur->Type() == TT::kConstantValue &&
+          AsConst(cur).type == VT::kNumeric) {
+        return false;
+      }
+      for (const Expr& ch : ExpressionChildren(cur)) {
+        if (ch) {
+          stack.push_back(ch);
+        }
+      }
+    }
+  }
+  return true;
 }
 
 Alts ImplAggregation(const RuleArgs& a) {
@@ -14008,7 +14079,9 @@ Alts ImplAggregation(const RuleArgs& a) {
     if (try_star_fusion && measured_stats && !is_eager_pre_agg &&
         !is_eager_final_agg && partial_state_aggs == 0 &&
         partial_consume_aggs == 0 && bounded_groups > 0.0 &&
-        table_bytes <= kAggL2CacheBytes && AllScalarGroupKeyCols(gkeys, csc)) {
+        bounded_groups <= kMaxFusedStarGroups &&
+        table_bytes <= kAggL2CacheBytes && AllScalarGroupKeyCols(gkeys, csc) &&
+        SupportsFusedStarGroupAgg(gkeys, targets, csc)) {
       if (const size_t star_hops = CountStarJoinHops(in); star_hops >= 2) {
         used_group_join_or_sd = true;
         agg_cpu *= (star_hops == 2 ? 0.85 : 0.78);
@@ -14212,7 +14285,7 @@ Alts ImplAggregation(const RuleArgs& a) {
           // parallel `agg_dfac`) and add the outer reordering ProjectionPlan.
           const double scost =
               ((rows * 0.8 * row_unit) + state_codec + partial_decode) + carg +
-              proj_cost;
+              proj_cost + eager_final_cost;
           Alt salt = MkAlt(std::move(wrapped), scost, emit_rows);
           salt.cost_breakdown = {.startup = 0.0, .total = scost, .cpu = scost};
           alts.push_back(std::move(salt));

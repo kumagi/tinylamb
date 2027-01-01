@@ -2388,4 +2388,217 @@ TEST_F(AggregateShapeTest, PermutedStreamAggregateIsNotScaledByParallelDop) {
   EXPECT_GT(*permuted_stream_cost, *in_order_stream_cost);
 }
 
+TEST_F(AggregateShapeTest,
+       StarFusionDiscountRespectsGroupCapAndNumericExclusion) {
+  const std::string sfx = RandomString();
+  const std::string f_name = "sf_f_" + sfx;
+  const std::string d1_name = "sf_d1_" + sfx;
+  const std::string d2_name = "sf_d2_" + sfx;
+  TransactionContext tx = database_->BeginContext();
+  const Schema fsc(
+      f_name,
+      {Column("d1_id", ValueType::kInt64), Column("d2_id", ValueType::kInt64),
+       Column("k_256", ValueType::kInt64), Column("k_257", ValueType::kInt64),
+       Column("k_num", ValueType::kNumeric), Column("v_i64", ValueType::kInt64),
+       Column("v_num", ValueType::kNumeric)});
+  const Schema d1sc(d1_name, {Column("d1_pk", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey))});
+  const Schema d2sc(d2_name, {Column("d2_pk", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey))});
+  ASSIGN_OR_ASSERT_FAIL(Table, ft, database_->CreateTable(tx, fsc));
+  ASSIGN_OR_ASSERT_FAIL(Table, d1t, database_->CreateTable(tx, d1sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, d2t, database_->CreateTable(tx, d2sc));
+  ASSERT_SUCCESS(tx.PreCommit());
+
+  auto make_stats = [](const Schema& sc, size_t rows,
+                       const std::vector<size_t>& ndvs) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows, 0,
+                                               ndvs[i], {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols), /*layout_generation=*/1,
+              /*is_measured=*/true);
+    return ts;
+  };
+  constexpr size_t kFactRows = 100000;
+  constexpr size_t kDimRows = 1000;
+  constexpr size_t kBudgetBytes = size_t{64} << 20;
+  const TableStatistics f_stats =
+      make_stats(fsc, kFactRows,
+                 {kDimRows, kDimRows, 256, 257, 200, kFactRows, kFactRows});
+  const TableStatistics d1_stats = make_stats(d1sc, kDimRows, {kDimRows});
+  const TableStatistics d2_stats = make_stats(d2sc, kDimRows, {kDimRows});
+  const Plan f_scan = std::make_shared<FullScanPlan>(ft, f_stats);
+  const Plan d1_scan = std::make_shared<FullScanPlan>(d1t, d1_stats);
+  const Plan d2_scan = std::make_shared<FullScanPlan>(d2t, d2_stats);
+
+  auto make_hash_join = [&](const std::vector<std::string>& lrels,
+                            const std::string& rrel, const Plan& left,
+                            const Plan& right, const std::string& lcol,
+                            const std::string& rcol) -> Plan {
+    cascades::Memo memo;
+    const cascades::GroupId gl = memo.Build(lrels);
+    const cascades::GroupId gr = memo.Build({rrel});
+    std::vector<std::string> all_rels = lrels;
+    all_rels.push_back(rrel);
+    const cascades::GroupId gj = memo.Build(all_rels);
+    const LogicalExpression le{
+        .operation = LogicalOperator::kJoin,
+        .children = {gl, gr},
+        .predicate = BinaryExpressionExp(
+            ColumnValueExp(ColumnName(f_name, lcol)), BinaryOperation::kEquals,
+            ColumnValueExp(ColumnName(rrel, rcol)))};
+    RuleContext rctx = RuleContext::Empty();
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = kBudgetBytes;
+    const auto alts =
+        RuleByName("hash_join")
+            .Apply(memo, gj, le,
+                   {BestPlan{.plan = left,
+                             .estimated_rows = static_cast<double>(kFactRows),
+                             .group = gl},
+                    BestPlan{.plan = right,
+                             .estimated_rows = static_cast<double>(kDimRows),
+                             .group = gr}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts.empty() ? Plan{} : alts.front().plan;
+  };
+  const Plan j1 =
+      make_hash_join({f_name}, d1_name, f_scan, d1_scan, "d1_id", "d1_pk");
+  const Plan j2 =
+      make_hash_join({f_name, d1_name}, d2_name, j1, d2_scan, "d2_id", "d2_pk");
+  ASSERT_NE(j1, nullptr);
+  ASSERT_NE(j2, nullptr);
+
+  auto agg_cost = [&](const std::vector<std::string>& rels, const Plan& child,
+                      const std::string& key_col, AggregationType at,
+                      const char* val_col) -> double {
+    cascades::Memo memo;
+    const cascades::GroupId gc = memo.Build(rels);
+    const cascades::GroupId ga = memo.EnsureDerivedGroup(rels, "agg");
+    const Expression gk = ColumnValueExp(ColumnName(f_name, key_col));
+    const Expression arg = val_col == nullptr
+                               ? Expression{}
+                               : ColumnValueExp(ColumnName(f_name, val_col));
+    const LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gc},
+        .target_list = {NamedExpression("k", gk),
+                        NamedExpression("a", AggregateExpressionExp(at, arg))},
+        .grouping_sets = {gk}};
+    RuleContext rctx = RuleContext::Empty();
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = kBudgetBytes;
+    const auto alts =
+        RuleByName("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{.plan = child,
+                             .estimated_rows = static_cast<double>(kFactRows),
+                             .group = gc}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts.empty() ? -1.0 : alts.front().local_cost;
+  };
+  const std::vector<std::string> r1{f_name, d1_name};
+  const std::vector<std::string> r2{f_name, d1_name, d2_name};
+
+  const double ok_1h =
+      agg_cost(r1, j1, "k_256", AggregationType::kSum, "v_i64");
+  const double ok_2h =
+      agg_cost(r2, j2, "k_256", AggregationType::kSum, "v_i64");
+  const double over_cap_1h =
+      agg_cost(r1, j1, "k_257", AggregationType::kSum, "v_i64");
+  const double over_cap_2h =
+      agg_cost(r2, j2, "k_257", AggregationType::kSum, "v_i64");
+  const double num_agg_1h =
+      agg_cost(r1, j1, "k_256", AggregationType::kSum, "v_num");
+  const double num_agg_2h =
+      agg_cost(r2, j2, "k_256", AggregationType::kSum, "v_num");
+  const double num_key_1h =
+      agg_cost(r1, j1, "k_num", AggregationType::kCount, nullptr);
+  const double num_key_2h =
+      agg_cost(r2, j2, "k_num", AggregationType::kCount, nullptr);
+  const double num_cnt_1h =
+      agg_cost(r1, j1, "k_256", AggregationType::kCount, "v_num");
+  const double num_cnt_2h =
+      agg_cost(r2, j2, "k_256", AggregationType::kCount, "v_num");
+
+  auto agg_expr_cost = [&](const std::vector<std::string>& rels,
+                           const Plan& child, const Expression& arg) -> double {
+    cascades::Memo memo;
+    const cascades::GroupId gc = memo.Build(rels);
+    const cascades::GroupId ga = memo.EnsureDerivedGroup(rels, "agg");
+    const Expression gk = ColumnValueExp(ColumnName(f_name, "k_256"));
+    const LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gc},
+        .target_list = {NamedExpression("k", gk),
+                        NamedExpression("a", AggregateExpressionExp(
+                                                 AggregationType::kSum, arg))},
+        .grouping_sets = {gk}};
+    RuleContext rctx = RuleContext::Empty();
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = kBudgetBytes;
+    const auto alts =
+        RuleByName("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{.plan = child,
+                             .estimated_rows = static_cast<double>(kFactRows),
+                             .group = gc}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts.empty() ? -1.0 : alts.front().local_cost;
+  };
+  const Expression cast_to_num = std::make_shared<CastExpression>(
+      ColumnValueExp(ColumnName(f_name, "v_i64")), "NUMERIC");
+  const Expression cast_from_num = std::make_shared<CastExpression>(
+      ColumnValueExp(ColumnName(f_name, "v_num")), "INT64");
+  const double cast_to_num_1h = agg_expr_cost(r1, j1, cast_to_num);
+  const double cast_to_num_2h = agg_expr_cost(r2, j2, cast_to_num);
+  const double cast_from_num_1h = agg_expr_cost(r1, j1, cast_from_num);
+  const double cast_from_num_2h = agg_expr_cost(r2, j2, cast_from_num);
+  auto count_star_cost = [&](const std::vector<std::string>& rels,
+                             const Plan& child) -> double {
+    cascades::Memo memo;
+    const cascades::GroupId gc = memo.Build(rels);
+    const cascades::GroupId ga = memo.EnsureDerivedGroup(rels, "agg");
+    const Expression gk = ColumnValueExp(ColumnName(f_name, "k_256"));
+    const LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gc},
+        .target_list = {
+            NamedExpression("k", gk),
+            NamedExpression("c", AggregateExpressionExp(AggregationType::kCount,
+                                                        ColumnValueExp("*")))},
+        .grouping_sets = {gk}};
+    RuleContext rctx = RuleContext::Empty();
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = kBudgetBytes;
+    const auto alts =
+        RuleByName("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{.plan = child,
+                             .estimated_rows = static_cast<double>(kFactRows),
+                             .group = gc}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts.empty() ? -1.0 : alts.front().local_cost;
+  };
+  const double count_star_1h = count_star_cost(r1, j1);
+  const double count_star_2h = count_star_cost(r2, j2);
+
+  EXPECT_NEAR(ok_2h, ok_1h * 0.85, 1e-6);
+  EXPECT_NEAR(count_star_2h, count_star_1h * 0.85, 1e-6);
+  EXPECT_DOUBLE_EQ(over_cap_2h, over_cap_1h);
+  EXPECT_DOUBLE_EQ(num_agg_2h, num_agg_1h);
+  EXPECT_DOUBLE_EQ(num_key_2h, num_key_1h);
+  EXPECT_DOUBLE_EQ(num_cnt_2h, num_cnt_1h);
+  EXPECT_DOUBLE_EQ(cast_to_num_2h, cast_to_num_1h);
+  EXPECT_DOUBLE_EQ(cast_from_num_2h, cast_from_num_1h);
+}
+
 }  // namespace tinylamb
