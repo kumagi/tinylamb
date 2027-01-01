@@ -31203,7 +31203,9 @@ TEST(PipelineP3bTest,
       }
       build.reset();
       join.reset();
+      spec.runtime_filter_bindings.clear();
       EXPECT_GT(ctx.grant.UsedBytes(), pinned);
+      EXPECT_EQ(target.use_count(), 1L);
       target.reset();
       EXPECT_EQ(ctx.grant.UsedBytes(), pinned);
     }
