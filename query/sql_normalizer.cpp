@@ -1851,10 +1851,59 @@ bool IsSignedOrDoubleNumber(const BranchScalarType& t) {
          (t.type == VT::kDouble && !t.is_float32) || t.type == VT::kNull;
 }
 
-// Static type of columns, literals, INT64/DOUBLE `+ - * /`, boolean operators
-// and COALESCE/IFNULL; nullopt (unknown) for everything else.
+bool IsBranchBool(const optional<BranchScalarType>& t) {
+  return t && (t->is_bool || t->type == VT::kNull);
+}
+
+// The planner's SBComparable over the collation-free, non-JSON scalars that
+// BranchScalarType admits; BOOL compares only with BOOL.
+bool BranchComparable(const BranchScalarType& a, const BranchScalarType& b) {
+  if (a.type == VT::kNull || b.type == VT::kNull) {
+    return true;
+  }
+  if (a.is_bool || b.is_bool) {
+    return a.is_bool && b.is_bool;
+  }
+  const auto num = [](VT t) {
+    return In(t, VT::kInt64, VT::kDouble, VT::kNumeric);
+  };
+  return (num(a.type) && num(b.type)) ||
+         (a.type == b.type && !a.is_unsigned && !b.is_unsigned &&
+          In(a.type, VT::kVarChar, VT::kDate, VT::kTimestamp, VT::kDatetime,
+             VT::kTime, VT::kInterval, VT::kBytes));
+}
+
+optional<BranchScalarType> BranchExprType(const Expr& e,
+                                          const BranchTypeLookup& lookup,
+                                          size_t depth = 0);
+
+// Exact common type of CASE / COALESCE / IFNULL values, ignoring untyped
+// NULLs (kNull when all are NULL); nullopt when a value is unknown or two
+// values differ, since coercing one to the other may raise.
+optional<BranchScalarType> UnifyBranchValues(  // NOLINT(misc-no-recursion)
+    const vector<const Expr*>& values, const BranchTypeLookup& lookup,
+    size_t depth) {
+  BranchScalarType out;
+  for (const Expr* v : values) {
+    const auto vt = BranchExprType(*v, lookup, depth + 1);
+    if (!vt) {
+      return nullopt;
+    }
+    if (vt->type == VT::kNull) {
+      continue;
+    }
+    if (out.type != VT::kNull && out != *vt) {
+      return nullopt;
+    }
+    out = *vt;
+  }
+  return out;
+}
+
+// Static type of columns, literals, INT64/DOUBLE `+ - * /`, boolean operators,
+// IN, CASE and COALESCE/IFNULL; nullopt (unknown) for everything else.
 optional<BranchScalarType> BranchExprType(  // NOLINT(misc-no-recursion)
-    const Expr& e, const BranchTypeLookup& lookup, size_t depth = 0) {
+    const Expr& e, const BranchTypeLookup& lookup, size_t depth) {
   if (!e || depth > 64) {
     return nullopt;
   }
@@ -1887,26 +1936,37 @@ optional<BranchScalarType> BranchExprType(  // NOLINT(misc-no-recursion)
           op == BO::kDivide || l->type == VT::kDouble || r->type == VT::kDouble;
       return BranchScalarType{.type = dbl ? VT::kDouble : VT::kInt64};
     }
+    case TT::kUnaryExp:
+      return In(e->AsUnaryExpression().Op(), UO::kNot, UO::kIsNull,
+                UO::kIsNotNull)
+                 ? optional<BranchScalarType>(
+                       BranchScalarType{.type = VT::kInt64, .is_bool = true})
+                 : nullopt;
+    case TT::kInExp:
+      return BranchScalarType{.type = VT::kInt64, .is_bool = true};
+    case TT::kCaseExp: {
+      const auto& c = e->AsCaseExpression();
+      vector<const Expr*> values;
+      for (const auto& wc : c.when_clauses_) {
+        values.push_back(&wc.second);
+      }
+      if (c.else_clause_) {
+        values.push_back(&c.else_clause_);
+      }
+      return UnifyBranchValues(values, lookup, depth);
+    }
     case TT::kFunctionCallExp: {
       const auto& fn = e->AsFunctionCallExpression();
-      if (!IdEq(fn.FuncName(), "coalesce") && !IdEq(fn.FuncName(), "ifnull")) {
+      const bool is_ifnull = IdEq(fn.FuncName(), "ifnull");
+      if ((!is_ifnull && !IdEq(fn.FuncName(), "coalesce")) ||
+          fn.Args().empty() || (is_ifnull && fn.Args().size() != 2)) {
         return nullopt;
       }
-      optional<BranchScalarType> out;
+      vector<const Expr*> values;
       for (const Expr& arg : fn.Args()) {
-        const auto at = BranchExprType(arg, lookup, depth + 1);
-        if (!at) {
-          return nullopt;
-        }
-        if (at->type == VT::kNull) {
-          continue;
-        }
-        if (out && *out != *at) {
-          return nullopt;
-        }
-        out = at;
+        values.push_back(&arg);
       }
-      return out;
+      return UnifyBranchValues(values, lookup, depth);
     }
     default:
       return nullopt;
@@ -1946,10 +2006,20 @@ bool BranchExprHasHardThrow(  // NOLINT(misc-no-recursion)
     case TT::kBinaryExp: {
       const auto& b = e->AsBinaryExpression();
       const BO op = b.Op();
-      if (In(op, BO::kAnd, BO::kOr, BO::kEquals, BO::kNotEquals, BO::kLessThan,
+      if (In(op, BO::kAnd, BO::kOr)) {
+        // A non-BOOL operand raises "AND/OR requires BOOL operands".
+        return !IsBranchBool(BranchExprType(b.Left(), lookup)) ||
+               !IsBranchBool(BranchExprType(b.Right(), lookup)) ||
+               rec(b.Left()) || rec(b.Right());
+      }
+      if (In(op, BO::kEquals, BO::kNotEquals, BO::kLessThan,
              BO::kLessThanEquals, BO::kGreaterThan, BO::kGreaterThanEquals,
              BO::kIsDistinctFrom, BO::kIsNotDistinctFrom)) {
-        return rec(b.Left()) || rec(b.Right());
+        // Incomparable operands raise a type mismatch.
+        const auto lt = BranchExprType(b.Left(), lookup);
+        const auto rt = BranchExprType(b.Right(), lookup);
+        return !lt || !rt || !BranchComparable(*lt, *rt) || rec(b.Left()) ||
+               rec(b.Right());
       }
       if (In(op, BO::kAdd, BO::kSubtract, BO::kMultiply)) {
         // Only reached when SafeToReduceEvaluationCount could not prove the
@@ -1972,6 +2042,8 @@ bool BranchExprHasHardThrow(  // NOLINT(misc-no-recursion)
     case TT::kUnaryExp: {
       const auto& u = e->AsUnaryExpression();
       return !In(u.Op(), UO::kNot, UO::kIsNull, UO::kIsNotNull) ||
+             (u.Op() == UO::kNot &&
+              !IsBranchBool(BranchExprType(u.Child(), lookup))) ||
              rec(u.Child());
     }
     case TT::kAggregateExp: {
@@ -2005,22 +2077,35 @@ bool BranchExprHasHardThrow(  // NOLINT(misc-no-recursion)
       return false;
     }
     case TT::kCaseExp: {
+      // Non-BOOL conditions and values without one exact common type (e.g.
+      // DATE vs STRING coercion) raise.
       const auto& c = e->AsCaseExpression();
+      if (!BranchExprType(e, lookup)) {
+        return true;
+      }
       for (const auto& [cond, val] : c.when_clauses_) {
-        if (rec(cond) || rec(val)) {
+        if (!IsBranchBool(BranchExprType(cond, lookup)) || rec(cond) ||
+            rec(val)) {
           return true;
         }
       }
       return rec(c.else_clause_);
     }
-    case TT::kInExp:
-      return rg::any_of(ExpressionChildren(e), rec);
-    case TT::kFunctionCallExp: {
-      const auto& fn = e->AsFunctionCallExpression();
-      return (!IdEq(fn.FuncName(), "coalesce") &&
-              !IdEq(fn.FuncName(), "ifnull")) ||
-             rg::any_of(fn.Args(), rec);
+    case TT::kInExp: {
+      const auto& in = e->AsInExpression();
+      const auto ct = BranchExprType(in.child_, lookup);
+      const auto comparable = [&](const Expr& item) {
+        const auto it = BranchExprType(item, lookup);
+        return it && BranchComparable(*ct, *it);
+      };
+      return !ct || !rg::all_of(in.List(), comparable) ||
+             rg::any_of(ExpressionChildren(e), rec);
     }
+    case TT::kFunctionCallExp:
+      // COALESCE / IFNULL only, with a valid arity and one exact common type
+      // (no supertype error).
+      return !BranchExprType(e, lookup) ||
+             rg::any_of(e->AsFunctionCallExpression().Args(), rec);
     default:
       return true;
   }

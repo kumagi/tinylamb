@@ -3837,5 +3837,45 @@ TEST_F(SelectRewritesTest, FlattenDerivedJoinSourceKeepsRaisingPredicates) {
   EXPECT_EQ(first->AsBinaryExpression().Op(), BinaryOperation::kGreaterThan);
 }
 
+TEST_F(SelectRewritesTest, UnionBranchRestrictionRefusesThrowingOperandTypes) {
+  SqlEngine engine(*db_);
+  for (const char* ddl :
+       {"CREATE TABLE bt1 (k INT64, i INT64, j INT64, s STRING, d DATE);",
+        "CREATE TABLE bt2 (k INT64, i INT64, j INT64, s STRING, d DATE);"}) {
+    auto res = engine.Execute(*ctx_, ddl);
+    ASSERT_TRUE(res.HasValue()) << ddl;
+    res.Value().Drain();
+  }
+  const auto pushes = [&](const std::string& item) -> size_t {
+    const std::string sql = "WITH u AS (SELECT k, " + item +
+                            " AS x FROM bt1 UNION ALL SELECT k, " + item +
+                            " AS x FROM bt2) SELECT a.x FROM u a, u b "
+                            "WHERE a.k = b.k AND a.k = 1 AND b.k = 2";
+    auto stmt = ParseSelect(sql);
+    EXPECT_NE(stmt, nullptr) << sql;
+    return stmt ? PushSharedCteRestrictions(stmt.get(), *ctx_) : 0U;
+  };
+
+  const size_t same_type = pushes("(i = j)");
+  const size_t same_coalesce = pushes("COALESCE(i, j)");
+
+  EXPECT_EQ(same_type, 1U);
+  EXPECT_EQ(same_coalesce, 1U);
+  // Each item raises on some row (type mismatch, non-BOOL operand, no common
+  // supertype), so pruning rows with `k = 1 OR k = 2` would hide the error.
+  for (const char* item : {
+           "(i = s)",
+           "(d < s)",
+           "i IN ('a', 'b')",
+           "NOT i",
+           "(i AND TRUE)",
+           "((k = 1) OR (i = s))",
+           "CASE WHEN k = 1 THEN d ELSE s END",
+           "COALESCE(i, s)",
+       }) {
+    EXPECT_EQ(pushes(item), 0U) << item;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
