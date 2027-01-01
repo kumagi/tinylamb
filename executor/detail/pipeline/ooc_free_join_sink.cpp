@@ -490,10 +490,17 @@ class FreeJoinAtomSource final : public PipelineSource {
     if (!opened_.load(std::memory_order_acquire)) {
       RETURN_IF_FAIL(Open(ctx));
     }
+    if (!serial_error_.ok()) {
+      return serial_error_;
+    }
     if (serial_eof_ || max_rows == 0) return false;
-    StatusOr<bool> got = PullFromLane(ctx, serial_lane_, arena, out, max_rows);
+    bool post_advance_poison = false;
+    StatusOr<bool> got = PullFromLane(ctx, serial_lane_, arena, out, max_rows,
+                                      &post_advance_poison);
     if (!got.HasValue()) {
-      if (got.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+      if (post_advance_poison ||
+          got.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+        serial_error_ = got.GetStatus();
         ReleaseLane(serial_lane_);
         ReleaseShared();
         serial_eof_ = true;
@@ -522,16 +529,30 @@ class FreeJoinAtomSource final : public PipelineSource {
                          "FreeJoinAtomSource worker_id out of range");
     }
     Lane& lane = parallel_->lanes[worker_id];
-    if (lane.released.load(std::memory_order_acquire) != 0) {
-      return false;
+    if (!lane.sticky_error.ok()) {
+      return lane.sticky_error;
     }
     if (parallel_->failed.load(std::memory_order_acquire)) {
       ReleaseParallelWorker(worker_id);
+      const int code = parallel_->failed_code.load(std::memory_order_acquire);
+      return StatusError(
+          code != 0 ? static_cast<StatusCode>(code) : StatusCode::kRuntimeError,
+          "FreeJoinAtomSource failed on sibling lane");
+    }
+    if (lane.released.load(std::memory_order_acquire) != 0) {
       return false;
     }
-    StatusOr<bool> got = PullFromLane(ctx, lane, arena, out, max_rows);
+    bool post_advance_poison = false;
+    StatusOr<bool> got =
+        PullFromLane(ctx, lane, arena, out, max_rows, &post_advance_poison);
     if (!got.HasValue()) {
-      if (got.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+      if (post_advance_poison ||
+          got.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+        lane.sticky_error = got.GetStatus();
+        int expected = 0;
+        parallel_->failed_code.compare_exchange_strong(
+            expected, static_cast<int>(lane.sticky_error.GetCode()),
+            std::memory_order_acq_rel);
         parallel_->failed.store(true, std::memory_order_release);
         ReleaseParallelWorker(worker_id);
       }
@@ -562,6 +583,7 @@ class FreeJoinAtomSource final : public PipelineSource {
     uint32_t active_row{0};
     std::optional<size_t> retry_block;
     std::optional<size_t> active_store_idx;
+    Status sticky_error{Status::kSuccess};
     std::atomic<uint8_t> released{0};
   };
 
@@ -570,6 +592,7 @@ class FreeJoinAtomSource final : public PipelineSource {
     size_t lane_count{0};
     std::atomic<size_t> finished{0};
     std::atomic<bool> failed{false};
+    std::atomic<int> failed_code{0};
   };
 
   [[nodiscard]] size_t TotalUnits() const noexcept {
@@ -618,18 +641,28 @@ class FreeJoinAtomSource final : public PipelineSource {
     }
     TileArena pull_arena = MakePipelineWireArena();
     TileView pulled;
-    RETURN_IF_FAIL(tuples_->ScatterBlockToTile(bi, pull_arena, &pulled,
-                                               /*copy_strings=*/true));
-    ASSIGN_OR_RETURN(BufferPin, pin, pull_arena.FreezeToPin());
-    if (pin) pulled.AddPin(std::move(pin));
+    const Status st = tuples_->ScatterBlockToTile(bi, pull_arena, &pulled,
+                                                  /*copy_strings=*/true);
+    if (!st.ok()) {
+      pulled.Reset();
+      pull_arena.ReleaseAll();
+      return st;
+    }
+    StatusOr<BufferPin> pin_or = pull_arena.FreezeToPin();
+    if (!pin_or.HasValue()) {
+      pulled.Reset();
+      pull_arena.ReleaseAll();
+      return pin_or.GetStatus();
+    }
+    if (pin_or.Value()) pulled.AddPin(std::move(pin_or.Value()));
     lane.active_tile = std::move(pulled);
     lane.active_row = 0;
     return Status::kSuccess;
   }
 
   StatusOr<bool> LoadStoreTile(SpillableStore& store, Lane& lane,
-                               TileArena& arena, TileView* out,
-                               size_t max_rows) const {
+                               TileArena& arena, TileView* out, size_t max_rows,
+                               bool* post_advance_poison) const {
     if (max_rows >= kDefaultVectorSize) {
       const TileArena::Watermark mark = arena.Mark();
       TileView direct;
@@ -637,6 +670,7 @@ class FreeJoinAtomSource final : public PipelineSource {
       if (!has_or.HasValue()) {
         direct.Reset();
         arena.Rewind(mark);
+        if (store.Spilled()) *post_advance_poison = true;
         return has_or.GetStatus();
       }
       if (!has_or.Value()) {
@@ -651,28 +685,57 @@ class FreeJoinAtomSource final : public PipelineSource {
         *out = std::move(direct);
         return true;
       }
-      const Status pin_st = CloneTileToPinned(direct, &lane.active_tile);
+      // `store.NextTile` already advanced `store`'s cursor past `direct`.
+      // Bill the pinned copy to `kWire` and poison the lane on failure so a
+      // caller retry fails closed instead of silently skipping this batch.
+      const Status pin_st = CloneTileToPinned(direct, &lane.active_tile,
+                                              nullptr, TileArenaBilling::kWire);
       direct.Reset();
       arena.Rewind(mark);
-      RETURN_IF_FAIL(pin_st);
+      if (!pin_st.ok()) {
+        lane.active_tile.Reset();
+        lane.active_row = 0;
+        *post_advance_poison = true;
+        return pin_st;
+      }
       lane.active_row = 0;
       return true;
     }
     TileArena pull_arena = MakePipelineWireArena();
     TileView pulled;
-    ASSIGN_OR_RETURN(bool, has, store.NextTile(pull_arena, &pulled));
-    if (!has) return false;
-    if (pulled.Empty()) return true;
-    ASSIGN_OR_RETURN(BufferPin, pin, pull_arena.FreezeToPin());
-    if (pin) pulled.AddPin(std::move(pin));
+    StatusOr<bool> has_or = store.NextTile(pull_arena, &pulled);
+    if (!has_or.HasValue()) {
+      pulled.Reset();
+      pull_arena.ReleaseAll();
+      if (store.Spilled()) *post_advance_poison = true;
+      return has_or.GetStatus();
+    }
+    if (!has_or.Value()) {
+      pulled.Reset();
+      pull_arena.ReleaseAll();
+      return false;
+    }
+    if (pulled.Empty()) {
+      pulled.Reset();
+      pull_arena.ReleaseAll();
+      return true;
+    }
+    StatusOr<BufferPin> pin_or = pull_arena.FreezeToPin();
+    if (!pin_or.HasValue()) {
+      pulled.Reset();
+      pull_arena.ReleaseAll();
+      *post_advance_poison = true;
+      return pin_or.GetStatus();
+    }
+    if (pin_or.Value()) pulled.AddPin(std::move(pin_or.Value()));
     lane.active_tile = std::move(pulled);
     lane.active_row = 0;
     return true;
   }
 
   StatusOr<bool> PullFromLane(PipelineContext* ctx, Lane& lane,
-                              TileArena& arena, TileView* out,
-                              size_t max_rows) {
+                              TileArena& arena, TileView* out, size_t max_rows,
+                              bool* post_advance_poison) {
     while (lane.active_tile.Empty() ||
            lane.active_row >= lane.active_tile.Size()) {
       lane.active_tile.Reset();
@@ -695,7 +758,8 @@ class FreeJoinAtomSource final : public PipelineSource {
         }
         RETURN_IF_FAIL(CheckOocCancel(ctx));
         ASSIGN_OR_RETURN(bool, got,
-                         LoadStoreTile(*store, lane, arena, out, max_rows));
+                         LoadStoreTile(*store, lane, arena, out, max_rows,
+                                       post_advance_poison));
         if (got) {
           if (!out->Empty()) return true;
           continue;
@@ -750,6 +814,7 @@ class FreeJoinAtomSource final : public PipelineSource {
   std::atomic<bool> opened_{false};
   std::atomic<size_t> next_unit_{0};
   bool serial_eof_{false};
+  Status serial_error_{Status::kSuccess};
   Lane serial_lane_;
   std::unique_ptr<ParallelPull> parallel_;
 };
@@ -1192,15 +1257,15 @@ Status OocFreeJoinAtomSink::Combine(PipelineContext* ctx) {
                     w.tuples.has_value() && !w.tuples->Empty();
                 if (spill_resident && has_tuples) {
                   RETURN_IF_FAIL(
-                      EnsureWorkerSpillStore(ctx, w, force_spill || spill_req));
+                      EnsureWorkerSpillStore(ctx, w, /*force_spill=*/true));
                   RETURN_IF_FAIL(SpillWorkerTuples(ctx, w));
-                  if (force_spill || spill_req) {
-                    RETURN_IF_FAIL(w.spill_store->ForceSpill());
-                  }
                 } else if (w.spill_store != nullptr && has_tuples) {
                   RETURN_IF_FAIL(SpillWorkerTuples(ctx, w));
                 }
                 if (w.spill_store != nullptr) {
+                  if (spill_resident && !w.spill_store->Empty()) {
+                    RETURN_IF_FAIL(w.spill_store->ForceSpill());
+                  }
                   RETURN_IF_FAIL(w.spill_store->Seal());
                 }
                 return Status::kSuccess;
@@ -1542,6 +1607,12 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
         return Status::kSuccess;
       }));
       for (size_t e = 0; e < tbl.entries.size(); ++e) {
+        if ((e & 4095U) == 0) {
+          if (stop != nullptr && stop->load(std::memory_order_acquire)) {
+            return false;
+          }
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
         tbl.entries[e].begin = cursor;
         write_pos[e] = cursor - begin;
         cursor += counts[e];
@@ -1750,6 +1821,9 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
         std::vector<uint32_t> write_pos(entries.size());
         uint32_t cur = begin + pb;
         for (size_t e = 0; e < entries.size(); ++e) {
+          if ((e & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+          }
           entries[e].begin = cur;
           write_pos[e] = cur;
           cur += counts[e];
@@ -1781,6 +1855,7 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
 
       // Phase 4: relocate partition-local entry indices into `tbl.entries`.
       RETURN_IF_FAIL(run_phase(parts, [&](size_t p) -> Status {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
         const auto& src = part_entries[p];
         if (src.empty()) return Status::kSuccess;
         const uint32_t base = entry_base[p];
@@ -1788,11 +1863,17 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
           const size_t hb = p * bpp;
           const size_t he = hb + bpp;
           for (size_t b = hb; b < he; ++b) {
+            if (((b - hb) & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckOocCancel(ctx));
+            }
             if (tbl.heads[b] != kFjNil) tbl.heads[b] += base;
           }
         }
         auto* dst = tbl.entries.data() + base;
         for (size_t i = 0; i < src.size(); ++i) {
+          if ((i & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+          }
           dst[i] = src[i];
           if (dst[i].next != kFjNil) dst[i].next += base;
         }
@@ -2078,6 +2159,9 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
         }
         cur_tables = std::move(next_tables);
       }
+      if (atom.trie_cache.has_value()) {
+        atom.trie_cache->FlushUnusedCache();
+      }
       *atom_ok = true;
       return Status::kSuccess;
     };
@@ -2216,18 +2300,28 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx,
         1, ParallelWorkerCount(std::max<size_t>(1, worker_count)));
     const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
 
-    // Drop any partial resident tries first (free-before-release), then spill
-    // remaining resident TupleDataCollections into sharded SpillableStores in
-    // parallel when under memory pressure or force_spill. Otherwise move them
-    // directly into parallel-pull FreeJoinAtomSources (zero copy) and release
-    // atom guards so the fallback OocHashBuildSink chain never double-counts
-    // ActiveConsumerGuard.
-    std::vector<std::shared_ptr<FreeJoinAtomSource>> atom_sources(num_atoms);
+    // Pre-pass: drop all partial resident tries across every atom first
+    // (free-before-release) and flush unused tuple caches so trie reservations
+    // on later atoms do not inflate `ctx->grant.UsedBytes()` when deciding
+    // whether earlier atoms must spill.
     for (size_t a = 0; a < num_atoms; ++a) {
       auto& atom = *state_->atoms[a];
       FreeContainer(atom.tables);
       FreeContainer(atom.ptrs);
       atom.trie_cache.reset();
+      if (atom.cache.has_value()) {
+        atom.cache->FlushUnusedCache();
+      }
+    }
+
+    // Spill remaining resident TupleDataCollections into sharded
+    // SpillableStores in parallel when under memory pressure or force_spill.
+    // Otherwise move them directly into parallel-pull FreeJoinAtomSources
+    // (zero copy) and release atom guards so the fallback OocHashBuildSink
+    // chain never double-counts ActiveConsumerGuard.
+    std::vector<std::shared_ptr<FreeJoinAtomSource>> atom_sources(num_atoms);
+    for (size_t a = 0; a < num_atoms; ++a) {
+      auto& atom = *state_->atoms[a];
       if (atom.tuples.has_value() && !atom.tuples->Empty() &&
           ShouldSpillResidentForFallback(ctx, force_spill)) {
         const size_t blocks = atom.tuples->BlockCount();

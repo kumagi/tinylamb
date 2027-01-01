@@ -39489,5 +39489,420 @@ TEST(PipelineP3bTest,
   }
 }
 
+TEST(PipelineP3bTest, FreeJoinFallbackPinOomCombineSpillPrePassAndCancel) {
+  // 1. P1-8: Post-advance CloneTileToPinned failure (billed to kWire) in
+  //    FreeJoinAtomSource::LoadStoreTile fails closed on OpenFallbackChain
+  //    retry instead of silently skipping the >1024-row batch (both 1T & 2T).
+  {
+    const Schema wide_schema("fj_wide", {Column("k", ValueType::kDouble),
+                                         Column("p", ValueType::kVarChar)});
+    const Schema narrow_schema("fj_narrow", {Column("k", ValueType::kDouble),
+                                             Column("v", ValueType::kInt64)});
+    OocFreeJoinSpec spec;
+    spec.num_vars = 1;
+    spec.atoms.push_back(OocFreeJoinSpec::Atom{
+        .schema = wide_schema, .key_slots = {0}, .key_vars = {0}});
+    spec.atoms.push_back(OocFreeJoinSpec::Atom{
+        .schema = narrow_schema, .key_slots = {0}, .key_vars = {0}});
+    spec.levels.push_back(OocFreeJoinSpec::Level{
+        .vars = {0}, .cover_atom = 0, .probe_atoms = {1}});
+    spec.output_map = {{0, 0}, {1, 1}};
+
+    auto make_wide_chunk = [&](int64_t base, int64_t count) {
+      DataChunk chunk(wide_schema, static_cast<size_t>(count));
+      for (int64_t i = 0; i < count; ++i) {
+        const int64_t k = base + i;
+        std::string payload =
+            std::to_string(k) + ":" +
+            std::string(340, static_cast<char>('a' + (k % 26)));
+        chunk.Append(
+            Row({Value(static_cast<double>(k)), Value(std::move(payload))}));
+      }
+      return chunk;
+    };
+
+    // 1a. Serial in-memory SpillableStore: store.NextTile advances
+    //     mem_cursor_idx_ (leaving SpillableStore unpoisoned) and then
+    //     kWire CloneTileToPinned fails kMemoryLimitExceeded; retry must fail
+    //     closed instead of reading clean EOF and silently skipping all rows.
+    {
+      constexpr int64_t kPerShard = 1500;
+      DataChunk wide_chunk = make_wide_chunk(0, kPerShard);
+      DataChunk narrow_chunk(narrow_schema, 2000);
+      for (int64_t i = 0; i < 2000; ++i) {
+        narrow_chunk.Append(Row({Value(static_cast<double>(i)), Value(i)}));
+      }
+
+      ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+      mb.ResetForTest(size_t{6} << 20, 0, 0, false);
+      const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
+
+      QueryMemoryCoordinator coord(&mb);
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          coord.AcquireGrant(size_t{1536} << 10, size_t{1536} << 10, 50));
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+      auto state = std::make_shared<OocFreeJoinState>(spec);
+
+      {
+        OocFreeJoinAtomSink sink0(state, 0);
+        ASSERT_SUCCESS(sink0.Init(&ctx, 1));
+        ASSERT_SUCCESS(TestConsumeChunk(sink0, &ctx, 0, wide_chunk));
+        ASSERT_SUCCESS(sink0.Combine(&ctx));
+        ASSERT_SUCCESS(sink0.Finalize(&ctx).GetStatus());
+
+        OocFreeJoinAtomSink sink1(state, 1);
+        ASSERT_SUCCESS(sink1.Init(&ctx, 1));
+        ASSERT_SUCCESS(TestConsumeChunk(sink1, &ctx, 0, narrow_chunk));
+        ASSERT_SUCCESS(sink1.Combine(&ctx));
+        ASSERT_SUCCESS(sink1.Finalize(&ctx).GetStatus());
+      }
+      ASSERT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+
+      // Leave 650 KiB in kQuery: enough for store.NextTile's ~525 KiB wire
+      // slab to succeed, but starving the subsequent ~525 KiB kWire clone.
+      const size_t avail = mb.Limit() - mb.TotalUsed();
+      ASSERT_GT(avail, size_t{650} << 10);
+      const size_t pin_bytes = avail - (size_t{650} << 10);
+      ASSERT_TRUE(mb.TryReserve(MemoryPoolKind::kQuery, pin_bytes, false));
+      const ScopeExit unpin(
+          [&mb, pin_bytes] { mb.Release(MemoryPoolKind::kQuery, pin_bytes); });
+
+      OocFreeJoinSource src(state, "FreeJoinPinOomSerial");
+      const Status open_st = src.OpenParallel(&ctx, 1);
+
+      EXPECT_EQ(open_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+      EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    }
+
+    // 1b. Parallel (2-worker) spilled SpillableStores: tight 256 KiB grant
+    //     caps ReturnUnusedGrant to <= 192 KiB so even across concurrent lane
+    //     reclaim, post-advance kWire pin OOM fails closed deterministically.
+    {
+      constexpr int64_t kPerShard = 1500;
+      constexpr size_t kWorkers = 2;
+      DataChunk narrow_chunk(narrow_schema, 3500);
+      for (int64_t i = 0; i < 3500; ++i) {
+        narrow_chunk.Append(Row({Value(static_cast<double>(i)), Value(i)}));
+      }
+
+      ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+      mb.ResetForTest(size_t{4} << 20, 0, 0, false);
+      const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
+
+      QueryMemoryCoordinator coord(&mb);
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+      PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+      auto state = std::make_shared<OocFreeJoinState>(spec);
+
+      {
+        const TestKnobsGuard spill_knobs(size_t{256} << 10,
+                                         /*force_spill=*/true);
+        OocFreeJoinAtomSink sink0(state, 0);
+        ASSERT_SUCCESS(sink0.Init(&ctx, kWorkers));
+        for (size_t w = 0; w < kWorkers; ++w) {
+          DataChunk wc =
+              make_wide_chunk(static_cast<int64_t>(w) * kPerShard, kPerShard);
+          ASSERT_SUCCESS(TestConsumeChunk(sink0, &ctx, w, wc));
+        }
+        ASSERT_SUCCESS(sink0.Combine(&ctx));
+        ASSERT_SUCCESS(sink0.Finalize(&ctx).GetStatus());
+
+        OocFreeJoinAtomSink sink1(state, 1);
+        ASSERT_SUCCESS(sink1.Init(&ctx, 1));
+        ASSERT_SUCCESS(TestConsumeChunk(sink1, &ctx, 0, narrow_chunk));
+        ASSERT_SUCCESS(sink1.Combine(&ctx));
+        ASSERT_SUCCESS(sink1.Finalize(&ctx).GetStatus());
+      }
+      ASSERT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+
+      const size_t avail = mb.Limit() - mb.TotalUsed();
+      ASSERT_GT(avail, size_t{600} << 10);
+      const size_t pin_bytes = avail - (size_t{600} << 10);
+      ASSERT_TRUE(mb.TryReserve(MemoryPoolKind::kQuery, pin_bytes, false));
+      const ScopeExit unpin(
+          [&mb, pin_bytes] { mb.Release(MemoryPoolKind::kQuery, pin_bytes); });
+
+      OocFreeJoinSource src(state, "FreeJoinPinOomParallel");
+      const Status open_st = src.OpenParallel(&ctx, kWorkers);
+
+      EXPECT_EQ(open_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+      EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    }
+
+    // Control run with ample kQuery headroom completes with all 1,500 rows.
+    {
+      constexpr int64_t kRows = 1500;
+      DataChunk wide_chunk = make_wide_chunk(0, kRows);
+      DataChunk narrow_chunk(narrow_schema, 2000);
+      for (int64_t i = 0; i < 2000; ++i) {
+        narrow_chunk.Append(Row({Value(static_cast<double>(i)), Value(i)}));
+      }
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+      auto state = std::make_shared<OocFreeJoinState>(spec);
+      OocFreeJoinAtomSink sink0(state, 0);
+      ASSERT_SUCCESS(sink0.Init(&ctx, 1));
+      ASSERT_SUCCESS(TestConsumeChunk(sink0, &ctx, 0, wide_chunk));
+      ASSERT_SUCCESS(sink0.Combine(&ctx));
+      ASSERT_SUCCESS(sink0.Finalize(&ctx).GetStatus());
+      OocFreeJoinAtomSink sink1(state, 1);
+      ASSERT_SUCCESS(sink1.Init(&ctx, 1));
+      ASSERT_SUCCESS(TestConsumeChunk(sink1, &ctx, 0, narrow_chunk));
+      ASSERT_SUCCESS(sink1.Combine(&ctx));
+      ASSERT_SUCCESS(sink1.Finalize(&ctx).GetStatus());
+
+      OocFreeJoinSource src(state, "FreeJoinPinControl");
+      ASSERT_SUCCESS(src.OpenParallel(&ctx, 1));
+      uint64_t total_rows = 0;
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got, src.NextTileParallel(&ctx, 0, arena, &tile, 1024));
+        if (!got) break;
+        total_rows += tile.Size();
+      }
+
+      EXPECT_TRUE(state->used_fallback.load());
+      EXPECT_EQ(total_rows, static_cast<uint64_t>(kRows));
+      EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    }
+  }
+
+  // 2. P2-9: Combine spills both resident worker tuples AND pre-existing
+  //    in-memory SpillableStores when UsedBytes() > granted/2 (even with
+  //    AlwaysSpill=false and SpillRequested=false).
+  {
+    const Schema edge_schema("ep_p29", {Column("src", ValueType::kInt64),
+                                        Column("dst", ValueType::kInt64),
+                                        Column("w", ValueType::kInt64)});
+    Schema out_schema;
+    const OocFreeJoinSpec spec =
+        MakeTriangleFreeJoinSpec(edge_schema, &out_schema);
+
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{512} << 10, size_t{512} << 10, 50));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+    DataChunk chunk0(edge_schema, 32);
+    DataChunk chunk1(edge_schema, 32);
+    for (int64_t i = 0; i < 32; ++i) {
+      chunk0.Append(Row({Value(i), Value(i + 1), Value(i)}));
+      chunk1.Append(Row({Value(i + 32), Value(i + 33), Value(i + 32)}));
+    }
+
+    OocFreeJoinAtomSink sink(state, 0);
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk0));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 1, chunk1));
+    ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+
+    // Push grant usage above granted/2 without setting SpillRequested().
+    const size_t pad = (size_t{280} << 10);
+    ASSERT_TRUE(ctx.grant.TryConsume(pad));
+    ASSERT_FALSE(ctx.grant.SpillRequested());
+    ASSERT_GT(ctx.grant.UsedBytes(), ctx.grant.GrantedBytes() / 2);
+    const uint64_t written_before = ctx.spill_store.Stats().bytes_written;
+    const size_t used_before = ctx.grant.UsedBytes();
+
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    const uint64_t written_after = ctx.spill_store.Stats().bytes_written;
+    const size_t used_after = ctx.grant.UsedBytes();
+    ctx.grant.ReleaseConsumed(pad);
+    ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    state->ReleaseAll();
+
+    EXPECT_GT(written_after, written_before);
+    EXPECT_LT(used_after, used_before);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  }
+
+  {
+    const Schema dbl_schema("dbl_p29", {Column("k", ValueType::kDouble),
+                                        Column("v", ValueType::kInt64)});
+    OocFreeJoinSpec spec;
+    spec.num_vars = 1;
+    spec.atoms.push_back(OocFreeJoinSpec::Atom{
+        .schema = dbl_schema, .key_slots = {0}, .key_vars = {0}});
+    spec.atoms.push_back(OocFreeJoinSpec::Atom{
+        .schema = dbl_schema, .key_slots = {0}, .key_vars = {0}});
+    spec.levels.push_back(OocFreeJoinSpec::Level{
+        .vars = {0}, .cover_atom = 0, .probe_atoms = {1}});
+    spec.output_map = {{0, 1}, {1, 1}};
+
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{512} << 10, size_t{512} << 10, 50));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+    DataChunk chunk(dbl_schema, 32);
+    for (int64_t i = 0; i < 32; ++i) {
+      chunk.Append(Row({Value(static_cast<double>(i)), Value(i)}));
+    }
+
+    OocFreeJoinAtomSink sink0(state, 0);
+    ASSERT_SUCCESS(sink0.Init(&ctx, 1));
+    ASSERT_SUCCESS(TestConsumeChunk(sink0, &ctx, 0, chunk));
+    ASSERT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+
+    const size_t pad = (size_t{280} << 10);
+    ASSERT_TRUE(ctx.grant.TryConsume(pad));
+    ASSERT_FALSE(ctx.grant.SpillRequested());
+    ASSERT_GT(ctx.grant.UsedBytes(), ctx.grant.GrantedBytes() / 2);
+
+    ASSERT_SUCCESS(sink0.Combine(&ctx));
+    const uint64_t written_after = ctx.spill_store.Stats().bytes_written;
+    ctx.grant.ReleaseConsumed(pad);
+    ASSERT_SUCCESS(sink0.Finalize(&ctx).GetStatus());
+
+    OocFreeJoinAtomSink sink1(state, 1);
+    ASSERT_SUCCESS(sink1.Init(&ctx, 1));
+    ASSERT_SUCCESS(TestConsumeChunk(sink1, &ctx, 0, chunk));
+    ASSERT_SUCCESS(sink1.Combine(&ctx));
+    ASSERT_SUCCESS(sink1.Finalize(&ctx).GetStatus());
+
+    OocFreeJoinSource src(state, "FreeJoinP29Verify");
+    ASSERT_SUCCESS(src.OpenParallel(&ctx, 1));
+    uint64_t rows = 0;
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got,
+                            src.NextTileParallel(&ctx, 0, arena, &tile, 64));
+      if (!got) break;
+      rows += tile.Size();
+    }
+
+    EXPECT_GT(written_after, 0U);
+    EXPECT_EQ(rows, 32U);
+    EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  }
+
+  // 3. P2-10: OpenFallbackChain drops partial resident tries in a pre-pass
+  //    before spill decisions so earlier atoms do not suffer avoidable spills.
+  {
+    const Schema edge_schema("ep_p210", {Column("src", ValueType::kInt64),
+                                         Column("dst", ValueType::kInt64),
+                                         Column("w", ValueType::kInt64)});
+    Schema out_schema;
+    const OocFreeJoinSpec spec =
+        MakeTriangleFreeJoinSpec(edge_schema, &out_schema);
+
+    constexpr int64_t kRows = 4000;
+    std::vector<DataChunk> chunks;
+    chunks.reserve(3);
+    for (size_t a = 0; a < 3; ++a) {
+      chunks.emplace_back(edge_schema, static_cast<size_t>(kRows));
+    }
+    for (int64_t i = 0; i < kRows; ++i) {
+      chunks[0].Append(Row({Value(i), Value(i + 1), Value(i)}));
+      chunks[1].Append(Row({Value(i + 1), Value(i + 2), Value(i * 2)}));
+      chunks[2].Append(Row({Value(i + 2), Value(i), Value(i * 3)}));
+    }
+
+    // 3 atoms x 2 tuple blocks (64 KiB each) = 384 KiB <= 520 KiB (granted/2).
+    // Atom 0 + Atom 1 tries add ~382 KiB -> Atom 2 trie exceeds 1040 KiB grant.
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{1040} << 10, size_t{1040} << 10, 50));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+
+    for (size_t a = 0; a < 3; ++a) {
+      OocFreeJoinAtomSink sink(state, a);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunks[a]));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+    ASSERT_LE(ctx.grant.UsedBytes(), ctx.grant.GrantedBytes() / 2);
+
+    OocFreeJoinSource src(state, "FreeJoinPrePass");
+    ASSERT_SUCCESS(src.OpenParallel(&ctx, 1));
+    uint64_t total_rows = 0;
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got,
+                            src.NextTileParallel(&ctx, 0, arena, &tile, 1024));
+      if (!got) break;
+      total_rows += tile.Size();
+    }
+
+    EXPECT_TRUE(state->used_fallback.load());
+    EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+    EXPECT_EQ(total_rows, static_cast<uint64_t>(kRows));
+    EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 4. P2-11: Large parallel trie build (>= 16,384 rows, Phase 4 relocation)
+  //    honors cooperative cancellation cleanly without leaking memory.
+  {
+    const Schema edge_schema("ep_p211", {Column("src", ValueType::kInt64),
+                                         Column("dst", ValueType::kInt64),
+                                         Column("w", ValueType::kInt64)});
+    Schema out_schema;
+    const OocFreeJoinSpec spec =
+        MakeTriangleFreeJoinSpec(edge_schema, &out_schema);
+
+    constexpr int64_t kRows = 20000;
+    constexpr size_t kWorkers = 4;
+    std::vector<DataChunk> chunks;
+    chunks.reserve(3);
+    for (size_t a = 0; a < 3; ++a) {
+      chunks.emplace_back(edge_schema, static_cast<size_t>(kRows));
+    }
+    for (int64_t i = 0; i < kRows; ++i) {
+      chunks[0].Append(Row({Value(i), Value(i + 1), Value(i)}));
+      chunks[1].Append(Row({Value(i + 1), Value(i + 2), Value(i)}));
+      chunks[2].Append(Row({Value(i + 2), Value(i), Value(i)}));
+    }
+
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{64} << 20, size_t{64} << 20, 50));
+    PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+    for (size_t a = 0; a < 3; ++a) {
+      OocFreeJoinAtomSink sink(state, a);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunks[a]));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+
+    OocFreeJoinSource src(state, "FreeJoinCancel");
+    Status open_st = Status::kSuccess;
+    {
+      const Transaction::ScopedThreadStatementDeadline expired(int64_t{1});
+      open_st = src.OpenParallel(&ctx, kWorkers);
+    }
+
+    EXPECT_EQ(open_st.GetCode(), StatusCode::kQueryCanceled);
+    EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(src.OpenParallel(&ctx, kWorkers).GetCode(),
+              StatusCode::kInvalidArgument);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
