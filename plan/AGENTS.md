@@ -25,8 +25,8 @@ Wave 10, resolving V4 layering debt).
   `PlanBase::DependsOnClusteredOrder()` lets the query engine keep such a
   statement out of the compiled-plan cache (the claim is revocable, so a plan
   that folded a LIMIT or an incremental sort on it must not outlive the
-  statement). `IsOrderedBy` answers ascending/first key/bare column only (and
-  requires any secondary clustered column to match `OrderCollation()`).
+  statement). `IsOrderedBy` answers ascending/first key/bare column matching
+  `ClusteredColumn()` only (secondary clustered columns return `false`).
   `FullScanPlan` also stores the optimizer's `SearchIndexChoice`
   (`SetSearchIndexChoice` / `SearchIndex` / `SearchIndexDecided`, preserved by
   the narrowing constructor) so lowering does not re-pick a different search
