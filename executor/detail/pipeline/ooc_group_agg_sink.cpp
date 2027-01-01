@@ -1582,9 +1582,11 @@ Status RunParallelScoped(PipelineContext* ctx, size_t count, Fn&& fn) {
 [[nodiscard]] size_t ComputeGrantBoundedFinalizeLanes(
     const PipelineContext* ctx, size_t count, size_t max_split_bytes) noexcept {
   if (count == 0) return 0;
-  if (count == 1 || ctx == nullptr || ctx->grant.Unlimited() ||
-      max_split_bytes == 0) {
+  if (count == 1 || ctx == nullptr || ctx->grant.Unlimited()) {
     return count;
+  }
+  if (max_split_bytes == 0) {
+    return 1;
   }
   const size_t granted = ctx->grant.GrantedBytes();
   const size_t used = ctx->grant.UsedBytes();
@@ -1760,6 +1762,67 @@ struct BufferedRowSpillSink {
         std::move(out_cache));
   }
 };
+
+// Drains partitioned finished rows into a BufferedRowSpillSink. When
+// `source_cache` is non-null, releases each row's `EstimateRowMemoryBytes`
+// charge (flushing when `grant_cache` lacks cached credit) right before
+// `sink.Append` reserves it so rows already occupying >50% of a tight grant do
+// not double-charge and spill unnecessarily.
+StatusOr<std::shared_ptr<PipelineSource>> DrainParallelOutRows(
+    PipelineContext* ctx, size_t budget_bytes,
+    std::optional<QueryMemoryGrant::LocalBatchCache>* grant_cache,
+    std::optional<size_t> output_limit,
+    std::vector<std::vector<Row>>* part_out_rows,
+    QueryMemoryGrant::LocalBatchCache* source_cache, const std::string& label,
+    std::optional<QueryMemoryGrant::ActiveConsumerGuard>* consumer_guard,
+    size_t* out_count_out) {
+  size_t total_out = 0;
+  for (const auto& pv : *part_out_rows) {
+    total_out += pv.size();
+  }
+  if (output_limit.has_value()) {
+    total_out = std::min(total_out, *output_limit);
+  }
+  BufferedRowSpillSink sink(ctx, budget_bytes, grant_cache);
+  RETURN_IF_FAIL(sink.ReserveHint(total_out));
+  size_t out_iter = 0;
+  for (auto& pv : *part_out_rows) {
+    for (Row& r : pv) {
+      if ((out_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+      }
+      if (output_limit.has_value() && sink.out_count >= *output_limit) {
+        break;
+      }
+      if (source_cache != nullptr) {
+        const size_t out_rb = EstimateRowMemoryBytes(r);
+        const size_t rel = std::min(out_rb, source_cache->HeldBytes());
+        if (rel > 0) {
+          source_cache->Release(rel);
+          if (!grant_cache->has_value() ||
+              (*grant_cache)->CachedBytes() < out_rb) {
+            source_cache->FlushUnusedCache();
+          }
+        }
+      }
+      RETURN_IF_FAIL(sink.Append(std::move(r)));
+      r = Row{};
+    }
+    std::vector<Row>().swap(pv);
+    if (source_cache != nullptr) {
+      source_cache->FlushUnusedCache();
+    }
+    if (output_limit.has_value() && sink.out_count >= *output_limit) {
+      break;
+    }
+  }
+  part_out_rows->clear();
+  if (source_cache != nullptr) {
+    source_cache->ReleaseAll();
+  }
+  *out_count_out = sink.out_count;
+  return sink.Finish(label, /*release_live_bytes=*/0, consumer_guard);
+}
 
 StatusOr<bool> TryBulkAccumulateColumn(
     const AggregateExpression* agg, AggAcc* state,
@@ -2503,16 +2566,13 @@ Status MergeTopKFromTiles(PipelineContext* ctx,
       return false;
     }
     const VT vt = sc.Type();
-    if (vt == VT::kVarChar && UNLIKELY(HasComplianceEnumRanks())) {
-      return false;
-    }
-    if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime &&
-        vt != VT::kDouble && vt != VT::kNumeric && vt != VT::kVarChar &&
-        vt != VT::kNull) {
-      return false;
-    }
     if (tk.agg_output_slot < ng) {
-      if (vt == VT::kInt64 && sc.IsUnsigned()) {
+      if (vt == VT::kInt64) {
+        if (sc.IsUnsigned()) return false;
+      } else if (vt == VT::kVarChar) {
+        if (UNLIKELY(HasComplianceEnumRanks())) return false;
+      } else if (vt != VT::kDate && vt != VT::kTime && vt != VT::kDouble &&
+                 vt != VT::kNull) {
         return false;
       }
     } else {
@@ -2529,6 +2589,14 @@ Status MergeTopKFromTiles(PipelineContext* ctx,
           at != AT::kMin && at != AT::kMax && at != AT::kVarPop &&
           at != AT::kVarSamp && at != AT::kStddevPop && at != AT::kStddevSamp &&
           at != AT::kAnyValue) {
+        return false;
+      }
+      if (vt == VT::kVarChar) {
+        if (at != AT::kAnyValue || UNLIKELY(HasComplianceEnumRanks())) {
+          return false;
+        }
+      } else if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime &&
+                 vt != VT::kDouble && vt != VT::kNumeric && vt != VT::kNull) {
         return false;
       }
     }
@@ -14308,14 +14376,12 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
       for (;;) {
         if (wc.chunk_idx >= chunks_.size()) {
           if (next_chunk_.load(std::memory_order_relaxed) >= chunks_.size()) {
-            eof_workers_.fetch_add(1, std::memory_order_acq_rel);
-            ReleaseParallelWorker(worker_id);
+            ReleaseParallelWorkerImpl(worker_id, /*reached_eof=*/true);
             return false;
           }
           const size_t c = next_chunk_.fetch_add(1, std::memory_order_relaxed);
           if (c >= chunks_.size()) {
-            eof_workers_.fetch_add(1, std::memory_order_acq_rel);
-            ReleaseParallelWorker(worker_id);
+            ReleaseParallelWorkerImpl(worker_id, /*reached_eof=*/true);
             return false;
           }
           wc.chunk_idx = c;
@@ -14367,20 +14433,7 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
     }
 
     void ReleaseParallelWorker(size_t worker_id) noexcept override {
-      if (worker_id < parallel_worker_count_ && worker_finished_ &&
-          worker_finished_[worker_id].exchange(1, std::memory_order_acq_rel) ==
-              0) {
-        if (finished_workers_.fetch_add(1, std::memory_order_acq_rel) + 1 >=
-            parallel_worker_count_) {
-          if (!failed_.load(std::memory_order_acquire) &&
-              eof_workers_.load(std::memory_order_acquire) ==
-                  parallel_worker_count_) {
-            PublishOutputGroups(
-                emitted_groups_.load(std::memory_order_relaxed));
-          }
-          ReleaseResources();
-        }
-      }
+      ReleaseParallelWorkerImpl(worker_id, /*reached_eof=*/false);
     }
 
     [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
@@ -14410,6 +14463,27 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
       size_t chunk_idx{std::numeric_limits<size_t>::max()};
       uint32_t row_in_chunk{0};
     };
+
+    void ReleaseParallelWorkerImpl(size_t worker_id,
+                                   bool reached_eof) noexcept {
+      if (worker_id < parallel_worker_count_ && worker_finished_ &&
+          worker_finished_[worker_id].exchange(1, std::memory_order_acq_rel) ==
+              0) {
+        if (reached_eof) {
+          eof_workers_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (finished_workers_.fetch_add(1, std::memory_order_acq_rel) + 1 >=
+            parallel_worker_count_) {
+          if (!failed_.load(std::memory_order_acquire) &&
+              eof_workers_.load(std::memory_order_acquire) ==
+                  parallel_worker_count_) {
+            PublishOutputGroups(
+                emitted_groups_.load(std::memory_order_relaxed));
+          }
+          ReleaseResources();
+        }
+      }
+    }
 
     void PublishOutputGroups(size_t count) noexcept {
       if (output_groups_ != nullptr &&
@@ -17272,7 +17346,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     const size_t grant_op = ctx->grant.OperatorBudgetBytes();
     for (const size_t wi : spilled_workers) {
       size_t b = workers_[wi]->budget_bytes_;
-      if (b == 0 || grant_op < b) {
+      if (b == 0 || (grant_op > 0 && grant_op < b)) {
         b = grant_op;
       }
       max_split_bytes = std::max(max_split_bytes, b);
@@ -17424,8 +17498,7 @@ Status OocGroupAggSink::FlushCompactInto(RecursivePartitioner* target) {
     release_mem();
     return Status::kSuccess;
   }
-  if (target->IsTileMode() ||
-      (!target->IsRowMode() && CanUseTileSpill(budget_bytes_))) {
+  if (target->IsTileMode()) {
     CompactState::PartialTileBatch batch(*compact_, aggregates_);
     for (size_t g = 0; g < compact_->Size(); ++g) {
       if ((g & 4095U) == 0) {
@@ -26606,33 +26679,13 @@ OocGroupAggSink::FinalizeBufferedOutput(
 StatusOr<std::shared_ptr<PipelineSource>>
 OocGroupAggSink::FinalizeParallelOutRows(
     PipelineContext* ctx, std::vector<std::vector<Row>>* part_out_rows) {
-  size_t total_out = 0;
-  for (const auto& pv : *part_out_rows) {
-    total_out += pv.size();
-  }
-  if (output_limit_.has_value()) {
-    total_out = std::min(total_out, *output_limit_);
-  }
-  BufferedRowSpillSink sink(ctx, budget_bytes_, &grant_cache_);
-  RETURN_IF_FAIL(sink.ReserveHint(total_out));
-  size_t out_iter = 0;
-  for (auto& pv : *part_out_rows) {
-    for (Row& r : pv) {
-      if ((out_iter++ & 4095U) == 0) {
-        RETURN_IF_FAIL(CheckOocCancel(ctx));
-      }
-      if (output_limit_.has_value() && sink.out_count >= *output_limit_) {
-        break;
-      }
-      RETURN_IF_FAIL(sink.Append(std::move(r)));
-    }
-    std::vector<Row>().swap(pv);
-    if (output_limit_.has_value() && sink.out_count >= *output_limit_) {
-      break;
-    }
-  }
-  part_out_rows->clear();
-  output_groups_ = std::make_shared<std::atomic<size_t>>(sink.out_count);
+  size_t out_count = 0;
+  ASSIGN_OR_RETURN(
+      std::shared_ptr<PipelineSource>, src,
+      DrainParallelOutRows(ctx, budget_bytes_, &grant_cache_, output_limit_,
+                           part_out_rows, /*source_cache=*/nullptr, label_,
+                           &consumer_guard_, &out_count));
+  output_groups_ = std::make_shared<std::atomic<size_t>>(out_count);
   finalized_ = true;
   compact_.reset();
   dict2_charged_bytes_ = 0;
@@ -26641,7 +26694,7 @@ OocGroupAggSink::FinalizeParallelOutRows(
   agg_table_.reset();
   ResetInt64KeyIndex();
   ResetAllMemBytes();
-  return sink.Finish(label_, /*release_live_bytes=*/0, &consumer_guard_);
+  return src;
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
@@ -28091,12 +28144,19 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   ++wave_end;
                 }
                 if (dynamic_failed) break;
-                RETURN_IF_FAIL(RunParallelScoped(
+                const Status wave_st = RunParallelScoped(
                     ctx, wave_end - cursor, [&](size_t i) -> Status {
                       return merge_stream_part(
                           part_scratch.active_parts[cursor + i],
                           /*shrink_if_sparse=*/true);
-                    }));
+                    });
+                if (!wave_st.ok()) {
+                  if (wave_st.GetCode() == SC::kMemoryLimitExceeded) {
+                    dynamic_failed = true;
+                    break;
+                  }
+                  return wave_st;
+                }
                 size_t wave_actual = 0;
                 for (size_t idx = cursor; idx < wave_end; ++idx) {
                   const size_t p = part_scratch.active_parts[idx];
@@ -28935,7 +28995,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           if (bucket_bytes < SIZE_MAX && try_nc_reserve(bucket_bytes)) {
             std::vector<std::vector<std::vector<uint32_t>>> buckets;
             std::vector<std::vector<size_t>> part_est;
-            RETURN_IF_FAIL(RunAllocSafe(
+            bool nc_fallback = false;
+            const Status alloc_st = RunAllocSafe(
                 [&]() -> Status {
                   buckets.assign(num_active,
                                  std::vector<std::vector<uint32_t>>(num_parts));
@@ -28944,92 +29005,131 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   return Status::kSuccess;
                 },
                 "non-compact radix merge bucket allocation out of memory",
-                SC::kMemoryLimitExceeded));
-            const bool any_distinct_state = std::ranges::any_of(
-                shapes_,
-                [](const AggAcc::Shape& s) { return s.distinct_mode; });
-            RETURN_IF_FAIL(
-                RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
-                  OocGroupAggSink* w = workers_[active_indices[ai]].get();
-                  const size_t ng = w->agg_table_->size();
-                  auto& wb = buckets[ai];
-                  auto& pe = part_est[ai];
-                  const size_t est_per_part = (ng / num_parts) + 8;
-                  for (size_t p = 0; p < num_parts; ++p) {
-                    wb[p].reserve(est_per_part);
-                  }
-                  const auto part_bits =
-                      static_cast<unsigned>(std::countr_zero(num_parts));
-                  for (size_t g = 0; g < ng; ++g) {
-                    if ((g & 4095U) == 0) {
-                      RETURN_IF_FAIL(CheckOocCancel(ctx));
-                    }
-                    const auto p = static_cast<size_t>(HashSpec::Radix(
-                        HashGroupKeyForPartition(w->agg_table_->Key(g)),
-                        part_bits));
-                    wb[p].push_back(static_cast<uint32_t>(g));
-                    size_t gc = EstimateAggGroupCost(
-                        GroupKeyMemoryBytes(*w->agg_table_, g), aggregates_,
-                        64);
-                    if (any_distinct_state) {
-                      gc = SaturatingAddBytes(
-                          gc, GroupDistinctRetainedBytes(w->agg_table_.get(), g,
-                                                         aggregates_));
-                    }
-                    pe[p] = SaturatingAddBytes(pe[p], gc);
-                  }
-                  if (ng > 0 && w->mem_bytes_ > 0) {
+                SC::kMemoryLimitExceeded);
+            if (!alloc_st.ok()) {
+              if (alloc_st.GetCode() != SC::kMemoryLimitExceeded) {
+                return alloc_st;
+              }
+              nc_fallback = true;
+            }
+            const bool any_distinct_state =
+                !nc_fallback &&
+                std::ranges::any_of(shapes_, [](const AggAcc::Shape& s) {
+                  return s.distinct_mode;
+                });
+            if (!nc_fallback) {
+              const Status scatter_st =
+                  RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                    OocGroupAggSink* w = workers_[active_indices[ai]].get();
+                    const size_t ng = w->agg_table_->size();
+                    auto& wb = buckets[ai];
+                    auto& pe = part_est[ai];
+                    const size_t est_per_part = (ng / num_parts) + 8;
                     for (size_t p = 0; p < num_parts; ++p) {
-                      const size_t share = static_cast<size_t>(
-                          (platform::UInt128{w->mem_bytes_} * wb[p].size() +
-                           ng - 1) /
-                          ng);
-                      pe[p] = std::max(pe[p], share);
+                      wb[p].reserve(est_per_part);
                     }
-                  }
-                  return Status::kSuccess;
-                }));
+                    const auto part_bits =
+                        static_cast<unsigned>(std::countr_zero(num_parts));
+                    for (size_t g = 0; g < ng; ++g) {
+                      if ((g & 4095U) == 0) {
+                        RETURN_IF_FAIL(CheckOocCancel(ctx));
+                      }
+                      const auto p = static_cast<size_t>(HashSpec::Radix(
+                          HashGroupKeyForPartition(w->agg_table_->Key(g)),
+                          part_bits));
+                      wb[p].push_back(static_cast<uint32_t>(g));
+                      size_t gc = EstimateAggGroupCost(
+                          GroupKeyMemoryBytes(*w->agg_table_, g), aggregates_,
+                          64);
+                      if (any_distinct_state) {
+                        gc = SaturatingAddBytes(
+                            gc, GroupDistinctRetainedBytes(w->agg_table_.get(),
+                                                           g, aggregates_));
+                      }
+                      pe[p] = SaturatingAddBytes(pe[p], gc);
+                    }
+                    if (ng > 0 && w->mem_bytes_ > 0) {
+                      for (size_t p = 0; p < num_parts; ++p) {
+                        const size_t share = static_cast<size_t>(
+                            (platform::UInt128{w->mem_bytes_} * wb[p].size() +
+                             ng - 1) /
+                            ng);
+                        pe[p] = std::max(pe[p], share);
+                      }
+                    }
+                    return Status::kSuccess;
+                  });
+              if (!scatter_st.ok()) {
+                if (scatter_st.GetCode() != SC::kMemoryLimitExceeded) {
+                  return scatter_st;
+                }
+                nc_fallback = true;
+              }
+            }
 
-            std::vector<size_t> est_in(num_parts, 0);
-            std::vector<size_t> est_groups(num_parts, 0);
-            std::vector<size_t> est_max_worker(num_parts, 0);
-            for (size_t ai = 0; ai < num_active; ++ai) {
-              for (size_t p = 0; p < num_parts; ++p) {
-                est_in[p] = SaturatingAddBytes(est_in[p], part_est[ai][p]);
-                const size_t cnt = buckets[ai][p].size();
-                est_groups[p] = SaturatingAddBytes(est_groups[p], cnt);
-                est_max_worker[p] = std::max(est_max_worker[p], cnt);
+            std::vector<size_t> est_in;
+            std::vector<size_t> est_groups;
+            std::vector<size_t> est_max_worker;
+            std::vector<std::vector<Row>> part_out_rows;
+            if (!nc_fallback) {
+              const Status meta_st = RunAllocSafe(
+                  [&]() -> Status {
+                    est_in.assign(num_parts, 0);
+                    est_groups.assign(num_parts, 0);
+                    est_max_worker.assign(num_parts, 0);
+                    part_out_rows.resize(num_parts);
+                    return Status::kSuccess;
+                  },
+                  "non-compact radix merge metadata allocation out of memory",
+                  SC::kMemoryLimitExceeded);
+              if (!meta_st.ok()) {
+                if (meta_st.GetCode() != SC::kMemoryLimitExceeded) {
+                  return meta_st;
+                }
+                nc_fallback = true;
+              }
+            }
+            if (!nc_fallback) {
+              for (size_t ai = 0; ai < num_active; ++ai) {
+                for (size_t p = 0; p < num_parts; ++p) {
+                  est_in[p] = SaturatingAddBytes(est_in[p], part_est[ai][p]);
+                  const size_t cnt = buckets[ai][p].size();
+                  est_groups[p] = SaturatingAddBytes(est_groups[p], cnt);
+                  est_max_worker[p] = std::max(est_max_worker[p], cnt);
+                }
               }
             }
             part_est.clear();
 
             // Check whether all active workers share a homogeneous single-INT64
             // or single-DATE key layout for O(1) int64 merge lookup.
-            bool single_int64_homog = (group_keys_.size() == 1);
+            bool single_int64_homog = (!nc_fallback && group_keys_.size() == 1);
             ValueType homog_type = VT::kNull;
             bool homog_unsigned = false;
-            for (const size_t wi : active_indices) {
-              const OocGroupAggSink* w = workers_[wi].get();
-              if (!w->int64_key_index_active_ ||
-                  !IsIntLikeType(w->int64_key_type_)) {
-                single_int64_homog = false;
-                break;
-              }
-              if (homog_type == VT::kNull) {
-                homog_type = w->int64_key_type_;
-                homog_unsigned = w->int64_key_is_unsigned_;
-              } else if (homog_type != w->int64_key_type_ ||
-                         homog_unsigned != w->int64_key_is_unsigned_) {
-                single_int64_homog = false;
-                break;
+            if (single_int64_homog) {
+              for (const size_t wi : active_indices) {
+                const OocGroupAggSink* w = workers_[wi].get();
+                if (!w->int64_key_index_active_ ||
+                    !IsIntLikeType(w->int64_key_type_)) {
+                  single_int64_homog = false;
+                  break;
+                }
+                if (homog_type == VT::kNull) {
+                  homog_type = w->int64_key_type_;
+                  homog_unsigned = w->int64_key_is_unsigned_;
+                } else if (homog_type != w->int64_key_type_ ||
+                           homog_unsigned != w->int64_key_is_unsigned_) {
+                  single_int64_homog = false;
+                  break;
+                }
               }
             }
 
             // Phase B: merge partitions in grant-budgeted waves, dropping each
             // wave's temporary table before reserving the next wave's. On any
-            // reservation miss, free scratch and fall back to the serial
-            // merge/spill path without mutating any worker table.
-            std::vector<std::vector<Row>> part_out_rows(num_parts);
+            // reservation miss or kMemoryLimitExceeded, free scratch and fall
+            // back to the serial merge/spill path without mutating any worker
+            // table.
             auto merge_nc_part = [&](size_t p) -> Status {
               if (est_groups[p] == 0) return Status::kSuccess;
               PipelineGroupTable local_table(&input_schema_, &aggregates_);
@@ -29126,9 +29226,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
               return Status::kSuccess;
             };
-            bool nc_fallback = false;
             size_t p_cursor = 0;
-            while (p_cursor < num_parts) {
+            while (!nc_fallback && p_cursor < num_parts) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
               const size_t max_w = std::max<size_t>(
                   1, ParallelWorkerCount(num_parts - p_cursor));
@@ -29142,14 +29241,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 }
                 const size_t idx_est =
                     single_int64_homog
-                        ? SaturatingAddBytes(
-                              est_max_worker[wave_end] * size_t{16},
-                              est_max_worker[wave_end] * size_t{16})
+                        ? (est_groups[wave_end] > SIZE_MAX / 32
+                               ? SIZE_MAX
+                               : est_groups[wave_end] * size_t{32})
                         : 0;
                 const size_t part_need = SaturatingAddBytes(
                     SaturatingAddBytes(est_in[wave_end], idx_est),
                     est_in[wave_end]);
-                if (!try_nc_reserve(part_need)) {
+                if (idx_est == SIZE_MAX || !try_nc_reserve(part_need)) {
                   if (!wave_has_work) {
                     nc_fallback = true;
                   }
@@ -29161,10 +29260,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
               if (nc_fallback) break;
               if (wave_has_work) {
-                RETURN_IF_FAIL(RunParallelScoped(
+                const Status wave_st = RunParallelScoped(
                     ctx, wave_end - p_cursor, [&](size_t i) -> Status {
                       return merge_nc_part(p_cursor + i);
-                    }));
+                    });
+                if (!wave_st.ok()) {
+                  if (wave_st.GetCode() == SC::kMemoryLimitExceeded) {
+                    nc_fallback = true;
+                    break;
+                  }
+                  return wave_st;
+                }
                 size_t wave_actual = 0;
                 for (size_t p = p_cursor; p < wave_end; ++p) {
                   for (const Row& r : part_out_rows[p]) {
@@ -29188,7 +29294,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   std::min(bucket_bytes, nc_scratch.HeldBytes()));
               nc_scratch.FlushUnusedCache();
               release_all_workers();
-              return FinalizeParallelOutRows(ctx, &part_out_rows);
+              size_t out_count = 0;
+              ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                               DrainParallelOutRows(
+                                   ctx, budget_bytes_, &grant_cache_,
+                                   output_limit_, &part_out_rows, &nc_scratch,
+                                   label_, &consumer_guard_, &out_count));
+              output_groups_ = std::make_shared<std::atomic<size_t>>(out_count);
+              finalized_ = true;
+              compact_.reset();
+              dict2_charged_bytes_ = 0;
+              charged_sum_slots_ = 0;
+              compact_active_ = false;
+              agg_table_.reset();
+              ResetInt64KeyIndex();
+              ResetAllMemBytes();
+              return src;
             }
           }
         }
@@ -29334,7 +29455,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               const size_t grant_op = ctx->grant.OperatorBudgetBytes();
               for (const size_t wi : open_workers) {
                 size_t wb = workers_[wi]->budget_bytes_;
-                if (wb == 0 || grant_op < wb) wb = grant_op;
+                if (wb == 0 || (grant_op > 0 && grant_op < wb)) wb = grant_op;
                 max_open_split = std::max(max_open_split, wb);
               }
             }
