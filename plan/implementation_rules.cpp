@@ -2506,9 +2506,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
   if (inc_idx && !inc_fs && tbl.IndexCount() == 0) {
     return {};
   }
+  // The group's filter is qualified by its own relation, which differs from
+  // the resolved context key for an aliased scan even when that alias also
+  // names a context table (e.g. a CTE-inlined `$ci` copy).
   const std::string& out_rel =
       (grp.relations.size() == 1 && !grp.relations[0].empty() &&
-       !ctx.tables.contains(grp.relations[0]))
+       grp.relations[0] != rel)
           ? grp.relations[0]
           : rel;
   const TS& st = *ctx.statistics.at(rel);

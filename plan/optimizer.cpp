@@ -8784,6 +8784,28 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
           return;
         }
         RewriteLogicalNodeAliases(*clone, alias_map);
+        // A renamed scan keeps its old context key in `expr.table` (or a
+        // different `$ci` alias of it); re-key each cloned scan to the fresh
+        // relation registered above so the Memo scan resolves to the clone.
+        StrSet fresh_rels;
+        for (const auto& [src, dst] : alias_map) {
+          if (live_rc->tables.contains(dst) &&
+              live_rc->statistics.contains(dst)) {
+            fresh_rels.insert(dst);
+          }
+        }
+        auto rekey_scans = [&](auto& self, normalize::LogicalNode& n) -> void {
+          if (n.expr.operation == Op::kScan && n.relations.size() == 1 &&
+              fresh_rels.contains(n.relations[0])) {
+            n.expr.table = n.relations[0];
+          }
+          for (auto& kid : n.kids) {
+            if (kid != nullptr) {
+              self(self, *kid);
+            }
+          }
+        };
+        rekey_scans(rekey_scans, *clone);
 
         const Expr gfilter = m.Get(g).filter;
         if (gfilter && !(IsConst(gfilter) && ValOf(gfilter).Truthy())) {
