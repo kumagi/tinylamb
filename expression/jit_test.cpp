@@ -35776,4 +35776,102 @@ TEST(JitTest, Jit21ShapeFailureLatchGenericFallbackTailAndCancelGuard) {
   EXPECT_FALSE(JitHtProbeStage::Lookup(kKernel).has_value());
 }
 
+TEST(JitTest, Jit21ShapeSubmitBackoffRecoversOnAsyncCompletion) {
+  if (!JitInt64Kernels::Available() || ParallelWorkerCount(2) <= 1) {
+    GTEST_SKIP();
+  }
+  const bool is_tier_d =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB) ==
+      jit_detail::JitCompileTier::kTierD;
+  if (is_tier_d) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using DK = LambScalar::DerivedKind;
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  const ScopedEnvVar no_dump("TINYLAMB_JIT_DUMP_DIR", nullptr);
+  const ScopedEnvVar async_env("TINYLAMB_JIT_SYNC", "0");
+  const ScopeExit cleanup([&] {
+    DrainBackgroundTasksForTest();
+    (void)cache.Reclaim(SIZE_MAX);
+  });
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  constexpr size_t kRows = 64;
+  const LambScalar mod_slot(
+      {LambScalar::Inst::MakeDerived(DK::kDivMagicI64, 0, 0, ValueType::kInt64),
+       {kInput, 0, 0, {}, ValueType::kInt64},
+       {kFrameSlot, 0, 0, {}, ValueType::kInt64},
+       {kBinary, 1, 2, BinaryOperation::kModulo, ValueType::kInt64}});
+  ASSERT_TRUE(mod_slot.Valid());
+  ZoneMap nn_zm;
+  nn_zm.AddIntRange(0, 1000, kRows);
+  const Guard<const ZoneMap*> g_zm[] = {Guard<const ZoneMap*>{&nn_zm}};
+  const StageInputGuards guards{.zone_maps = g_zm};
+  std::vector<int64_t> x(kRows), out(kRows, 0);
+  for (size_t i = 0; i < kRows; ++i) x[i] = static_cast<int64_t>(i * 7 + 3);
+  uint64_t out_null = ~0ULL;
+  const LambScalar::Input in{x.data(), nullptr};
+  std::vector<int64_t> div8(1U + LambScalar::kDerivedSlotWords, 0);
+  div8[0] = 8;
+  ASSERT_TRUE(PopulateLambDerivedFrame(mod_slot, div8));
+  const LambScalar::Output o8{&in, div8.data(), out.data(), &out_null};
+  auto ka =
+      JitInt64Kernels::CompileStage(mod_slot, nullptr, {}, nullptr, &guards);
+  ASSERT_TRUE(ka);
+  ASSERT_TRUE(WarmStage(ka, /*variant=*/0));
+  std::atomic<uint64_t> reject_submits{0};
+  std::atomic<uint64_t> backoff_submits{0};
+  bool ran_during_reject = false;
+  bool ran_during_backoff = false;
+
+  {
+    const ScopedRejectBackgroundTasksForTest reject;
+    ScopedStatementAsyncTierSubmits submits_guard(&reject_submits);
+    ASSERT_EQ(ka->RunStage(std::span(&o8, 1), nullptr, kRows, nullptr, nullptr,
+                           nullptr, nullptr, &ran_during_reject),
+              kRows);
+  }
+  {
+    ScopedStatementAsyncTierSubmits submits_guard(&backoff_submits);
+    ASSERT_EQ(ka->RunStage(std::span(&o8, 1), nullptr, kRows, nullptr, nullptr,
+                           nullptr, nullptr, &ran_during_backoff),
+              kRows);
+  }
+
+  EXPECT_TRUE(ran_during_reject);
+  EXPECT_TRUE(ran_during_backoff);
+  EXPECT_EQ(reject_submits.load(std::memory_order_relaxed), 0U);
+  EXPECT_EQ(backoff_submits.load(std::memory_order_relaxed), 0U);
+  for (size_t i = 0; i < kRows; ++i) EXPECT_EQ(out[i], x[i] % 8);
+
+  const LambScalar other(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {9430001});
+  auto ok = JitInt64Kernels::CompileStage(other);
+  ASSERT_TRUE(ok);
+  std::vector<int64_t> other_out(kRows, 0);
+  uint64_t other_null = 0;
+  std::atomic<uint64_t> other_submits{0};
+  std::atomic<uint64_t> recovery_submits{0};
+  bool ran_after_completion = false;
+  {
+    ScopedStatementAsyncTierSubmits submits_guard(&other_submits);
+    ASSERT_EQ(ok->RunStage(&in, nullptr, nullptr, kRows, other_out.data(),
+                           &other_null),
+              kRows);
+  }
+  DrainBackgroundTasksForTest();
+  {
+    ScopedStatementAsyncTierSubmits submits_guard(&recovery_submits);
+    ASSERT_EQ(ka->RunStage(std::span(&o8, 1), nullptr, kRows, nullptr, nullptr,
+                           nullptr, nullptr, &ran_after_completion),
+              kRows);
+  }
+  DrainBackgroundTasksForTest();
+
+  EXPECT_EQ(other_submits.load(std::memory_order_relaxed), 1U);
+  EXPECT_EQ(recovery_submits.load(std::memory_order_relaxed), 1U);
+  EXPECT_TRUE(ran_after_completion);
+  for (size_t i = 0; i < kRows; ++i) EXPECT_EQ(out[i], x[i] % 8);
+}
+
 }  // namespace tinylamb

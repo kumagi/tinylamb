@@ -4686,6 +4686,11 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
           }
         }
         shared_ptr<Impl> self = weak_from_this().lock();
+        if (!self) {
+          shape_in_flight_.store(false, kRel);
+          claimed = false;
+          return nullptr;
+        }
         vector<DerivedShapeSpec> owned_specs(shape_specs.begin(),
                                              shape_specs.end());
         string owned_tags(tags);
@@ -4693,12 +4698,10 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
         // a fast worker completion followed by a peer failure cannot be
         // clobbered.
         shape_submit_failed_epoch_.store(0, kRel);
-        const bool ok =
-            self &&
-            SubmitAsyncJitTask([self = std::move(self), find_or_compile, v, sig,
-                                owned_tags = std::move(owned_tags),
-                                owned_specs = std::move(owned_specs),
-                                wp_override]() noexcept {
+        const bool ok = SubmitAsyncJitTask(
+            [self = std::move(self), find_or_compile, v, sig,
+             owned_tags = std::move(owned_tags),
+             owned_specs = std::move(owned_specs), wp_override]() noexcept {
               if (!IsJitProcessExiting()) {
                 (void)find_or_compile(*self, v, wp_override, sig, owned_tags,
                                       owned_specs, nullptr, nullptr);
@@ -4709,9 +4712,7 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
           claimed = false;
           RecordAsyncTierSubmit();
         } else {
-          if (self) {
-            shape_submit_failed_epoch_.store(submit_epoch_before, kRel);
-          }
+          shape_submit_failed_epoch_.store(submit_epoch_before, kRel);
           shape_in_flight_.store(false, kRel);
           claimed = false;
         }
