@@ -4052,6 +4052,11 @@ uint64_t JitInt64Kernels::RunReduceStage(
       if (impl_->reduce_in_flight[slot].load(kAcq)) {
         return kReducePending;
       }
+      if (FailedEpochSuppressed(
+              impl_->reduce_submit_failed_epoch[slot].load(kAcq),
+              CurrentJitSubmitEpoch())) {
+        return UINT64_MAX;
+      }
       if (CanRunAsyncJit()) {
         return impl_->ScheduleReduceAsync(rvar, want_two_limb) ? kReducePending
                                                                : UINT64_MAX;
@@ -4603,16 +4608,19 @@ bool JitInt64Kernels::Impl::ScheduleReduceAsync(ReduceVariant var,
                                                 bool two_limb) noexcept {
   if (!recipe || !is_reduce) return false;
   const size_t slot = ReduceSlot(var, two_limb);
-  uint64_t epoch_before = 0;
+  const uint64_t submit_epoch_before = CurrentJitSubmitEpoch();
+  if (FailedEpochSuppressed(reduce_submit_failed_epoch[slot].load(kAcq),
+                            submit_epoch_before)) {
+    return false;
+  }
   const auto st = TryScheduleAsyncSlot(
       reduce_fns[slot], reduce_failed_epoch[slot], reduce_in_flight[slot],
-      weak_from_this(), /*check_exiting=*/false,
-      [var, two_limb](Impl& self) {
+      weak_from_this(), /*check_exiting=*/false, [var, two_limb](Impl& self) {
         (void)self.EnsureReduceFn(var, two_limb, /*block_if_busy=*/true);
-      },
-      &epoch_before);
+      });
   if (st == AsyncScheduleStatus::kSubmitted) {
     reduce_submit_retries[slot].store(0, kRlx);
+    reduce_submit_failed_epoch[slot].store(0, kRel);
     return true;
   }
   if (st == AsyncScheduleStatus::kReady ||
@@ -4623,8 +4631,10 @@ bool JitInt64Kernels::Impl::ScheduleReduceAsync(ReduceVariant var,
   constexpr uint8_t kMaxReduceSubmitRetries = 4;
   const uint8_t failures = reduce_submit_retries[slot].fetch_add(1, kRlx) + 1U;
   if (failures >= kMaxReduceSubmitRetries) {
-    reduce_failed_epoch[slot].store(
-        epoch_before == 0 ? UINT64_MAX : epoch_before, kRel);
+    // Back off only until queue capacity opens (an async JIT task completes)
+    // or the retry epoch advances; leave `reduce_failed_epoch` exclusively for
+    // actual compile/OOM failures.
+    reduce_submit_failed_epoch[slot].store(submit_epoch_before, kRel);
     reduce_submit_retries[slot].store(0, kRlx);
     return false;
   }

@@ -510,6 +510,7 @@ size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept;
                                            uint64_t count,
                                            uint64_t offset = 0) noexcept;
 extern std::atomic<uint64_t> g_jit_reclaim_epoch;
+extern std::atomic<uint64_t> g_jit_async_completions;
 bool IsJitOptDisabled() noexcept;
 bool CanRunAsyncJit() noexcept;
 void RecordOverlapViolation() noexcept;
@@ -529,6 +530,14 @@ struct SignedDivMagicI64 {
   const uint64_t raw = g_jit_reclaim_epoch.load(kAcq) +
                        ProcessMemoryBudget::Global().ColumnarReleaseEpoch();
   // Avoid 0 ("never failed") and UINT64_MAX ("permanent failure") sentinels.
+  return (raw == 0 || raw == UINT64_MAX) ? uint64_t{1} : raw;
+}
+// Advances on reclaim/kColumnar release AND whenever any async JIT task
+// completes, so transient submit-queue-full backoff clears as soon as a
+// background slot opens without latching `failed_epoch`.
+[[nodiscard]] inline uint64_t CurrentJitSubmitEpoch() noexcept {
+  const uint64_t raw =
+      CurrentJitRetryEpoch() + g_jit_async_completions.load(kAcq);
   return (raw == 0 || raw == UINT64_MAX) ? uint64_t{1} : raw;
 }
 [[nodiscard]] inline bool FailedEpochSuppressed(uint64_t failed_ep,
@@ -969,6 +978,7 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   PackedFn packed_selection{};
   array<std::atomic<ReduceFn>, kReduceSlotCount> reduce_fns{};
   array<std::atomic<uint64_t>, kReduceSlotCount> reduce_failed_epoch{};
+  array<std::atomic<uint64_t>, kReduceSlotCount> reduce_submit_failed_epoch{};
   array<std::atomic<bool>, kReduceSlotCount> reduce_in_flight{};
   array<std::atomic<uint8_t>, kReduceSlotCount> reduce_submit_retries{};
 #ifdef TINYLAMB_HAS_LLVM

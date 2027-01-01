@@ -864,6 +864,7 @@ namespace {
 // reclaim or release rather than staying permanently latched).
 }  // namespace
 std::atomic<uint64_t> g_jit_reclaim_epoch{1};
+std::atomic<uint64_t> g_jit_async_completions{0};
 size_t JitCacheRegistry::Reclaim(size_t target_bytes, Mode mode) noexcept {
   decltype(reclaim_fns_) parents;
   decltype(shared_child_reclaim_fns_) children;
@@ -931,9 +932,19 @@ void ArmMainThreadJitExitGuard() noexcept {
 }  // namespace
 
 bool SubmitAsyncJitTask(std::function<void()> task) noexcept {
-  if (IsJitProcessExiting()) return false;
+  if (IsJitProcessExiting() || !task) return false;
   ArmMainThreadJitExitGuard();
-  return TrySubmitBackgroundTask(std::move(task));
+  try {
+    return TrySubmitBackgroundTask([fn = std::move(task)]() noexcept {
+      try {
+        fn();
+      } catch (...) {
+      }
+      g_jit_async_completions.fetch_add(1, kRel);
+    });
+  } catch (...) {
+    return false;
+  }
 }
 
 namespace {
@@ -3047,12 +3058,14 @@ size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
 
 #ifdef TINYLAMB_HAS_LLVM
 Int64KernelCache& Int64KernelsCache() {
-  // Per-cache caps sum to 32 + 8 = 40 MiB <= kDefaultGlobalBudgetBytes
-  // (64 MiB), governed by JitCacheRegistry's ScopedReclaimHook and kColumnar
+  // Per-cache entry caps avoid premature LRU eviction across multi-query
+  // suites (e.g. TPC-DS 99 queries), while byte usage remains strictly
+  // governed by JitCacheRegistry's MaybeEnforceGlobalBudget()
+  // (kDefaultGlobalBudgetBytes = 64 MiB), ScopedReclaimHook, and kColumnar
   // budget (M8).
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const cache = new Int64KernelCache(
-      512, size_t{32} << 20, /*metadata_bytes=*/0,
+      2048, size_t{48} << 20, /*metadata_bytes=*/0,
 #ifdef TINYLAMB_HAS_LLVM
       [](const KernelImplPtr& impl) noexcept {
         return impl &&
@@ -3073,17 +3086,17 @@ template <typename Tag, typename Cache, size_t Cap>
 Cache& SharedChildCacheInst() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const c =
-      new Cache(Cap, size_t{8} << 20, /*metadata_bytes=*/0,
+      new Cache(Cap, size_t{16} << 20, /*metadata_bytes=*/0,
                 /*has_shared_ref=*/nullptr, /*is_shared_child=*/true);
   return *c;
 }
 HotStageCache& HotStageCacheInst() {
-  return SharedChildCacheInst<struct HotStageTag, HotStageCache, 256>();
+  return SharedChildCacheInst<struct HotStageTag, HotStageCache, 1024>();
 }
 GroupAggCache& GroupAggCacheInst() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const c = new GroupAggCache(
-      128, size_t{8} << 20, /*metadata_bytes=*/0,
+      512, size_t{8} << 20, /*metadata_bytes=*/0,
       [](const KernelImplPtr& impl) noexcept {
         return impl &&
                impl
@@ -3096,7 +3109,7 @@ GroupAggCache& GroupAggCacheInst() {
 SortStageCache& SortStageCacheInst() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const c = new SortStageCache(
-      128, size_t{8} << 20, /*metadata_bytes=*/0,
+      512, size_t{8} << 20, /*metadata_bytes=*/0,
       [](const KernelImplPtr& impl) noexcept {
         using SV = JitInt64Kernels::Impl::SortStageVariant;
         return impl &&
@@ -3108,10 +3121,10 @@ SortStageCache& SortStageCacheInst() {
   return *c;
 }
 SortColCache& SortColCacheInst() {
-  return SharedChildCacheInst<struct SortColTag, SortColCache, 128>();
+  return SharedChildCacheInst<struct SortColTag, SortColCache, 512>();
 }
 SortColCache& GroupAggExecCacheInst() {
-  return SharedChildCacheInst<struct GroupAggExecTag, SortColCache, 128>();
+  return SharedChildCacheInst<struct GroupAggExecTag, SortColCache, 512>();
 }
 #endif  // TINYLAMB_HAS_LLVM
 }  // namespace jit_detail

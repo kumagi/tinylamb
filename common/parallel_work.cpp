@@ -674,7 +674,7 @@ class TaskScheduler {
 
 class BackgroundTaskPool {
  public:
-  static constexpr size_t kMaxWorkers = 2;
+  static constexpr size_t kMaxWorkers = 8;
 
   BackgroundTaskPool() {
     // Ensure ProcessMemoryBudget::Global() is constructed before this pool so
@@ -706,14 +706,17 @@ class BackgroundTaskPool {
       return false;
     }
     const size_t usable = std::min(max_threads, cpu_cap);
-    const size_t target = std::clamp<size_t>(
-        usable / 4U, size_t{1}, std::min(kMaxWorkers, usable - 1U));
+    const size_t cap = std::min(kMaxWorkers, usable - 1U);
+    const size_t floor = std::min<size_t>(size_t{2}, cap);
+    const size_t target = std::clamp<size_t>(usable / 4U, floor, cap);
 
     std::unique_lock lk(mu_);
     if (stopping_.load(kAcq) || count_ >= kMaxPendingBackgroundTasks) {
       return false;
     }
-    while (worker_count_ < target) {
+    const bool limit_raised = target > active_limit_;
+    active_limit_ = target;
+    while (worker_count_ < target && worker_count_ <= count_ + in_flight_) {
       try {
         workers_[worker_count_] = std::jthread([this] { Work(); });
         ++worker_count_;
@@ -728,7 +731,11 @@ class BackgroundTaskPool {
     ring_[slot] = Item{std::move(fn), std::move(affinity)};
     ++count_;
     lk.unlock();
-    cv_.notify_one();
+    if (limit_raised) {
+      cv_.notify_all();
+    } else {
+      cv_.notify_one();
+    }
     return true;
   }
 
@@ -802,7 +809,10 @@ class BackgroundTaskPool {
       Item item;
       {
         std::unique_lock lk(mu_);
-        cv_.wait(lk, [&] { return count_ > 0 || stopping_.load(kAcq); });
+        cv_.wait(lk, [&] {
+          return stopping_.load(kAcq) ||
+                 (count_ > 0 && in_flight_ < active_limit_);
+        });
         if (stopping_.load(kAcq)) {
           return;
         }
@@ -828,6 +838,9 @@ class BackgroundTaskPool {
       std::scoped_lock lk(mu_);
       if (--in_flight_ == 0 && count_ == 0) {
         drained_cv_.notify_all();
+      } else if (count_ > 0 && in_flight_ < active_limit_ &&
+                 !stopping_.load(kAcq)) {
+        cv_.notify_one();
       }
     }
   }
@@ -842,6 +855,7 @@ class BackgroundTaskPool {
   size_t in_flight_{0};
   std::array<std::jthread, kMaxWorkers> workers_{};
   size_t worker_count_{0};
+  size_t active_limit_{1};
   std::atomic<bool> stopping_{false};
   bool joined_{false};
 };
