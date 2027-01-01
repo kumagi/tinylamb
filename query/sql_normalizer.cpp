@@ -1226,24 +1226,70 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
     // Conversely, a sibling ON or UNNEST now also runs on rows the inner
     // WHERE rejects (even `NULL AND raising` evaluates its right side), so
     // it must be total as well.
+    const auto table_cols = [&](const Src& s, vector<Column>* out) {
+      auto st = ctx.GetTable(s.table);
+      if (!st.HasValue() || !st.Value()) {
+        return false;
+      }
+      const Str qual = SourceEffectiveName(s);
+      const auto& tsc = st.Value()->GetSchema();
+      for (slot_t c = 0; c < tsc.ColumnCount(); ++c) {
+        out->push_back(
+            tsc.GetColumn(c).Projected(CN(qual, tsc.GetColumn(c).Name().name)));
+      }
+      return true;
+    };
+    // A derived sibling contributes its named outputs: a plain column of its
+    // table sources keeps that column's type, any other output an
+    // unresolvable kNull placeholder, so a bare name still sees the ambiguity
+    // and a reference to it fails closed.
+    const auto derived_cols = [&](const Src& s) {
+      const Stmt& q = *s.query;
+      if (s.alias.empty() || !IsPlainDerivedSlot(s) || IsSetOp(q) ||
+          SelectListHasStarOrModifiers(q)) {
+        return false;
+      }
+      vector<Column> qcols;
+      for (const auto& qs : q.Sources()) {
+        if (!IsPlainTableSource(qs, false, true, true) ||
+            !table_cols(qs, &qcols)) {
+          qcols.clear();
+          break;
+        }
+      }
+      for (const auto& item : q.SelectList()) {
+        const Str name = OutName(item);
+        if (name.empty()) {
+          continue;
+        }
+        Column oc(CN(s.alias, name));
+        if (IsCol(item.expression)) {
+          const CN& c = Col(item.expression);
+          const auto hit = [&](const Column& qc) {
+            return IdEq(qc.Name().name, c.name) &&
+                   (c.schema.empty() || IdEq(qc.Name().schema, c.schema));
+          };
+          if (const auto it = rg::find_if(qcols, hit);
+              it != qcols.end() && rg::count_if(qcols, hit) == 1) {
+            oc = it->Projected(CN(s.alias, name));
+          }
+        }
+        jcols.push_back(std::move(oc));
+      }
+      return true;
+    };
     for (size_t j = 0; j < sources.size(); ++j) {
       if (j == index) {
         continue;
       }
       const auto& s = sources[j];
-      auto st = IsPlainTableSource(s, false, true, true)
-                    ? ctx.GetTable(s.table)
-                    : StatusOr<std::shared_ptr<Table>>(Status::kNotExists);
-      if (!st.HasValue() || !st.Value()) {
+      const bool known = IsPlainTableSource(s, false, true, true)
+                             ? table_cols(s, &jcols)
+                             : s.query && derived_cols(s);
+      if (!known) {
         // Without every sibling schema a bare name could resolve wrongly.
         jcols.clear();
         break;
-      }
-      const Str qual = SourceEffectiveName(s);
-      const auto& tsc = st.Value()->GetSchema();
-      for (slot_t c = 0; c < tsc.ColumnCount(); ++c) {
-        jcols.push_back(
-            tsc.GetColumn(c).Projected(CN(qual, tsc.GetColumn(c).Name().name)));
       }
     }
     const Schema jsc("", std::move(jcols));

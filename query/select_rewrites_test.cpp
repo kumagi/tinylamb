@@ -3974,5 +3974,29 @@ TEST_F(SelectRewritesTest, FlattenDerivedKeepsRaisingOuterWhereSeparate) {
   }
 }
 
+TEST_F(SelectRewritesTest, FlattenDerivedJoinSourceTypesDerivedSiblingOutputs) {
+  auto stmt = ParseSelect(
+      "SELECT a.id, b.s FROM (SELECT id, category FROM items WHERE price >= 2) "
+      "a JOIN (SELECT category, SUM(price) AS s FROM items GROUP BY category) "
+      "b ON a.category = b.category");
+  // b.s is an aggregate output, so the ON cannot be proven total.
+  auto agg_on = ParseSelect(
+      "SELECT a.id, b.s FROM (SELECT id, category FROM items WHERE price >= 2) "
+      "a JOIN (SELECT category, SUM(price) AS s FROM items GROUP BY category) "
+      "b ON a.category = b.s");
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_NE(agg_on, nullptr);
+
+  const bool flattened = FlattenDerivedSources(stmt.get(), *ctx_);
+  const bool agg_flattened = FlattenDerivedSources(agg_on.get(), *ctx_);
+
+  EXPECT_TRUE(flattened);
+  ASSERT_EQ(stmt->Sources().size(), 2U);
+  EXPECT_EQ(stmt->Sources()[0].query, nullptr);
+  EXPECT_NE(stmt->Sources()[1].query, nullptr);
+  EXPECT_FALSE(agg_flattened);
+  EXPECT_NE(agg_on->Sources()[0].query, nullptr);
+}
+
 }  // namespace
 }  // namespace tinylamb
