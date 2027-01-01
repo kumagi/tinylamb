@@ -15750,5 +15750,146 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
 }
 
+TEST(PipelineP3bTest,
+     Exec01PullTileErrorCapturesExplainAndDumpForBlockingAndRootFailures) {
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+
+  // Subtest A: Blocking-stage failure during Initialize() when `root_source_`
+  // is still null must capture both `ExplainPipeline()` and `Dump()` stage tree
+  // without masking the underlying SQL error.
+  {
+    const Schema in_s(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema agg_s(
+        "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    const Expression throwing_pred = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                            BinaryOperation::kDivide, ColumnValueExp("v")),
+        BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+    auto agg_out = std::make_shared<DeferredPipelineSource>("AggOut");
+    agg_out->SetUpstreamStageId(0);
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = agg_s;
+    g.requested_dop = 1;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "AggStage",
+        .source = std::make_shared<Exec01ParallelTestSource>(
+            std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{0})})}, 1),
+        .operators = {std::make_shared<FilterOp>(throwing_pred, in_s)},
+        .sink = std::make_shared<OocGroupAggSink>(
+            in_s, std::vector<Expression>{ColumnValueExp("k")},
+            std::vector<Expression>{AggregateExpressionExp(
+                AggregationType::kSum, ColumnValueExp("v"))},
+            agg_s, "BlockingGroupAgg"),
+        .output_binding = agg_out,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "RootOut",
+        .source = agg_out,
+    });
+    PipelineExecutor exec(nullptr, std::move(g));
+    const auto out = DrainExecutor(&exec);
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kIsInfinity);
+    const std::string exp = exec.ExplainPipeline();
+    std::ostringstream dump;
+    exec.Dump(dump, 0);
+    const std::string dump_str = dump.str();
+    EXPECT_NE(exp.find("BlockingGroupAgg"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("Exec01ParallelTestSource"), std::string::npos) << exp;
+    EXPECT_NE(dump_str.find("BlockingGroupAgg"), std::string::npos) << dump_str;
+    EXPECT_NE(dump_str.find("Exec01ParallelTestSource"), std::string::npos)
+        << dump_str;
+  }
+
+  // Subtest B: Root-stage JoinPartitionChain error must capture both
+  // `ExplainPipeline()` and `Dump()` stage tree (stage_source_dumps_.back()).
+  {
+    const Schema a_s(
+        "a", {Column("k", ValueType::kInt64), Column("va", ValueType::kInt64)});
+    const Schema b_s("b", {Column("kb", ValueType::kInt64),
+                           Column("vb", ValueType::kInt64)});
+    const Schema c_s("c", {Column("kc", ValueType::kInt64),
+                           Column("vc", ValueType::kInt64)});
+    const Schema ab_s = a_s + b_s;
+    const Schema abc_s = ab_s + c_s;
+    const Expression throwing_res = BinaryExpressionExp(
+        BinaryExpressionExp(
+            ConstantValueExp(Value(int64_t{1})), BinaryOperation::kDivide,
+            BinaryExpressionExp(ColumnValueExp("va"),
+                                BinaryOperation::kSubtract,
+                                ConstantValueExp(Value(int64_t{1})))),
+        BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+    OocHashJoinSpec sp0;
+    sp0.kind = JoinKind::kInner;
+    sp0.left_schema = a_s;
+    sp0.right_schema = b_s;
+    sp0.left_cols = {0};
+    sp0.right_cols = {0};
+    sp0.estimated_build_bytes = size_t{16} << 20;
+    sp0.residual_predicate = throwing_res;
+    sp0.residual_schema = ab_s;
+    OocHashJoinSpec sp1;
+    sp1.kind = JoinKind::kInner;
+    sp1.left_schema = ab_s;
+    sp1.right_schema = c_s;
+    sp1.left_cols = {0};
+    sp1.right_cols = {0};
+    sp1.estimated_build_bytes = size_t{16} << 20;
+    auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+    auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+    auto probe_src = std::make_shared<Exec01ParallelTestSource>(
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{1})})}, 1);
+    auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc0, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{}, "J0");
+    auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, p0, std::vector<std::shared_ptr<PipelineOperator>>{}, "J1");
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = abc_s;
+    g.requested_dop = 1;
+    g.estimated_grant_bytes = size_t{2} << 20;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "B0",
+        .source = std::make_shared<Exec01ParallelTestSource>(
+            std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{0})})}, 1),
+        .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+        .ready_after = 0,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "B1",
+        .source =
+            std::make_shared<Exec01ParallelTestSource>(std::vector<Row>{}, 1),
+        .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+        .ready_after = 0,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "P",
+        .source = p1,
+        .ready_after = 2,
+    });
+    TestKnobsGuard guard(size_t{2} << 20, /*always_spill=*/false);
+    PipelineExecutor exec(nullptr, std::move(g));
+    const auto out = DrainExecutor(&exec);
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kIsInfinity);
+    const std::string exp = exec.ExplainPipeline();
+    std::ostringstream dump;
+    exec.Dump(dump, 0);
+    const std::string dump_str = dump.str();
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+    EXPECT_NE(dump_str.find("JoinPartitionChain("), std::string::npos)
+        << dump_str;
+  }
+
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
+}
+
 }  // namespace
 }  // namespace tinylamb

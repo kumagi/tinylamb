@@ -10894,10 +10894,21 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
       }
       completed_metrics_ = SnapshotMetrics();
     }
-    if (graph_.capture_explain && root_source_) {
+    if (graph_.capture_explain && !stages_.empty()) {
       (void)RunExceptionSafe(
           [&]() {
+            if (!std::ranges::all_of(stages_,
+                                     [](const PipelineStageState& s) noexcept {
+                                       return s.layout != nullptr;
+                                     })) {
+              return Status::kSuccess;
+            }
             EnsureStageDescriptions();
+            ScopedRenderExecutor render_guard(this);
+            stage_source_dumps_.resize(stages_.size());
+            std::ostringstream tree;
+            RenderStageTree(stages_.size() - 1, tree, 0, true);
+            stage_source_dumps_.back() = tree.str();
             return Status::kSuccess;
           },
           "pipeline explain capture failed");
