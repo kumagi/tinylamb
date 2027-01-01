@@ -7322,7 +7322,7 @@ class JoinPartitionChainSource final : public PipelineSource {
       const size_t p = *p_opt;
       const uint64_t p_cnt = probe_counts_[p];
       bool all_empty = (p_cnt == 0);
-      bool empty_inner_semi_seen = false;
+      std::optional<size_t> first_empty_inner_semi;
       bool has_throwing_step_probe = false;
       bool skip_empty_probe = (p_cnt == 0);
       uint64_t total_build_bytes = 0;
@@ -7338,8 +7338,8 @@ class JoinPartitionChainSource final : public PipelineSource {
         total_build_bytes += step.build_bytes[p];
         if (b_cnt == 0 && (step.orig_spec.kind == JoinKind::kInner ||
                            step.orig_spec.kind == JoinKind::kSemi)) {
-          if (!empty_inner_semi_seen) {
-            empty_inner_semi_seen = true;
+          if (!first_empty_inner_semi.has_value()) {
+            first_empty_inner_semi = i;
             for (size_t j = 1; j <= i; ++j) {
               if (steps_[j].has_throwing_probe_ops) {
                 has_throwing_step_probe = true;
@@ -7363,7 +7363,7 @@ class JoinPartitionChainSource final : public PipelineSource {
         }
       }
       const bool skip_empty_build =
-          empty_inner_semi_seen && !has_throwing_step_probe;
+          first_empty_inner_semi.has_value() && !has_throwing_step_probe;
       if (all_empty || skip_empty_build || skip_empty_probe) {
         DropPartitionSegments(p);
         continue;
@@ -7392,9 +7392,11 @@ class JoinPartitionChainSource final : public PipelineSource {
         return st;
       };
 
+      const size_t active_steps =
+          first_empty_inner_semi.value_or(steps_.size());
       std::vector<std::shared_ptr<OocHashJoinContext>> local_jcs;
-      local_jcs.reserve(steps_.size());
-      for (size_t i = 0; i < steps_.size(); ++i) {
+      local_jcs.reserve(active_steps);
+      for (size_t i = 0; i < active_steps; ++i) {
         JoinStep& step = steps_[i];
         OocHashJoinSpec local_spec = step.orig_spec;
         // Full-build dynamic filters were already published to scan targets
@@ -7497,12 +7499,73 @@ class JoinPartitionChainSource final : public PipelineSource {
                         probe_bytes_[p], read_io_buf_))
               : std::shared_ptr<PipelineSource>(
                     std::make_shared<EmptyPipelineSource>());
-      for (size_t i = 0; i < steps_.size(); ++i) {
+      for (size_t i = 0; i < active_steps; ++i) {
         probe_cur = std::make_shared<OocAdaptiveHashProbeSource>(
             local_jcs[i], std::move(probe_cur),
             i == 0 ? std::vector<std::shared_ptr<PipelineOperator>>{}
                    : lane.step_probe_ops[i],
             "JoinChainProbe");
+      }
+
+      if (first_empty_inner_semi.has_value()) {
+        // `steps_[stop_step]` is an empty INNER/SEMI build, so this partition
+        // emits zero rows unless an earlier step throws. Drain steps before it
+        // and apply `steps_[stop_step].probe_ops` directly instead of wrapping
+        // in `OocAdaptiveHashProbeSource`, whose R13 empty-build short-circuit
+        // only checks its own `probe_ops_` and would skip throwing residuals in
+        // earlier join steps.
+        const size_t stop_step = *first_empty_inner_semi;
+        Status probe_st = probe_cur->Open(ctx);
+        if (probe_st.ok()) {
+          TileArena feed_arena = MakePipelineWireArena();
+          TileView batch;
+          TileView scratch;
+          bool exhausted = false;
+          while (!exhausted) {
+            probe_st = ctx->CheckCancelled();
+            if (!probe_st.ok()) break;
+            batch.Reset();
+            scratch.Reset();
+            feed_arena.Reset();
+            StatusOr<bool> more = probe_cur->NextTile(ctx, feed_arena, &batch,
+                                                      kDefaultVectorSize);
+            if (!more.HasValue()) {
+              probe_st = more.GetStatus();
+              break;
+            }
+            if (!more.Value()) break;
+            if (batch.Empty()) continue;
+            if (stop_step < lane.step_probe_ops.size() &&
+                !lane.step_probe_ops[stop_step].empty()) {
+              const TileView* cur = &batch;
+              probe_st = ApplyChainStageOps(ctx, lane.step_probe_ops[stop_step],
+                                            feed_arena, &batch, &scratch, &cur,
+                                            &exhausted);
+              if (!probe_st.ok()) break;
+            }
+            if (ctx->grant.SpillRequested()) {
+              batch.Reset();
+              scratch.Reset();
+              feed_arena.ReleaseAll();
+            }
+          }
+          batch.Reset();
+          scratch.Reset();
+          feed_arena.ReleaseAll();
+        }
+        probe_cur.reset();
+        ReleaseLocalJcs(local_jcs);
+        for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
+          for (const auto& op : lane.step_probe_ops[i]) {
+            if (op) op->ReleaseScratch();
+          }
+        }
+        if (!probe_st.ok()) {
+          return fail_partition(std::move(probe_st));
+        }
+        ReleaseLanePartition(lane);
+        DropPartitionSegments(p);
+        continue;
       }
 
       if (!sink_factory_) {
@@ -8317,11 +8380,13 @@ Status PipelineRunner::Initialize() {
         i = chain->stage_end;
         continue;
       }
-      if (chain->stage_end > 0 &&
-          stages_[chain->stage_end - 1].output_binding != nullptr) {
-        chain_src->SetRuntimeFactCounter(
-            stages_[chain->stage_end - 1]
-                .output_binding->RuntimeFactCounterPtr());
+      if (chain->stage_end > 0) {
+        auto& out_stage = stages_[chain->stage_end - 1];
+        out_stage.source = chain_src;
+        if (out_stage.output_binding != nullptr) {
+          chain_src->SetRuntimeFactCounter(
+              out_stage.output_binding->RuntimeFactCounterPtr());
+        }
       }
       root_source_ = std::move(chain_src);
       root_ops_.clear();
@@ -10528,6 +10593,14 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
         ctx_->jit_kernel_stages.fetch_add(1, std::memory_order_relaxed);
       }
       completed_metrics_ = SnapshotMetrics();
+    }
+    if (graph_.capture_explain && root_source_) {
+      (void)RunExceptionSafe(
+          [&]() {
+            EnsureStageDescriptions();
+            return Status::kSuccess;
+          },
+          "pipeline explain capture failed");
     }
     ReleaseExecutionState(release_grant);
     FailWith(batch_st);
