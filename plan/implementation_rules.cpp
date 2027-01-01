@@ -13194,6 +13194,12 @@ HashAggJoinFusionInfo ClassifyHashAggJoinFusion(
 constexpr double kAggL1CacheBytes = 32.0 * 1024.0;
 constexpr double kAggL2CacheBytes = 128.0 * 1024.0;
 constexpr double kEagerPreAggStageOverhead = 32.0;
+// Mirrors `OocHashJoinSpec::SurrogateDimSpec` defaults (`ooc_sinks.hpp`) and
+// `MaybeBuildSurrogateDimTable`'s per-entry `key_to_id` map overhead
+// (`ooc_hash_join_sink.cpp`) without adding an upward `plan -> executor` edge.
+constexpr double kSurrogateDimMaxDistinct = 65536.0;
+constexpr size_t kSurrogateDimL2BudgetBytes = size_t{256} << 10;
+constexpr double kSurrogateDimMinEntryBytes = 64.0;
 
 // Estimates per-group hash-table entry width (bytes) from deduplicated
 // grouping keys and aggregate accumulator states rather than the full child
@@ -13624,20 +13630,22 @@ Alts ImplAggregation(const RuleArgs& a) {
   double agg_spill =
       SpillStreamCost(std::max(orows, distinct_state_rows), pl.memory);
   double agg_cpu =
-      (((rows * row_unit) + state_codec + partial_decode) * agg_dfac) + carg +
-      merge_cpu;
+      (((rows * row_unit) + state_codec + partial_decode) * agg_dfac) + carg;
   // GroupJoinFuse & SurrogateDim (`executor/pipeline_lowering.cpp`): when
   // HashAggregate sits directly over an in-memory HashJoin and every group key
   // resolves to a non-nested build-side column with matching collation, the
   // executor indexes groups by dense build_row_id (GroupJoinFuse, when group
   // keys equal unique build join keys) or a build-side compact uint32 surrogate
-  // dictionary (SurrogateDim). Applies to HashAggregatePlan only.
+  // dictionary (SurrogateDim). Applies to HashAggregatePlan only; `merge_cpu`
+  // is added afterward because `OocGroupAggSink::Combine()` releases surrogate
+  // state and decodes fused star keys before merging worker tables.
   bool used_group_join_or_sd = false;
   if (!gkeys.empty() && !has_distinct_agg && !has_noncompact_agg &&
       !has_noncompact_partial_mode) {
     const HashAggJoinFusionInfo fi =
         ClassifyHashAggJoinFusion(in, gkeys, csc, &a.m, agg_child_gid, rows,
                                   /*require_in_memory_mode=*/true);
+    bool try_star_fusion = false;
     if (fi.group_join_fuse) {
       used_group_join_or_sd = true;
       agg_cpu *= fi.multi_or_var ? 0.55 : 0.65;
@@ -13645,23 +13653,49 @@ Alts ImplAggregation(const RuleArgs& a) {
         agg_spill = 0.0;
       }
     } else if (fi.surrogate_dim) {
+      // `TryWireSurrogateDim` still attaches `surrogate_dim_spec` (blocking
+      // L12 partition chains in `pipeline_ir.cpp`), so keep
+      // `used_group_join_or_sd = true`, while granting the discount only when
+      // `MaybeBuildSurrogateDimTable` (`ooc_hash_join_sink.cpp`) can fit its
+      // `max_distinct` (65,536) and `l2_budget_bytes` (256 KiB, capped at
+      // `op_budget / 4`) limits.
       used_group_join_or_sd = true;
-      const double sd_factor = fi.multi_or_var ? 0.68 : 0.80;
-      const double dict_build = fi.build_rows * 0.35 * agg_dfac;
-      const double cand_cpu = (agg_cpu * sd_factor) + dict_build;
-      if (cand_cpu < agg_cpu) {
-        agg_cpu = cand_cpu;
+      const size_t sd_op_budget = EffectiveHashJoinMemoryBudgetBytes(a.ctx);
+      const size_t sd_budget =
+          sd_op_budget > 0
+              ? std::min(kSurrogateDimL2BudgetBytes, sd_op_budget / 4)
+              : kSurrogateDimL2BudgetBytes;
+      const double sd_groups = std::min(bounded_groups, fi.build_rows);
+      const double est_sd_bytes = (fi.build_rows * ToD(sizeof(uint32_t))) +
+                                  (sd_groups * kSurrogateDimMinEntryBytes);
+      const bool sd_fits =
+          sd_budget > 0 && std::isfinite(fi.build_rows) &&
+          std::isfinite(sd_groups) && sd_groups <= kSurrogateDimMaxDistinct &&
+          std::isfinite(est_sd_bytes) && est_sd_bytes <= ToD(sd_budget);
+      if (sd_fits) {
+        const double sd_factor = fi.multi_or_var ? 0.68 : 0.80;
+        const double dict_build = fi.build_rows * 0.35 * agg_dfac;
+        const double cand_cpu = (agg_cpu * sd_factor) + dict_build;
+        if (cand_cpu < agg_cpu) {
+          agg_cpu = cand_cpu;
+        }
+      } else {
+        try_star_fusion = true;
       }
-    } else if (measured_stats && !is_eager_pre_agg && !is_eager_final_agg &&
-               partial_state_aggs == 0 && partial_consume_aggs == 0 &&
-               bounded_groups > 0.0 && table_bytes <= kAggL2CacheBytes &&
-               AllScalarGroupKeyCols(gkeys, csc)) {
+    } else {
+      try_star_fusion = true;
+    }
+    if (try_star_fusion && measured_stats && !is_eager_pre_agg &&
+        !is_eager_final_agg && partial_state_aggs == 0 &&
+        partial_consume_aggs == 0 && bounded_groups > 0.0 &&
+        table_bytes <= kAggL2CacheBytes && AllScalarGroupKeyCols(gkeys, csc)) {
       if (const size_t star_hops = CountStarJoinHops(in); star_hops >= 2) {
         used_group_join_or_sd = true;
         agg_cpu *= (star_hops == 2 ? 0.85 : 0.78);
       }
     }
   }
+  agg_cpu += merge_cpu;
   if (!gkeys.empty() && !used_group_join_or_sd) {
     if (const L12Upstream l12_up = FindL12CoPartitionedUpstream(in, gkeys, csc);
         l12_up.Valid()) {

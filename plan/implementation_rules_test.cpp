@@ -17040,5 +17040,166 @@ TEST_F(ImplementationRulesTest,
   EXPECT_TRUE(mm_lp.typed_equivalence_classes.empty());
 }
 
+TEST_F(ImplementationRulesTest,
+       SurrogateDimDiscountRespectsL2BudgetAndExcludesParallelMerge) {
+  auto make_stats = [](const Schema& sc, size_t rows,
+                       const std::vector<size_t>& ndvs) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows, 0,
+                                               ndvs[i], {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols), /*layout_generation=*/1,
+              /*is_measured=*/true);
+    return ts;
+  };
+  auto agg_cpu = [&](size_t fact_rows, size_t dim_rows, size_t cat_ndv,
+                     size_t op_budget, size_t dop, HashJoinMode mode) {
+    const std::string sfx = RandomString();
+    TransactionContext tx = db_->BeginContext();
+    const Schema fsc("sd_f_" + sfx, {Column("dim_id", ValueType::kInt64),
+                                     Column("val", ValueType::kInt64)});
+    const Schema dsc("sd_d_" + sfx, {Column("id", ValueType::kInt64),
+                                     Column("cat", ValueType::kVarChar)});
+    auto ft = db_->CreateTable(tx, fsc);
+    auto dt = db_->CreateTable(tx, dsc);
+    EXPECT_SUCCESS(ft.GetStatus());
+    EXPECT_SUCCESS(dt.GetStatus());
+    EXPECT_SUCCESS(tx.PreCommit());
+    const Plan f_scan = std::make_shared<RelationRenamePlan>(
+        std::make_shared<FullScanPlan>(
+            ft.Value(), make_stats(fsc, fact_rows, {dim_rows, fact_rows})),
+        "f", std::string(fsc.Name()));
+    const Plan d_scan = std::make_shared<RelationRenamePlan>(
+        std::make_shared<FullScanPlan>(
+            dt.Value(), make_stats(dsc, dim_rows, {dim_rows, cat_ndv})),
+        "d", std::string(dsc.Name()));
+    const Plan hj = std::make_shared<ProductPlan>(
+        f_scan, std::vector<ColumnName>{ColumnName("f", "dim_id")}, d_scan,
+        std::vector<ColumnName>{ColumnName("d", "id")}, mode, JoinKind::kInner,
+        fact_rows);
+    Memo memo;
+    const GroupId gj = memo.Build({"f", "d"});
+    const GroupId ga = memo.EnsureDerivedGroup({"f", "d"}, "agg");
+    const Expression gk = ColumnValueExp(ColumnName("d", "cat"));
+    const LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gj},
+        .target_list = {
+            NamedExpression("cat", gk),
+            NamedExpression("s", AggregateExpressionExp(
+                                     AggregationType::kSum,
+                                     ColumnValueExp(ColumnName("f", "val"))))},
+        .grouping_sets = {gk}};
+    RuleContext rctx;
+    rctx.effective_dop = dop;
+    rctx.operator_memory_budget_bytes = op_budget;
+    const auto alts =
+        FindRule("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{.plan = hj,
+                             .estimated_rows = static_cast<double>(fact_rows),
+                             .group = gj}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts.empty() ? -1.0 : alts.front().cost_breakdown.cpu;
+  };
+  constexpr size_t kLargeBudget = size_t{64} << 20;
+
+  // Build rows * 4B > 256 KiB (102K * 4B = 408 KiB) fails raw_ids reservation
+  // even when distinct group count is tiny; dict+map overhead > 256 KiB (10K
+  // distinct) and tight op_budget (128 KiB / 4 = 32 KiB) also fail closed.
+  const double big_hi_mem = agg_cpu(1440000, 102000, 102000, kLargeBudget, 8,
+                                    HashJoinMode::kInMemory);
+  const double big_hi_hyb =
+      agg_cpu(1440000, 102000, 102000, kLargeBudget, 8, HashJoinMode::kHybrid);
+  const double big_lo_mem =
+      agg_cpu(1440000, 102000, 10, kLargeBudget, 8, HashJoinMode::kInMemory);
+  const double big_lo_hyb =
+      agg_cpu(1440000, 102000, 10, kLargeBudget, 8, HashJoinMode::kHybrid);
+  const double mid_hi_mem =
+      agg_cpu(500000, 10000, 10000, kLargeBudget, 8, HashJoinMode::kInMemory);
+  const double mid_hi_hyb =
+      agg_cpu(500000, 10000, 10000, kLargeBudget, 8, HashJoinMode::kHybrid);
+  const double tight_mem = agg_cpu(100000, 1000, 1000, size_t{128} << 10, 8,
+                                   HashJoinMode::kInMemory);
+  const double tight_hyb =
+      agg_cpu(100000, 1000, 1000, size_t{128} << 10, 8, HashJoinMode::kHybrid);
+  // Small fitting dimensions still earn the SurrogateDim discount, and the
+  // discount is identical at NDV=10 and NDV=1000 (merge_cpu is excluded).
+  const double fit_lo_mem =
+      agg_cpu(100000, 1000, 10, kLargeBudget, 8, HashJoinMode::kInMemory);
+  const double fit_lo_hyb =
+      agg_cpu(100000, 1000, 10, kLargeBudget, 8, HashJoinMode::kHybrid);
+  const double fit_hi_mem =
+      agg_cpu(100000, 1000, 1000, kLargeBudget, 8, HashJoinMode::kInMemory);
+  const double fit_hi_hyb =
+      agg_cpu(100000, 1000, 1000, kLargeBudget, 8, HashJoinMode::kHybrid);
+  // Without the phantom SurrogateDim discount on a 102K dimension, a 14x
+  // non-expanding join (like TPC-DS q83 cr_items/sr_items) keeps EagerAgg.
+  std::optional<std::string> q83_plan;
+  {
+    const std::string sfx = RandomString();
+    TransactionContext tx = db_->BeginContext();
+    const Schema fsc("q83_f_" + sfx, {Column("item_sk", ValueType::kInt64),
+                                      Column("qty", ValueType::kInt64)});
+    const Schema dsc("q83_d_" + sfx,
+                     {Column("i_item_sk", ValueType::kInt64),
+                      Column("i_item_id", ValueType::kVarChar)});
+    ASSIGN_OR_ASSERT_FAIL(Table, ft, db_->CreateTable(tx, fsc));
+    ASSIGN_OR_ASSERT_FAIL(Table, dt, db_->CreateTable(tx, dsc));
+    ASSERT_SUCCESS(tx.PreCommit());
+    Memo memo;
+    const GroupId gj = memo.Build(
+        {"f", "d"}, {{MakeEq("f", "item_sk", "d", "i_item_sk"), {"f", "d"}}});
+    memo.SetTableSchemas({{"f", fsc}, {"d", dsc}});
+    const GroupId root = memo.EnsureDerivedGroup({"f", "d"}, "agg");
+    const Expression gk = ColumnValueExp(ColumnName("d", "i_item_id"));
+    memo.AddExpression(
+        root, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gj},
+                  .target_list = {
+                      NamedExpression("item_id", gk),
+                      NamedExpression(
+                          "qty", AggregateExpressionExp(
+                                     AggregationType::kSum,
+                                     ColumnValueExp(ColumnName("f", "qty"))))},
+                  .grouping_sets = {gk}});
+    RuleContext rctx;
+    rctx.tables = {{"f", std::make_shared<Table>(ft)},
+                   {"d", std::make_shared<Table>(dt)}};
+    rctx.statistics = {{"f", std::make_shared<TableStatistics>(
+                                 make_stats(fsc, 1440000, {100000, 100}))},
+                       {"d", std::make_shared<TableStatistics>(
+                                 make_stats(dsc, 102000, {102000, 102000}))}};
+    rctx.effective_dop = 8;
+    rctx.operator_memory_budget_bytes = size_t{256} << 20;
+    cascades::SearchEngine search(std::move(memo),
+                                  cascades::RuleSet::Default());
+    if (auto best = search.Optimize(root, PhysicalProperties{},
+                                    DefaultImplementationRules(), rctx);
+        best.has_value() && best->plan) {
+      std::ostringstream oss;
+      best->plan->Dump(oss, 0);
+      q83_plan = oss.str();
+    }
+  }
+
+  EXPECT_DOUBLE_EQ(big_hi_mem, big_hi_hyb);
+  EXPECT_DOUBLE_EQ(big_lo_mem, big_lo_hyb);
+  EXPECT_DOUBLE_EQ(mid_hi_mem, mid_hi_hyb);
+  EXPECT_DOUBLE_EQ(tight_mem, tight_hyb);
+  EXPECT_LT(fit_lo_mem, fit_lo_hyb);
+  EXPECT_LT(fit_hi_mem, fit_hi_hyb);
+  EXPECT_GT(fit_hi_hyb, fit_lo_hyb);
+  EXPECT_NEAR(fit_lo_hyb - fit_lo_mem, fit_hi_hyb - fit_hi_mem, 1e-6);
+  ASSERT_TRUE(q83_plan.has_value());
+  EXPECT_NE(q83_plan->find("PARTIAL"), std::string::npos) << *q83_plan;
+  EXPECT_NE(q83_plan->find("FINAL"), std::string::npos) << *q83_plan;
+}
+
 }  // namespace
 }  // namespace tinylamb
