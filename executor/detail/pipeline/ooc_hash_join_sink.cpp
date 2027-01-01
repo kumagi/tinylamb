@@ -7887,8 +7887,12 @@ void CopyNullRangeBits(uint64_t* dst, uint32_t dst_off, const uint64_t* src,
 
 [[nodiscard]] Status CoalesceBuildTiles(
     const Ctx* ctx, const Schema& bschema, size_t total_rows,
-    std::span<std::vector<TileView>*> sources, TileView* out) {
+    std::span<std::vector<TileView>*> sources, TileView* out,
+    bool allow_parallel = true, size_t* out_alloc_bytes = nullptr) {
   out->Reset();
+  if (out_alloc_bytes != nullptr) {
+    *out_alloc_bytes = 0;
+  }
   if (total_rows == 0) {
     return Status::kSuccess;
   }
@@ -8028,9 +8032,10 @@ void CopyNullRangeBits(uint64_t* dst, uint32_t dst_off, const uint64_t* src,
                        owned.AllocTypedPadded<RowPosition>(total_rows));
       dst_pos = p;
     }
-    const size_t dop = (ctx != nullptr && ctx->permitted_dop > 1)
-                           ? ParallelWorkerCount(ctx->permitted_dop)
-                           : 1;
+    const size_t dop =
+        (allow_parallel && ctx != nullptr && ctx->permitted_dop > 1)
+            ? ParallelWorkerCount(ctx->permitted_dop)
+            : 1;
     const size_t workers = (dop > 1 && total_rows >= 4096 && spans.size() > 1)
                                ? std::min(dop, spans.size())
                                : 1;
@@ -8309,12 +8314,16 @@ void CopyNullRangeBits(uint64_t* dst, uint32_t dst_off, const uint64_t* src,
     if (dst_pos != nullptr) {
       merged.SetPositions(dst_pos);
     }
+    size_t alloc_bytes = owned.CapacityBytes();
     ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
     if (pin) {
       merged.AddPin(std::move(pin));
     }
     for (CopyWorker& cw : cworkers) {
       if (cw.str_arena.has_value()) {
+        const size_t scap = cw.str_arena->CapacityBytes();
+        alloc_bytes =
+            alloc_bytes > SIZE_MAX - scap ? SIZE_MAX : alloc_bytes + scap;
         ASSIGN_OR_RETURN(BufferPin, spin, cw.str_arena->FreezeToPin());
         if (spin) {
           merged.AddPin(std::move(spin));
@@ -8326,6 +8335,9 @@ void CopyNullRangeBits(uint64_t* dst, uint32_t dst_off, const uint64_t* src,
         t.Reset();
       }
       FreeContainer(*vec);
+    }
+    if (out_alloc_bytes != nullptr) {
+      *out_alloc_bytes = alloc_bytes;
     }
     *out = std::move(merged);
     return Status::kSuccess;
@@ -8353,6 +8365,9 @@ void CopyNullRangeBits(uint64_t* dst, uint32_t dst_off, const uint64_t* src,
   }
   TileView merged;
   RETURN_IF_FAIL(builder.Finish(&merged));
+  if (out_alloc_bytes != nullptr) {
+    *out_alloc_bytes = owned.CapacityBytes();
+  }
   ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
   if (pin) {
     merged.AddPin(std::move(pin));
@@ -16487,12 +16502,26 @@ bool CanUseGraceInt64Build(const JoinCtx& jc) noexcept {
        jc.build_has_null_key)) {
     return false;
   }
-  return CanUseColumnarBuild(jc);
+  if (!CanUseColumnarBuild(jc)) {
+    return false;
+  }
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  const Schema& bschema = BuildSchema(spec);
+  const Schema& pschema = ProbeSchema(spec);
+  if (bcols.size() != 1 || pcols.size() != 1 ||
+      bcols[0] >= bschema.ColumnCount() || pcols[0] >= pschema.ColumnCount()) {
+    return false;
+  }
+  const Column& bc = bschema.GetColumn(bcols[0]);
+  const Column& pc = pschema.GetColumn(pcols[0]);
+  return bc.Type() == pc.Type() && !bc.IsUnsigned() && !pc.IsUnsigned();
 }
 
 bool CanUseGraceTupleBuild(const JoinCtx& jc) noexcept {
   const Spec& spec = jc.spec;
-  if (jc.any_null_safe || (spec.residual_predicate && !jc.tuple_residual)) {
+  if (jc.any_null_safe || jc.probe_may_promote_ci ||
+      (spec.residual_predicate && !jc.tuple_residual)) {
     return false;
   }
   const bool is_semi = (spec.kind == JoinKind::kSemi && !spec.build_left);
@@ -16589,6 +16618,10 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   SliceMode slice_mode{SliceMode::kRow};
   std::unique_ptr<OocHashJoinContext> slice_ctx;
   size_t slice_reserved_bytes{0};
+  size_t slice_index_reserved_bytes{0};
+  bool slice_index_dropped{false};
+  bool force_row_mode{false};
+  bool retry_row_or_skew_reload{false};
   size_t batch_chain_cursor{kNil};
   std::vector<uint32_t> probe_match_indices;
   std::vector<uint32_t> build_match_indices;
@@ -16694,6 +16727,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     }
     slice_mode = SliceMode::kRow;
     slice_reserved_bytes = 0;
+    slice_index_reserved_bytes = 0;
+    slice_index_dropped = false;
     batch_chain_cursor = kNil;
     tuple_probe_hashes_valid = false;
     FreeContainer(probe_match_indices);
@@ -16930,8 +16965,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   }
 
   StatusOr<bool> TryLoadColumnarBuildSlice() {
-    if (chunked_skew_mode || spec->preserve_probe_order || side != nullptr ||
-        next_build_seg_idx != 0 || next_build_offset != 0 ||
+    if (force_row_mode || chunked_skew_mode || spec->preserve_probe_order ||
+        side != nullptr || next_build_seg_idx != 0 || next_build_offset != 0 ||
         pending_build_row < pending_build_tile.Size() ||
         pending_build_skip_rows != 0) {
       return false;
@@ -17122,18 +17157,65 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       return true;
     }
     if (want_int64) {
+      const size_t idx_bytes =
+          BuildIndexBytes(*spec, total_rows, KeyMode::kInt64);
       if (build_tiles.size() == 1 && !build_tiles[0].HasSelection()) {
         sc->build_tile = std::move(build_tiles[0]);
         build_tiles.clear();
       } else {
+        const size_t coalesce_est = slice_b;
+        size_t peak_need = 0;
+        if ((enforce_budget_cap && budget_bytes > 0 &&
+             WillAdd2Exceed(slice_b, coalesce_est, idx_bytes, avail)) ||
+            !safe_add4(slice_b, coalesce_est, idx_bytes, bm_bytes,
+                       &peak_need)) {
+          return StatusError(Sc::kMemoryLimitExceeded,
+                             "slice coalesce grant exhausted");
+        }
+        size_t coalesce_extra = 0;
+        ScopeExit release_coalesce([&]() noexcept {
+          if (grant_cache != nullptr && coalesce_extra > 0) {
+            grant_cache->Release(coalesce_extra);
+            FlushUnusedCache(grant_cache);
+          }
+        });
+        if (grant_cache != nullptr && peak_need > res_b) {
+          const size_t extra = peak_need - res_b;
+          RETURN_IF_FAIL(ReserveSliceDelta(extra, /*is_first=*/false));
+          coalesce_extra = extra;
+        }
         TileView merged;
+        size_t merged_alloc_bytes = 0;
         std::array<std::vector<TileView>*, 1> srcs{&build_tiles};
-        RETURN_IF_FAIL(
-            CoalesceBuildTiles(pipe_ctx, bschema, total_rows, srcs, &merged));
+        RETURN_IF_FAIL(CoalesceBuildTiles(pipe_ctx, bschema, total_rows, srcs,
+                                          &merged, /*allow_parallel=*/false,
+                                          &merged_alloc_bytes));
+        const size_t merged_b =
+            std::max({EstimateTileMemoryBytes(merged),
+                      EstimateTileBuildMemBytes(merged, total_rows),
+                      merged_alloc_bytes});
+        size_t need_after = 0;
+        if ((enforce_budget_cap && budget_bytes > 0 &&
+             WillAddExceedRaw(merged_b, idx_bytes, avail)) ||
+            !safe_add4(merged_b, idx_bytes, bm_bytes, size_t{0}, &need_after)) {
+          return StatusError(Sc::kMemoryLimitExceeded,
+                             "slice coalesce exceeds budget");
+        }
+        if (grant_cache != nullptr) {
+          const size_t cur_res = res_b + coalesce_extra;
+          if (need_after > cur_res) {
+            RETURN_IF_FAIL(ReserveSliceDelta(need_after - cur_res,
+                                             /*is_first=*/false));
+          } else if (cur_res > need_after) {
+            grant_cache->Release(cur_res - need_after);
+            FlushUnusedCache(grant_cache);
+          }
+          coalesce_extra = 0;
+          res_b = need_after;
+        }
+        slice_b = merged_b;
         sc->build_tile = std::move(merged);
       }
-      const size_t idx_bytes =
-          BuildIndexBytes(*spec, total_rows, KeyMode::kInt64);
       sc->key_mode = KeyMode::kInt64;
       sc->int_key_type = bschema.GetColumn(bcols[0]).Type();
       const bool existence_only = !any_null_safe && bcols.size() == 1 &&
@@ -17157,6 +17239,11 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       slice_ctx = std::move(sc);
       slice_mode = SliceMode::kInt64Tile;
       slice_reserved_bytes = res_b;
+      slice_index_reserved_bytes =
+          grant_cache != nullptr ? PipelineJoinHashIndex::EstimateFixedBytes(
+                                       total_rows, KeyMode::kInt64)
+                                 : 0;
+      slice_index_dropped = false;
     } else {
       const size_t prepaid = PipelineJoinHashIndex::EstimateFixedBytes(
           total_rows, KeyMode::kBytes);
@@ -17212,6 +17299,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       slice_ctx = std::move(sc);
       slice_mode = SliceMode::kTuple;
       slice_reserved_bytes = res_b;
+      slice_index_reserved_bytes = grant_cache != nullptr ? prepaid : 0;
+      slice_index_dropped = false;
     }
     RETURN_IF_FAIL(RewindProbeReader());
     probe_state.Reset();
@@ -17227,6 +17316,179 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     return true;
   }
 
+  size_t EstimateSliceRowFallbackBytes(size_t bn) const noexcept {
+    size_t need =
+        EstimateRowFallbackBytes(*slice_ctx, bn, /*include_rows=*/true);
+    size_t var_bytes = 0;
+    if (slice_mode == SliceMode::kInt64Tile &&
+        slice_ctx->build_tile.has_value()) {
+      const TileView& bt = *slice_ctx->build_tile;
+      for (size_t c = 0; c < bt.ColumnCount(); ++c) {
+        const TileColumnView& col = bt.Col(c);
+        if (col.phys_type.kind == PhysTypeKind::kSlice16) {
+          for (uint32_t r = 0; r < bt.Size(); ++r) {
+            const uint32_t pr = bt.MapRow(r);
+            if (pr == kNullRowIndex || col.IsNullPhysical(pr)) continue;
+            const uint32_t len = tile_detail::ReadSlicePhysical(col, pr).length;
+            var_bytes = var_bytes > SIZE_MAX - len ? SIZE_MAX : var_bytes + len;
+          }
+        } else if (col.phys_type.kind == PhysTypeKind::kBoxedValue) {
+          for (uint32_t r = 0; r < bt.Size(); ++r) {
+            const uint32_t pr = bt.MapRow(r);
+            if (pr == kNullRowIndex || col.IsNullPhysical(pr)) continue;
+            const size_t vb = EstimateValueMemoryBytes(col.ValueAtPhysical(pr));
+            const size_t extra = vb > sizeof(Value) ? (vb - sizeof(Value)) : 0;
+            var_bytes =
+                var_bytes > SIZE_MAX - extra ? SIZE_MAX : var_bytes + extra;
+          }
+        }
+      }
+    } else if (slice_mode == SliceMode::kTuple &&
+               slice_ctx->build_tuples.has_value()) {
+      const size_t row_w = slice_ctx->build_tuples->Layout().RowWidth();
+      const size_t fixed =
+          (row_w == 0 || bn > SIZE_MAX / row_w) ? SIZE_MAX : (bn * row_w);
+      const size_t mem = slice_ctx->build_tuples->MemoryBytes();
+      var_bytes = mem > fixed ? (mem - fixed) : 0;
+    }
+    return need > SIZE_MAX - var_bytes ? SIZE_MAX : (need + var_bytes);
+  }
+
+  Status ReserveDemoteBytes(size_t delta) {
+    if (grant_cache == nullptr || delta == 0) {
+      return Status::kSuccess;
+    }
+    bool reserved = false;
+    if (reload_gate != nullptr) {
+      uint64_t epoch = reload_gate->Epoch();
+      size_t stalled_waits = 0;
+      while (true) {
+        if (grant_cache->Reserve(delta)) {
+          reserved = true;
+          break;
+        }
+        FlushUnusedCache(grant_cache);
+        if (side != nullptr && side->cached_bytes > 0) {
+          side->DropCache();
+          if (grant_cache->Reserve(delta)) {
+            reserved = true;
+            break;
+          }
+        }
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        const uint64_t prev_epoch = epoch;
+        if (!reload_gate->WaitIfActive(&epoch)) {
+          break;
+        }
+        if (epoch == prev_epoch) {
+          if (++stalled_waits >= 4U) {
+            break;
+          }
+        } else {
+          stalled_waits = 0;
+        }
+      }
+    } else {
+      FlushUnusedCache(grant_cache);
+      reserved = grant_cache->Reserve(delta);
+      if (!reserved && side != nullptr && side->cached_bytes > 0) {
+        side->DropCache();
+        reserved = grant_cache->Reserve(delta);
+      }
+    }
+    if (!reserved) {
+      return StatusError(Sc::kMemoryLimitExceeded,
+                         "Grace slice row demotion grant exhausted");
+    }
+    return Status::kSuccess;
+  }
+
+  Status ReloadPartitionAsRowOrSkew() {
+    auto reset_build_cursor = [&]() noexcept {
+      build_slice_reader.reset();
+      reader_seg_idx = std::numeric_limits<size_t>::max();
+      pending_build_tile.Reset();
+      pending_build_row = 0;
+      pending_chunk_disk_seg_idx = 0;
+      pending_chunk_disk_offset = 0;
+      pending_chunk_disk_row = 0;
+      next_build_seg_idx = 0;
+      next_build_offset = 0;
+      pending_build_skip_rows = 0;
+      build_eof = false;
+      probe_pass_eof = false;
+      draining_unmatched_build = false;
+      emitting_unmatched_probe_pass = false;
+      unmatched_build_cursor = 0;
+      finished = false;
+      probe_state.Reset();
+    };
+    auto reset_failed_reload = [&](bool mark_retry) noexcept {
+      FreeContainer(probe_matched_bits);
+      FreeContainer(probe_unknown_bits);
+      chunked_skew_mode = false;
+      ClearSlice();
+      reset_build_cursor();
+      retry_row_or_skew_reload = mark_retry;
+    };
+    force_row_mode = true;
+    retry_row_or_skew_reload = false;
+    FreeContainer(probe_matched_bits);
+    FreeContainer(probe_unknown_bits);
+    chunked_skew_mode = false;
+    ClearSlice();
+    reset_build_cursor();
+    Status st = LoadNextBuildSlice();
+    if (st.ok()) {
+      return Status::kSuccess;
+    }
+    if (st.GetCode() != Sc::kMemoryLimitExceeded) {
+      reset_failed_reload(/*mark_retry=*/false);
+      return st;
+    }
+    ClearSlice();
+    reset_build_cursor();
+    chunked_skew_mode = true;
+    if (KeepProbeUnmatched(*spec) ||
+        (!spec->build_left && spec->kind == JoinKind::kSemi)) {
+      const uint64_t mbytes = (probe_row_count / 8) +
+                              static_cast<uint64_t>(probe_row_count % 8 != 0);
+      if (mbytes > probe_matched_bits.max_size()) {
+        reset_failed_reload(/*mark_retry=*/false);
+        return StatusError(Sc::kTooBigData,
+                           "spill join match bitmap is too large");
+      }
+      const bool unknown_bits =
+          spec->mark_null_aware && spec->residual_predicate != nullptr;
+      const uint64_t charge = unknown_bits ? mbytes * 2 : mbytes;
+      if (grant_cache != nullptr && charge > 0) {
+        const Status bm_st = ReserveDemoteBytes(static_cast<size_t>(charge));
+        if (!bm_st.ok()) {
+          reset_failed_reload(bm_st.GetCode() == Sc::kMemoryLimitExceeded);
+          return bm_st;
+        }
+      }
+      const Status alloc_st = RunAllocSafe(
+          [&]() {
+            probe_matched_bits.assign(static_cast<size_t>(mbytes), 0);
+            if (unknown_bits) {
+              probe_unknown_bits.assign(static_cast<size_t>(mbytes), 0);
+            }
+          },
+          "Grace skew bitmap alloc failed");
+      if (!alloc_st.ok()) {
+        reset_failed_reload(alloc_st.GetCode() == Sc::kMemoryLimitExceeded);
+        return alloc_st;
+      }
+    }
+    st = LoadNextBuildSlice();
+    if (st.ok()) {
+      return Status::kSuccess;
+    }
+    reset_failed_reload(st.GetCode() == Sc::kMemoryLimitExceeded);
+    return st;
+  }
+
   Status DemoteSliceToRows() {
     if (slice_mode == SliceMode::kRow) {
       return Status::kSuccess;
@@ -17239,20 +17501,54 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     const size_t bn = slice_mode == SliceMode::kInt64Tile
                           ? slice_ctx->build_tile->Size()
                           : slice_ctx->build_tuples->RowCount();
-    const size_t need =
-        EstimateRowFallbackBytes(*slice_ctx, bn, /*include_rows=*/true);
+    if (!slice_index_dropped) {
+      if (slice_mode == SliceMode::kInt64Tile) {
+        slice_ctx->hash_index = PipelineJoinHashIndex();
+      } else {
+        slice_ctx->tuple_index_ready = false;
+        FreeContainer(slice_ctx->build_tuple_ptrs);
+        slice_ctx->tuple_table = {};
+        FreeContainer(slice_ctx->tuple_build_keys);
+        FreeContainer(slice_ctx->tuple_probe_keys);
+        if (slice_ctx->resident_grant_cache != nullptr) {
+          slice_ctx->resident_grant_cache->ReleaseAll();
+          slice_ctx->resident_grant_cache.reset();
+        }
+      }
+      const size_t release_idx =
+          std::min(slice_index_reserved_bytes, slice_reserved_bytes);
+      if (grant_cache != nullptr && release_idx > 0) {
+        grant_cache->Release(release_idx);
+      }
+      slice_reserved_bytes -= release_idx;
+      slice_index_reserved_bytes = 0;
+      slice_index_dropped = true;
+      FlushUnusedCache(grant_cache);
+    }
+    const size_t need = EstimateSliceRowFallbackBytes(bn);
+    const size_t bm_bytes =
+        probe_matched_bits.capacity() + probe_unknown_bits.capacity();
+    const size_t avail =
+        budget_bytes > bm_bytes ? (budget_bytes - bm_bytes) : 0;
+    if (probe_global_idx == 0 && enforce_budget_cap && budget_bytes > 0 &&
+        need > avail) {
+      return ReloadPartitionAsRowOrSkew();
+    }
     size_t newly_reserved = 0;
     ScopeExit release_new([&]() noexcept {
       if (grant_cache != nullptr && newly_reserved > 0) {
         grant_cache->Release(newly_reserved);
+        FlushUnusedCache(grant_cache);
       }
     });
     if (grant_cache != nullptr && need > 0) {
-      FlushUnusedCache(grant_cache);
-      FlushUnusedCache(slice_ctx->resident_grant_cache.get());
-      if (!grant_cache->Reserve(need)) {
-        return StatusError(Sc::kMemoryLimitExceeded,
-                           "Grace slice row demotion grant exhausted");
+      const Status res_st = ReserveDemoteBytes(need);
+      if (!res_st.ok()) {
+        if (res_st.GetCode() == Sc::kMemoryLimitExceeded &&
+            probe_global_idx == 0) {
+          return ReloadPartitionAsRowOrSkew();
+        }
+        return res_st;
       }
       newly_reserved = need;
     }
@@ -17312,10 +17608,20 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     const size_t keep_flags = probe_matched_bits.capacity() +
                               probe_unknown_bits.capacity() +
                               (KeepBuildUnmatched(*spec) ? bn : 0U);
-    if (grant_cache != nullptr && slice_reserved_bytes > keep_flags) {
-      grant_cache->Release(slice_reserved_bytes - keep_flags);
+    if (grant_cache != nullptr) {
+      const size_t release_old = slice_reserved_bytes > keep_flags
+                                     ? (slice_reserved_bytes - keep_flags)
+                                     : 0;
+      if (release_old > 0) {
+        grant_cache->Release(release_old);
+      }
+      slice_reserved_bytes =
+          newly_reserved + std::min(slice_reserved_bytes, keep_flags);
+    } else {
+      slice_reserved_bytes = 0;
     }
-    slice_reserved_bytes = need + keep_flags;
+    slice_index_reserved_bytes = 0;
+    slice_index_dropped = false;
     slice_mode = SliceMode::kRow;
     tuple_probe_hashes_valid = false;
     FlushUnusedCache(grant_cache);
@@ -17765,7 +18071,9 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         *snap = SaveCursor();
       }
     };
-    if (slice.Partitioned()) {
+    if (retry_row_or_skew_reload) {
+      RETURN_IF_FAIL(ReloadPartitionAsRowOrSkew());
+    } else if (slice.Partitioned()) {
       RETURN_IF_FAIL(LoadNextBuildSlice());
     }
     if (finished) {
@@ -17916,6 +18224,13 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           }
           capture();
           if (slice_mode != SliceMode::kRow && slice_ctx != nullptr) {
+            if (slice_index_dropped) {
+              if (!out->Empty()) {
+                return Status::kSuccess;
+              }
+              RETURN_IF_FAIL(DemoteSliceToRows());
+              continue;
+            }
             const size_t before_row = probe_row_in_chunk;
             std::vector<uint8_t>* matched_ptr =
                 KeepBuildUnmatched(*spec) ? &slice_build_matched : nullptr;
