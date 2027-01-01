@@ -1344,9 +1344,12 @@ TryResolveSetOpChildCols(  // NOLINT(misc-no-recursion)
       }
     }
     if (ce.operation == LO::kScan && !ce.table.empty()) {
+      // Match ScanAlternatives / EstimateLogicalLeafCardinality: an aliased
+      // scan's group relation differs from `ce.table` even when that alias
+      // also names another entry in `ctx.tables` (e.g. a CTE-inlined copy).
       const std::string& out_rel =
           (g.relations.size() == 1 && !g.relations[0].empty() &&
-           !ctx.tables.contains(g.relations[0]))
+           g.relations[0] != ce.table)
               ? g.relations[0]
               : ce.table;
       const Schema* base = nullptr;

@@ -16009,4 +16009,94 @@ TEST(CascadesTest, ApplyRulePromiseOrdersMatViewBeforeExpensiveRules) {
                        "custom_second", "or_to_union", "join_enumeration"}));
 }
 
+TEST(CascadesTest, SetOpCandidateChildPropsUsesOutRelIdentityNotTableMap) {
+  auto db = Database::Create("setop_outrel_id_" + RandomString()).MoveValue();
+  const Schema s1(
+      "t1", {Column("s", ValueType::kVarChar), Column("k", ValueType::kInt64)});
+  const Schema s2(
+      "t2", {Column("s", ValueType::kVarChar), Column("k", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, t1, db->CreateTable(tx, s1));
+    ASSIGN_OR_ASSERT_FAIL(Table, t2, db->CreateTable(tx, s2));
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "t1", IndexSchema("idx_t1_sk", {0, 1}, {})));
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "t2", IndexSchema("idx_t2_sk", {0, 1}, {})));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t1, tx.GetTable("t1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t2, tx.GetTable("t2"));
+  Memo memo;
+  memo.SetTableSchemas({{"t1", s1}, {"t1_alias", s1}, {"t2", s2}});
+  (void)memo.Build({"t1_alias", "t2"});
+  const GroupId g1 = memo.EnsureDerivedGroup({"t1_alias"}, "ctx_shadow_alias");
+  ASSERT_TRUE(memo.AddExpression(
+      g1,
+      LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1"}));
+  const GroupId g2 = memo.EnsureGroup({"t2"});
+  const GroupId root = memo.EnsureDerivedGroup({"t1_alias", "t2"}, "setop_id");
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kUnion,
+                              .children = {g1, g2},
+                              .output_schema = s1.WithName("t1_alias")}));
+
+  std::vector<std::vector<ColumnName>> t1_seen_orders;
+  ImplementationRuleSet impl;
+  impl.Add(ImplementationRule(
+      "rec_scan", Pattern::Op(LogicalOperator::kScan, {}),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression& le,
+          const std::vector<BestPlan>&, const PhysicalProperties& r,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        if (le.table == "t1" && !r.ordering.empty()) {
+          t1_seen_orders.push_back(r.ordering);
+        }
+        const Schema& sc = le.table == "t1" ? s1 : s2;
+        return {PlanAlternative{
+            .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+            .local_cost = 1.0,
+            .estimated_rows = 1.0,
+            .cost_breakdown = {.cpu = 1.0}}};
+      },
+      LogicalOperator::kScan));
+  impl.Add(ImplementationRule(
+      "rec_union",
+      Pattern::Op(LogicalOperator::kUnion, {Pattern::Any(), Pattern::Any()}),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>& ch, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        return {PlanAlternative{.plan = ch[0].plan,
+                                .local_cost = 1.0,
+                                .estimated_rows = 1.0,
+                                .cost_breakdown = {.cpu = 1.0}}};
+      },
+      LogicalOperator::kUnion));
+
+  PhysicalProperties req;
+  req.ordering = {ColumnName("t1_alias", "s"), ColumnName("t1_alias", "k")};
+  req.sort_ascending = {true, true};
+  req.sort_nulls_first = {true, true};
+  req.ordering_required = false;
+
+  RuleContext ctx;
+  ctx.tables = {{"t1", t1}, {"t1_alias", t1}, {"t2", t2}};
+  ctx.scan_projections = {
+      {"t1",
+       {NamedExpression("k_only", ColumnValueExp(ColumnName("t1", "k")))}},
+      {"t2",
+       {NamedExpression("s", ColumnValueExp(ColumnName("t2", "s"))),
+        NamedExpression("k", ColumnValueExp(ColumnName("t2", "k")))}}};
+  ctx.implementation_rules = &impl;
+  const RuleSet empty_rules;
+  SearchEngine eng(std::move(memo), empty_rules);
+  ASSERT_TRUE(eng.Optimize(root, req, impl, ctx).has_value());
+
+  EXPECT_TRUE(std::ranges::any_of(t1_seen_orders, [](const auto& ord) {
+    return ord.size() == 2U && ord[0] == ColumnName("t1_alias", "s") &&
+           ord[1] == ColumnName("t1_alias", "k");
+  }));
+}
+
 }  // namespace tinylamb::cascades
