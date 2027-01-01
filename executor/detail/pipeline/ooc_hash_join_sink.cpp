@@ -15533,12 +15533,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
         size_t dense_words = 0;
         const bool within_tracked =
             !int_ovf && total_keys <= RuntimeFilterBuilder::kMaxTrackedKeys;
-        const bool can_dense =
-            within_tracked && has_mm && total_keys > 64 &&
-            RuntimeFilterBuilder::CanUseDenseBitmap(lo, hi, total_keys,
-                                                    &dense_words) &&
-            (ctx == nullptr ||
-             dense_words <= live_headroom() / sizeof(uint64_t));
+        bool can_dense = within_tracked && has_mm && total_keys > 64 &&
+                         RuntimeFilterBuilder::CanUseDenseBitmap(
+                             lo, hi, total_keys, &dense_words) &&
+                         (ctx == nullptr ||
+                          dense_words <= live_headroom() / sizeof(uint64_t));
         if (can_dense && dop > 1 && total_keys >= kRptParallelMinKeys) {
           const auto shards = SliceIntVectors(int_vecs, total_keys, dop);
           ASSIGN_OR_RETURN(
@@ -15548,6 +15547,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
           rf = std::move(dense_rf);
           if (rf != nullptr) {
             free_int_column(ci);
+          } else {
+            can_dense = false;
           }
         }
         if (!rf && within_tracked &&
