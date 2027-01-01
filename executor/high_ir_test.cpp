@@ -25324,5 +25324,197 @@ TEST(HighProgramTest, VariadicConcatMatchesMergesAndPreservesAstParity) {
       0, FunctionCallExp("concat", std::move(too_many)), mix_schema));
 }
 
+TEST(HighProgramTest, CastAliasesAndScalarToVarcharMatchAstParity) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("dt", ValueType::kDate), Column("s", ValueType::kVarChar),
+            Column("b", ValueType::kBytes)});
+  const auto i = ColumnValueExp("t.i");
+  const auto d = ColumnValueExp("t.d");
+  const auto dt = ColumnValueExp("t.dt");
+  const auto s = ColumnValueExp("t.s");
+  const auto b = ColumnValueExp("t.b");
+
+  // BIGINT / INTEGER / INT canonicalize to INT64 (no narrow check in
+  // CastExpression::ValidateIntWidth).
+  for (const auto* alias : {"BIGINT", "INTEGER", "INT", "bigint", "integer"}) {
+    SCOPED_TRACE(alias);
+    for (const bool safe : {false, true}) {
+      const auto id_cast = LambProjectionStage::Match(
+          0, CastExpressionExp(i, alias, safe), schema);
+      ASSERT_TRUE(id_cast);
+      ASSERT_EQ(id_cast->program.code.size(), 1U);
+      EXPECT_EQ(id_cast->program.code.front().kind, LambScalar::Kind::kInput);
+
+      const auto null_cast = LambProjectionStage::Match(
+          0, CastExpressionExp(ConstantValueExp(Value()), alias, safe), schema);
+      ASSERT_TRUE(null_cast);
+      ASSERT_EQ(null_cast->program.code.size(), 1U);
+      EXPECT_EQ(null_cast->program.code.front().kind, LambScalar::Kind::kNull);
+      EXPECT_EQ(null_cast->program.code.front().type, ValueType::kInt64);
+    }
+
+    DataChunk num_in(schema);
+    num_in.Append(Row({Value(int64_t{0}), Value(1.5), Value::DateFromDays(0),
+                       Value("42"), Value::Bytes("x")}));
+    num_in.Append(
+        Row({Value(int64_t{1}), Value(-1.5), Value::DateFromDays(-719162),
+             Value("-7"), Value::Bytes("y")}));
+    num_in.Append(Row({Value(INT64_MIN), Value(), Value(), Value(), Value()}));
+    num_in.Append(Row(
+        {Value(INT64_MAX), Value(std::numeric_limits<double>::quiet_NaN()),
+         Value::DateFromDays(kDateMaxDays), Value("abc"), Value::Bytes("")}));
+    num_in.Append(Row({Value(int64_t{2}), Value(1e30), Value::DateFromDays(10),
+                       Value("99999999999999999999999"), Value::Bytes("z")}));
+    CheckBuiltinStage(schema, num_in, CastExpressionExp(d, alias, true),
+                      {0, 1, 2, 3, 4}, {});
+    CheckBuiltinStage(schema, num_in, CastExpressionExp(s, alias, true),
+                      {0, 1, 2, 3, 4}, {});
+    CheckBuiltinStage(schema, num_in, CastExpressionExp(dt, alias, false),
+                      {0, 1, 2, 3, 4}, {});
+    CheckBuiltinStage(
+        schema, num_in,
+        CastExpressionExp(BinaryExpressionExp(i, BinaryOperation::kEquals,
+                                              ConstantValueExp(Value(1))),
+                          alias, false),
+        {0, 1, 2, 3, 4}, {});
+    // Throwing CAST(1e30 AS BIGINT/INTEGER/INT) matches status code (message
+    // uses canonicalized "int64").
+    for (const auto& [expr, bad_row] :
+         std::vector<std::pair<Expression, uint32_t>>{
+             {CastExpressionExp(d, alias, false), 4U},
+             {CastExpressionExp(s, alias, false), 3U}}) {
+      LambProjectionStage::Bound bound{};
+      auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+      ASSERT_TRUE(item);
+      bound.stage = *item;
+      num_in.SetSelection(std::array<uint32_t, 1>{bad_row});
+      const auto ast = expr->TryEvaluate(num_in.RowAt(0), schema);
+      ASSERT_FALSE(ast.HasValue());
+      bool attempted = false;
+      const auto res = TestEvalBound(bound, num_in, schema, &attempted);
+      ASSERT_FALSE(res.HasValue());
+      EXPECT_EQ(res.GetStatus().GetCode(), ast.GetStatus().GetCode());
+    }
+  }
+
+  // INT64 / DOUBLE / DATE -> STRING / VARCHAR parity (including -0.0, NaN,
+  // Inf, subnormals, INT64_MIN/MAX, DATE bounds, and SAFE_CAST).
+  DataChunk txt_in(schema);
+  txt_in.Append(Row({Value(int64_t{0}), Value(0.0), Value::DateFromDays(0),
+                     Value("a"), Value::Bytes("b")}));
+  txt_in.Append(
+      Row({Value(int64_t{-1}), Value(-0.0), Value::DateFromDays(-719162),
+           Value(""), Value::Bytes("")}));
+  txt_in.Append(Row({Value(int64_t{12345}), Value(1.5),
+                     Value::DateFromDays(kDateMaxDays), Value(), Value()}));
+  txt_in.Append(
+      Row({Value(INT64_MIN), Value(std::numeric_limits<double>::denorm_min()),
+           Value(), Value("x"), Value::Bytes("y")}));
+  txt_in.Append(
+      Row({Value(INT64_MAX), Value(std::numeric_limits<double>::quiet_NaN()),
+           Value::DateFromDays(-719163), Value("y"), Value::Bytes("z")}));
+  txt_in.Append(Row({Value(), Value(std::numeric_limits<double>::infinity()),
+                     Value::DateFromDays(kDateMaxDays + 1), Value("z"),
+                     Value::Bytes("w")}));
+  txt_in.Append(
+      Row({Value(int64_t{7}), Value(-std::numeric_limits<double>::infinity()),
+           Value::DateFromDays(19000), Value("w"), Value::Bytes("v")}));
+  const std::vector<uint32_t> all_rows{0, 1, 2, 3, 4, 5, 6};
+  const std::vector<uint32_t> ok_dates{0, 1, 2, 3, 6};
+  const std::vector<uint32_t> bad_dates{4, 5};
+
+  for (const auto* target : {"STRING", "VARCHAR", "string", "varchar"}) {
+    SCOPED_TRACE(target);
+    for (const bool safe : {false, true}) {
+      CheckBuiltinStage(schema, txt_in, CastExpressionExp(i, target, safe),
+                        all_rows, {});
+      CheckBuiltinStage(schema, txt_in, CastExpressionExp(d, target, safe),
+                        all_rows, {});
+      CheckBuiltinStage(schema, txt_in, CastExpressionExp(dt, target, safe),
+                        safe ? all_rows : ok_dates,
+                        safe ? std::vector<uint32_t>{} : bad_dates);
+      EXPECT_FALSE(LambProjectionStage::Match(
+          0, CastExpressionExp(s, target, safe), schema));
+    }
+    const auto recovered = FunctionCallExp(
+        "iferror",
+        {CastExpressionExp(dt, target, false), ConstantValueExp(Value("bad"))});
+    CheckBuiltinStage(schema, txt_in, recovered, all_rows, {});
+  }
+
+  // Same-type CAST(s AS STRING) must never elide into a bare slice kInput root
+  // (which would return NULL on non-final merged-DAG roots in
+  // EvaluateStageLane or skip stripping collation / JSON tags).
+  {
+    const std::vector<NamedExpression> cols{
+        {"cs", CastExpressionExp(s, "STRING")},
+        {"i1", BinaryExpressionExp(i, BinaryOperation::kAdd,
+                                   ConstantValueExp(Value(int64_t{1})))}};
+    const auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+        std::make_shared<ValuesPlan>(schema, std::vector<Row>{}), cols));
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto stage = high.Instructions().back().ProjectionStage();
+    ASSERT_TRUE(stage);
+    EXPECT_TRUE(stage->result_slots.empty());
+    ASSERT_EQ(stage->items.size(), 1U);
+    EXPECT_EQ(stage->items[0].output, 1U);
+
+    DataChunk multi_in(schema);
+    multi_in.Append(Row({Value(int64_t{10}), Value(0.0), Value::DateFromDays(0),
+                         Value("hello"), Value::Bytes("")}));
+    multi_in.Append(Row({Value(int64_t{20}), Value(0.0), Value::DateFromDays(0),
+                         Value("{\"k\":1}").WithJson(), Value::Bytes("")}));
+    multi_in.Append(Row({Value(int64_t{30}), Value(0.0), Value::DateFromDays(0),
+                         Value(), Value::Bytes("")}));
+    ProjectOp proj(cols, schema, stage);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    DataChunk out;
+    bool exhausted = false;
+    ASSERT_SUCCESS(TestProcessChunk(proj, &ctx, multi_in, &out, &exhausted));
+    ASSERT_EQ(out.Size(), 3U);
+    EXPECT_EQ(out.RowAt(0)[0], Value("hello"));
+    EXPECT_EQ(out.RowAt(0)[1], Value(int64_t{11}));
+    EXPECT_EQ(out.RowAt(1)[0], Value("{\"k\":1}"));
+    EXPECT_FALSE(out.RowAt(1)[0].IsJson());
+    EXPECT_EQ(out.RowAt(1)[1], Value(int64_t{21}));
+    EXPECT_TRUE(out.RowAt(2)[0].IsNull());
+    EXPECT_EQ(out.RowAt(2)[1], Value(int64_t{31}));
+
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema ci_schema("t", {ci_col});
+    const auto ci_cast = CastExpressionExp(ColumnValueExp("t.s"), "STRING");
+    EXPECT_FALSE(LambProjectionStage::Match(0, ci_cast, ci_schema));
+    const std::vector<NamedExpression> ci_cols{{"cs", ci_cast}};
+    ProjectOp ci_proj(ci_cols, ci_schema);
+    DataChunk ci_in(ci_schema);
+    ci_in.Append(Row({Value("AbC").WithCollation(
+        static_cast<uint8_t>(Collation::kCaseInsensitive))}));
+    ASSERT_SUCCESS(TestProcessChunk(ci_proj, &ctx, ci_in, &out, &exhausted));
+    ASSERT_EQ(out.Size(), 1U);
+    EXPECT_EQ(out.RowAt(0)[0], Value("AbC"));
+    EXPECT_EQ(out.RowAt(0)[0].Collation(),
+              static_cast<uint8_t>(Collation::kNone));
+  }
+
+  // Narrow, length-bounded, format-clause, non-plain, and DOUBLE PRECISION
+  // (currently parsed as kInt64 by ParseType) casts stay rejected.
+  for (const auto& expr :
+       {CastExpressionExp(d, "DOUBLE PRECISION"), CastExpressionExp(i, "INT32"),
+        CastExpressionExp(i, "SMALLINT"), CastExpressionExp(i, "UINT64"),
+        CastExpressionExp(i, "FLOAT"), CastExpressionExp(i, "FLOAT32"),
+        CastExpressionExp(i, "REAL"), CastExpressionExp(i, "STRING(5)"),
+        CastExpressionExp(i, "VARCHAR(5)"),
+        CastExpressionExp(i, "STRING FORMAT HEX"), CastExpressionExp(i, "JSON"),
+        CastExpressionExp(b, "STRING"),
+        CastExpressionExp(BinaryExpressionExp(i, BinaryOperation::kEquals,
+                                              ConstantValueExp(Value(1))),
+                          "STRING")}) {
+    EXPECT_FALSE(LambProjectionStage::Match(0, expr, schema))
+        << expr->ToString();
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

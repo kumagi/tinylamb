@@ -1,4 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <charconv>
+
 #include "expression/jit_internal.hpp"
 
 #ifdef __clang__
@@ -888,6 +890,63 @@ TinylambCastScalarTextNumeric(const void* data, uint32_t literal,
   return {std::bit_cast<const void*>(r.bits), r.tag};
 }
 
+// Formats signed INT64, DOUBLE, or DATE into an arena-owned StringSlice,
+// matching CastToVarChar in expression/cast_expression.cpp byte-for-byte.
+extern "C" TINYLAMB_JIT_HELPER_CC JitPtrResult TinylambCastScalarToText(
+    LambStageArena* arena, uint32_t src_type, int64_t bits) noexcept {
+  if (arena == nullptr) return {nullptr, 2};
+  return RunArenaPtrHelper(arena, [&]() -> JitPtrResult {
+    char stack_buf[64];
+    string owned;
+    string_view sv;
+    switch (static_cast<ValueType>(src_type)) {
+      case VT::kInt64: {
+        const auto [ptr, ec] =
+            std::to_chars(stack_buf, stack_buf + sizeof(stack_buf), bits);
+        if (ec == std::errc{}) {
+          sv = {stack_buf, static_cast<size_t>(ptr - stack_buf)};
+        } else {
+          owned = IntegerToString(bits);
+          sv = owned;
+        }
+        break;
+      }
+      case VT::kDouble: {
+        const double d = std::bit_cast<double>(bits);
+        if (std::isnan(d)) {
+          sv = "nan";
+        } else if (std::isinf(d)) {
+          sv = d > 0.0 ? "inf" : "-inf";
+        } else {
+          const double norm = d == 0.0 ? 0.0 : d;
+          const auto [ptr, ec] =
+              std::to_chars(stack_buf, stack_buf + sizeof(stack_buf), norm);
+          if (ec == std::errc{}) {
+            sv = {stack_buf, static_cast<size_t>(ptr - stack_buf)};
+          } else {
+            owned = FormatDoubleShortest(norm);
+            sv = owned;
+          }
+        }
+        break;
+      }
+      case VT::kDate: {
+        StatusOr<string> formatted = TryFormatDateDays(bits);
+        if (!formatted.HasValue()) {
+          return {nullptr, ArenaStatusToTag(formatted.GetStatus(), arena)};
+        }
+        owned = formatted.MoveValue();
+        sv = owned;
+        break;
+      }
+      default:
+        arena->RecordFailure(StatusCode::kCorrupt);
+        return {nullptr, 2};
+    }
+    return FinishConcatMany(arena, span<const string_view>(&sv, 1));
+  });
+}
+
 // Low three bytes encode the first two arguments and result. Builtins
 // use the remaining byte for the optional third argument.
 // Zero-allocation leaf read for boxed Value[] kNumeric columns: returns a
@@ -1471,6 +1530,7 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambCompareTextOrd", &TinylambCompareTextOrd);
   add("TinylambCastScalarText", &TinylambCastScalarText);
   add("TinylambCastScalarTextNumeric", &TinylambCastScalarTextNumeric);
+  add("TinylambCastScalarToText", &TinylambCastScalarToText);
   add("TinylambReadNumericLeaf", &TinylambReadNumericLeaf);
   add("TinylambNumericToDouble", &TinylambNumericToDouble);
   add("TinylambNumericCmpDouble", &TinylambNumericCmpDouble);

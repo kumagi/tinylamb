@@ -3568,6 +3568,49 @@ struct SsaExprEnv {
             }
             break;
           }
+          if (inst.type == VT::kVarChar) {
+            const SsaValueId active = call_active(arg.is_null, failed);
+            mark_arena_dirty(active);
+            const uint32_t ct_sp =
+                GetCallSpec("TinylambCastScalarToText",
+                            SsaExternalCallSpec{
+                                .name = "TinylambCastScalarToText",
+                                .ret_type = SsaType::Ptr(arena_alias),
+                                .arg_types = {SsaType::Ptr(), SsaType::I32(),
+                                              SsaType::I64()},
+                                .preserve_most = true,
+                                .no_sync_no_free = false,
+                                .ret_type2 = SsaType::I64(),
+                                .mem_mode = 6U,
+                                .nocapture_args = {0},
+                                .noalias_outputs = true,
+                            });
+            const std::array<SsaType, 2> rts{SsaType::Ptr(arena_alias),
+                                             SsaType::I64()};
+            auto ih = b.BeginIf("cast_to_text", active, rts);
+            const SsaValueId raw_bits = LaneToBits(arg.bits);
+            const std::array<SsaValueId, 3> cargs{
+                arena_val, b.ConstI32(static_cast<int32_t>(source.type)),
+                raw_bits};
+            const auto [r0, r1] = b.CallCold2(ct_sp, cargs);
+            const std::array<SsaValueId, 2> ty_y{r0, r1};
+            b.BeginElse(ih, ty_y);
+            const std::array<SsaValueId, 2> fy_y{NullPtr(arena_alias),
+                                                 b.ConstI64(3)};
+            const auto res = b.EndIf(ih, fy_y);
+            const SsaValueId absent = b.ICmp(SsaCmpPred::kNe, res[1], z64);
+            if (inst.kind == LK::kSafeCast) {
+              note_runtime_failure(
+                  b.ICmp(SsaCmpPred::kEq, res[1], b.ConstI64(2)));
+              value = {Sel(absent, NullPtr(arena_alias), res[0]), absent, false,
+                       true};
+            } else {
+              failed = note_call_status(res[1], failed);
+              value = {Sel(absent, NullPtr(arena_alias), res[0]),
+                       bail_errors ? b.IsNullPtr(res[0]) : absent, false, true};
+            }
+            break;
+          }
           SsaValueId cast_err = bfalse;
           const ScalarInstFacts* sf =
               (a.opt != nullptr && id < a.opt->facts.size()) ? &a.opt->facts[id]

@@ -374,6 +374,8 @@ struct LambScalar {
                                from == kNumeric || from == kVarChar)) ||
            (from == kVarChar &&
             (to == kInt64 || to == kDouble || to == kDate)) ||
+           (to == kVarChar &&
+            (from == kInt64 || from == kDouble || from == kDate)) ||
            (from == kDate && to == kInt64) ||
            (from == kInt64 && (to == kDouble || to == kDate)) ||
            (from == kDouble && to == kInt64);
@@ -658,6 +660,8 @@ struct LambScalar {
         if (src.type == ValueType::kVarChar ||
             src.type == ValueType::kNumeric || inst.type == ValueType::kNumeric)
           return true;
+        if (inst.type == ValueType::kVarChar)
+          return src.type == ValueType::kDate;
         if (inst.predicate_result) return false;
         if (Predicate(src) && inst.type == ValueType::kInt64) return false;
         if (src.type == ValueType::kDate && inst.type == ValueType::kInt64)
@@ -735,6 +739,7 @@ struct LambScalar {
       case kSafeCast:
       case kPromoteNumeric:
         return inst.type == ValueType::kNumeric ||
+               inst.type == ValueType::kVarChar ||
                code[inst.lhs].type == ValueType::kNumeric ||
                code[inst.lhs].type == ValueType::kVarChar;
       case kUnary:
@@ -982,7 +987,7 @@ struct LambScalar {
           code[inst.lhs].type == ValueType::kVarChar)
         return true;
       if (!SliceInput(inst.type)) continue;
-      if (inst.kind == Kind::kCallBuiltin) return true;
+      if (inst.kind == Kind::kCallBuiltin || IsCast(inst.kind)) return true;
       if ((inst.kind == Kind::kNullIf || inst.kind == Kind::kNullIfError) &&
           is_slice_lit(inst.lhs))
         return true;

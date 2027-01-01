@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -1751,6 +1752,96 @@ inline void EvalGreatestLeastN(const LambScalar& program, size_t id,
                       return TryCastScalarText(text, inst.type, spec,
                                                inst.predicate_result);
                     })) {
+              return false;
+            }
+          }
+        } else if (inst.type == ValueType::kVarChar) {
+          const uint64_t call_act = snn & ~uncaught_err;
+          nm |= snn & uncaught_err;
+          const int64_t* sv = s.I64();
+          uint64_t m = call_act;
+          while (m != 0ULL) {
+            const auto l = static_cast<uint32_t>(std::countr_zero(m));
+            m &= m - 1ULL;
+            if (arena == nullptr) {
+              RecordFatal(outcome, nullptr, StatusCode::kCorrupt, l);
+              return false;
+            }
+            try {
+              char stack_buf[64];
+              std::string owned;
+              std::string_view text;
+              if (src_inst.type == ValueType::kInt64) {
+                const auto [ptr, ec] = std::to_chars(
+                    stack_buf, stack_buf + sizeof(stack_buf), sv[l]);
+                if (ec == std::errc{}) {
+                  text = {stack_buf, static_cast<size_t>(ptr - stack_buf)};
+                } else {
+                  owned = IntegerToString(sv[l]);
+                  text = owned;
+                }
+              } else if (src_inst.type == ValueType::kDouble) {
+                const double d = std::bit_cast<double>(sv[l]);
+                if (std::isnan(d)) {
+                  text = "nan";
+                } else if (std::isinf(d)) {
+                  text = d > 0.0 ? "inf" : "-inf";
+                } else {
+                  const double norm = d == 0.0 ? 0.0 : d;
+                  const auto [ptr, ec] = std::to_chars(
+                      stack_buf, stack_buf + sizeof(stack_buf), norm);
+                  if (ec == std::errc{}) {
+                    text = {stack_buf, static_cast<size_t>(ptr - stack_buf)};
+                  } else {
+                    owned = FormatDoubleShortest(norm);
+                    text = owned;
+                  }
+                }
+              } else if (src_inst.type == ValueType::kDate) {
+                StatusOr<std::string> formatted = TryFormatDateDays(sv[l]);
+                if (!formatted.HasValue()) {
+                  const Status& st = formatted.GetStatus();
+                  if (IsFatalStatus(st)) {
+                    RecordFatal(outcome, arena, st.GetCode(), l);
+                    return false;
+                  }
+                  if (safe) {
+                    nm |= (uint64_t{1} << l);
+                  } else {
+                    err |= (uint64_t{1} << l);
+                    outcome.sql_err_code = st.GetCode();
+                  }
+                  continue;
+                }
+                owned = formatted.MoveValue();
+                text = owned;
+              } else {
+                RecordFatal(outcome, arena, StatusCode::kCorrupt, l);
+                return false;
+              }
+              outcome.arena_dirty = true;
+              const StringSlice* out = arena->ConcatMany(
+                  std::span<const std::string_view>(&text, 1));
+              if (out == nullptr) {
+                const Status st = arena->GetStatus();
+                if (IsFatalStatus(st)) {
+                  RecordFatal(outcome, arena, st.GetCode(), l);
+                  return false;
+                }
+                if (safe) {
+                  nm |= (uint64_t{1} << l);
+                } else {
+                  err |= (uint64_t{1} << l);
+                  outcome.sql_err_code = st.GetCode();
+                }
+                continue;
+              }
+              dst.Slice()[l] = SliceLane{out->View(), out};
+            } catch (const std::bad_alloc&) {
+              RecordFatal(outcome, arena, StatusCode::kMemoryLimitExceeded, l);
+              return false;
+            } catch (...) {
+              RecordReplay(outcome, l);
               return false;
             }
           }

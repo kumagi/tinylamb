@@ -649,8 +649,19 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       const auto target = AsciiToUpper(cast.TargetTypeName());
       const auto type = cast.TargetValueType();
       const bool predicate = target == "BOOL" || target == "BOOLEAN";
-      const bool numeric = target == "INT64" || target == "DOUBLE" ||
-                           target == "FLOAT64" || type == ValueType::kNumeric;
+      // BIGINT/INTEGER/INT have no narrow check in
+      // CastExpression::ValidateIntWidth. Guard DOUBLE PRECISION on type ==
+      // kDouble because ParseType currently maps space-containing names to
+      // kInt64.
+      const bool integer64 = type == ValueType::kInt64 &&
+                             (target == "INT64" || target == "BIGINT" ||
+                              target == "INTEGER" || target == "INT");
+      const bool float64 = type == ValueType::kDouble &&
+                           (target == "DOUBLE" || target == "FLOAT64" ||
+                            target == "DOUBLE PRECISION");
+      const bool numeric = integer64 || float64 || type == ValueType::kNumeric;
+      const bool plain_text = type == ValueType::kVarChar &&
+                              (target == "STRING" || target == "VARCHAR");
       uint32_t params = 0;
       if (type == ValueType::kNumeric) {
         const auto spec = ResolveNumericCast(target);
@@ -660,21 +671,22 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       // Only a syntactic NULL has static lifetime. Keep temporal strings,
       // JSON and other semantic subtypes out of the plain slice ABI.
       if (null_literal(cast.Child()) &&
-          (predicate || numeric || target == "DATE" || target == "STRING" ||
-           target == "VARCHAR" || target == "BYTES")) {
+          (predicate || numeric || target == "DATE" || plain_text ||
+           target == "BYTES")) {
         LambScalar::Inst inst{kNull, 0, 0, {}, type};
         inst.predicate_result = predicate;
         push(inst);
         return true;
       }
-      if ((!predicate && !numeric && target != "DATE") ||
+      if ((!predicate && !numeric && !plain_text && target != "DATE") ||
           !self(self, cast.Child()) || code.size() >= UINT32_MAX - 1)
         return false;
-      // Only the full-width targets above preserve the operand verbatim.
-      // NUMERIC may still round or overflow at the requested precision.
+      // Only the full-width non-slice targets above preserve the operand
+      // verbatim. NUMERIC may still round or overflow, and VARCHAR/BYTES casts
+      // strip collation/JSON tags and must not elide into a bare slice kInput.
       const bool source_predicate = predicate_arm();
       if (!predicate && !source_predicate && type == code.back().type &&
-          type != ValueType::kNumeric)
+          type != ValueType::kNumeric && !LambScalar::SliceInput(type))
         return true;
       if (!LambScalar::CanCast(code.back().type, type, predicate,
                                source_predicate))

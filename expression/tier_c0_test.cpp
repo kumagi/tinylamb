@@ -3479,5 +3479,117 @@ TEST(TierC0Test, SwcScatterValidationEmptyBloomAndSkewParity) {
   }
 }
 
+TEST(TierC0Test, CastScalarToVarcharMatchesCastSemanticsAndSafeCast) {
+  EXPECT_TRUE(LambScalar::CanCast(VT::kInt64, VT::kVarChar, false, false));
+  EXPECT_TRUE(LambScalar::CanCast(VT::kDouble, VT::kVarChar, false, false));
+  EXPECT_TRUE(LambScalar::CanCast(VT::kDate, VT::kVarChar, false, false));
+  EXPECT_FALSE(LambScalar::CanCast(VT::kBytes, VT::kVarChar, false, false));
+  EXPECT_FALSE(LambScalar::CanCast(VT::kInt64, VT::kVarChar, false, true));
+  EXPECT_FALSE(LambScalar::CanCast(VT::kInt64, VT::kVarChar, true, false));
+
+  const std::array<int64_t, 5> ivals = {0, -1, 12345,
+                                        std::numeric_limits<int64_t>::min(),
+                                        std::numeric_limits<int64_t>::max()};
+  const std::array<std::string_view, 5> iwant = {
+      "0", "", "12345", "-9223372036854775808", "9223372036854775807"};
+  const uint64_t inull = 1ULL << 1;
+  const std::array<double, 6> dvals = {
+      0.0,
+      -0.0,
+      std::numeric_limits<double>::denorm_min(),
+      std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity()};
+  const std::string denorm_want =
+      FormatDoubleShortest(std::numeric_limits<double>::denorm_min());
+  const std::array<std::string_view, 6> dwant = {"0",   "0",   denorm_want,
+                                                 "nan", "inf", "-inf"};
+  const uint64_t dnull = 0ULL;
+  const std::array<int64_t, 4> dtvals = {0, -719162, kDateMaxDays, -719163};
+  const std::array<std::string_view, 3> dtwant = {"1970-01-01", "0001-01-01",
+                                                  "9999-12-31"};
+  const uint64_t dtnull = 0ULL;
+
+  const LambScalar i_prog{{{Kind::kInput, 0, 0, {}, VT::kInt64},
+                           {Kind::kCast, 0, 0, {}, VT::kVarChar}}};
+  const LambScalar d_prog{{{Kind::kInput, 0, 0, {}, VT::kDouble},
+                           {Kind::kCast, 0, 0, {}, VT::kVarChar}}};
+  const LambScalar dt_strict{{{Kind::kInput, 0, 0, {}, VT::kDate},
+                              {Kind::kCast, 0, 0, {}, VT::kVarChar}}};
+  const LambScalar dt_safe{{{Kind::kInput, 0, 0, {}, VT::kDate},
+                            {Kind::kSafeCast, 0, 0, {}, VT::kVarChar}}};
+  ASSERT_TRUE(i_prog.Valid() && i_prog.NeedsArena());
+  ASSERT_TRUE(d_prog.Valid() && d_prog.NeedsArena());
+  ASSERT_TRUE(dt_strict.Valid() && dt_strict.NeedsArena());
+  ASSERT_TRUE(dt_safe.Valid() && dt_safe.NeedsArena());
+
+  LambStageArena arena;
+  {
+    const LambScalar::Input ins[] = {{ivals.data(), &inull}};
+    int64_t ov[5]{};
+    uint64_t on[1]{};
+    const LambScalar::Output outs[] = {{ins, nullptr, ov, on}};
+    const LambScalar* ps[] = {&i_prog};
+    ASSERT_EQ(RunStageTierC0(ps, nullptr, outs, nullptr, 0, 5, nullptr, nullptr,
+                             nullptr, &arena),
+              5U);
+    EXPECT_TRUE(GetBit(on, 1));
+    for (size_t k : {0U, 2U, 3U, 4U}) {
+      EXPECT_FALSE(GetBit(on, k));
+      EXPECT_EQ(std::bit_cast<const StringSlice*>(ov[k])->View(), iwant[k]);
+    }
+  }
+  {
+    const LambScalar::Input ins[] = {{dvals.data(), &dnull}};
+    int64_t ov[6]{};
+    uint64_t on[1]{};
+    const LambScalar::Output outs[] = {{ins, nullptr, ov, on}};
+    const LambScalar* ps[] = {&d_prog};
+    ASSERT_EQ(RunStageTierC0(ps, nullptr, outs, nullptr, 0, 6, nullptr, nullptr,
+                             nullptr, &arena),
+              6U);
+    for (size_t k = 0; k < 6; ++k) {
+      EXPECT_FALSE(GetBit(on, k));
+      EXPECT_EQ(std::bit_cast<const StringSlice*>(ov[k])->View(), dwant[k]);
+    }
+  }
+  {
+    const LambScalar::Input ins[] = {{dtvals.data(), &dtnull}};
+    int64_t ov[4]{};
+    uint64_t on[1]{};
+    const LambScalar::Output outs[] = {{ins, nullptr, ov, on}};
+    const LambScalar* ps_strict[] = {&dt_strict};
+    EXPECT_EQ(RunStageTierC0(ps_strict, nullptr, outs, nullptr, 0, 4, nullptr,
+                             nullptr, nullptr, &arena),
+              UINT64_MAX);
+    EXPECT_TRUE(arena.GetStatus().ok());
+    arena.Reset();
+    const LambScalar* ps_safe[] = {&dt_safe};
+    ASSERT_EQ(RunStageTierC0(ps_safe, nullptr, outs, nullptr, 0, 4, nullptr,
+                             nullptr, nullptr, &arena),
+              4U);
+    for (size_t k = 0; k < 3; ++k) {
+      EXPECT_FALSE(GetBit(on, k));
+      EXPECT_EQ(std::bit_cast<const StringSlice*>(ov[k])->View(), dtwant[k]);
+    }
+    EXPECT_TRUE(GetBit(on, 3));
+  }
+  {
+    const LambScalar::Input ins[] = {{ivals.data(), nullptr}};
+    int64_t ov[5]{};
+    uint64_t on[1]{};
+    const LambScalar::Output outs[] = {{ins, nullptr, ov, on}};
+    const LambScalar* ps[] = {&i_prog};
+    QueryMemoryCoordinator coord(nullptr);
+    auto grant = coord.AcquireGrant(1);
+    ASSERT_TRUE(grant.HasValue());
+    LambStageArena tight(&grant.Value());
+    EXPECT_EQ(RunStageTierC0(ps, nullptr, outs, nullptr, 0, 5, nullptr, nullptr,
+                             nullptr, &tight),
+              UINT64_MAX);
+    EXPECT_EQ(tight.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

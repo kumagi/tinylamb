@@ -16383,6 +16383,7 @@ Status EvaluateStageLane(
                                     ? "TIMESTAMP"
                                 : inst.type == ValueType::kDatetime ? "DATETIME"
                                 : inst.type == ValueType::kInterval ? "INTERVAL"
+                                : inst.type == ValueType::kVarChar  ? "VARCHAR"
                                 : inst.type == ValueType::kInt64    ? "INT64"
                                                                     : "FLOAT64",
                                 inst.type, inst.kind == kSafeCast);
