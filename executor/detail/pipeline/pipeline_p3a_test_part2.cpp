@@ -12948,10 +12948,27 @@ TEST(PipelineP3aTest, DirectTupleBuildSingleKeyVarCharDynamicFilter) {
     });
     if (always_spill) mb.SetTestAlwaysSpill(true);
     OpBudgetOverrideGuard budget_guard(always_spill ? (64U << 10) : 0U);
-    QueryMemoryCoordinator coordinator(nullptr);
+    // Keep coordinator + ctx alive until the caller drops both `out_jc` and
+    // `out_target` so the zero-leak check runs after charged published RFs
+    // release, without moving `ctx.grant` (which would invalidate its anchor).
+    struct GrantLease {
+      QueryMemoryCoordinator coordinator{nullptr};
+      std::optional<PipelineContext> ctx;
+      std::shared_ptr<OocHashJoinContext> jc;
+      std::shared_ptr<RecordingFilterTarget> target;
+      ~GrantLease() {
+        target.reset();
+        jc.reset();
+        if (ctx.has_value()) {
+          EXPECT_EQ(ctx->grant.UsedBytes(), 0U);
+        }
+      }
+    };
+    auto lease = std::make_shared<GrantLease>();
     ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
-                          coordinator.AcquireGrant(32U << 20));
-    PipelineContext ctx(nullptr, std::move(grant), 1);
+                          lease->coordinator.AcquireGrant(32U << 20));
+    lease->ctx.emplace(nullptr, std::move(grant), 1);
+    PipelineContext& ctx = *lease->ctx;
     auto target = std::make_shared<RecordingFilterTarget>();
     OocHashJoinSpec spec;
     spec.left_cols = spec.right_cols = {0};
@@ -13001,9 +13018,14 @@ TEST(PipelineP3aTest, DirectTupleBuildSingleKeyVarCharDynamicFilter) {
       }
     }
     std::ranges::sort(actual);
-    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
-    *out_jc = std::move(jc);
-    *out_target = std::move(target);
+    if (target->group == nullptr) {
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    }
+    lease->jc = std::move(jc);
+    lease->target = std::move(target);
+    *out_jc = std::shared_ptr<OocHashJoinContext>(lease, lease->jc.get());
+    *out_target =
+        std::shared_ptr<RecordingFilterTarget>(lease, lease->target.get());
     *out_actual = std::move(actual);
   };
   const auto expected_join =
@@ -13181,7 +13203,7 @@ TEST(PipelineP3aTest, DirectTupleBuildSingleKeyVarCharDynamicFilter) {
     EXPECT_TRUE(tuple_ready);
     EXPECT_TRUE(build_rows_empty);
     EXPECT_TRUE(jc->dynamic_filter_published);
-    EXPECT_NE(jc->dynamic_filter_description.find("string_bloom(ci)"),
+    EXPECT_NE(jc->dynamic_filter_description.find("string_blocked_bloom(ci)"),
               std::string::npos)
         << jc->dynamic_filter_description;
     ASSERT_NE(target->group, nullptr);

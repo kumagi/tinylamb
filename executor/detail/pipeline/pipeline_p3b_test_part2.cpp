@@ -31201,6 +31201,8 @@ TEST(PipelineP3bTest,
       }
       build.reset();
       join.reset();
+      EXPECT_GT(ctx.grant.UsedBytes(), pinned);
+      target.reset();
       EXPECT_EQ(ctx.grant.UsedBytes(), pinned);
     }
   }

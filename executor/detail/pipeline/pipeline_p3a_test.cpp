@@ -17023,7 +17023,9 @@ TEST(PipelineP3aTest,
     PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
 
     ASSERT_SUCCESS(p2->Open(&ctx));
-    EXPECT_TRUE(p2->HasStarProbeChain());
+    // TryBuildStarProbeChain keeps kAnti unfused via KeepProbeUnmatched; the
+    // unfused probe must still ignore the local RejectAll filter for ANTI.
+    EXPECT_FALSE(p2->HasStarProbeChain());
     size_t anti_cnt = 0;
     TileArena arena;
     TileView out;
@@ -17099,10 +17101,14 @@ TEST(PipelineP3aTest, StarDimDictCapsScaleWithBudgetAndGrowPast64K) {
                             Column("amt", ValueType::kInt64)});
   const Schema out_sc("out", {Column("s", ValueType::kVarChar),
                               Column("sm", ValueType::kInt64)});
-  DataChunk facts(leaf_sc, 64);
+  // Exceed TryConsumeStarProbeLeaf's 64-row seed so the remaining rows enter
+  // EncodeStarDimKeys + RunFusedGroupedAggStage and bump surrogate batches.
+  constexpr size_t kFactRows = 256;
+  DataChunk facts(leaf_sc, kFactRows);
   std::map<std::string, int64_t> expected;
-  for (size_t i = 0; i < 64; ++i) {
-    const size_t fk = (i < 32) ? i : (kDimRows - 1 - (i - 32));
+  for (size_t i = 0; i < kFactRows; ++i) {
+    const size_t slot = i % 64U;
+    const size_t fk = (slot < 32U) ? slot : (kDimRows - 1U - (slot - 32U));
     facts.Append(Row(
         {Value(static_cast<int64_t>(fk)), Value(static_cast<int64_t>(i + 1))}));
     expected["k_" + std::to_string(fk)] += static_cast<int64_t>(i + 1);
@@ -17115,7 +17121,7 @@ TEST(PipelineP3aTest, StarDimDictCapsScaleWithBudgetAndGrowPast64K) {
       .out_cols = out_cols,
       .leaf = &leaf,
       .leaf_row_map = nullptr,
-      .slice_n = 64,
+      .slice_n = kFactRows,
   };
 
   auto run_with_budget = [&](size_t grant_bytes, bool expect_fused) {
@@ -17136,7 +17142,7 @@ TEST(PipelineP3aTest, StarDimDictCapsScaleWithBudgetAndGrowPast64K) {
           sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
       if (expect_fused) {
         ASSERT_TRUE(matched.has_value());
-        EXPECT_EQ(*matched, 64U);
+        EXPECT_EQ(*matched, kFactRows);
         ASSERT_SUCCESS(sink.Combine(&ctx));
         EXPECT_GT(sink.StarDimSurrogateBatches(), 0U);
         ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
