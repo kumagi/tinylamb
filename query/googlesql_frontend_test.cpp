@@ -1911,6 +1911,197 @@ TEST(GoogleSqlFrontendTest,
   ASSERT_TRUE(uniq.ok) << uniq.error;
   EXPECT_NE(uniq.ast.find("UniqueConstraint"), std::string::npos);
 }
+
+TEST(GoogleSqlFrontendTest, AutoZygoteCleanExitZeroVsMidRequestEofCooldown) {
+  using namespace std::chrono_literals;
+  if (!std::filesystem::exists("/usr/bin/python3")) {
+    GTEST_SKIP() << "/usr/bin/python3 unavailable";
+  }
+
+  auto save_env = [](const char* name) -> std::optional<std::string> {
+    const char* v = ::tinylamb::platform::GetEnv(name);
+    return v != nullptr ? std::optional<std::string>(v) : std::nullopt;
+  };
+  auto restore_env_var = [](const char* name,
+                            const std::optional<std::string>& val) {
+    if (val) {
+      (void)::tinylamb::platform::SetEnv(name, val->c_str(), 1);
+    } else {
+      (void)::tinylamb::platform::UnsetEnv(name);
+    }
+  };
+  const auto prev_bin = save_env("TINYLAMB_GOOGLESQL_BIN");
+  const auto prev_sock = save_env("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+  const auto prev_disable = save_env("TINYLAMB_DISABLE_AUTO_ZYGOTE");
+  const auto prev_max_threads = save_env("TINYLAMB_MAX_THREADS");
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("tinylamb_fe_zterm_" + RandomString(12));
+  ASSERT_TRUE(std::filesystem::create_directories(dir));
+  const auto term_exited = dir / "term_exited";
+  const auto fake_zygote = dir / "fake_zygote_term.py";
+  const UnwindGuard cleanup([&] {
+    GoogleSqlFrontend::SetAutoZygoteExecutableForTest({});
+    GoogleSqlFrontend::ClearParseCacheForTest();
+    restore_env_var("TINYLAMB_GOOGLESQL_BIN", prev_bin);
+    restore_env_var("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK", prev_sock);
+    restore_env_var("TINYLAMB_DISABLE_AUTO_ZYGOTE", prev_disable);
+    restore_env_var("TINYLAMB_MAX_THREADS", prev_max_threads);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+  {
+    std::ofstream py(fake_zygote);
+    py << "#!/usr/bin/python3\n"
+          "import array, os, signal, socket, sys\n"
+          "sock_path = None\n"
+          "for a in sys.argv[1:]:\n"
+          "  if a.startswith('--zygote_sock='):\n"
+          "    sock_path = a.split('=', 1)[1]\n"
+          "if not sock_path:\n"
+          "  sys.exit(1)\n"
+          "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n"
+          "stop = False\n"
+          "def on_term(signum, frame):\n"
+          "  global stop\n"
+          "  stop = True\n"
+          "signal.signal(signal.SIGTERM, on_term)\n"
+          "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+          "srv.settimeout(0.05)\n"
+          "eof_exit = False\n"
+          "try:\n"
+          "  srv.bind(sock_path)\n"
+          "  srv.listen(16)\n"
+          "  pid = os.getpid()\n"
+          "  while not stop:\n"
+          "    try:\n"
+          "      conn, _ = srv.accept()\n"
+          "    except socket.timeout:\n"
+          "      continue\n"
+          "    try:\n"
+          "      fds = array.array('i')\n"
+          "      cmsg_len = socket.CMSG_SPACE(2 * fds.itemsize)\n"
+          "      _, ancdata, _, _ = conn.recvmsg(1, cmsg_len)\n"
+          "      for cmsg_level, cmsg_type, cmsg_data in ancdata:\n"
+          "        if (cmsg_level == socket.SOL_SOCKET and\n"
+          "            cmsg_type == socket.SCM_RIGHTS):\n"
+          "          fds.frombytes(cmsg_data[:len(cmsg_data) -\n"
+          "                                  (len(cmsg_data) % "
+          "fds.itemsize)])\n"
+          "      if len(fds) < 2:\n"
+          "        for fd in fds:\n"
+          "          os.close(fd)\n"
+          "        continue\n"
+          "      in_fd, out_fd = fds[0], fds[1]\n"
+          "      for fd in fds[2:]:\n"
+          "        os.close(fd)\n"
+          "      chunks = []\n"
+          "      while True:\n"
+          "        b = os.read(in_fd, 4096)\n"
+          "        if not b:\n"
+          "          break\n"
+          "        chunks.append(b)\n"
+          "      os.close(in_fd)\n"
+          "      sql = b''.join(chunks).decode('utf-8', 'replace')\n"
+          "      if '/* eof_exit0 ' in sql:\n"
+          "        os.close(out_fd)\n"
+          "        eof_exit = True\n"
+          "        stop = True\n"
+          "        continue\n"
+          "      os.write(out_fd, f'QueryStatement [pid={pid}]\\n'.encode())\n"
+          "      os.close(out_fd)\n"
+          "      conn.sendall(b'\\x00')\n"
+          "    finally:\n"
+          "      conn.close()\n"
+          "finally:\n"
+          "  srv.close()\n"
+          "  try:\n"
+          "    os.unlink(sock_path)\n"
+          "  except OSError:\n"
+          "    pass\n"
+          "  try:\n"
+          "    os.rmdir(os.path.dirname(sock_path))\n"
+          "  except OSError:\n"
+          "    pass\n"
+          "  if not eof_exit:\n"
+          "    with open('"
+       << term_exited.string()
+       << "', 'w'):\n"
+          "      pass\n"
+          "    os._exit(0)\n";
+    ASSERT_TRUE(py.good());
+  }
+  std::filesystem::permissions(fake_zygote, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_BIN"), 0);
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK"),
+            0);
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_AUTO_ZYGOTE"), 0);
+  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_MAX_THREADS", "1", 1), 0);
+  GoogleSqlFrontend::SetAutoZygoteExecutableForTest(fake_zygote.string());
+
+  auto extract_pid = [](const std::string& ast) -> int64_t {
+    const size_t p = ast.find("[pid=");
+    if (p == std::string::npos) {
+      return -1;
+    }
+    const size_t e = ast.find(']', p + 5);
+    return e == std::string::npos ? -1
+                                  : std::stoll(ast.substr(p + 5, e - p - 5));
+  };
+  const std::string tag = RandomString(8);
+
+  const GoogleSqlParseResult first =
+      GoogleSqlFrontend::Parse("SELECT /* first " + tag + " */ 1;");
+  ASSERT_TRUE(first.ok) << first.error;
+  const int64_t pid1 = extract_pid(first.ast);
+  ASSERT_GT(pid1, 0);
+  ASSERT_EQ(::kill(static_cast<pid_t>(pid1), SIGTERM), 0);
+  const bool has_proc_stat = std::filesystem::exists("/proc/self/stat");
+  const auto pid1_stat_path = "/proc/" + std::to_string(pid1) + "/stat";
+  auto pid1_exited = [&]() {
+    if (::kill(static_cast<pid_t>(pid1), 0) != 0) {
+      return true;
+    }
+    if (!has_proc_stat) {
+      return std::filesystem::exists(term_exited);
+    }
+    std::ifstream stat_file(pid1_stat_path);
+    std::string line;
+    if (!std::getline(stat_file, line)) {
+      return ::kill(static_cast<pid_t>(pid1), 0) != 0;
+    }
+    const size_t rp = line.rfind(')');
+    return rp != std::string::npos && rp + 2 < line.size() &&
+           line[rp + 2] == 'Z';
+  };
+  const auto exit_dl = std::chrono::steady_clock::now() + 2s;
+  while (!pid1_exited() && std::chrono::steady_clock::now() < exit_dl) {
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_TRUE(pid1_exited());
+  const GoogleSqlParseResult respawned =
+      GoogleSqlFrontend::Parse("SELECT /* respawn " + tag + " */ 1;");
+
+  ASSERT_TRUE(respawned.ok) << respawned.error;
+  const int64_t pid2 = extract_pid(respawned.ast);
+  EXPECT_GT(pid2, 0);
+  EXPECT_NE(pid2, pid1);
+  EXPECT_NE(::kill(static_cast<pid_t>(pid1), 0), 0);
+  EXPECT_EQ(GoogleSqlFrontend::AutoZygoteLivePidsForTest(),
+            (std::vector<int64_t>{pid2}));
+
+  const GoogleSqlParseResult eof_res =
+      GoogleSqlFrontend::Parse("SELECT /* eof_exit0 " + tag + " */ 1;");
+  const auto live_after_eof = GoogleSqlFrontend::AutoZygoteLivePidsForTest();
+  const GoogleSqlParseResult cooldown_res =
+      GoogleSqlFrontend::Parse("SELECT /* cooldown " + tag + " */ 1;");
+
+  EXPECT_EQ(extract_pid(eof_res.ast), -1) << eof_res.ast;
+  EXPECT_NE(::kill(static_cast<pid_t>(pid2), 0), 0);
+  EXPECT_TRUE(live_after_eof.empty());
+  EXPECT_EQ(extract_pid(cooldown_res.ast), -1) << cooldown_res.ast;
+  EXPECT_TRUE(GoogleSqlFrontend::AutoZygoteLivePidsForTest().empty());
+}
 #endif
 
 }  // namespace tinylamb

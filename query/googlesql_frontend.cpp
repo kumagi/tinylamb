@@ -1064,6 +1064,7 @@ class AutoZygoteManager {
       switch (outcome) {
         case ZygoteSlotOutcome::kSuccess:
           s.failures = 0;
+          s.served_request = true;
           s.last_used = now;
           break;
         case ZygoteSlotOutcome::kOpenFailed:
@@ -1074,9 +1075,18 @@ class AutoZygoteManager {
             int st = 0;
             if (const int wr = WaitPidNoHang(s.pid, &st); wr != 0) {
               // PR_SET_PDEATHSIG delivers SIGTERM when the spawning thread
-              // exits; respawn cleanly without penalizing the slot.
-              const bool clean_term =
+              // exits; RunZygoteDaemon catches SIGTERM and returns 0 instead
+              // of dying by signal. Treat exit 0 as clean only during stop or
+              // after the worker has served at least one request (never for a
+              // broken binary exiting 0 on accept, or mid-request EOF which
+              // uses kFailed).
+              const bool clean_signal =
                   wr > 0 && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM;
+              const bool clean_exit =
+                  wr > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+                  (stop_flag_.load(std::memory_order_acquire) ||
+                   s.served_request);
+              const bool clean_term = clean_signal || clean_exit;
               victims.push_back(
                   {-1, std::move(s.sock_path), std::move(s.dir_path)});
               ClearSlotProcessLocked(s);
@@ -1211,6 +1221,7 @@ class AutoZygoteManager {
     string dir_path;
     bool in_use{false};
     bool spawning{false};
+    bool served_request{false};
     uint32_t failures{0};
     uint64_t token{0};
     TimePoint last_used{};
@@ -1222,6 +1233,7 @@ class AutoZygoteManager {
     s.sock_path.clear();
     s.dir_path.clear();
     s.failures = 0;
+    s.served_request = false;
     s.last_used = TimePoint{};
   }
   static void DetachSlotVictimLocked(Slot& s, VictimList* victims) noexcept {
