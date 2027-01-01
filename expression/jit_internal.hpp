@@ -759,6 +759,14 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   };
   static constexpr size_t kMaxShapeSpecs = 7;
   static constexpr size_t kMaxShapeRefsPerStage = 16;
+  static constexpr size_t kMaxShapeFailSlots = 8;
+  static constexpr size_t kMaxShapeTagBytes = 2U + kMaxShapeRefsPerStage;
+  struct ShapeFailSlot {
+    uint64_t sig{0};
+    uint64_t epoch{0};
+    uint8_t tag_len{0};
+    array<char, kMaxShapeTagBytes> tags{};
+  };
   struct ShapeSlot {
     uint64_t sig{0};
     string tags;
@@ -966,7 +974,11 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   std::atomic<uint8_t> shape_count_{0};
   std::atomic<bool> shape_budget_exhausted_{false};
   std::atomic<bool> shape_in_flight_{false};
+  std::atomic<bool> shape_has_failures_{false};
+  std::atomic<uint64_t> shape_submit_failed_epoch_{0};
+  uint8_t shape_fail_cursor_{0};
   array<ShapeSlot, kMaxShapeSpecs> shape_slots_{};
+  array<ShapeFailSlot, kMaxShapeFailSlots> shape_failures_{};
   string cache_key;
   std::unique_ptr<StageRecipe> recipe;
   vector<StageInputSlot> input_slots;
@@ -1881,7 +1893,7 @@ class LazyKernelFamily {
       const uint64_t epoch_before = CurrentJitRetryEpoch();
       if (!failed_epoch_ || key >= failed_epoch_size_ ||
           FailedEpochSuppressed(failed_epoch_[key].load(kAcq), epoch_before) ||
-          !HasJitCompileBudget()) {
+          !HasJitCompileBudget() || IsStatementCanceledOrExpired()) {
         return nullptr;
       }
       auto compile = [this, key, kernel, tier]() -> CompiledModPtr {
@@ -1905,14 +1917,18 @@ class LazyKernelFamily {
       if (!allow_async_compile) return nullptr;
       if ((inflight_[tier_opt].fetch_or(bit, std::memory_order_acq_rel) &
            bit) == 0U) {
-        const bool ok =
-            SubmitAsyncJitTask([this, compile, tier_opt, bit]() noexcept {
-              try {
-                if (!IsJitProcessExiting()) (void)compile();
-              } catch (...) {
-              }
-              inflight_[tier_opt].fetch_and(~bit, std::memory_order_acq_rel);
-            });
+        bool ok = false;
+        try {
+          ok = SubmitAsyncJitTask([this, compile, tier_opt, bit]() noexcept {
+            try {
+              if (!IsJitProcessExiting()) (void)compile();
+            } catch (...) {
+            }
+            inflight_[tier_opt].fetch_and(~bit, std::memory_order_acq_rel);
+          });
+        } catch (...) {
+          ok = false;
+        }
         if (!ok) {
           inflight_[tier_opt].fetch_and(~bit, std::memory_order_acq_rel);
         } else {

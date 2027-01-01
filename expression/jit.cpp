@@ -3425,8 +3425,24 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
       }
     }
   }
-  if (!bad_derived_err && needs_scalar_llvm && impl_->simd_width >= 2U &&
-      v != Impl::Variant::kGen) {
+#ifdef TINYLAMB_HAS_LLVM
+  // Reuse an already-resident dense scalar LLVM variant for <64-row dense
+  // batches without triggering a new compilation (uncompiled <64-row batches
+  // stay on Tier C0 so tiny stages never emit dead modules).
+  const bool reuse_dense_scalar_for_tail =
+      !bad_derived_err && !needs_scalar_llvm && !any_null_ptr &&
+      count < 64ULL && impl_->simd_width >= 2U && v != Impl::Variant::kGen &&
+      !(v == Impl::Variant::kHot && impl_->recipe &&
+        impl_->recipe->is_hot_iota_filter) &&
+      impl_->variant_fns[static_cast<size_t>(Impl::Variant::kDenseScalar)].load(
+          kAcq) != nullptr &&
+      std::ranges::all_of(
+          outputs, [](const auto& o) noexcept { return o.nulls != nullptr; });
+#else
+  const bool reuse_dense_scalar_for_tail = false;
+#endif
+  if (!bad_derived_err && (needs_scalar_llvm || reuse_dense_scalar_for_tail) &&
+      impl_->simd_width >= 2U && v != Impl::Variant::kGen) {
     v = Impl::Variant::kDenseScalar;
   }
   const bool simd_dense = impl_->simd_width >= 2U && v != Impl::Variant::kGen &&
@@ -3627,12 +3643,19 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
         if (fn != nullptr) {
           use_shape_fn = true;
         } else if (!over_budget) {
-          return run_c0(0ULL, 0ULL);
+          // While a shape-specialized variant compiles asynchronously (or is
+          // latched failed in this epoch), reuse an already-resident generic
+          // variant instead of dropping to Tier C0; do not trigger a new
+          // generic compile on top of an in-flight shape compile.
+          fn = impl_->variant_fns[vidx].load(kAcq);
+          if (fn == nullptr) {
+            return run_c0(0ULL, 0ULL);
+          }
         }
       }
     }
   }
-  if (!use_shape_fn) {
+  if (!use_shape_fn && fn == nullptr) {
     fn = impl_->variant_fns[vidx].load(kAcq);
     if (fn == nullptr) {
       if (impl_->variant_in_flight[vidx].load(kAcq)) {
@@ -4471,6 +4494,70 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
   return fn;
 }
 
+namespace {
+bool ShapeFailMatches(const JitInt64Kernels::Impl::ShapeFailSlot& slot,
+                      uint64_t sig, string_view tags) noexcept {
+  return slot.epoch != 0 && slot.sig == sig && slot.tag_len == tags.size() &&
+         (slot.tag_len == 0 ||
+          std::memcmp(slot.tags.data(), tags.data(), slot.tag_len) == 0);
+}
+
+bool IsShapeFailureSuppressedLocked(const JitInt64Kernels::Impl& self,
+                                    uint64_t sig, string_view tags,
+                                    uint64_t cur_epoch) noexcept {
+  for (const auto& f : self.shape_failures_) {
+    if (ShapeFailMatches(f, sig, tags) &&
+        FailedEpochSuppressed(f.epoch, cur_epoch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void RecordShapeFailureLocked(JitInt64Kernels::Impl& self, uint64_t sig,
+                              string_view tags, uint64_t fail_epoch) noexcept {
+  using Impl = JitInt64Kernels::Impl;
+  if (tags.size() > Impl::kMaxShapeTagBytes) return;
+  const uint64_t cur = CurrentJitRetryEpoch();
+  size_t dst = Impl::kMaxShapeFailSlots;
+  for (size_t i = 0; i < Impl::kMaxShapeFailSlots; ++i) {
+    const auto& f = self.shape_failures_[i];
+    if (ShapeFailMatches(f, sig, tags)) {
+      dst = i;
+      break;
+    }
+    if (dst == Impl::kMaxShapeFailSlots &&
+        (f.epoch == 0 || !FailedEpochSuppressed(f.epoch, cur))) {
+      dst = i;
+    }
+  }
+  if (dst == Impl::kMaxShapeFailSlots) {
+    dst = self.shape_fail_cursor_++ % Impl::kMaxShapeFailSlots;
+  }
+  auto& slot = self.shape_failures_[dst];
+  slot.sig = sig;
+  slot.epoch = fail_epoch;
+  slot.tag_len = static_cast<uint8_t>(tags.size());
+  if (!tags.empty()) std::memcpy(slot.tags.data(), tags.data(), tags.size());
+  self.shape_has_failures_.store(true, kRel);
+}
+
+void ClearShapeFailureLocked(JitInt64Kernels::Impl& self, uint64_t sig,
+                             string_view tags) noexcept {
+  bool any = false;
+  for (auto& f : self.shape_failures_) {
+    if (ShapeFailMatches(f, sig, tags)) {
+      f.epoch = 0;
+      f.sig = 0;
+      f.tag_len = 0;
+    } else if (f.epoch != 0) {
+      any = true;
+    }
+  }
+  self.shape_has_failures_.store(any, kRel);
+}
+}  // namespace
+
 JitInt64Kernels::Impl::StageFn
 JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
     Variant v, uint64_t sig, string_view tags,
@@ -4484,7 +4571,8 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
   }
   auto find_or_compile = [](Impl& self, Variant var, bool wp_ov, uint64_t s,
                             string_view t, span<const DerivedShapeSpec> specs,
-                            CompiledModPtr* jit_out, bool* ob_out) -> StageFn {
+                            CompiledModPtr* jit_out,
+                            bool* ob_out) noexcept -> StageFn {
     std::unique_lock lk(self.shape_mu_);
     const uint8_t cur = self.shape_count_.load(kRlx);
     for (uint8_t i = 0; i < cur; ++i) {
@@ -4492,6 +4580,9 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
         if (jit_out != nullptr) *jit_out = self.shape_slots_[i].jit;
         return self.shape_slots_[i].fn;
       }
+    }
+    if (IsShapeFailureSuppressedLocked(self, s, t, CurrentJitRetryEpoch())) {
+      return nullptr;
     }
     const uint64_t base_hash =
         SplitMix64Finalizer(std::hash<string>{}(self.cache_key));
@@ -4503,15 +4594,50 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
     }
     bool perm = false, charged = false;
     CompiledModPtr handle;
-    StageFn fn = self.CompileVariantUnlocked(var, &handle, &perm, &charged,
-                                             specs, t, wp_ov);
-    if (!fn) return nullptr;
-    self.shape_slots_[cur] = {s, string(t), fn, handle};
+    StageFn fn = nullptr;
+    try {
+      fn = self.CompileVariantUnlocked(var, &handle, &perm, &charged, specs, t,
+                                       wp_ov);
+    } catch (const std::bad_alloc&) {
+      if (!IsJitProcessExiting()) {
+        RecordShapeFailureLocked(self, s, t, CurrentJitRetryEpoch());
+      }
+      return nullptr;
+    } catch (...) {
+      if (!IsJitProcessExiting()) {
+        RecordShapeFailureLocked(self, s, t, UINT64_MAX);
+      }
+      return nullptr;
+    }
+    if (!fn) {
+      if (!IsJitProcessExiting()) {
+        RecordShapeFailureLocked(self, s, t,
+                                 perm ? UINT64_MAX : CurrentJitRetryEpoch());
+      }
+      return nullptr;
+    }
+    try {
+      self.shape_slots_[cur] = {s, string(t), fn, handle};
+    } catch (...) {
+      if (!IsJitProcessExiting()) {
+        RecordShapeFailureLocked(self, s, t, CurrentJitRetryEpoch());
+      }
+      return nullptr;
+    }
     self.shape_count_.store(static_cast<uint8_t>(cur + 1U), kRel);
+    ClearShapeFailureLocked(self, s, t);
     if (jit_out != nullptr) *jit_out = std::move(handle);
     return fn;
   };
   if (CanRunAsyncJit()) {
+    if (shape_has_failures_.load(kAcq)) {
+      if (std::unique_lock lk(shape_mu_, std::try_to_lock);
+          lk.owns_lock() && IsShapeFailureSuppressedLocked(
+                                *this, sig, tags, CurrentJitRetryEpoch())) {
+        return nullptr;
+      }
+    }
+    bool claimed = false;
     try {
       const string& base_key =
           (recipe && v == Variant::kHot && !recipe->hot_cache_key.empty())
@@ -4536,16 +4662,37 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
               shape_slots_[cur] = {sig, string(tags), fn, hit};
               shape_count_.store(static_cast<uint8_t>(cur + 1U), kRel);
             }
+            ClearShapeFailureLocked(*this, sig, tags);
           }
           *out_jit = std::move(hit);
           return fn;
         }
       }
+      const uint64_t submit_epoch_before = CurrentJitSubmitEpoch();
+      if (shape_in_flight_.load(kAcq) ||
+          FailedEpochSuppressed(shape_submit_failed_epoch_.load(kAcq),
+                                submit_epoch_before)) {
+        return nullptr;
+      }
       if (!shape_in_flight_.exchange(true, std::memory_order_acq_rel)) {
+        claimed = true;
+        const uint8_t cur = shape_count_.load(kAcq);
+        for (uint8_t i = 0; i < cur; ++i) {
+          if (shape_slots_[i].sig == sig && shape_slots_[i].tags == tags) {
+            shape_in_flight_.store(false, kRel);
+            claimed = false;
+            *out_jit = shape_slots_[i].jit;
+            return shape_slots_[i].fn;
+          }
+        }
         shared_ptr<Impl> self = weak_from_this().lock();
         vector<DerivedShapeSpec> owned_specs(shape_specs.begin(),
                                              shape_specs.end());
         string owned_tags(tags);
+        // Clear prior submit backoff before handing off `shape_in_flight_` so
+        // a fast worker completion followed by a peer failure cannot be
+        // clobbered.
+        shape_submit_failed_epoch_.store(0, kRel);
         const bool ok =
             self &&
             SubmitAsyncJitTask([self = std::move(self), find_or_compile, v, sig,
@@ -4553,27 +4700,29 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
                                 owned_specs = std::move(owned_specs),
                                 wp_override]() noexcept {
               if (!IsJitProcessExiting()) {
-                try {
-                  (void)find_or_compile(*self, v, wp_override, sig, owned_tags,
-                                        owned_specs, nullptr, nullptr);
-                } catch (...) {
-                }
+                (void)find_or_compile(*self, v, wp_override, sig, owned_tags,
+                                      owned_specs, nullptr, nullptr);
               }
               self->shape_in_flight_.store(false, kRel);
             });
-        if (!ok) shape_in_flight_.store(false, kRel);
+        if (ok) {
+          claimed = false;
+          RecordAsyncTierSubmit();
+        } else {
+          if (self) {
+            shape_submit_failed_epoch_.store(submit_epoch_before, kRel);
+          }
+          shape_in_flight_.store(false, kRel);
+          claimed = false;
+        }
       }
     } catch (...) {
-      shape_in_flight_.store(false, kRel);
+      if (claimed) shape_in_flight_.store(false, kRel);
     }
     return nullptr;
   }
-  try {
-    return find_or_compile(*this, v, wp_override, sig, tags, shape_specs,
-                           out_jit, out_over_budget);
-  } catch (...) {
-    return nullptr;
-  }
+  return find_or_compile(*this, v, wp_override, sig, tags, shape_specs, out_jit,
+                         out_over_budget);
 }
 
 JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::EnsureVariant(

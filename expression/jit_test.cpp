@@ -35627,4 +35627,153 @@ TEST(JitTest, Clf20ReduceSubmitBackoffRecoversOnAsyncCompletion) {
   EXPECT_EQ(final_cnt, 64);
 }
 
+TEST(JitTest, Jit21ShapeFailureLatchGenericFallbackTailAndCancelGuard) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using DK = LambScalar::DerivedKind;
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit cleanup([&] {
+    DrainBackgroundTasksForTest();
+    (void)cache.Reclaim(SIZE_MAX);
+  });
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  const bool is_tier_d =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB) ==
+      jit_detail::JitCompileTier::kTierD;
+  constexpr size_t kRows = 64;
+  const LambScalar mod_slot(
+      {LambScalar::Inst::MakeDerived(DK::kDivMagicI64, 0, 0, ValueType::kInt64),
+       {kInput, 0, 0, {}, ValueType::kInt64},
+       {kFrameSlot, 0, 0, {}, ValueType::kInt64},
+       {kBinary, 1, 2, BinaryOperation::kModulo, ValueType::kInt64}});
+  ASSERT_TRUE(mod_slot.Valid());
+  ZoneMap nn_zm;
+  nn_zm.AddIntRange(0, 1000, kRows);
+  const Guard<const ZoneMap*> g_zm[] = {Guard<const ZoneMap*>{&nn_zm}};
+  const StageInputGuards guards{.zone_maps = g_zm};
+  std::vector<int64_t> x(kRows), out(kRows, 0);
+  for (size_t i = 0; i < kRows; ++i) x[i] = static_cast<int64_t>(i * 7 + 3);
+  uint64_t out_null = ~0ULL;
+  const LambScalar::Input in{x.data(), nullptr};
+  std::vector<int64_t> div8(1U + LambScalar::kDerivedSlotWords, 0);
+  div8[0] = 8;
+  ASSERT_TRUE(PopulateLambDerivedFrame(mod_slot, div8));
+  const LambScalar::Output o8{&in, div8.data(), out.data(), &out_null};
+
+  {
+    const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+    auto ks =
+        JitInt64Kernels::CompileStage(mod_slot, nullptr, {}, nullptr, &guards);
+    ASSERT_TRUE(ks);
+    std::optional<jit_detail::ScopedJitSlabCapForTest> cap(std::in_place, 0U);
+    const uint64_t exh0 = jit_detail::GetJitSlabStatsForTest().exhaustion_count;
+    bool ran1 = true;
+    ASSERT_EQ(ks->RunStage(std::span(&o8, 1), nullptr, kRows, nullptr, nullptr,
+                           nullptr, nullptr, &ran1),
+              kRows);
+    const uint64_t exh1 = jit_detail::GetJitSlabStatsForTest().exhaustion_count;
+    bool ran2 = true;
+    ASSERT_EQ(ks->RunStage(std::span(&o8, 1), nullptr, kRows, nullptr, nullptr,
+                           nullptr, nullptr, &ran2),
+              kRows);
+    const uint64_t exh2 = jit_detail::GetJitSlabStatsForTest().exhaustion_count;
+
+    EXPECT_FALSE(ran1);
+    EXPECT_FALSE(ran2);
+    EXPECT_GT(exh1, exh0);
+    EXPECT_EQ(exh2, exh1);
+    for (size_t i = 0; i < kRows; ++i) EXPECT_EQ(out[i], x[i] % 8);
+
+    cap.reset();
+    ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kColumnar, 1, true,
+                                  MemoryReservePriority::kHigh));
+    budget.Release(MemoryPoolKind::kColumnar, 1, MemoryReservePriority::kHigh);
+    bool ran3 = false;
+    ASSERT_EQ(ks->RunStage(std::span(&o8, 1), nullptr, kRows, nullptr, nullptr,
+                           nullptr, nullptr, &ran3),
+              kRows);
+
+    EXPECT_TRUE(ran3);
+    for (size_t i = 0; i < kRows; ++i) EXPECT_EQ(out[i], x[i] % 8);
+  }
+
+  if (ParallelWorkerCount(2) > 1 && !is_tier_d) {
+    DrainBackgroundTasksForTest();
+    (void)cache.Reclaim(SIZE_MAX);
+    const ScopedEnvVar no_dump("TINYLAMB_JIT_DUMP_DIR", nullptr);
+    const ScopedEnvVar async_env("TINYLAMB_JIT_SYNC", "0");
+    auto ka =
+        JitInt64Kernels::CompileStage(mod_slot, nullptr, {}, nullptr, &guards);
+    ASSERT_TRUE(ka);
+    ASSERT_TRUE(WarmStage(ka, /*variant=*/0));
+    std::atomic<uint64_t> submits{0};
+    bool ran_generic = false;
+    {
+      const ScopedRejectBackgroundTasksForTest reject;
+      ScopedStatementAsyncTierSubmits submits_guard(&submits);
+      ASSERT_EQ(ka->RunStage(std::span(&o8, 1), nullptr, kRows, nullptr,
+                             nullptr, nullptr, nullptr, &ran_generic),
+                kRows);
+    }
+
+    EXPECT_TRUE(ran_generic);
+    EXPECT_EQ(submits.load(std::memory_order_relaxed), 0U);
+    for (size_t i = 0; i < kRows; ++i) EXPECT_EQ(out[i], x[i] % 8);
+  }
+
+  if (!is_tier_d) {
+    const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+    (void)cache.Reclaim(SIZE_MAX);
+    auto kt = JitInt64Kernels::CompileStage(AffineStage());
+    ASSERT_TRUE(kt);
+    const std::array<int64_t, 2> lits{3, 11};
+    bool small_before = true;
+    ASSERT_EQ(kt->RunStage(&in, lits.data(), nullptr, 5, out.data(), &out_null,
+                           nullptr, nullptr, nullptr, nullptr, &small_before),
+              5U);
+    ASSERT_TRUE(WarmStage(kt, /*variant=*/3));
+    const uint64_t c_before = jit_detail::TotalJitCompilesForTest();
+    bool small_after = false;
+    out_null = ~0ULL;
+    ASSERT_EQ(kt->RunStage(&in, lits.data(), nullptr, 5, out.data(), &out_null,
+                           nullptr, nullptr, nullptr, nullptr, &small_after),
+              5U);
+
+    EXPECT_FALSE(small_before);
+    EXPECT_TRUE(small_after);
+    EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c_before);
+    EXPECT_EQ(out_null, 0ULL);
+    for (size_t i = 0; i < 5; ++i) EXPECT_EQ(out[i], x[i] * 3 + 11);
+  }
+
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX);
+  constexpr auto kKernel = JitHtProbeStage::Kernel::kFlatHeads;
+  ASSERT_FALSE(JitHtProbeStage::Lookup(kKernel).has_value());
+  const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
+  bool acq_canceled = true;
+  bool acq_expired = true;
+  {
+    std::atomic<bool> cancel{true};
+    ScopedStatementDeadline guard(0, &cancel);
+    acq_canceled =
+        JitHtProbeStage::Acquire(kKernel, /*allow_async_compile=*/true)
+            .has_value();
+  }
+  {
+    ScopedStatementDeadline expired(1);
+    acq_expired =
+        JitHtProbeStage::Acquire(kKernel, /*allow_async_compile=*/true)
+            .has_value();
+  }
+  DrainBackgroundTasksForTest();
+
+  EXPECT_FALSE(acq_canceled);
+  EXPECT_FALSE(acq_expired);
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0);
+  EXPECT_FALSE(JitHtProbeStage::Lookup(kKernel).has_value());
+}
+
 }  // namespace tinylamb
