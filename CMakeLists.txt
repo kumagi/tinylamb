@@ -776,6 +776,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/normalize/decorrelate.cpp
         plan/normalize/logical_tree.cpp
         plan/normalize/rbo_passes.cpp
+        plan/normalize/snapshot_bounds.cpp
         plan/cascades.cpp
         plan/cascades_predicate_rules.cpp
         plan/cascades_aggregate_rules.cpp
@@ -1673,6 +1674,7 @@ add_simple_test(executor/late_materialization_join_test.cpp)
 add_simple_test(plan/cascades_rules_coverage_test.cpp)
 add_simple_test(plan/normalize/decorrelate_test.cpp)
 add_simple_test(plan/normalize/rbo_sarg_propagation_test.cpp)
+add_simple_test(plan/normalize/snapshot_bounds_test.cpp)
 add_simple_test(type/interval_test.cpp)
 add_simple_test(transaction/transaction_coverage_test.cpp)
 add_simple_test(expression/expr_extra_test.cpp)

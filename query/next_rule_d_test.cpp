@@ -279,4 +279,192 @@ TEST_F(QueryTest, SharedGroupedUnionCteRefusesRestrictionOverRaisingBody) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
+// Stage 1b Step 2.5 specializes a may-throw UNION ALL CTE whose branches SUM
+// DOUBLE arithmetic (TPC-DS q4/q11 year_total) only while snapshot-exact
+// statistics prove no row expression or group total can overflow. A later
+// write, an un-boundable value (1e308, NaN, +Inf), an uncommitted write, or an
+// older MVCC snapshot falls back to the full CTE, which still raises on the
+// pruned year's overflow.
+class SnapshotOverflowProofHarness {
+ public:
+  struct Outcome {
+    bool specialized{false};
+    std::vector<Row> rows;
+    Status status{Status::kSuccess};
+  };
+
+  explicit SnapshotOverflowProofHarness(Database& db) : db_(db), engine_(db) {
+    Commit("CREATE TABLE ov_c (c_sk INT64 PRIMARY KEY, c_id INT64);");
+    Commit(
+        "CREATE TABLE ov_s (s_csk INT64, s_dsk INT64, s_list DOUBLE, "
+        "s_cost DOUBLE, s_disc DOUBLE);");
+    Commit(
+        "CREATE TABLE ov_w (w_csk INT64, w_dsk INT64, w_list DOUBLE, "
+        "w_disc DOUBLE);");
+    Commit("CREATE TABLE ov_d (d_sk INT64 PRIMARY KEY, d_year INT64);");
+    Commit("INSERT INTO ov_c VALUES (1, 100), (2, 200);");
+    Commit("INSERT INTO ov_d VALUES (10, 1999), (20, 2000), (30, 2001);");
+    Commit(
+        "INSERT INTO ov_s VALUES (1, 10, 50.5, 10.25, 0.5), "
+        "(1, 20, 70.0, 20.0, 1.0), (2, 10, 10.0, 1.0, 0.0), "
+        "(2, 30, 99.0, 9.0, 0.0);");
+    Commit(
+        "INSERT INTO ov_w VALUES (1, 10, 5.0, 0.5), (1, 20, 80.0, 2.0), "
+        "(2, 30, 9.0, 0.0);");
+    Analyze();
+  }
+
+  // Year 2001 is pruned by the query, so this row's `s_list + s_list`
+  // overflow only surfaces when the full CTE runs.
+  static constexpr std::string_view kHugeRow =
+      "INSERT INTO ov_s VALUES (1, 30, 1e308, 0, 0);";
+
+  static std::vector<Row> Expected() {
+    return {Row({Value(int64_t{100}), Value((50.5 - 10.25 - 0.5 + 50.5) / 2),
+                 Value(80.0 - 2.0)})};
+  }
+
+  void Commit(std::string_view sql) {
+    TransactionContext ctx = db_.BeginContext();
+    RunSql(ctx, db_, sql);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess) << sql;
+  }
+
+  void Analyze() {
+    for (const char* t : {"ov_c", "ov_s", "ov_w", "ov_d"}) {
+      Commit(std::string("ANALYZE ") + t + ";");
+    }
+  }
+
+  Outcome Run(TransactionContext& ctx, const std::string& sql) {
+    Outcome out;
+    StatusOr<Executor> prepared = engine_.Prepare(ctx, sql);
+    if (!prepared.HasValue()) {
+      out.status = prepared.GetStatus();
+      return out;
+    }
+    Row row;
+    while (prepared.Value()->Next(&row, nullptr)) {
+      out.rows.push_back(row);
+    }
+    out.status = prepared.Value()->GetStatus();
+    return out;
+  }
+
+  Outcome Query(TransactionContext& ctx) {
+    const std::string sql =
+        "WITH yt AS ("
+        "  SELECT c_id, d_year AS dyear,"
+        "    SUM(((s_list - s_cost - s_disc) + s_list) / 2) AS total,"
+        "    's' AS kind"
+        "  FROM ov_c, ov_s, ov_d WHERE c_sk = s_csk AND s_dsk = d_sk"
+        "  GROUP BY c_id, d_year"
+        "  UNION ALL"
+        "  SELECT c_id, d_year AS dyear, SUM(w_list - w_disc) AS total,"
+        "    'w' AS kind"
+        "  FROM ov_c, ov_w, ov_d WHERE c_sk = w_csk AND w_dsk = d_sk"
+        "  GROUP BY c_id, d_year) "
+        "SELECT a.c_id, a.total, b.total FROM yt a, yt b "
+        "WHERE a.c_id = b.c_id AND a.kind = 's' AND b.kind = 'w' "
+        "  AND a.dyear = 1999 AND b.dyear = 2000 ORDER BY a.c_id";
+    const Outcome plan = Run(ctx, "EXPLAIN " + sql);
+    Outcome out = Run(ctx, sql);
+    for (const Row& r : plan.rows) {
+      if (r.Count() > 0 &&
+          r[0].AsString().find("__cte_sp_") != std::string::npos) {
+        out.specialized = true;
+      }
+    }
+    return out;
+  }
+
+  Outcome QueryFresh() {
+    TransactionContext ctx = db_.BeginContext();
+    Outcome out = Query(ctx);
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return out;
+  }
+
+ private:
+  Database& db_;
+  SqlEngine engine_;
+};
+
+TEST_F(QueryTest, SnapshotOverflowProofSpecializesUntilAWriteRevokesIt) {
+  SnapshotOverflowProofHarness h(*db_);
+
+  const auto proven = h.QueryFresh();
+  h.Commit(SnapshotOverflowProofHarness::kHugeRow);
+  const auto after_insert = h.QueryFresh();
+  h.Analyze();
+  const auto analyzed_huge = h.QueryFresh();
+
+  EXPECT_TRUE(proven.specialized);
+  EXPECT_EQ(proven.status, Status::kSuccess);
+  EXPECT_EQ(proven.rows, SnapshotOverflowProofHarness::Expected());
+  for (const auto* o : {&after_insert, &analyzed_huge}) {
+    EXPECT_FALSE(o->specialized);
+    EXPECT_NE(o->status, Status::kSuccess);
+  }
+}
+
+TEST_F(QueryTest, SnapshotOverflowProofFailsClosedOnUncommittedWrite) {
+  SnapshotOverflowProofHarness h(*db_);
+
+  TransactionContext writer = db_->BeginContext();
+  RunSql(writer, *db_, SnapshotOverflowProofHarness::kHugeRow);
+  const auto uncommitted = h.Query(writer);
+  EXPECT_EQ(writer.txn_.Abort(), Status::kSuccess);
+
+  EXPECT_FALSE(uncommitted.specialized);
+  EXPECT_NE(uncommitted.status, Status::kSuccess);
+}
+
+TEST_F(QueryTest, SnapshotOverflowProofFailsClosedOnOlderSnapshot) {
+  SnapshotOverflowProofHarness h(*db_);
+  h.Commit(SnapshotOverflowProofHarness::kHugeRow);
+  h.Analyze();
+
+  TransactionContext old_snapshot = db_->BeginContext();
+  const auto pinned = h.Run(old_snapshot, "SELECT COUNT(*) FROM ov_s;");
+  h.Commit("DELETE FROM ov_s WHERE s_list > 1e300;");
+  h.Analyze();
+  const auto old_view = h.Query(old_snapshot);
+  EXPECT_EQ(old_snapshot.txn_.Abort(), Status::kSuccess);
+  const auto fresh_view = h.QueryFresh();
+
+  EXPECT_EQ(pinned.status, Status::kSuccess);
+  // The old snapshot still sees the 1e308 row deleted (and re-ANALYZEd away)
+  // after it began, so it must run the full CTE and raise.
+  EXPECT_FALSE(old_view.specialized);
+  EXPECT_NE(old_view.status, Status::kSuccess);
+  EXPECT_EQ(fresh_view.status, Status::kSuccess);
+  EXPECT_EQ(fresh_view.rows, SnapshotOverflowProofHarness::Expected());
+}
+
+TEST_F(QueryTest, SnapshotOverflowProofFailsClosedOnNan) {
+  SnapshotOverflowProofHarness h(*db_);
+  h.Commit("INSERT INTO ov_s VALUES (1, 30, CAST('NaN' AS FLOAT64), 0, 0);");
+  h.Analyze();
+
+  const auto with_nan = h.QueryFresh();
+
+  EXPECT_FALSE(with_nan.specialized);
+  EXPECT_EQ(with_nan.status, Status::kSuccess);
+  EXPECT_EQ(with_nan.rows, SnapshotOverflowProofHarness::Expected());
+}
+
+TEST_F(QueryTest, SnapshotOverflowProofFailsClosedOnInfinity) {
+  SnapshotOverflowProofHarness h(*db_);
+  h.Commit("INSERT INTO ov_s VALUES (1, 30, CAST('inf' AS FLOAT64), 0, 0);");
+  h.Analyze();
+
+  const auto with_inf = h.QueryFresh();
+
+  // +Inf operands never raise, but the proof still fails closed on them.
+  EXPECT_FALSE(with_inf.specialized);
+  EXPECT_EQ(with_inf.status, Status::kSuccess);
+  EXPECT_EQ(with_inf.rows, SnapshotOverflowProofHarness::Expected());
+}
+
 }  // namespace tinylamb

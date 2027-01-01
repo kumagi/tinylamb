@@ -722,6 +722,90 @@ bool ProvenBySnapshot(const Table& outer, int o_off, std::string_view o_phys,
          });
 }
 
+// Snapshot-exact bounds of `column` of base table `tbl` (only its row count
+// when `column` is empty) for the Stage 1b overflow proof
+// (normalize::RboOptions::snapshot_column_bounds). The statistics describe
+// exactly the rows this transaction sees only when they are a measured,
+// unsampled full ANALYZE that no row mutation has followed: every mutation
+// start and every commit bumps Table::LayoutGeneration, ModificationCount and
+// the unanalyzed-mutation bound stay zero, and nothing was rewritten in place.
+// Statistics are read at the transaction's MVCC snapshot, so an older snapshot
+// sees the statistics of its own time, whose LayoutGeneration no longer
+// matches once rows changed afterwards. A transaction with its own writes or
+// an uncommitted ANALYZE fails closed, as do NaN, +-Inf (kept in min/max),
+// inexact or truncated extremes, BOOL, UINT64 and non-INT64/DOUBLE columns.
+std::optional<normalize::SnapshotColumnBounds> SnapshotExactColumnBounds(
+    TransactionContext& ctx, const Table& tbl, std::string_view phys,
+    const Str& column) {
+  if (phys.empty() || ctx.HasUncommittedStatsUpdate() ||
+      !ctx.txn_.WriteSetEmpty()) {
+    return std::nullopt;
+  }
+  const auto st_or = ctx.GetStats(phys);
+  if (!st_or.HasValue() || st_or.Value() == nullptr) {
+    return std::nullopt;
+  }
+  const TableStatistics& st = *st_or.Value();
+  const Schema& sc = tbl.GetSchema();
+  const uint64_t gen = st.LayoutGeneration();
+  const std::optional<uint64_t> delta = tbl.UnanalyzedMutationUpperBound(gen);
+  if (!st.IsMeasured() || st.IsSampled() || st.ModificationCount() != 0 ||
+      st.DeletedModificationCount() != 0 || gen == 0 ||
+      gen != tbl.LayoutGeneration() || tbl.RowsRewrittenInPlace() ||
+      !delta.has_value() || *delta != 0 || st.Columns() != sc.ColumnCount()) {
+    return std::nullopt;
+  }
+  normalize::SnapshotColumnBounds out{.rows = st.Rows()};
+  if (column.empty()) {
+    return out;
+  }
+  std::optional<size_t> idx;
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    if (IdentifierEquals(sc.GetColumn(i).Name().name, column)) {
+      if (idx.has_value()) {
+        return std::nullopt;
+      }
+      idx = i;
+    }
+  }
+  if (!idx.has_value()) {
+    return std::nullopt;
+  }
+  const Column& col = sc.GetColumn(*idx);
+  const ColumnStats& cs = st.Column(*idx);
+  const VT t = col.Type();
+  if (col.IsBool() || col.IsUnsigned() || col.IsVector() ||
+      !rd::OneOf(t, VT::kInt64, VT::kDouble) || cs.Type() != t ||
+      cs.IsUnsigned() || cs.IsBool() || cs.NanCount() != 0) {
+    return std::nullopt;
+  }
+  const auto& mm = cs.MinMax();
+  if (cs.NonNullCount() == 0) {
+    if (mm.has_value()) {
+      return std::nullopt;
+    }
+    return out;  // Every value is NULL.
+  }
+  if (!mm.has_value() || !mm->min_exact || !mm->max_exact ||
+      mm->min_truncated || mm->max_truncated || mm->min_value.type != t ||
+      mm->max_value.type != t || mm->min_value.IsUnsigned() ||
+      mm->max_value.IsUnsigned()) {
+    return std::nullopt;
+  }
+  out.type = t;
+  if (t == VT::kInt64) {
+    out.int_lo = mm->min_value.value.int_value;
+    out.int_hi = mm->max_value.value.int_value;
+    return out.int_lo <= out.int_hi ? std::optional(out) : std::nullopt;
+  }
+  out.dbl_lo = mm->min_value.value.double_value;
+  out.dbl_hi = mm->max_value.value.double_value;
+  return std::isfinite(out.dbl_lo) && std::isfinite(out.dbl_hi) &&
+                 out.dbl_lo <= out.dbl_hi
+             ? std::optional(out)
+             : std::nullopt;
+}
+
 bool ProvenByFk(const Column& oc, const Str& o_rel, const Str& o_name,
                 const Table& o_tbl, const Str& /*i_rel*/,
                 std::string_view i_phys, const Table& i_tbl, const Str& i_name,
@@ -8502,6 +8586,19 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
         }
         return false;
       };
+      rbo_opts.snapshot_column_bounds = [&](const Str& rel, const Str& column)
+          -> std::optional<normalize::SnapshotColumnBounds> {
+        const auto it = rctx.tables.find(rel);
+        if (it == rctx.tables.end() || it->second == nullptr) {
+          return std::nullopt;
+        }
+        const auto pit = rel_to_phys.find(rel);
+        const Str phys = pit != rel_to_phys.end()
+                             ? pit->second
+                             : Str(it->second->GetSchema().Name());
+        return SnapshotExactColumnBounds(ctx, *it->second, phys, column);
+      };
+      rbo_opts.note_snapshot_proof = [&]() { used_snapshot_proof = true; };
     }
     return rbo_opts;
   };
@@ -10674,6 +10771,16 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         }
         return false;
       };
+      rbo_opts.snapshot_column_bounds = [&](const Str& rel, const Str& column)
+          -> std::optional<normalize::SnapshotColumnBounds> {
+        const auto it = rctx.tables.find(rel);
+        if (it == rctx.tables.end() || it->second == nullptr) {
+          return std::nullopt;
+        }
+        return SnapshotExactColumnBounds(ctx, *it->second,
+                                         PhysName(q.aliases_, rel), column);
+      };
+      rbo_opts.note_snapshot_proof = [&]() { s1a.used_snapshot_proof = true; };
     }
     return rbo_opts;
   };

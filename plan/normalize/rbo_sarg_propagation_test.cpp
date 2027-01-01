@@ -4343,6 +4343,197 @@ TEST(RboSargPropagationTest, CteDisjPushHonorsHardThrowGateAndGroupKeys) {
   EXPECT_FALSE(vol_filtered);
 }
 
+// The snapshot overflow proof (RboOptions::snapshot_column_bounds) admits SUM
+// and INT64/DOUBLE arithmetic into a may-throw CTE's Step 4 pushdown only when
+// interval bounds prove every value and group total stays in range, and
+// reports the reliance; strict-safe aggregates never report it.
+TEST(RboSargPropagationTest, CteDisjPushSnapshotOverflowProof) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using AT = AggregationType;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  struct Bounds {
+    uint64_t rows{1000};
+    int64_t v_lo{1};
+    int64_t v_hi{20};
+    double d_lo{0.0};
+    double d_hi{10000.0};
+    bool known{true};
+  };
+  struct Outcome {
+    bool pushed{false};
+    int notes{0};
+  };
+
+  const auto run_case = [](Expression expr, bool is_agg, Bounds b) {
+    cascades::Memo memo;
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "v"), ValueType::kInt64),
+                            Column(ColumnName("p", "d"), ValueType::kDouble),
+                            Column(ColumnName("p", "dt"), ValueType::kDate),
+                            Column(ColumnName("p", "n"), ValueType::kNumeric)});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kDouble)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+
+    NodePtr body = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "p"}, {}, {"p"});
+    NamedExpression total("total", std::move(expr));
+    if (is_agg) {
+      body = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kAggregation,
+             .target_list = {
+                 NamedExpression("k", ColumnValueExp(ColumnName("p", "k"))),
+                 NamedExpression("__gw_agg_0", total.expression)},
+             .grouping_sets = {ColumnValueExp(ColumnName("p", "k"))}},
+          std::move(body));
+      total = NamedExpression("total",
+                              ColumnValueExp(ColumnName("", "__gw_agg_0")));
+    }
+    body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("k", ColumnValueExp(ColumnName("p", "k"))),
+               std::move(total)}},
+        std::move(body));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(body));
+    std::vector<NodePtr> jkids;
+    for (const auto& [alias, year] :
+         {std::pair{"c1", int64_t{1999}}, std::pair{"c2", int64_t{2000}}}) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "c",
+                                                .cte_id = cid},
+                                             {}, {alias});
+      c->scan_filter =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(alias, "k")),
+                              BO::kEquals, ConstantValueExp(Value(year)));
+      jkids.push_back(std::move(c));
+    }
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "total")), BO::kLessThan,
+               ColumnValueExp(ColumnName("c2", "total"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+    Outcome out;
+    normalize::RboOptions opts;
+    opts.snapshot_column_bounds = [b](const std::string& rel,
+                                      const std::string& column)
+        -> std::optional<normalize::SnapshotColumnBounds> {
+      if (!b.known || rel != "p") {
+        return std::nullopt;
+      }
+      normalize::SnapshotColumnBounds sb{.rows = b.rows};
+      if (column == "v" || column == "k") {
+        sb.type = ValueType::kInt64;
+        sb.int_lo = b.v_lo;
+        sb.int_hi = b.v_hi;
+      } else if (column == "d") {
+        sb.type = ValueType::kDouble;
+        sb.dbl_lo = b.d_lo;
+        sb.dbl_hi = b.d_hi;
+      } else if (!column.empty()) {
+        return std::nullopt;
+      }
+      return sb;
+    };
+    opts.note_snapshot_proof = [&out]() { ++out.notes; };
+
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    out.pushed = (tree.root->rbo_flags & normalize::kRboCteDisjPushed) != 0;
+    return out;
+  };
+  const auto col = [](const char* name) {
+    return ColumnValueExp(ColumnName("p", name));
+  };
+  const auto lit = [](auto v) { return ConstantValueExp(Value(v)); };
+  const auto sum = [](Expression e) {
+    return AggregateExpressionExp(AT::kSum, std::move(e));
+  };
+  // q4's year_total shape: SUM(((a - b - c) + d) / 2) over DOUBLE columns.
+  const auto q4_expr = [&]() {
+    return BinaryExpressionExp(
+        BinaryExpressionExp(
+            BinaryExpressionExp(
+                BinaryExpressionExp(col("d"), BO::kSubtract, col("d")),
+                BO::kSubtract, col("d")),
+            BO::kAdd, col("d")),
+        BO::kDivide, lit(int64_t{2}));
+  };
+  const Bounds ok{};
+  Bounds huge_d = ok;
+  huge_d.d_hi = 1e300;
+  Bounds huge_v = ok;
+  huge_v.v_hi = std::numeric_limits<int64_t>::max() / 2;
+  Bounds min_v = ok;
+  min_v.v_lo = std::numeric_limits<int64_t>::min();
+  Bounds many_rows = ok;
+  many_rows.rows = normalize::kMaxProofRowBound + 1;
+  Bounds unknown = ok;
+  unknown.known = false;
+
+  const Outcome dsum = run_case(sum(q4_expr()), true, ok);
+  const Outcome isum = run_case(sum(col("v")), true, ok);
+  const Outcome dmul = run_case(
+      BinaryExpressionExp(col("d"), BO::kMultiply, lit(10.0)), false, ok);
+  const Outcome small_div =
+      run_case(BinaryExpressionExp(col("d"), BO::kDivide, lit(0.5)), false, ok);
+  const Outcome neg =
+      run_case(UnaryExpressionExp(col("v"), UnaryOperation::kMinus), false, ok);
+  const Outcome max =
+      run_case(AggregateExpressionExp(AT::kMax, col("d")), true, ok);
+  const Outcome avg =
+      run_case(AggregateExpressionExp(AT::kAvg, col("v")), true, ok);
+  const Outcome dsum_huge = run_case(sum(q4_expr()), true, huge_d);
+  const Outcome dmul_huge = run_case(
+      BinaryExpressionExp(col("d"), BO::kMultiply, lit(1e10)), false, huge_d);
+  const Outcome isum_huge = run_case(sum(col("v")), true, huge_v);
+  const Outcome neg_min = run_case(
+      UnaryExpressionExp(col("v"), UnaryOperation::kMinus), false, min_v);
+  const Outcome dsum_rows = run_case(sum(col("d")), true, many_rows);
+  const Outcome dsum_unknown = run_case(sum(col("d")), true, unknown);
+  const Outcome date_add = run_case(
+      BinaryExpressionExp(col("dt"), BO::kAdd, lit(int64_t{1})), false, ok);
+  const Outcome nsum = run_case(sum(col("n")), true, ok);
+  const Outcome var_div =
+      run_case(BinaryExpressionExp(col("d"), BO::kDivide, col("v")), false, ok);
+
+  for (const Outcome& o : {dsum, isum, dmul, small_div, neg}) {
+    EXPECT_TRUE(o.pushed);
+    EXPECT_GT(o.notes, 0);
+  }
+  for (const Outcome& o : {max, avg}) {
+    EXPECT_TRUE(o.pushed);
+    EXPECT_EQ(o.notes, 0);
+  }
+  for (const Outcome& o : {dsum_huge, dmul_huge, isum_huge, neg_min, dsum_rows,
+                           dsum_unknown, date_add, nsum, var_div}) {
+    EXPECT_FALSE(o.pushed);
+    EXPECT_EQ(o.notes, 0);
+  }
+}
+
 TEST(RboSargPropagationTest, TotalAggregatesClearCteMayThrowBarrier) {
   SargSql sql;
   sql.Exec("CREATE TABLE ta (k INT64, v INT64, u UINT64, flag BOOL);");

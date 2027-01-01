@@ -922,11 +922,12 @@ TEST_F(SqlEngineCoverageTest, LocalCtePlanCacheReplaysAndInvalidates) {
   EXPECT_EQ(PlanCacheStats().replays.load(), replays_stats);
 
   // Shared grouped CTE self-join (q39 shape) and grouped outer over local CTE.
+  // AVG never raises, so the multi-ref pushdown needs no snapshot proof.
   session.plans.clear();
   const std::string q39_shape =
       "WITH inv AS ("
-      "  SELECT grp, mo, SUM(amt) AS tot FROM sales WHERE yr = 2000 "
-      "  GROUP BY grp, mo HAVING SUM(amt) > 0"
+      "  SELECT grp, mo, AVG(amt) AS tot FROM sales WHERE yr = 2000 "
+      "  GROUP BY grp, mo HAVING AVG(amt) > 0"
       ") "
       "SELECT i1.grp, i1.mo, i2.mo FROM inv i1, inv i2 "
       "WHERE i1.grp = i2.grp AND i1.mo = 1 AND i2.mo = 2 ORDER BY i1.grp";
@@ -935,6 +936,20 @@ TEST_F(SqlEngineCoverageTest, LocalCtePlanCacheReplaysAndInvalidates) {
   const uint64_t replays_q39 = PlanCacheStats().replays.load();
   EXPECT_EQ(Rows(q39_shape), i1);
   EXPECT_GT(PlanCacheStats().replays.load(), replays_q39);
+
+  // With SUM the pushdown is admitted only by the snapshot overflow proof over
+  // the ANALYZEd `sales` bounds, so the plan is DependsOnSnapshotProof and
+  // never replayed.
+  session.plans.clear();
+  std::string q39_sum = q39_shape;
+  for (size_t pos = 0; (pos = q39_sum.find("AVG(", pos)) != std::string::npos;
+       pos += 4) {
+    q39_sum.replace(pos, 4, "SUM(");
+  }
+  EXPECT_EQ(Rows(q39_sum), i1);
+  const uint64_t replays_q39_sum = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q39_sum), i1);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_q39_sum);
 
   // q58 shape: three CTEs joined with arithmetic range.
   session.plans.clear();

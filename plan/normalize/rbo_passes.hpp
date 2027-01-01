@@ -13,6 +13,7 @@
 #include "expression/expression.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/pass_manager.hpp"
+#include "plan/normalize/snapshot_bounds.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb::plan_ir {
@@ -40,6 +41,14 @@ struct RboOptions {
                      const std::string& parent_rel,
                      const std::string& parent_col)>
       snapshot_fk_proof{};
+  // Optional snapshot-exact base-table column bounds (snapshot_bounds.hpp).
+  // When the strict CTE hard-throw gate (Step 2.5 / Step 4) rejects only
+  // because INT64/DOUBLE `+ - * /c`, unary `-` or SUM could overflow, interval
+  // arithmetic over these bounds may prove they cannot on this snapshot; every
+  // rewrite that relied on such a proof calls `note_snapshot_proof` so the
+  // caller marks the plan DependsOnSnapshotProof (never cached past DML).
+  SnapshotBoundsFn snapshot_column_bounds{};
+  std::function<void()> note_snapshot_proof{};
 };
 
 // Canonical ordered list of Stage 1b LogicalTree RBO pass names.

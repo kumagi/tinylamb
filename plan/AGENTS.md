@@ -179,6 +179,22 @@ Wave 10, resolving V4 layering debt).
   `RelDpHypSolver` + CD-C conflict rules + Neumann–Radke `LinDP` (arbitrary
   $N > 63$), and Neumann–Moerkotte `ColumnOrderingEquivalenceSet`.
   Test: `./build/decorrelate_test`, `./build/optimizer_test`.
+- `normalize/snapshot_bounds.{hpp,cpp}` — interval arithmetic behind the
+  Stage 1b snapshot overflow proof. The CTE hard-throw gate
+  (`CteExprHasHardThrow`, Step 2.5 branch specialization and Step 4
+  disjunctive pushdown) rejects INT64/DOUBLE `+ - * /` and SUM because they
+  can overflow on pruned rows; when the optimizer supplies
+  `RboOptions::snapshot_column_bounds` (only for snapshot-exact statistics:
+  measured, unsampled, `ModificationCount() == 0`, `LayoutGeneration()` equal
+  to the table's, zero unanalyzed-mutation bound, no own writes, finite
+  exact min/max, no NaN), exact `Int128` / outward-rounded DOUBLE intervals
+  and overflow-checked row bounds may prove every row value and every SUM
+  total stays in range on this snapshot. A rewrite relying on that proof
+  calls `note_snapshot_proof`, so the plan is marked
+  `DependsOnSnapshotProof()` and never cached past DML; unproven cases keep
+  the strict gate. Test: `./build/snapshot_bounds_test`,
+  `RboSargPropagationTest.CteDisjPushSnapshotOverflowProof`,
+  `QueryTest.SnapshotOverflowProof*` (`next_rule_d_test`).
 - `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
   `PlanBase::NodeKind()` across all 33 `PlanKind`s, rejects `Interval` and
   case-insensitive keys, guards `Collation` compatibility, and uses

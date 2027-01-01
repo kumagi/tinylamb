@@ -135,6 +135,9 @@ struct RboRoundState {
   std::unordered_set<Str> seen_pred_keys{};
   std::unordered_map<const LogicalNode*, StrSet> pushed_cte_disj{};
   std::unordered_map<const LogicalNode*, StrSet> pushed_having_bounds{};
+  // RboOptions::snapshot_column_bounds / note_snapshot_proof.
+  SnapshotBoundsFn snapshot_bounds{};
+  std::function<void()> note_snapshot_proof{};
 
   void EnsureSchema(const Memo& m, const LogicalNode* root) {
     const auto& schemas = m.GetTableSchemas();
@@ -1946,7 +1949,19 @@ bool SortKeyCannotRaise(const Memo& m, const LogicalNode& input,
 }
 
 bool AggTargetSafeToDrop(const Memo& m, const LogicalNode& input, const NE& t);
-bool CteExprHasHardThrow(const Memo& m, const Expr& e, size_t depth = 0);
+
+// Snapshot overflow proof context for CteExprHasHardThrow: `input` is the node
+// whose output rows the expression reads (the scan itself for its filter, a
+// join for its ON predicate, the only child otherwise). `used` is set once the
+// verdict relied on the snapshot bounds.
+struct OverflowProof {
+  const SnapshotBoundsFn* bounds{nullptr};
+  const LogicalNode* input{nullptr};
+  bool* used{nullptr};
+};
+
+bool CteExprHasHardThrow(const Memo& m, const Expr& e, size_t depth = 0,
+                         const OverflowProof* proof = nullptr);
 
 // True when no operator below `n`, including `n`, can raise, so that folding it
 // away unread hides no error.
@@ -14278,6 +14293,377 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
   }
 }
 
+// ---------------------------------------------------------------------------
+// Snapshot overflow proof (RboOptions::snapshot_column_bounds): interval
+// bounds of INT64/DOUBLE expressions over snapshot-exact base-table columns
+// and exact row bounds of subtrees, so the hard-throw gate can prove `+ - *`,
+// `/ c`, unary `-` and SUM never overflow on the rows this snapshot holds.
+// ---------------------------------------------------------------------------
+
+enum class BoundKind : uint8_t { kAbsent, kUnproven, kBound };
+
+// A column's bound over one node's output: kAbsent when the node has no such
+// column, kUnproven when it cannot be bounded.
+struct ColumnBound {
+  BoundKind kind{BoundKind::kUnproven};
+  ValueInterval iv{};
+};
+
+// Either candidate may be the one a reference binds to, so their hull bounds
+// it.
+ColumnBound MergeColumnBounds(const ColumnBound& a, const ColumnBound& b) {
+  if (a.kind == BoundKind::kAbsent) {
+    return b;
+  }
+  if (b.kind == BoundKind::kAbsent) {
+    return a;
+  }
+  if (a.kind == BoundKind::kUnproven || b.kind == BoundKind::kUnproven) {
+    return {};
+  }
+  const auto hull = IntervalHull(a.iv, b.iv);
+  return hull ? ColumnBound{.kind = BoundKind::kBound, .iv = *hull}
+              : ColumnBound{};
+}
+
+std::optional<ValueInterval> ProveExprBound(const Memo& m,
+                                            const LogicalNode& input,
+                                            const Expr& e,
+                                            const SnapshotBoundsFn& fn,
+                                            size_t depth = 0);
+
+// Mirrors ProveColumnDomain's name resolution. Values reach `node` unchanged
+// from a base-table scan (outer joins only add NULLs) or from a projection
+// target whose expression is bounded in turn.
+ColumnBound ProveColumnBound(  // NOLINT(misc-no-recursion)
+    const Memo& m, const LogicalNode& node, const Col& col,
+    const SnapshotBoundsFn& fn, size_t depth) {
+  const LE& e = node.expr;
+  const LO op = e.operation;
+  if (depth > 64 || col.name.empty() || col.name == "*" ||
+      node.sample_barrier || e.derived_plan != nullptr ||
+      e.relational_statement != nullptr ||
+      rg::any_of(node.kids, [](const NodePtr& k) { return !k; })) {
+    return {};
+  }
+  const auto from_kid = [&](size_t i) {
+    return ProveColumnBound(m, *node.kids[i], col, fn, depth + 1);
+  };
+  if (op == LO::kScan) {
+    if (node.relations.size() != 1 || e.vector_search != nullptr ||
+        e.output_schema.ColumnCount() != 0) {
+      return {};
+    }
+    const Str& rel = node.relations[0];
+    if (!col.schema.empty() && !IdentifierEquals(col.schema, rel)) {
+      return {.kind = BoundKind::kAbsent};
+    }
+    const auto it = m.GetTableSchemas().find(rel);
+    if (it == m.GetTableSchemas().end()) {
+      return {};
+    }
+    const Column* hit = nullptr;
+    for (size_t i = 0; i < it->second.ColumnCount(); ++i) {
+      const Column& c = it->second.GetColumn(i);
+      if (IdentifierEquals(c.Name().name, col.name)) {
+        if (hit != nullptr) {
+          return {};
+        }
+        hit = &c;
+      }
+    }
+    if (hit == nullptr) {
+      return {.kind = BoundKind::kAbsent};
+    }
+    if (hit->IsBool() || hit->IsUnsigned() || hit->IsVector() ||
+        !rd::OneOf(hit->Type(), VT::kInt64, VT::kDouble)) {
+      return {};
+    }
+    const auto b = fn(rel, hit->Name().name);
+    if (!b) {
+      return {};
+    }
+    if (b->type == VT::kNull) {
+      return {.kind = BoundKind::kBound, .iv = ValueInterval::Null()};
+    }
+    if (b->type != hit->Type()) {
+      return {};
+    }
+    if (b->type == VT::kInt64) {
+      return {.kind = BoundKind::kBound,
+              .iv = ValueInterval::Int(b->int_lo, b->int_hi)};
+    }
+    const auto iv = ValueInterval::Double(b->dbl_lo, b->dbl_hi);
+    return iv ? ColumnBound{.kind = BoundKind::kBound, .iv = *iv}
+              : ColumnBound{};
+  }
+  if (rd::OneOf(op, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit) ||
+      (op == LO::kDistinct && e.target_list.empty())) {
+    return node.kids.size() == 1 && e.output_schema.ColumnCount() == 0
+               ? from_kid(0)
+               : ColumnBound{};
+  }
+  if (rd::OneOf(op, LO::kSemiJoin, LO::kAntiJoin) && node.kids.size() == 2 &&
+      e.target_list.empty() && e.output_schema.ColumnCount() == 0) {
+    return from_kid(0);
+  }
+  if ((rd::OneOf(op, LO::kCrossJoin, LO::kOuterJoin) ||
+       (op == LO::kJoin &&
+        (e.join_type == 0 ||
+         e.join_type == static_cast<uint8_t>(JoinKind::kSingle)))) &&
+      node.kids.size() == 2 && e.target_list.empty() &&
+      e.output_schema.ColumnCount() == 0) {
+    return MergeColumnBounds(from_kid(0), from_kid(1));
+  }
+  if (op != LO::kProjection || node.kids.size() != 1) {
+    return {};
+  }
+  // An output answers to its alias, to a bare column's own name, and to its
+  // recorded output column (ProveColumnDomain's add_output).
+  const size_t recorded = e.output_schema.ColumnCount();
+  if (recorded != 0 && recorded != e.target_list.size()) {
+    return {};
+  }
+  ColumnBound out{.kind = BoundKind::kAbsent};
+  const auto names = [&](const Col& c) {
+    return IdentifierEquals(c.name, col.name) &&
+           (col.schema.empty() || IdentifierEquals(c.schema, col.schema));
+  };
+  for (size_t i = 0; i < e.target_list.size(); ++i) {
+    const NE& t = e.target_list[i];
+    if (!t.expression ||
+        (rd::IsCol(t.expression) && rd::ColOf(t.expression).name == "*")) {
+      return {};
+    }
+    const Col own = !t.name.empty()           ? Col("", t.name)
+                    : rd::IsCol(t.expression) ? rd::ColOf(t.expression)
+                                              : Col();
+    if (names(own) ||
+        (recorded != 0 && names(e.output_schema.GetColumn(i).Name()))) {
+      const auto iv =
+          ProveExprBound(m, *node.kids[0], t.expression, fn, depth + 1);
+      out = MergeColumnBounds(
+          out, iv ? ColumnBound{.kind = BoundKind::kBound, .iv = *iv}
+                  : ColumnBound{});
+    } else if (own.schema.empty() && IdentifierEquals(own.name, col.name)) {
+      // `x.a` may still mean this output through an alias recorded elsewhere.
+      return {};
+    }
+  }
+  return out;
+}
+
+// Every non-NULL value `e` takes over `input`'s rows lies in the returned
+// interval, and evaluating `e` never raises. Covers literals, bounded
+// columns, INT64/DOUBLE `+ - *`, `/` by a finite non-zero literal (DOUBLE
+// division; INT64 -1 excluded like the strict gate), unary `-`, COALESCE /
+// IFNULL and CASE whose conditions pass the strict gate.
+std::optional<ValueInterval> ProveExprBound(  // NOLINT(misc-no-recursion)
+    const Memo& m, const LogicalNode& input, const Expr& e,
+    const SnapshotBoundsFn& fn, size_t depth) {
+  if (!e || depth > 64 || ContainsParameterSlot(e)) {
+    return std::nullopt;
+  }
+  const auto sub = [&](const Expr& x) {
+    return ProveExprBound(m, input, x, fn, depth + 1);
+  };
+  switch (e->Type()) {
+    case TT::kConstantValue: {
+      const Value& v = e->AsConstantValue().GetValue();
+      if (v.IsNull()) {
+        return ValueInterval::Null();
+      }
+      if (v.type == VT::kInt64 && !v.IsUnsigned() && v.Collation() != 4) {
+        return ValueInterval::Int(v.value.int_value, v.value.int_value);
+      }
+      if (v.type == VT::kDouble) {
+        return ValueInterval::Double(v.value.double_value,
+                                     v.value.double_value);
+      }
+      return std::nullopt;
+    }
+    case TT::kColumnValue: {
+      const ColumnBound cb =
+          ProveColumnBound(m, input, rd::ColOf(e), fn, depth + 1);
+      return cb.kind == BoundKind::kBound ? std::optional(cb.iv) : std::nullopt;
+    }
+    case TT::kUnaryExp: {
+      const auto& u = e->AsUnaryExpression();
+      if (u.Op() != UO::kMinus) {
+        return std::nullopt;
+      }
+      const auto c = sub(u.Child());
+      return c ? IntervalNeg(*c) : std::nullopt;
+    }
+    case TT::kBinaryExp: {
+      const auto& b = e->AsBinaryExpression();
+      const auto l = sub(b.Left());
+      if (!l) {
+        return std::nullopt;
+      }
+      if (b.Op() == BO::kDivide) {
+        if (!rd::IsConst(b.Right()) || ContainsParameterSlot(b.Right())) {
+          return std::nullopt;
+        }
+        const Value& rv = b.Right()->AsConstantValue().GetValue();
+        if (rv.type == VT::kInt64 && !rv.IsUnsigned() && rv.Collation() != 4 &&
+            rv.value.int_value != 0 && rv.value.int_value != -1) {
+          return IntervalDivConst(*l, static_cast<double>(rv.value.int_value));
+        }
+        return rv.type == VT::kDouble
+                   ? IntervalDivConst(*l, rv.value.double_value)
+                   : std::nullopt;
+      }
+      const auto r = sub(b.Right());
+      if (!r) {
+        return std::nullopt;
+      }
+      switch (b.Op()) {
+        case BO::kAdd:
+          return IntervalAdd(*l, *r);
+        case BO::kSubtract:
+          return IntervalSub(*l, *r);
+        case BO::kMultiply:
+          return IntervalMul(*l, *r);
+        default:
+          return std::nullopt;
+      }
+    }
+    case TT::kCaseExp: {
+      const auto& c = e->AsCaseExpression();
+      std::optional<ValueInterval> acc =
+          c.else_clause_ ? sub(c.else_clause_) : ValueInterval::Null();
+      for (const auto& [cond, val] : c.when_clauses_) {
+        if (!acc || !cond || CteExprHasHardThrow(m, cond, depth + 1)) {
+          return std::nullopt;
+        }
+        const auto v = sub(val);
+        acc = v ? IntervalHull(*acc, *v) : std::nullopt;
+      }
+      return acc;
+    }
+    case TT::kFunctionCallExp: {
+      const auto& fc = e->AsFunctionCallExpression();
+      if ((!IdentifierEquals(fc.FuncName(), "coalesce") &&
+           !IdentifierEquals(fc.FuncName(), "ifnull")) ||
+          fc.Args().empty()) {
+        return std::nullopt;
+      }
+      std::optional<ValueInterval> acc = ValueInterval::Null();
+      for (const Expr& arg : fc.Args()) {
+        const auto v = sub(arg);
+        acc = (acc && v) ? IntervalHull(*acc, *v) : std::nullopt;
+      }
+      return acc;
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
+// Exact upper bound on the rows `n` can produce on this snapshot: scans
+// report their exact row count; joins are bounded by (L + 1) * (R + 1),
+// covering inner, outer, cross, single and mark joins; set operations by the
+// sum of their inputs. Aggregations (grouping sets may multiply rows) and
+// every other operator fail closed.
+std::optional<uint64_t> ProveRowBound(  // NOLINT(misc-no-recursion)
+    const Memo& m, const LogicalNode& n, const SnapshotBoundsFn& fn,
+    size_t depth = 0) {
+  const LE& e = n.expr;
+  const LO op = e.operation;
+  if (depth > 64 || n.sample_barrier || e.derived_plan != nullptr ||
+      e.relational_statement != nullptr ||
+      rg::any_of(n.kids, [](const NodePtr& k) { return !k; })) {
+    return std::nullopt;
+  }
+  const auto kid = [&](size_t i) {
+    return ProveRowBound(m, *n.kids[i], fn, depth + 1);
+  };
+  switch (op) {
+    case LO::kScan: {
+      if (n.relations.size() != 1 || e.vector_search != nullptr) {
+        return std::nullopt;
+      }
+      const auto b = fn(n.relations[0], "");
+      return b ? std::optional<uint64_t>(b->rows) : std::nullopt;
+    }
+    case LO::kSelection:
+    case LO::kProjection:
+    case LO::kSort:
+    case LO::kTopN:
+    case LO::kLimit:
+    case LO::kDistinct:
+      return n.kids.size() == 1 ? kid(0) : std::nullopt;
+    case LO::kSemiJoin:
+    case LO::kAntiJoin:
+      return n.kids.size() == 2 ? kid(0) : std::nullopt;
+    case LO::kJoin:
+    case LO::kOuterJoin:
+    case LO::kCrossJoin: {
+      if (n.kids.size() != 2) {
+        return std::nullopt;
+      }
+      const auto l = kid(0);
+      const auto r = kid(1);
+      const auto l1 = l ? RowBoundAdd(*l, 1) : std::nullopt;
+      const auto r1 = r ? RowBoundAdd(*r, 1) : std::nullopt;
+      return (l1 && r1) ? RowBoundMul(*l1, *r1) : std::nullopt;
+    }
+    case LO::kUnion:
+    case LO::kUnionAll:
+    case LO::kIntersect:
+    case LO::kIntersectAll:
+    case LO::kExcept:
+    case LO::kExceptAll: {
+      std::optional<uint64_t> acc = uint64_t{0};
+      for (size_t i = 0; i < n.kids.size() && acc; ++i) {
+        const auto k = kid(i);
+        acc = k ? RowBoundAdd(*acc, *k) : std::nullopt;
+      }
+      return acc;
+    }
+    case LO::kEmpty:
+      return uint64_t{0};
+    default:
+      return std::nullopt;
+  }
+}
+
+// Proves `e` (an INT64/DOUBLE arithmetic subtree) never raises over
+// `proof->input`'s rows and records the reliance.
+bool ProvenNoOverflow(const Memo& m, const Expr& e,
+                      const OverflowProof* proof) {
+  if (proof == nullptr || proof->bounds == nullptr || !*proof->bounds ||
+      proof->input == nullptr ||
+      !ProveExprBound(m, *proof->input, e, *proof->bounds)) {
+    return false;
+  }
+  if (proof->used != nullptr) {
+    *proof->used = true;
+  }
+  return true;
+}
+
+// Proves SUM(arg) never overflows: every group holds at most all of
+// `proof->input`'s rows, each inside arg's interval.
+bool ProvenSumNoOverflow(const Memo& m, const AggregateExpression& a,
+                         const OverflowProof* proof) {
+  if (proof == nullptr || proof->bounds == nullptr || !*proof->bounds ||
+      proof->input == nullptr || !a.Child() ||
+      a.GetPartialMode() != PartialAggMode::kNone) {
+    return false;
+  }
+  const auto iv = ProveExprBound(m, *proof->input, a.Child(), *proof->bounds);
+  const auto rows = ProveRowBound(m, *proof->input, *proof->bounds);
+  if (!iv || !rows || !SumCannotOverflow(*iv, *rows)) {
+    return false;
+  }
+  if (proof->used != nullptr) {
+    *proof->used = true;
+  }
+  return true;
+}
+
 // Conservative hard-throw gate shared by CTE branch specialization (Step 2.5),
 // multi-ref CTE disjunctive pushdown (Step 4), and cross-GROUP-BY equi-filter
 // propagation. Matches g3's SpecializeDiscriminatedUnionAllCtes /
@@ -14293,8 +14679,11 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
 // SafePlannerExpression proves it total, SUM never, and aggregates need a
 // proven argument type: AVG over INT64/UINT64/DOUBLE (Int128 / ExactF64Sum),
 // MIN/MAX over a non-container, BIT_* over INT64, LOGICAL_*/COUNTIF over BOOL.
-bool CteExprHasHardThrow(const Memo& m, const Expr& e,
-                         size_t depth) {  // NOLINT(misc-no-recursion)
+// With `proof`, `+ - * /` and unary `-` that interval arithmetic over
+// snapshot-exact column bounds proves in range, and SUM whose every group
+// total provably stays in range, are admitted as well (OverflowProof).
+bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
+    const Memo& m, const Expr& e, size_t depth, const OverflowProof* proof) {
   if (!e) {
     return false;
   }
@@ -14305,6 +14694,9 @@ bool CteExprHasHardThrow(const Memo& m, const Expr& e,
   if (rd::SafePlannerExpression(m, e)) {
     return false;
   }
+  const auto hard = [&](const Expr& ch) {
+    return CteExprHasHardThrow(m, ch, depth + 1, proof);
+  };
   switch (e->Type()) {
     case TT::kConstantValue:
     case TT::kColumnValue:
@@ -14333,14 +14725,21 @@ bool CteExprHasHardThrow(const Memo& m, const Expr& e,
             (rv.type == VT::kDouble && std::isfinite(rv.value.double_value) &&
              std::abs(rv.value.double_value) >= 1.0);
       }
-      return (!ok_op && !ok_div_const) ||
-             CteExprHasHardThrow(m, b.Left(), depth + 1) ||
-             CteExprHasHardThrow(m, b.Right(), depth + 1);
+      if (!ok_op && !ok_div_const) {
+        // ProveExprBound covers the whole subtree, so nothing below can raise.
+        return !rd::OneOf(op, BO::kAdd, BO::kSubtract, BO::kMultiply,
+                          BO::kDivide) ||
+               !ProvenNoOverflow(m, e, proof);
+      }
+      return hard(b.Left()) || hard(b.Right());
     }
     case TT::kUnaryExp: {
       const auto& u = e->AsUnaryExpression();
+      if (u.Op() == UO::kMinus) {
+        return !ProvenNoOverflow(m, e, proof);
+      }
       return !rd::OneOf(u.Op(), UO::kNot, UO::kIsNull, UO::kIsNotNull) ||
-             CteExprHasHardThrow(m, u.Child(), depth + 1);
+             hard(u.Child());
     }
     case TT::kAggregateExp: {
       const auto& a = e->AsAggregateExpression();
@@ -14363,7 +14762,10 @@ bool CteExprHasHardThrow(const Memo& m, const Expr& e,
         }
         switch (a.GetType()) {
           case AT::kSum:
-            return true;
+            if (!ProvenSumNoOverflow(m, a, proof)) {
+              return true;
+            }
+            break;
           case AT::kAvg:
             if (!(at->type == VT::kDouble ||
                   (at->type == VT::kInt64 && !at->is_bool))) {
@@ -14390,27 +14792,24 @@ bool CteExprHasHardThrow(const Memo& m, const Expr& e,
             break;
         }
       }
-      if ((a.Child() && CteExprHasHardThrow(m, a.Child(), depth + 1)) ||
-          (a.WhereFilter() &&
-           CteExprHasHardThrow(m, a.WhereFilter(), depth + 1)) ||
-          (a.HavingCondition() &&
-           CteExprHasHardThrow(m, a.HavingCondition(), depth + 1)) ||
-          (a.SecondaryArg() &&
-           CteExprHasHardThrow(m, a.SecondaryArg(), depth + 1))) {
+      if ((a.Child() && hard(a.Child())) ||
+          (a.WhereFilter() && hard(a.WhereFilter())) ||
+          (a.HavingCondition() && hard(a.HavingCondition())) ||
+          (a.SecondaryArg() && hard(a.SecondaryArg()))) {
         return true;
       }
       for (const Expr& ta : a.TrailingArgs()) {
-        if (CteExprHasHardThrow(m, ta, depth + 1)) {
+        if (hard(ta)) {
           return true;
         }
       }
       for (const WindowOrderTerm& ot : a.InnerOrderBy()) {
-        if (CteExprHasHardThrow(m, ot.expression, depth + 1)) {
+        if (hard(ot.expression)) {
           return true;
         }
       }
       for (const Expr& gb : a.InnerGroupBy()) {
-        if (CteExprHasHardThrow(m, gb, depth + 1)) {
+        if (hard(gb)) {
           return true;
         }
       }
@@ -14419,24 +14818,22 @@ bool CteExprHasHardThrow(const Memo& m, const Expr& e,
     case TT::kCaseExp: {
       const auto& c = e->AsCaseExpression();
       for (const auto& [cond, val] : c.when_clauses_) {
-        if (CteExprHasHardThrow(m, cond, depth + 1) ||
-            CteExprHasHardThrow(m, val, depth + 1)) {
+        if (hard(cond) || hard(val)) {
           return true;
         }
       }
-      return CteExprHasHardThrow(m, c.else_clause_, depth + 1);
+      return hard(c.else_clause_);
     }
     case TT::kInExp:
-      return rg::any_of(ExpressionChildren(e), [&](const Expr& ch) {
-        return CteExprHasHardThrow(m, ch, depth + 1);
-      });
+      return rg::any_of(ExpressionChildren(e), hard);
     default:
       return true;
   }
 }
 
-bool CteSubtreeHasHardThrow(const Memo& m, const LogicalNode& n,
-                            size_t depth = 0) {  // NOLINT(misc-no-recursion)
+bool CteSubtreeHasHardThrow(  // NOLINT(misc-no-recursion)
+    const Memo& m, const LogicalNode& n, size_t depth = 0,
+    const SnapshotBoundsFn* bounds = nullptr, bool* used = nullptr) {
   if (depth > 64 || n.sample_barrier || n.expr.derived_plan != nullptr ||
       n.expr.relational_statement != nullptr ||
       rd::OneOf(n.expr.operation, LO::kDerivedPlan, LO::kVectorSearch,
@@ -14445,30 +14842,65 @@ bool CteSubtreeHasHardThrow(const Memo& m, const LogicalNode& n,
                 LO::kUnnest, LO::kSort, LO::kTopN, LO::kLimit)) {
     return true;
   }
-  if (CteExprHasHardThrow(m, n.scan_filter) ||
-      (rd::HasPred(n.expr) && CteExprHasHardThrow(m, *n.expr.predicate)) ||
+  // Rows the node's expressions read: a scan filters its own rows, a join's ON
+  // predicate sees both inputs, every other operator reads its only child.
+  const LogicalNode* input = nullptr;
+  if (bounds != nullptr) {
+    if (rd::OneOf(n.expr.operation, LO::kScan, LO::kJoin, LO::kOuterJoin,
+                  LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin)) {
+      input = &n;
+    } else if (n.kids.size() == 1 && n.kids[0]) {
+      input = n.kids[0].get();
+    }
+  }
+  const OverflowProof proof{.bounds = bounds, .input = input, .used = used};
+  const OverflowProof* pp = input != nullptr ? &proof : nullptr;
+  const auto hard = [&](const Expr& x) {
+    return CteExprHasHardThrow(m, x, 0, pp);
+  };
+  if (hard(n.scan_filter) || (rd::HasPred(n.expr) && hard(*n.expr.predicate)) ||
       (n.expr.demand_guard && *n.expr.demand_guard &&
-       CteExprHasHardThrow(m, *n.expr.demand_guard))) {
+       hard(*n.expr.demand_guard))) {
     return true;
   }
   for (const NE& t : n.expr.target_list) {
-    if (CteExprHasHardThrow(m, t.expression)) {
+    if (hard(t.expression)) {
       return true;
     }
   }
   for (const Expr& g : n.expr.grouping_sets) {
-    if (CteExprHasHardThrow(m, g)) {
+    if (hard(g)) {
       return true;
     }
   }
   for (const Expr& pb : n.expr.partition_by) {
-    if (CteExprHasHardThrow(m, pb)) {
+    if (hard(pb)) {
       return true;
     }
   }
   return rg::any_of(n.kids, [&](const NodePtr& k) {
-    return !k || CteSubtreeHasHardThrow(m, *k, depth + 1);
+    return !k || CteSubtreeHasHardThrow(m, *k, depth + 1, bounds, used);
   });
+}
+
+// The strict gate, retried with the snapshot overflow proof only where it
+// rejects; a subtree admitted solely by that proof reports the reliance.
+bool CteSubtreeHasHardThrowOnSnapshot(const Memo& m, const LogicalNode& n,
+                                      const RboRoundState& state) {
+  if (!CteSubtreeHasHardThrow(m, n)) {
+    return false;
+  }
+  if (!state.snapshot_bounds) {
+    return true;
+  }
+  bool used = false;
+  if (CteSubtreeHasHardThrow(m, n, 0, &state.snapshot_bounds, &used) || !used) {
+    return true;
+  }
+  if (state.note_snapshot_proof) {
+    state.note_snapshot_proof();
+  }
+  return false;
 }
 
 // Splits `pred` into conjuncts that refer solely to grouping keys of an
@@ -15060,7 +15492,8 @@ size_t OptimizeCteAnchorNode(const Memo& m,
       branch_outs.reserve(prod_body.kids.size());
       for (const NodePtr& br : prod_body.kids) {
         if (!br || !safe_to_clone(safe_to_clone, *br, 0) ||
-            (meta_may_throw && CteSubtreeHasHardThrow(m, *br, 0))) {
+            (meta_may_throw &&
+             CteSubtreeHasHardThrowOnSnapshot(m, *br, state))) {
           branches_ok = false;
           break;
         }
@@ -16317,8 +16750,8 @@ size_t OptimizeCteAnchorNode(const Memo& m,
   if (consumers.size() >= 2 && consumers.size() <= kMaxDisjConsumers &&
       !is_recursive && !has_sample &&
       (!meta_may_throw ||
-       (!is_volatile &&
-        !CteSubtreeHasHardThrow(m, *node->kids[0]->kids[0], 0)))) {
+       (!is_volatile && !CteSubtreeHasHardThrowOnSnapshot(
+                            m, *node->kids[0]->kids[0], state)))) {
     const LogicalNode& prod_body = *node->kids[0]->kids[0];
     std::vector<std::pair<Str, Expr>> unique_trs;
     StrSet seen_ids;
@@ -18696,6 +19129,8 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
   PassManager<LogicalTree> pm;
   pm.SetVerifier(&VerifyLogicalTree);
   auto state = std::make_shared<RboRoundState>();
+  state->snapshot_bounds = options.snapshot_column_bounds;
+  state->note_snapshot_proof = options.note_snapshot_proof;
   const bool sample_safe = options.sample_safe;
   const auto add = [&](const char* name, PassManager<LogicalTree>::PassFn fn) {
     if (!options.disabled_passes.contains(name)) {
