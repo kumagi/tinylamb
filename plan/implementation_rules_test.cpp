@@ -17720,15 +17720,21 @@ TEST_F(ImplementationRulesTest,
   idx_rctx.statistics = {{t_r, rstats}};
   Memo idx_memo;
   const GroupId idx_root = idx_memo.Build({"l", t_r});
+  const GroupId idx_gl = idx_memo.EnsureGroup({"l"});
+  const GroupId idx_gr = idx_memo.EnsureGroup({t_r});
   const LogicalExpression idx_le{.operation = LogicalOperator::kSemiJoin,
-                                 .children = {0, 1},
+                                 .children = {idx_gl, idx_gr},
                                  .predicate = MakeEq("l", "s", t_r, "s")};
   const auto uses_index_lookup = [&](const Plan& source) {
     const Plan left = std::make_shared<RelationRenamePlan>(source, "l", "");
     const Plan right = std::make_shared<FullScanPlan>(*rtbl, *rstats);
     const std::vector<BestPlan> ch{
-        BestPlan{.plan = left, .cost = 10.0, .estimated_rows = 5.0},
-        BestPlan{.plan = right, .cost = 10.0, .estimated_rows = 50.0}};
+        BestPlan{
+            .plan = left, .cost = 10.0, .estimated_rows = 5.0, .group = idx_gl},
+        BestPlan{.plan = right,
+                 .cost = 10.0,
+                 .estimated_rows = 50.0,
+                 .group = idx_gr}};
     const auto alts = FindRule("index_join")
                           .Apply(idx_memo, idx_root, idx_le, ch,
                                  PhysicalProperties{}, idx_rctx);
