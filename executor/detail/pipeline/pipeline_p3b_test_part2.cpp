@@ -27145,7 +27145,9 @@ TEST(PipelineP3bTest, OocConcatSourceProvablyNullStreamsAndDynamicStages) {
       "FROM t GROUP BY ROLLUP(s, s2)");
   EXPECT_NE(rollup_explain.find("SetOperation est_rows="), std::string::npos)
       << rollup_explain;
-  EXPECT_NE(rollup_explain.find("spill_ops=9"), std::string::npos)
+  // OPT-20 adds 2 SharedCteMaterialize lattice CTE spills under
+  // TINYLAMB_ALWAYS_SPILL=1 (9 -> 11), with 0 SetOperation staging spill.
+  EXPECT_NE(rollup_explain.find("spill_ops=11"), std::string::npos)
       << rollup_explain;
 
   // 3. 3-way UNION ALL mixing INT64 + static NULL + genuinely dynamic
