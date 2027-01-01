@@ -539,6 +539,17 @@ bool SafeMemoExpression(const Memo& m, const Expr& e) {
   return eff.IsPure() && !eff.has_param_slot && !eff.may_throw;
 }
 
+bool ExprHasBareColumn(const Expr& e) {
+  return e && rg::any_of(e->TouchedColumns(),
+                         [](const Col& c) { return c.schema.empty(); });
+}
+
+bool SafeMemoPushdownExpression(const Memo& m, const Expr& e) {
+  return SafeMemoExpression(m, e) ||
+         (e && ContainsParameterSlot(e) && !ExprHasBareColumn(e) &&
+          rd::SafePlannerPushdownExpression(m, e));
+}
+
 std::vector<Col> ExtractCols(const std::vector<Expr>& exprs) {
   std::vector<Col> out;
   for (const Expr& e : exprs) {
@@ -1037,7 +1048,7 @@ size_t PushOrEnvelopesIntoSubtree(const Memo& m, NodePtr& subtree,
   }
   const StrVec& scope = subtree->relations;
   const auto envs = rd::ExtractOrLocalEnvelopes(
-      or_expr, [&](const Expr& c) { return rd::SafePlannerExpression(m, c); },
+      or_expr, [&](const Expr& c) { return SafeMemoExpression(m, c); },
       [&](const Expr& c) -> std::optional<Str> {
         const auto cols = c->TouchedColumns();
         if (cols.empty()) {
@@ -1959,7 +1970,7 @@ bool BitAggregateCannotRaise(const Memo& m, const LogicalNode& input,
 // text or inside a STRUCT or ARRAY.
 bool SortKeyCannotRaise(const Memo& m, const LogicalNode& input,
                         const Expr& key, const CteBodyMap* ctes = nullptr) {
-  return rd::SafePlannerExpression(m, key) &&
+  return SafeMemoExpression(m, key) &&
          ProveExprDomain(m, input, key, ctes).uniform_scalar;
 }
 
@@ -1999,10 +2010,9 @@ bool SubtreeSafeToDrop(const Memo& m,
     }
   }
   if (op == LO::kCteConsumer && n.kids.size() == 1 && n.kids[0] != nullptr) {
-    if ((n.scan_filter &&
-         !rd::SafePlannerPushdownExpression(m, n.scan_filter)) ||
+    if ((n.scan_filter && !SafeMemoPushdownExpression(m, n.scan_filter)) ||
         (e.demand_guard && *e.demand_guard &&
-         !rd::SafePlannerExpression(m, *e.demand_guard))) {
+         !SafeMemoExpression(m, *e.demand_guard))) {
       return false;
     }
     return SubtreeSafeToDrop(m, *n.kids[0], depth + 1);
@@ -2017,10 +2027,10 @@ bool SubtreeSafeToDrop(const Memo& m,
       e.join_type == static_cast<uint8_t>(JoinKind::kSingle)) {
     return false;
   }
-  if ((n.scan_filter && !rd::SafePlannerPushdownExpression(m, n.scan_filter)) ||
-      (rd::HasPred(e) && !rd::SafePlannerPushdownExpression(m, *e.predicate)) ||
+  if ((n.scan_filter && !SafeMemoPushdownExpression(m, n.scan_filter)) ||
+      (rd::HasPred(e) && !SafeMemoPushdownExpression(m, *e.predicate)) ||
       (e.demand_guard && *e.demand_guard &&
-       !rd::SafePlannerExpression(m, *e.demand_guard))) {
+       !SafeMemoExpression(m, *e.demand_guard))) {
     return false;
   }
   const bool sorts = rd::OneOf(op, LO::kSort, LO::kTopN);
@@ -2032,17 +2042,17 @@ bool SubtreeSafeToDrop(const Memo& m,
     if (op == LO::kAggregation ? !AggTargetSafeToDrop(m, *n.kids[0], t)
         : sorts ? !SortKeyCannotRaise(m, *n.kids[0], t.expression)
                 : t.expression && !rd::IsCol(t.expression) &&
-                      !rd::SafePlannerExpression(m, t.expression)) {
+                      !SafeMemoExpression(m, t.expression)) {
       return false;
     }
   }
   for (const Expr& g : e.grouping_sets) {
-    if (g && !rd::SafePlannerExpression(m, g)) {
+    if (g && !SafeMemoExpression(m, g)) {
       return false;
     }
   }
   for (const Expr& p : e.partition_by) {
-    if (p && !rd::SafePlannerExpression(m, p)) {
+    if (p && !SafeMemoExpression(m, p)) {
       return false;
     }
   }
@@ -6830,15 +6840,15 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
     // guard and filter of every crossed unary operator here.
     if (require_safe_dst_ops &&
         ((re.demand_guard && *re.demand_guard &&
-          !rd::SafePlannerExpression(m, *re.demand_guard)) ||
+          !SafeMemoExpression(m, *re.demand_guard)) ||
          ((*rhs_target)->scan_filter &&
-          !rd::SafePlannerExpression(m, (*rhs_target)->scan_filter)))) {
+          !SafeMemoExpression(m, (*rhs_target)->scan_filter)))) {
       rhs_walk_ok = false;
       break;
     }
     if (re.operation == LO::kSelection) {
       if (require_safe_dst_ops && rd::HasPred(re) &&
-          !rd::SafePlannerExpression(m, *re.predicate)) {
+          !SafeMemoExpression(m, *re.predicate)) {
         rhs_walk_ok = false;
         break;
       }
@@ -6851,9 +6861,8 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
       if (require_safe_dst_ops &&
           (re.target_list.empty() ||
            rg::any_of(re.target_list, [&](const NE& t) {
-             return !t.expression ||
-                    (!rd::IsCol(t.expression) &&
-                     !rd::SafePlannerExpression(m, t.expression));
+             return !t.expression || (!rd::IsCol(t.expression) &&
+                                      !SafeMemoExpression(m, t.expression));
            }))) {
         rhs_walk_ok = false;
         break;
@@ -6888,14 +6897,14 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
         break;
       }
       if (require_safe_dst_ops) {
-        if (rd::HasPred(re) && !rd::SafePlannerExpression(m, *re.predicate)) {
+        if (rd::HasPred(re) && !SafeMemoExpression(m, *re.predicate)) {
           rhs_walk_ok = false;
           break;
         }
         // Grouping keys are evaluated on every input row, so a key that can
         // raise (`GROUP BY k, 1 / v`) must not lose rows to the filter.
         const auto unsafe_key = [&](const Expr& g) {
-          return g && !rd::IsCol(g) && !rd::SafePlannerExpression(m, g);
+          return g && !rd::IsCol(g) && !SafeMemoExpression(m, g);
         };
         if (rg::any_of(re.grouping_sets, unsafe_key) ||
             rg::any_of(re.partition_by, unsafe_key)) {
@@ -7049,8 +7058,8 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
       }
       const LE& e = n.expr;
       if ((e.demand_guard && *e.demand_guard &&
-           !rd::SafePlannerExpression(m, *e.demand_guard)) ||
-          (n.scan_filter && !rd::SafePlannerExpression(m, n.scan_filter))) {
+           !SafeMemoExpression(m, *e.demand_guard)) ||
+          (n.scan_filter && !SafeMemoExpression(m, n.scan_filter))) {
         return false;
       }
       if (&n == target) {
@@ -7060,7 +7069,7 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
       if (rd::OneOf(op, LO::kJoin, LO::kCrossJoin)) {
         if ((op == LO::kJoin && e.join_type != 0) || n.kids.size() != 2 ||
             !n.kids[0] || !n.kids[1] ||
-            (rd::HasPred(e) && !rd::SafePlannerExpression(m, *e.predicate))) {
+            (rd::HasPred(e) && !SafeMemoExpression(m, *e.predicate))) {
           return false;
         }
         const bool in0 = contains_node(contains_node, *n.kids[0], target);
@@ -7074,7 +7083,7 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
       }
       if (op == LO::kSemiJoin) {
         if (n.kids.size() != 2 || !n.kids[0] || !n.kids[1] ||
-            (rd::HasPred(e) && !rd::SafePlannerExpression(m, *e.predicate))) {
+            (rd::HasPred(e) && !SafeMemoExpression(m, *e.predicate))) {
           return false;
         }
         return contains_node(contains_node, *n.kids[0], target) &&
@@ -7083,8 +7092,7 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
       }
       if (op == LO::kSelection) {
         return n.kids.size() == 1 && n.kids[0] &&
-               (!rd::HasPred(e) ||
-                rd::SafePlannerExpression(m, *e.predicate)) &&
+               (!rd::HasPred(e) || SafeMemoExpression(m, *e.predicate)) &&
                self(self, *n.kids[0], target, depth + 1);
       }
       if (op == LO::kDistinct) {
@@ -7120,7 +7128,7 @@ size_t PropagateEquiFilterIntoSubtree(const Memo& m, NodePtr& src_side,
                 ExprHasNonBinaryCollation(m, (*ts)->relations, pushed)) {
               return;
             }
-            if (rd::SafePlannerPushdownExpression(m, pushed)) {
+            if (SafeMemoPushdownExpression(m, pushed)) {
               const auto res = MergeFilterIntoScanSlot(m, *ts, pushed, bl);
               if (res == MergeScanResult::kMerged ||
                   res == MergeScanResult::kFoldedFalse) {
@@ -7215,7 +7223,7 @@ size_t TreeEquivPropRec(const Memo& m,
           transfer(eq->second, eq->first);
         } else if (c && c->Type() == TT::kBinaryExp &&
                    c->AsBinaryExpression().Op() == BO::kOr &&
-                   rd::SafePlannerExpression(m, c)) {
+                   SafeMemoExpression(m, c)) {
           const size_t env_rw = PushOrEnvelopesIntoSubtree(m, node, c, bl);
           if (env_rw > 0) {
             rw += env_rw;
@@ -7286,7 +7294,7 @@ size_t TreeEquivPropRec(const Memo& m,
       if (const auto lr = match_cross_eq(c, lrels, rrels)) {
         rw += PropagateEquiFilterIntoSubtree(
             m, node->kids[0], node->kids[1], lr->first, lr->second,
-            node->branch_local, /*require_safe_dst_ops=*/false, props);
+            node->branch_local, /*require_safe_dst_ops=*/true, props);
       }
     }
   }
@@ -18274,7 +18282,7 @@ bool HasAnonComputedTarget(const TVec& targets) {
 
 bool ProjTargetSafeToDrop(const Memo& m, const NE& t) {
   return t.expression != nullptr && !HasNonCountStar(t.expression) &&
-         rd::SafePlannerExpression(m, t.expression);
+         SafeMemoExpression(m, t.expression);
 }
 
 // `input` is the child of the kAggregation node that computes `t`. COUNT and
@@ -18300,12 +18308,12 @@ bool AggTargetSafeToDrop(const Memo& m, const LogicalNode& input, const NE& t) {
         !ExtremumCannotRaise(m, input, a.Child())) {
       return false;
     }
-    return a.Child() != nullptr && rd::SafePlannerExpression(m, a.Child());
+    return a.Child() != nullptr && SafeMemoExpression(m, a.Child());
   }
   if (rd::ContainsAggregate(t.expression)) {
     return false;
   }
-  return rd::SafePlannerExpression(m, t.expression);
+  return SafeMemoExpression(m, t.expression);
 }
 
 Schema FilterSchemaByMask(const Schema& sc, const std::vector<bool>& keep) {

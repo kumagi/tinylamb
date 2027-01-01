@@ -6836,5 +6836,205 @@ TEST(RboSargPropagationTest, CteDisjPushRejectsShadowedScopedColumns) {
   EXPECT_TRUE(agg_partition_by_ok);
 }
 
+TEST(RboSargPropagationTest,
+     EquiFilterPropagationGuardsSemiJoinAndCurSShadowing) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using AT = AggregationType;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  const auto col = [](const char* r, const char* c) {
+    return ColumnValueExp(ColumnName(r, c));
+  };
+  const auto out = [](const char* c) {
+    return ColumnValueExp(ColumnName("", c));
+  };
+  const auto div = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kDivide, std::move(b));
+  };
+  const auto gt0 = [](Expression e) {
+    return BinaryExpressionExp(std::move(e), BO::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{0})));
+  };
+  const auto i64 = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const Schema l_sc("l", {Column(ColumnName("l", "k"), ValueType::kInt64)});
+  const Schema r_sc("r", {Column(ColumnName("r", "k"), ValueType::kInt64),
+                          Column(ColumnName("r", "x"), ValueType::kInt64),
+                          Column(ColumnName("r", "s"), ValueType::kVarChar)});
+  const Schema s_sc("s", {Column(ColumnName("s", "id"), ValueType::kInt64),
+                          Column(ColumnName("s", "sv"), ValueType::kVarChar)});
+  const Schema search_sc = r_sc + s_sc;
+  const auto make_scan = [](const char* rel) {
+    return normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = rel},
+                                      {}, {rel});
+  };
+  const auto make_shadow_proj = [&] {
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("k", col("r", "k")),
+                           NamedExpression("x", col("r", "s"))}},
+        make_scan("r"));
+  };
+  const auto run_tree = [&](LO join_op, NodePtr rhs, Expression rhs_key,
+                            std::vector<std::string> join_rels) {
+    cascades::Memo memo;
+    memo.SetTableSchemas({{"l", l_sc}, {"r", r_sc}, {"s", s_sc}});
+    NodePtr l = make_scan("l");
+    l->scan_filter = BinaryExpressionExp(col("l", "k"), BO::kEquals, i64(4242));
+    std::vector<NodePtr> jkids;
+    jkids.push_back(std::move(l));
+    jkids.push_back(std::move(rhs));
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = join_op,
+           .predicate = BinaryExpressionExp(col("l", "k"), BO::kEquals,
+                                            std::move(rhs_key)),
+           .join_type = 0},
+        std::move(jkids), std::move(join_rels));
+    normalize::LogicalTree tree{.root = std::move(join), .context_memo = &memo};
+    normalize::RboOptions opts;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "tree_equivalence_propagate") {
+        opts.disabled_passes.insert(name);
+      }
+    }
+    const ScopedActiveRewriteSchema guard(&search_sc);
+
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const normalize::LogicalNode* n =
+        tree.root->kids.size() == 2 ? tree.root->kids[1].get() : nullptr;
+    while (n != nullptr && n->expr.operation != LO::kScan && !n->kids.empty()) {
+      n = n->kids[0].get();
+    }
+    return n != nullptr && n->scan_filter != nullptr &&
+           n->scan_filter->ToString().find("4242") != std::string::npos;
+  };
+  const auto run_sibling = [&](bool shadow) {
+    NodePtr s_proj = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("id", col("s", "id")),
+                           NamedExpression("x", col("s", "sv"))}},
+        make_scan("s"));
+    NodePtr s_sel = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = gt0(div(shadow ? out("x") : col("s", "id"), i64(2)))},
+        std::move(s_proj));
+    std::vector<NodePtr> rkids;
+    rkids.push_back(make_scan("r"));
+    rkids.push_back(std::move(s_sel));
+    NodePtr rhs = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate =
+               BinaryExpressionExp(col("r", "k"), BO::kEquals, col("s", "id")),
+           .join_type = 0},
+        std::move(rkids), {"r", "s"});
+    return run_tree(LO::kSemiJoin, std::move(rhs), col("r", "k"),
+                    {"l", "r", "s"});
+  };
+
+  const bool semi_unsafe_gkey = run_tree(
+      LO::kSemiJoin,
+      normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kAggregation,
+             .target_list = {NamedExpression("k", col("r", "k"))},
+             .grouping_sets = {col("r", "k"), div(i64(1), col("r", "x"))}},
+          make_scan("r")),
+      col("r", "k"), {"l", "r"});
+  const bool semi_safe_gkey = run_tree(
+      LO::kSemiJoin,
+      normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kAggregation,
+             .target_list = {NamedExpression("k", col("r", "k"))},
+             .grouping_sets = {col("r", "k"), div(col("r", "x"), i64(2))}},
+          make_scan("r")),
+      col("r", "k"), {"l", "r"});
+  const bool join_shadow_gkey =
+      run_tree(LO::kJoin,
+               normalize::MakeUnaryLogicalNode(
+                   LE{.operation = LO::kAggregation,
+                      .target_list = {NamedExpression("k", out("k"))},
+                      .grouping_sets = {out("k"), div(out("x"), i64(2))}},
+                   make_shadow_proj()),
+               out("k"), {"l", "r"});
+  const bool semi_shadow_gkey =
+      run_tree(LO::kSemiJoin,
+               normalize::MakeUnaryLogicalNode(
+                   LE{.operation = LO::kAggregation,
+                      .target_list = {NamedExpression("k", out("k"))},
+                      .grouping_sets = {out("k"), div(out("x"), i64(2))}},
+                   make_shadow_proj()),
+               out("k"), {"l", "r"});
+  const bool join_shadow_having =
+      run_tree(LO::kJoin,
+               normalize::MakeUnaryLogicalNode(
+                   LE{.operation = LO::kAggregation,
+                      .predicate = gt0(div(out("x"), i64(2))),
+                      .target_list = {NamedExpression("k", out("k"))},
+                      .grouping_sets = {out("k")}},
+                   make_shadow_proj()),
+               out("k"), {"l", "r"});
+  const bool join_shadow_sel =
+      run_tree(LO::kJoin,
+               normalize::MakeUnaryLogicalNode(
+                   LE{.operation = LO::kSelection,
+                      .predicate = gt0(div(out("x"), i64(2)))},
+                   make_shadow_proj()),
+               out("k"), {"l", "r"});
+  const bool join_shadow_proj = run_tree(
+      LO::kJoin,
+      normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection,
+             .target_list = {NamedExpression("k", out("k")),
+                             NamedExpression("y", div(out("x"), i64(2)))}},
+          make_shadow_proj()),
+      out("k"), {"l", "r"});
+  const bool join_shadow_agg_target = run_tree(
+      LO::kJoin,
+      normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kAggregation,
+             .target_list = {
+                 NamedExpression("k", out("k")),
+                 NamedExpression("c", AggregateExpressionExp(
+                                          AT::kCount, div(out("x"), i64(2))))},
+             .grouping_sets = {out("k")}},
+          make_shadow_proj()),
+      out("k"), {"l", "r"});
+  const bool sibling_shadow = run_sibling(/*shadow=*/true);
+  const bool sibling_safe = run_sibling(/*shadow=*/false);
+  const bool semi_qual_over_proj_ok =
+      run_tree(LO::kSemiJoin,
+               normalize::MakeUnaryLogicalNode(
+                   LE{.operation = LO::kAggregation,
+                      .target_list = {NamedExpression("k", out("k"))},
+                      .grouping_sets = {out("k"), div(col("r", "x"), i64(2))}},
+                   normalize::MakeUnaryLogicalNode(
+                       LE{.operation = LO::kProjection,
+                          .target_list = {NamedExpression("k", col("r", "k")),
+                                          NamedExpression("x", col("r", "x"))}},
+                       make_scan("r"))),
+               out("k"), {"l", "r"});
+
+  SargSql sql;
+  sql.Exec("CREATE TABLE l (k INT64);");
+  sql.Exec("CREATE TABLE r (k INT64, v INT64);");
+  sql.Exec("INSERT INTO l VALUES (99);");
+  sql.Exec("INSERT INTO r VALUES (2, 0);");
+  const auto live = sql.TryQuery(
+      "SELECT l.k FROM l WHERE l.k = 99 AND "
+      "l.k IN (SELECT r.k FROM r GROUP BY r.k, 1 / r.v);");
+
+  for (const bool pushed :
+       {semi_unsafe_gkey, join_shadow_gkey, semi_shadow_gkey,
+        join_shadow_having, join_shadow_sel, join_shadow_proj,
+        join_shadow_agg_target, sibling_shadow}) {
+    EXPECT_FALSE(pushed);
+  }
+  EXPECT_TRUE(semi_safe_gkey);
+  EXPECT_TRUE(sibling_safe);
+  EXPECT_TRUE(semi_qual_over_proj_ok);
+  EXPECT_FALSE(live.HasValue());
+}
+
 }  // namespace
 }  // namespace tinylamb

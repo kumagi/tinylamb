@@ -11815,46 +11815,61 @@ TEST_F(OptimizerTest, Wave2CountToExistsSemiInPushAndMultiMinMax) {
   EXPECT_NE(bare_eq0_tree.root->expr.operation,
             cascades::LogicalOperator::kAntiJoin);
 
-  // 2. SemiJoin RHS predicate pushdown beneath GROUP BY (#inpush).
+  // 2. SemiJoin RHS predicate pushdown beneath GROUP BY (#inpush): AVG(INT64)
+  // never raises and pushes; SUM(INT64) can overflow on dropped unmatched
+  // groups and stays unpushed (matching LEFT/INNER joins in OPT-18).
   {
-    auto lc = std::make_unique<normalize::LogicalNode>();
-    lc->expr.operation = cascades::LogicalOperator::kScan;
-    lc->expr.table = "c";
-    lc->relations = {"c"};
-    lc->scan_filter =
-        BinaryExpressionExp(ColumnValueExp("c.id"), BinaryOperation::kLessThan,
-                            ConstantValueExp(Value(int64_t{10})));
-    auto ro = std::make_unique<normalize::LogicalNode>();
-    ro->expr.operation = cascades::LogicalOperator::kScan;
-    ro->expr.table = "o";
-    ro->relations = {"o"};
-    auto agg = normalize::MakeUnaryLogicalNode(
-        cascades::LogicalExpression{
-            .operation = cascades::LogicalOperator::kAggregation,
-            .target_list = {NamedExpression(
-                "s", AggregateExpressionExp(AggregationType::kSum,
-                                            ColumnValueExp("o.d"), false))},
-            .grouping_sets = {ColumnValueExp("o.cid")}},
-        std::move(ro));
-    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
-    kids.push_back(std::move(lc));
-    kids.push_back(std::move(agg));
-    normalize::LogicalTree tree{
-        .root = normalize::MakeLogicalNode(
-            cascades::LogicalExpression{
-                .operation = cascades::LogicalOperator::kSemiJoin,
-                .predicate = BinaryExpressionExp(ColumnValueExp("c.id"),
-                                                 BinaryOperation::kEquals,
-                                                 ColumnValueExp("o.cid"))},
-            std::move(kids), {"c", "o"}),
-        .context_memo = &memo};
+    const auto run_semi_agg = [&](AggregationType agg_type) {
+      auto lc = std::make_unique<normalize::LogicalNode>();
+      lc->expr.operation = cascades::LogicalOperator::kScan;
+      lc->expr.table = "c";
+      lc->relations = {"c"};
+      lc->scan_filter = BinaryExpressionExp(
+          ColumnValueExp("c.id"), BinaryOperation::kLessThan,
+          ConstantValueExp(Value(int64_t{10})));
+      auto ro = std::make_unique<normalize::LogicalNode>();
+      ro->expr.operation = cascades::LogicalOperator::kScan;
+      ro->expr.table = "o";
+      ro->relations = {"o"};
+      auto agg = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kAggregation,
+              .target_list = {NamedExpression(
+                  "s", AggregateExpressionExp(agg_type, ColumnValueExp("o.d"),
+                                              false))},
+              .grouping_sets = {ColumnValueExp("o.cid")}},
+          std::move(ro));
+      std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+      kids.push_back(std::move(lc));
+      kids.push_back(std::move(agg));
+      normalize::LogicalTree tree{
+          .root = normalize::MakeLogicalNode(
+              cascades::LogicalExpression{
+                  .operation = cascades::LogicalOperator::kSemiJoin,
+                  .predicate = BinaryExpressionExp(ColumnValueExp("c.id"),
+                                                   BinaryOperation::kEquals,
+                                                   ColumnValueExp("o.cid"))},
+              std::move(kids), {"c", "o"}),
+          .context_memo = &memo};
 
-    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(tree).GetStatus());
+      EXPECT_EQ(normalize::NormalizeLogicalTree(tree).GetStatus(),
+                Status::kSuccess);
+      return tree;
+    };
 
-    ASSERT_EQ(tree.root->expr.operation, cascades::LogicalOperator::kSemiJoin);
-    ASSERT_EQ(tree.root->kids[1]->expr.operation,
+    const auto avg_tree = run_semi_agg(AggregationType::kAvg);
+    const auto sum_tree = run_semi_agg(AggregationType::kSum);
+
+    ASSERT_EQ(avg_tree.root->expr.operation,
+              cascades::LogicalOperator::kSemiJoin);
+    ASSERT_EQ(avg_tree.root->kids[1]->expr.operation,
               cascades::LogicalOperator::kAggregation);
-    EXPECT_NE(tree.root->kids[1]->kids[0]->scan_filter, nullptr);
+    EXPECT_NE(avg_tree.root->kids[1]->kids[0]->scan_filter, nullptr);
+    ASSERT_EQ(sum_tree.root->expr.operation,
+              cascades::LogicalOperator::kSemiJoin);
+    ASSERT_EQ(sum_tree.root->kids[1]->expr.operation,
+              cascades::LogicalOperator::kAggregation);
+    EXPECT_EQ(sum_tree.root->kids[1]->kids[0]->scan_filter, nullptr);
   }
 
   // 3. Independent MIN(d), MAX(d) probes (#multimin).
