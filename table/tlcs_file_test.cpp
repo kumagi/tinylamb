@@ -10874,74 +10874,105 @@ TEST(TlcsFileTest,
 }
 
 #ifdef __linux__
-TEST(TlcsFileTest, RssPressureReclaimSkipsHotMmapAfterColderFileRelievesRss) {
-  ScopedEnvVar uncompressed("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
-  ScopedEnvVar no_stream_cache("TINYLAMB_DISABLE_TLCS_STREAM_CACHE", "1");
-  TlcsBudgetResetGuard budget_guard;
-  auto& budget = ProcessMemoryBudget::Global();
-  const Schema schema("rss_pair", {Column("id", ValueType::kInt64),
-                                   Column("payload", ValueType::kVarChar)});
-  const std::string prefix = "tlcs_rss_pair_" + RandomString();
-  const std::string path_cold = prefix + ".cold.tlcs";
-  const std::string path_hot = prefix + ".hot.tlcs";
-  const ScopeExit cleanup([&] {
-    RemovePinTestTlcs(prefix, path_cold);
-    std::error_code ec;
-    std::filesystem::remove(path_hot, ec);
-  });
-  constexpr uint32_t kRows = 16000;
+TlcsImportSource MakeIncompressibleRssSource(size_t blocks, uint32_t rows) {
   constexpr size_t kPayloadLen = 1500;
-  constexpr size_t kTotalBytes = size_t{kRows} * kPayloadLen;
-  static_assert(kTotalBytes % sizeof(uint64_t) == 0);
-  // Fill with distinct high-entropy ASCII bytes (`0x41..0x60`) so >255 unique
-  // strings bypass kNarrowDict even when TINYLAMB_DISABLE_TLCS_COMPRESSION=1.
-  TlcsImportSource src{
-      .blocks = 1, .workers = 1, .read = [&](size_t, ImportBlock& block) {
-        block.rows = kRows;
+  return TlcsImportSource{
+      .blocks = blocks,
+      .workers = 1,
+      .read = [rows](size_t blk_idx, ImportBlock& block) {
+        const size_t total_bytes = size_t{rows} * kPayloadLen;
+        const uint64_t blk_salt =
+            (uint64_t{blk_idx} + 1ULL) * 0xD1B54A32D192ED03ULL;
+        block.rows = rows;
         block.columns.assign(2, ImportColumn{});
-        block.columns[0].words.resize(kRows);
+        block.columns[0].words.resize(rows);
         std::iota(block.columns[0].words.begin(), block.columns[0].words.end(),
                   int64_t{0});
-        block.columns[1].bytes.resize(kTotalBytes);
-        for (size_t off = 0, step = 1; off < kTotalBytes;
+        // Distinct high-entropy ASCII bytes (`0x41..0x60`) so >255 unique
+        // strings bypass kNarrowDict even under disabled compression.
+        block.columns[1].bytes.resize(total_bytes);
+        for (size_t off = 0, step = 1; off < total_bytes;
              off += sizeof(uint64_t), ++step) {
           const uint64_t word =
               0x4141414141414141ULL +
-              (SplitMix64Finalizer(step * 0x9E3779B97F4A7C15ULL) &
+              (SplitMix64Finalizer(blk_salt ^ (step * 0x9E3779B97F4A7C15ULL)) &
                0x1F1F1F1F1F1F1F1FULL);
           std::memcpy(block.columns[1].bytes.data() + off, &word,
                       sizeof(uint64_t));
         }
-        block.columns[1].ends.resize(kRows);
-        for (uint32_t r = 0; r < kRows; ++r) {
+        block.columns[1].ends.resize(rows);
+        for (uint32_t r = 0; r < rows; ++r) {
           block.columns[1].ends[r] =
               static_cast<uint32_t>(size_t{r + 1} * kPayloadLen);
         }
         return Status::kSuccess;
       }};
+}
+
+uint64_t FaultAllMmapPages(const platform::MemoryMap& mp) {
+  uint64_t sum = 0;
+  const volatile uint8_t* p = mp.Data();
+  for (size_t off = 0; off < mp.Size(); off += 4096) {
+    sum += p[off];
+  }
+  return sum;
+}
+
+TEST(TlcsFileTest, RssPressureReclaimSkipsHotMmapAfterColderFileRelievesRss) {
+  ScopedEnvVar uncompressed("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+  ScopedEnvVar no_stream_cache("TINYLAMB_DISABLE_TLCS_STREAM_CACHE", "1");
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  constexpr size_t kSetupLimit = size_t{2} << 30;
+  constexpr size_t kSetupStorage = size_t{256} << 20;
+  constexpr size_t kSetupCol = size_t{512} << 20;
+  constexpr uint32_t kRowsPerBlock = 16000;
+  constexpr size_t kBlockBytes = size_t{kRowsPerBlock} * 1500U;
+  static_assert(kBlockBytes % sizeof(uint64_t) == 0);
+  const Schema schema("rss_pair", {Column("id", ValueType::kInt64),
+                                   Column("payload", ValueType::kVarChar)});
+  const std::string prefix = "tlcs_rss_pair_" + RandomString();
+  const std::string prefix_cold = prefix + "_cold";
+  const std::string prefix_hot = prefix + "_hot";
+  const std::string path_cold = prefix + ".cold.tlcs";
+  const std::string path_hot = prefix + ".hot.tlcs";
+  const ScopeExit cleanup([&] {
+    RemovePinTestTlcs(prefix_cold, path_cold);
+    RemovePinTestTlcs(prefix_hot, path_hot);
+  });
+  (void)platform::ReleaseFreeHeapToOs();
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
+                      /*check_rss_pressure=*/true);
+  const uint64_t rss_probe = budget.SampledRssBytes(true);
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
+                      /*check_rss_pressure=*/false);
+  // Size f_cold so advising it alone clears stop_rss = RssWarn - Limit/8.
+  const size_t cold_target =
+      std::clamp<size_t>(((rss_probe + kBlockBytes) / 6U) + (size_t{24} << 20),
+                         kBlockBytes, size_t{144} << 20);
+  const size_t cold_blocks = (cold_target + kBlockBytes - 1U) / kBlockBytes;
   bool balanced = false;
   std::string written_path;
-  ASSERT_NO_FATAL_FAILURE(
-      WriteParallelImportFile(prefix, src, schema, &written_path, &balanced));
+  ASSERT_NO_FATAL_FAILURE(WriteParallelImportFile(
+      prefix_cold, MakeIncompressibleRssSource(cold_blocks, kRowsPerBlock),
+      schema, &written_path, &balanced));
   ASSERT_TRUE(balanced);
   std::filesystem::rename(written_path, path_cold);
-  std::filesystem::copy_file(path_cold, path_hot);
-  ASSERT_GE(std::filesystem::file_size(path_cold), size_t{20} << 20);
+  ASSERT_NO_FATAL_FAILURE(WriteParallelImportFile(
+      prefix_hot, MakeIncompressibleRssSource(1, kRowsPerBlock), schema,
+      &written_path, &balanced));
+  ASSERT_TRUE(balanced);
+  std::filesystem::rename(written_path, path_hot);
+  ASSERT_GE(std::filesystem::file_size(path_cold),
+            cold_blocks * (size_t{20} << 20));
+  ASSERT_GE(std::filesystem::file_size(path_hot), size_t{20} << 20);
   (void)platform::ReleaseFreeHeapToOs();
-  budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{128} << 20,
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
                       /*check_rss_pressure=*/true);
   const uint64_t rss_before = budget.SampledRssBytes(true);
-  budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{128} << 20,
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
                       /*check_rss_pressure=*/false);
   const size_t columnar_before = budget.ColumnarUsed();
-  auto fault_all = [](const platform::MemoryMap& mp) -> uint64_t {
-    uint64_t sum = 0;
-    const volatile uint8_t* p = mp.Data();
-    for (size_t off = 0; off < mp.Size(); off += 4096) {
-      sum += p[off];
-    }
-    return sum;
-  };
   const std::array<slot_t, 1> col0{0};
   TlcsFile::DecodedBlock blk;
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f_cold,
@@ -10953,11 +10984,11 @@ TEST(TlcsFileTest, RssPressureReclaimSkipsHotMmapAfterColderFileRelievesRss) {
   ASSERT_NE(ctx_cold.mmap_pin, nullptr);
   (void)f_cold->EvictDecodedCacheForTest(SIZE_MAX);
   ASSERT_TRUE(f_cold->HasResidentMmapForTest());
-  ASSERT_GT(fault_all(*ctx_cold.mmap_pin), 0U);
-  budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{128} << 20,
+  ASSERT_GT(FaultAllMmapPages(*ctx_cold.mmap_pin), 0U);
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
                       /*check_rss_pressure=*/true);
   const uint64_t rss_after_cold = budget.SampledRssBytes(true);
-  budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{128} << 20,
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
                       /*check_rss_pressure=*/false);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f_hot,
                         TlcsFile::Open(path_hot, schema));
@@ -10968,36 +10999,160 @@ TEST(TlcsFileTest, RssPressureReclaimSkipsHotMmapAfterColderFileRelievesRss) {
   ASSERT_NE(ctx_hot.mmap_pin, nullptr);
   (void)f_hot->EvictDecodedCacheForTest(SIZE_MAX);
   ASSERT_TRUE(f_hot->HasResidentMmapForTest());
-  ASSERT_GT(fault_all(*ctx_hot.mmap_pin), 0U);
+  ASSERT_GT(FaultAllMmapPages(*ctx_hot.mmap_pin), 0U);
   ASSERT_SUCCESS(f_hot->DecodeBlockColumnsWithOptions(
       0, col0, schema, &blk, true, nullptr, {}, false, {}, true, &ctx_hot));
-  budget.ResetForTest(size_t{512} << 20, size_t{128} << 20, size_t{128} << 20,
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
                       /*check_rss_pressure=*/true);
   const uint64_t rss_after_both = budget.SampledRssBytes(true);
   constexpr uint64_t kMinRise = uint64_t{12} << 20;
   if (rss_before > 0 && rss_after_cold > rss_before + kMinRise &&
       rss_after_both > rss_after_cold + kMinRise) {
+    const uint64_t hot_drop = rss_after_both - rss_after_cold;
     const size_t target_warn =
         static_cast<size_t>(rss_after_both - (uint64_t{4} << 20));
     const size_t tight_limit = (target_warn / 7U) * 8U;
     budget.ResetForTest(tight_limit, tight_limit / 4U, tight_limit / 2U,
                         /*check_rss_pressure=*/true);
-    ASSERT_LT(budget.RssWarnLimit(), rss_after_both);
+    const size_t rss_warn = budget.RssWarnLimit();
+    ASSERT_LT(rss_warn, rss_after_both);
+    const size_t deficit =
+        static_cast<size_t>(rss_after_both - rss_warn) + (24U << 10);
+    const size_t margin = std::max(deficit, budget.Limit() / 8U);
+    const size_t stop_rss = rss_warn > margin ? rss_warn - margin : 0;
+    if (rss_before + hot_drop + (uint64_t{4} << 20) <= stop_rss) {
+      const bool ok = budget.TryReserveWithReclaim(
+          MemoryPoolKind::kColumnar, 24U << 10, MemoryReservePriority::kHigh);
+      const uint64_t rss_after_reclaim = budget.SampledRssBytes(true);
+      if (ok) {
+        budget.Release(MemoryPoolKind::kColumnar, 24U << 10,
+                       MemoryReservePriority::kHigh);
+      }
 
-    const bool ok = budget.TryReserveWithReclaim(
-        MemoryPoolKind::kColumnar, 24U << 10, MemoryReservePriority::kHigh);
-    const uint64_t rss_after_reclaim = budget.SampledRssBytes(true);
-    if (ok) {
-      budget.Release(MemoryPoolKind::kColumnar, 24U << 10,
-                     MemoryReservePriority::kHigh);
+      EXPECT_TRUE(ok);
+      EXPECT_TRUE(f_cold->HasResidentMmapForTest());
+      EXPECT_TRUE(f_hot->HasResidentMmapForTest());
+      EXPECT_LE(rss_after_reclaim, stop_rss);
+      // Colder file alone cleared stop_rss; hotter file stayed resident.
+      EXPECT_GE(rss_after_reclaim, rss_before + (uint64_t{10} << 20));
     }
+  }
+  ctx_cold = {};
+  ctx_hot = {};
+  blk = {};
+  f_cold.reset();
+  f_hot.reset();
+  EXPECT_EQ(budget.ColumnarUsed(), columnar_before);
+}
 
-    EXPECT_TRUE(ok);
-    EXPECT_TRUE(f_cold->HasResidentMmapForTest());
-    EXPECT_TRUE(f_hot->HasResidentMmapForTest());
-    EXPECT_LT(rss_after_reclaim + (uint64_t{8} << 20), rss_after_both);
-    // Colder file alone cleared RSS pressure; hotter file stayed resident.
-    EXPECT_GE(rss_after_reclaim, rss_before + (uint64_t{10} << 20));
+TEST(TlcsFileTest, RssPressureReclaimAdvisesHotMmapAboveStopMargin) {
+  ScopedEnvVar uncompressed("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+  ScopedEnvVar no_stream_cache("TINYLAMB_DISABLE_TLCS_STREAM_CACHE", "1");
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  constexpr size_t kSetupLimit = size_t{2} << 30;
+  constexpr size_t kSetupStorage = size_t{256} << 20;
+  constexpr size_t kSetupCol = size_t{512} << 20;
+  const Schema schema("rss_margin", {Column("id", ValueType::kInt64),
+                                     Column("payload", ValueType::kVarChar)});
+  const std::string prefix = "tlcs_rss_margin_" + RandomString();
+  const std::string prefix_cold = prefix + "_cold";
+  const std::string prefix_hot = prefix + "_hot";
+  const std::string path_cold = prefix + ".cold.tlcs";
+  const std::string path_hot = prefix + ".hot.tlcs";
+  const ScopeExit cleanup([&] {
+    RemovePinTestTlcs(prefix_cold, path_cold);
+    RemovePinTestTlcs(prefix_hot, path_hot);
+  });
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
+                      /*check_rss_pressure=*/false);
+  bool balanced = false;
+  std::string written_path;
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(prefix_cold, MakeIncompressibleRssSource(1, 8000),
+                              schema, &written_path, &balanced));
+  ASSERT_TRUE(balanced);
+  std::filesystem::rename(written_path, path_cold);
+  ASSERT_NO_FATAL_FAILURE(
+      WriteParallelImportFile(prefix_hot, MakeIncompressibleRssSource(6, 16000),
+                              schema, &written_path, &balanced));
+  ASSERT_TRUE(balanced);
+  std::filesystem::rename(written_path, path_hot);
+  ASSERT_GE(std::filesystem::file_size(path_cold), size_t{10} << 20);
+  ASSERT_GE(std::filesystem::file_size(path_hot), size_t{120} << 20);
+  (void)platform::ReleaseFreeHeapToOs();
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
+                      /*check_rss_pressure=*/true);
+  const uint64_t rss_before = budget.SampledRssBytes(true);
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
+                      /*check_rss_pressure=*/false);
+  const size_t columnar_before = budget.ColumnarUsed();
+  const std::array<slot_t, 1> col0{0};
+  TlcsFile::DecodedBlock blk;
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f_cold,
+                        TlcsFile::Open(path_cold, schema));
+  ASSERT_TRUE(f_cold->HasResidentMmapForTest());
+  TlcsFile::MmapReadContext ctx_cold;
+  ASSERT_SUCCESS(f_cold->DecodeBlockColumnsWithOptions(
+      0, col0, schema, &blk, true, nullptr, {}, false, {}, true, &ctx_cold));
+  ASSERT_NE(ctx_cold.mmap_pin, nullptr);
+  (void)f_cold->EvictDecodedCacheForTest(SIZE_MAX);
+  ASSERT_GT(FaultAllMmapPages(*ctx_cold.mmap_pin), 0U);
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
+                      /*check_rss_pressure=*/true);
+  const uint64_t rss_after_cold = budget.SampledRssBytes(true);
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
+                      /*check_rss_pressure=*/false);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, f_hot,
+                        TlcsFile::Open(path_hot, schema));
+  ASSERT_TRUE(f_hot->HasResidentMmapForTest());
+  TlcsFile::MmapReadContext ctx_hot;
+  ASSERT_SUCCESS(f_hot->DecodeBlockColumnsWithOptions(
+      0, col0, schema, &blk, true, nullptr, {}, false, {}, true, &ctx_hot));
+  ASSERT_NE(ctx_hot.mmap_pin, nullptr);
+  (void)f_hot->EvictDecodedCacheForTest(SIZE_MAX);
+  ASSERT_GT(FaultAllMmapPages(*ctx_hot.mmap_pin), 0U);
+  ASSERT_SUCCESS(f_hot->DecodeBlockColumnsWithOptions(
+      0, col0, schema, &blk, true, nullptr, {}, false, {}, true, &ctx_hot));
+  budget.ResetForTest(kSetupLimit, kSetupStorage, kSetupCol,
+                      /*check_rss_pressure=*/true);
+  const uint64_t rss_after_both = budget.SampledRssBytes(true);
+  if (rss_before > 0 && rss_after_cold > rss_before + (uint64_t{8} << 20) &&
+      rss_after_both > rss_after_cold + (uint64_t{80} << 20)) {
+    const uint64_t hot_drop = rss_after_both - rss_after_cold;
+    const size_t target_warn =
+        static_cast<size_t>(rss_after_both - (uint64_t{2} << 20));
+    const size_t tight_limit = (target_warn / 7U) * 8U;
+    budget.ResetForTest(tight_limit, tight_limit / 4U, tight_limit / 2U,
+                        /*check_rss_pressure=*/true);
+    const size_t rss_warn = budget.RssWarnLimit();
+    ASSERT_LT(rss_warn, rss_after_both);
+    const size_t deficit =
+        static_cast<size_t>(rss_after_both - rss_warn) + (24U << 10);
+    const size_t margin = std::max(deficit, budget.Limit() / 8U);
+    const size_t stop_rss = rss_warn > margin ? rss_warn - margin : 0;
+    const uint64_t after_cold_only = rss_before + hot_drop;
+    if (rss_warn > deficit &&
+        after_cold_only + (uint64_t{4} << 20) < rss_warn - deficit &&
+        after_cold_only > stop_rss + (uint64_t{8} << 20)) {
+      const bool ok = budget.TryReserveWithReclaim(
+          MemoryPoolKind::kColumnar, 24U << 10, MemoryReservePriority::kHigh);
+      const uint64_t rss_after_reclaim = budget.SampledRssBytes(true);
+      if (ok) {
+        budget.Release(MemoryPoolKind::kColumnar, 24U << 10,
+                       MemoryReservePriority::kHigh);
+      }
+
+      EXPECT_TRUE(ok);
+      EXPECT_TRUE(f_cold->HasResidentMmapForTest());
+      EXPECT_TRUE(f_hot->HasResidentMmapForTest());
+      if (rss_before + (uint64_t{4} << 20) <= stop_rss) {
+        EXPECT_LE(rss_after_reclaim, stop_rss);
+      }
+      // Colder file cleared RssWarnLimit but remained above stop_rss, so
+      // hotter file was also advised.
+      EXPECT_LT(rss_after_reclaim, rss_before + (hot_drop / 2U));
+    }
   }
   ctx_cold = {};
   ctx_hot = {};

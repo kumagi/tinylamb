@@ -4539,15 +4539,16 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     } else if (snap != nullptr) {
       // AdviseDontNeed reports 0 tracked bytes, so InvokeReclaimStage keeps
       // walking newer (hotter) files after a colder file already relieved RSS.
-      // Re-sample live RSS before purging this mapping so actively scanned
-      // tables retain their resident pages once RssWarnLimit headroom holds.
+      // Re-sample live RSS and stop advising hotter mappings only once RSS
+      // drops below RssWarnLimit minus a headroom margin (`max(target, lim/8)`)
+      // so subsequent untracked faults/spikes do not immediately breach Limit.
       const auto& budget = Budget::Global();
       const size_t rss_warn = budget.RssWarnLimit();
+      const size_t margin = std::max(target_bytes, budget.Limit() / 8);
+      const size_t stop_rss = rss_warn > margin ? rss_warn - margin : 0;
       const uint64_t live_rss =
-          (rss_warn > 0 && target_bytes <= rss_warn)
-              ? budget.SampledRssBytes(/*force_refresh=*/true)
-              : 0;
-      if (live_rss == 0 || live_rss > rss_warn - target_bytes) {
+          stop_rss > 0 ? budget.SampledRssBytes(/*force_refresh=*/true) : 0;
+      if (live_rss == 0 || live_rss > stop_rss) {
         snap->AdviseDontNeed(0, snap->Size());
       }
     }
