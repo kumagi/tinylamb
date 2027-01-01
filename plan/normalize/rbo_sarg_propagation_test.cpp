@@ -5913,3 +5913,141 @@ TEST(RboSargPropagationTest, EquiFilterPropagationChecksCrossedGroupingKeys) {
 
 }  // namespace
 }  // namespace tinylamb
+
+namespace tinylamb {
+namespace {
+
+// A may-throw CTE body whose comparison, boolean operator, IN, or CASE mixes
+// operand types raises at runtime ("type mismatch", a collation conflict, "AND
+// requires BOOL operands", a CASE result coercion), so Step 4 must keep every
+// group evaluated; same-typed operands stay pushable.
+TEST(RboSargPropagationTest, CteDisjPushChecksOperandTypesInHardThrowGate) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using AT = AggregationType;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  const auto run_case = [](Expression expr, bool is_agg) {
+    cascades::Memo memo;
+    Column ci_col(ColumnName("p", "ci"), ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Column bin_col(ColumnName("p", "bin"), ValueType::kVarChar);
+    bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+    Column flag_col(ColumnName("p", "flag"), ValueType::kInt64);
+    flag_col.SetBool(true);
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "i"), ValueType::kInt64),
+                            Column(ColumnName("p", "v"), ValueType::kInt64),
+                            Column(ColumnName("p", "s"), ValueType::kVarChar),
+                            Column(ColumnName("p", "d"), ValueType::kDate),
+                            ci_col, bin_col, flag_col});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+
+    NodePtr body = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "p"}, {}, {"p"});
+    NamedExpression total("total", std::move(expr));
+    if (is_agg) {
+      body = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kAggregation,
+             .target_list = {
+                 NamedExpression("k", ColumnValueExp(ColumnName("p", "k"))),
+                 NamedExpression("__gw_agg_0", total.expression)},
+             .grouping_sets = {ColumnValueExp(ColumnName("p", "k"))}},
+          std::move(body));
+      total = NamedExpression("total",
+                              ColumnValueExp(ColumnName("", "__gw_agg_0")));
+    }
+    body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("k", ColumnValueExp(ColumnName("p", "k"))),
+               std::move(total)}},
+        std::move(body));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(body));
+    std::vector<NodePtr> jkids;
+    for (const auto& [alias, key] :
+         {std::pair{"c1", int64_t{1}}, std::pair{"c2", int64_t{2}}}) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "c",
+                                                .cte_id = cid},
+                                             {}, {alias});
+      c->scan_filter =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(alias, "k")),
+                              BO::kEquals, ConstantValueExp(Value(key)));
+      jkids.push_back(std::move(c));
+    }
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "total")), BO::kLessThan,
+               ColumnValueExp(ColumnName("c2", "total"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    return (tree.root->rbo_flags & normalize::kRboCteDisjPushed) != 0;
+  };
+  const auto col = [](const char* name) {
+    return ColumnValueExp(ColumnName("p", name));
+  };
+  const auto mx = [&](const char* name) {
+    return AggregateExpressionExp(AT::kMax, col(name));
+  };
+  const auto str = [](const char* s) { return ConstantValueExp(Value(s)); };
+
+  const bool max_i_eq_s = run_case(
+      BinaryExpressionExp(mx("i"), BO::kEquals, mx("s")), /*is_agg=*/true);
+  const bool not_max_i =
+      run_case(UnaryExpressionExp(mx("i"), UnaryOperation::kNot), true);
+  const bool max_i_and_true = run_case(
+      BinaryExpressionExp(mx("i"), BO::kAnd, ConstantValueExp(Value(true))),
+      true);
+  const bool max_ci_eq_bin = run_case(
+      BinaryExpressionExp(mx("ci"), BO::kEquals, mx("bin")), /*is_agg=*/true);
+  const bool max_i_in_str =
+      run_case(InExpressionExp(mx("i"), {str("a"), str("b")}), true);
+  const bool case_d_else_s = run_case(
+      CaseExpressionExp({{mx("flag"), mx("d")}}, mx("s")), /*is_agg=*/true);
+  const bool case_non_bool_when = run_case(
+      CaseExpressionExp({{mx("i"), mx("v")}}, mx("i")), /*is_agg=*/true);
+  const bool row_i_lt_s =
+      run_case(BinaryExpressionExp(col("i"), BO::kLessThan, col("s")), false);
+  const bool row_d_eq_s =
+      run_case(BinaryExpressionExp(col("d"), BO::kEquals, col("s")), false);
+  const bool max_i_eq_v = run_case(
+      BinaryExpressionExp(mx("i"), BO::kEquals, mx("v")), /*is_agg=*/true);
+  const bool not_max_flag =
+      run_case(UnaryExpressionExp(mx("flag"), UnaryOperation::kNot), true);
+
+  for (const bool pushed :
+       {max_i_eq_s, not_max_i, max_i_and_true, max_ci_eq_bin, max_i_in_str,
+        case_d_else_s, case_non_bool_when, row_i_lt_s, row_d_eq_s}) {
+    EXPECT_FALSE(pushed);
+  }
+  EXPECT_TRUE(max_i_eq_v);
+  EXPECT_TRUE(not_max_flag);
+}
+
+}  // namespace
+}  // namespace tinylamb

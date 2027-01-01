@@ -14182,14 +14182,46 @@ bool TryUnwrapSingleRefCteConsumer(const Memo& m,
   return true;
 }
 
-// Static scalar type the hard-throw gate needs to classify arithmetic and
-// aggregates; `type == kNull` is an untyped NULL literal.
+// Static scalar type the hard-throw gate needs to classify arithmetic,
+// aggregates, comparisons and boolean operators; `type == kNull` is an untyped
+// NULL literal. `collation` is the VARCHAR collation tag (0 none, 1 binary,
+// 2 und:ci); `is_json` marks a JSON-tagged VARCHAR literal (a column schema
+// cannot record JSON, matching the planner's SafePlannerExpression typing).
 struct CteArgType {
   VT type{VT::kNull};
   bool is_unsigned{false};
   bool is_bool{false};
   bool is_container{false};
+  uint8_t collation{0};
+  bool is_json{false};
 };
+
+// Comparison operands the engine compares without raising: mirrors the
+// SafePlannerExpression `comparable` rule (plan/cascades.cpp) — numbers with
+// numbers, or one matching scalar type, with no JSON and no two different
+// explicit collations ("Collation conflict between comparison operands").
+bool CteArgsComparable(const CteArgType& a, const CteArgType& b) {
+  constexpr auto kMaxCollation =
+      static_cast<uint8_t>(Collation::kCaseInsensitive);
+  if (a.is_json || b.is_json || a.is_container || b.is_container ||
+      a.collation > kMaxCollation || b.collation > kMaxCollation ||
+      (a.collation != 0 && b.collation != 0 && a.collation != b.collation)) {
+    return false;
+  }
+  const auto is_num = [](VT t) {
+    return rd::OneOf(t, VT::kInt64, VT::kDouble, VT::kNumeric);
+  };
+  return a.type == VT::kNull || b.type == VT::kNull ||
+         (is_num(a.type) && is_num(b.type)) ||
+         (a.type == b.type &&
+          (a.type != VT::kDate || (!a.is_unsigned && !b.is_unsigned)) &&
+          rd::OneOf(a.type, VT::kDate, VT::kTimestamp, VT::kDatetime, VT::kTime,
+                    VT::kInterval, VT::kBytes, VT::kVarChar));
+}
+
+bool IsBoolOrNullArg(const std::optional<CteArgType>& t) {
+  return t.has_value() && (t->is_bool || t->type == VT::kNull);
+}
 
 bool IsSignedNumberArg(const CteArgType& t) {
   return (t.type == VT::kInt64 && !t.is_unsigned && !t.is_bool) ||
@@ -14213,7 +14245,8 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
     }
     if (acc && acc->type != VT::kNull &&
         (acc->type != t->type || acc->is_unsigned != t->is_unsigned ||
-         acc->is_bool != t->is_bool || acc->is_container != t->is_container)) {
+         acc->is_bool != t->is_bool || acc->is_container != t->is_container ||
+         acc->collation != t->collation || acc->is_json != t->is_json)) {
       return false;
     }
     acc = t;
@@ -14225,10 +14258,17 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
       if (v.IsNull()) {
         return CteArgType{};
       }
-      return CteArgType{.type = v.type,
-                        .is_unsigned = v.IsUnsigned(),
-                        .is_bool = v.type == VT::kInt64 && v.Collation() == 4,
-                        .is_container = v.IsArray() || v.IsStruct()};
+      if (v.IsVector()) {
+        return std::nullopt;
+      }
+      return CteArgType{
+          .type = v.type,
+          .is_unsigned = v.IsUnsigned(),
+          .is_bool = v.type == VT::kInt64 && v.Collation() == 4,
+          .is_container = v.IsArray() || v.IsStruct(),
+          .collation = static_cast<uint8_t>(
+              v.type == VT::kVarChar && !v.IsJson() ? v.Collation() : 0U),
+          .is_json = v.IsJson()};
     }
     case TT::kColumnValue: {
       const Column* cm = rd::LookupMemoCol(m, rd::ColOf(e));
@@ -14239,7 +14279,53 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
           .type = cm->Type(),
           .is_unsigned = cm->IsUnsigned(),
           .is_bool = cm->IsBool(),
-          .is_container = rd::OneOf(cm->Type(), VT::kArray, VT::kStruct)};
+          .is_container = rd::OneOf(cm->Type(), VT::kArray, VT::kStruct),
+          .collation = static_cast<uint8_t>(
+              cm->Type() == VT::kVarChar ? cm->GetCollation() : 0U)};
+    }
+    case TT::kAggregateExp: {
+      // Result types of the aggregates the hard-throw gate admits; grouped
+      // modifiers and partial states (BYTES) stay unproven.
+      const auto& a = e->AsAggregateExpression();
+      if (a.NeedsGroupContext() || a.HasInnerGroupBy() ||
+          a.GetPartialMode() != PartialAggMode::kNone || !a.Child()) {
+        return std::nullopt;
+      }
+      const bool star =
+          rd::IsCol(a.Child()) && rd::ColOf(a.Child()).name == "*";
+      if (rd::OneOf(a.GetType(), AT::kCount, AT::kCountIf)) {
+        return CteArgType{.type = VT::kInt64};
+      }
+      if (star) {
+        return std::nullopt;
+      }
+      const auto ct = CteExprArgType(m, a.Child(), depth + 1);
+      if (!ct) {
+        return std::nullopt;
+      }
+      switch (a.GetType()) {
+        case AT::kMin:
+        case AT::kMax:
+        case AT::kAnyValue:
+          return ct;
+        case AT::kLogicalAnd:
+        case AT::kLogicalOr:
+          return CteArgType{.type = VT::kInt64, .is_bool = true};
+        case AT::kSum:
+        case AT::kAvg:
+          if (ct->type == VT::kDouble ||
+              (a.GetType() == AT::kAvg && ct->type == VT::kInt64 &&
+               !ct->is_unsigned && !ct->is_bool)) {
+            return CteArgType{.type = VT::kDouble};
+          }
+          if (a.GetType() == AT::kSum && ct->type == VT::kInt64 &&
+              !ct->is_unsigned && !ct->is_bool) {
+            return CteArgType{.type = VT::kInt64};
+          }
+          return std::nullopt;
+        default:
+          return std::nullopt;
+      }
     }
     case TT::kUnaryExp: {
       const UO op = e->AsUnaryExpression().Op();
@@ -14301,6 +14387,17 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
     default:
       return std::nullopt;
   }
+}
+
+// An AND/OR/NOT operand or CASE WHEN condition the engine accepts as BOOL
+// (IsValidBoolOperand): a proven BOOL/NULL expression or an INT64 0/1 literal.
+bool CteBoolOperand(const Memo& m, const Expr& e) {
+  if (rd::IsConst(e)) {
+    const Value& v = rd::ValOf(e);
+    return v.IsNull() || (v.type == VT::kInt64 && !v.IsUnsigned() &&
+                          (v.value.int_value == 0 || v.value.int_value == 1));
+  }
+  return IsBoolOrNullArg(CteExprArgType(m, e));
 }
 
 // ---------------------------------------------------------------------------
@@ -14741,6 +14838,20 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
                           BO::kDivide) ||
                !ProvenNoOverflow(m, e, proof);
       }
+      if (rd::OneOf(op, BO::kAnd, BO::kOr)) {
+        // "AND/OR requires BOOL operands" (NeedsBooleanRight).
+        if (!CteBoolOperand(m, b.Left()) || !CteBoolOperand(m, b.Right())) {
+          return true;
+        }
+      } else if (ok_op) {
+        // Cross-type operands raise "type mismatch" and two different
+        // collations raise a collation conflict.
+        const auto lt = CteExprArgType(m, b.Left());
+        const auto rt = CteExprArgType(m, b.Right());
+        if (!lt || !rt || !CteArgsComparable(*lt, *rt)) {
+          return true;
+        }
+      }
       return hard(b.Left()) || hard(b.Right());
     }
     case TT::kUnaryExp: {
@@ -14749,6 +14860,7 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
         return !ProvenNoOverflow(m, e, proof);
       }
       return !rd::OneOf(u.Op(), UO::kNot, UO::kIsNull, UO::kIsNotNull) ||
+             (u.Op() == UO::kNot && !CteBoolOperand(m, u.Child())) ||
              hard(u.Child());
     }
     case TT::kAggregateExp: {
@@ -14826,16 +14938,31 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
       return false;
     }
     case TT::kCaseExp: {
+      // WHEN conditions must be BOOL, and the THEN/ELSE values must share one
+      // type so no branch needs a (possibly raising) result coercion.
       const auto& c = e->AsCaseExpression();
+      if (!CteExprArgType(m, e).has_value()) {
+        return true;
+      }
       for (const auto& [cond, val] : c.when_clauses_) {
-        if (hard(cond) || hard(val)) {
+        if (!CteBoolOperand(m, cond) || hard(cond) || hard(val)) {
           return true;
         }
       }
       return hard(c.else_clause_);
     }
-    case TT::kInExp:
+    case TT::kInExp: {
+      // Every list item is compared with the probe value.
+      const auto& in = e->AsInExpression();
+      const auto ct = CteExprArgType(m, in.child_);
+      if (!ct || !rg::all_of(in.list_, [&](const Expr& item) {
+            const auto it = CteExprArgType(m, item);
+            return it.has_value() && CteArgsComparable(*ct, *it);
+          })) {
+        return true;
+      }
       return rg::any_of(ExpressionChildren(e), hard);
+    }
     default:
       return true;
   }
