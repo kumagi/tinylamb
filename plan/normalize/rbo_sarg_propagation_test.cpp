@@ -29,6 +29,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades.hpp"
+#include "plan/empty_plan.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/rbo_passes.hpp"
 #include "query/sql_engine.hpp"
@@ -7034,6 +7035,191 @@ TEST(RboSargPropagationTest,
   EXPECT_TRUE(sibling_safe);
   EXPECT_TRUE(semi_qual_over_proj_ok);
   EXPECT_FALSE(live.HasValue());
+}
+
+TEST(RboSargPropagationTest, CteDisjPushAlignsAggregateAndDistinctScopeGuards) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using AT = AggregationType;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  const auto col = [](const char* name) {
+    return ColumnValueExp(ColumnName("p", name));
+  };
+  const auto out = [](const char* name) {
+    return ColumnValueExp(ColumnName("", name));
+  };
+  const auto one = [] { return ConstantValueExp(Value(int64_t{1})); };
+  const auto gt0 = [](Expression e) {
+    return BinaryExpressionExp(std::move(e), BO::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{0})));
+  };
+  const auto run_body = [&](NodePtr inner) {
+    cascades::Memo memo;
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "s"), ValueType::kVarChar)});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    NodePtr body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("k", col("k")),
+                           NamedExpression("total", one())}},
+        std::move(inner));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(body));
+    std::vector<NodePtr> jkids;
+    for (const auto& [alias, key] :
+         {std::pair{"c1", int64_t{1}}, std::pair{"c2", int64_t{2}}}) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "c",
+                                                .cte_id = cid},
+                                             {}, {alias});
+      c->scan_filter =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(alias, "k")),
+                              BO::kEquals, ConstantValueExp(Value(key)));
+      jkids.push_back(std::move(c));
+    }
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "total")), BO::kEquals,
+               ColumnValueExp(ColumnName("c2", "total"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+    normalize::RboOptions opts;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "simplify_setops_unnest_cte") {
+        opts.disabled_passes.insert(name);
+      }
+    }
+
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    return (tree.root->rbo_flags & normalize::kRboCteDisjPushed) != 0;
+  };
+  const auto make_agg = [&](Expression agg_expr, bool direct_having = false) {
+    Expression pred = direct_having ? gt0(agg_expr) : gt0(out("cnt"));
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = std::move(pred)},
+        normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kAggregation,
+               .target_list = {NamedExpression("k", col("k")),
+                               NamedExpression("cnt", std::move(agg_expr))},
+               .grouping_sets = {col("k")}},
+            normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "p"},
+                                       {}, {"p"})));
+  };
+  const auto make_distinct_case = [&](std::vector<NamedExpression> tl,
+                                      bool sample_barrier, bool with_derived,
+                                      Schema out_sc = {}) {
+    NodePtr base = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("k", col("k")),
+                           NamedExpression("s", one())}},
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "p"}, {},
+                                   {"p"}));
+    LE dist_le{.operation = LO::kDistinct,
+               .target_list = std::move(tl),
+               .output_schema = std::move(out_sc)};
+    if (with_derived) {
+      dist_le.derived_plan = std::make_shared<EmptyPlan>(Schema{});
+    }
+    NodePtr dist =
+        normalize::MakeUnaryLogicalNode(std::move(dist_le), std::move(base));
+    dist->sample_barrier = sample_barrier;
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = gt0(out("s"))},
+        std::move(dist));
+  };
+  const auto make_sel_case = [&](bool sample_barrier, Schema out_sc = {}) {
+    NodePtr base = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("k", col("k")),
+                           NamedExpression("s", one())}},
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "p"}, {},
+                                   {"p"}));
+    NodePtr mid = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(col("k"), BO::kEquals, one()),
+           .output_schema = std::move(out_sc)},
+        std::move(base));
+    mid->sample_barrier = sample_barrier;
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = gt0(out("s"))},
+        std::move(mid));
+  };
+  auto count_having_cond =
+      std::make_shared<AggregateExpression>(AT::kCount, Expression{});
+  count_having_cond->SetHaving(AggregateHavingModifier::kNone, col("s"));
+  auto count_distinct_star =
+      std::make_shared<AggregateExpression>(AT::kCount, Expression{}, true);
+  auto count_distinct_col =
+      std::make_shared<AggregateExpression>(AT::kCount, col("k"), true);
+  const Schema dummy_sc("d", {Column("k", ValueType::kInt64)});
+
+  const bool count_null_alias_ok =
+      run_body(make_agg(AggregateExpressionExp(AT::kCount, Expression{})));
+  const bool count_null_direct_ok =
+      run_body(make_agg(AggregateExpressionExp(AT::kCount, Expression{}),
+                        /*direct_having=*/true));
+  const bool count_star_ok = run_body(make_agg(
+      AggregateExpressionExp(AT::kCount, ColumnValueExp(ColumnName("", "*")))));
+  const bool count_distinct_col_ok = run_body(make_agg(count_distinct_col));
+  const bool count_having_rejected = run_body(make_agg(count_having_cond));
+  const bool count_distinct_star_rejected =
+      run_body(make_agg(count_distinct_star));
+  const bool count_qual_star_rejected =
+      run_body(make_agg(AggregateExpressionExp(
+          AT::kCount, ColumnValueExp(ColumnName("p", "*")))));
+  const bool countif_null_rejected =
+      run_body(make_agg(AggregateExpressionExp(AT::kCountIf, Expression{})));
+  const bool any_value_null_rejected =
+      run_body(make_agg(AggregateExpressionExp(AT::kAnyValue, Expression{})));
+  const bool dist_plain_ok = run_body(make_distinct_case({}, false, false));
+  const bool dist_target_list_rejected = run_body(
+      make_distinct_case({NamedExpression("k", col("k"))}, false, false));
+  const bool dist_sample_rejected =
+      run_body(make_distinct_case({}, true, false));
+  const bool dist_derived_rejected =
+      run_body(make_distinct_case({}, false, true));
+  const bool dist_schema_rejected =
+      run_body(make_distinct_case({}, false, false, dummy_sc));
+  const bool sel_plain_ok = run_body(make_sel_case(false));
+  const bool sel_sample_rejected = run_body(make_sel_case(true));
+  const bool sel_schema_rejected = run_body(make_sel_case(false, dummy_sc));
+
+  EXPECT_TRUE(count_null_alias_ok);
+  EXPECT_TRUE(count_null_direct_ok);
+  EXPECT_TRUE(count_star_ok);
+  EXPECT_TRUE(count_distinct_col_ok);
+  EXPECT_TRUE(dist_plain_ok);
+  EXPECT_TRUE(sel_plain_ok);
+  for (const bool pushed :
+       {count_having_rejected, count_distinct_star_rejected,
+        count_qual_star_rejected, countif_null_rejected,
+        any_value_null_rejected, dist_target_list_rejected,
+        dist_sample_rejected, dist_derived_rejected, dist_schema_rejected,
+        sel_sample_rejected, sel_schema_rejected}) {
+    EXPECT_FALSE(pushed);
+  }
 }
 
 }  // namespace

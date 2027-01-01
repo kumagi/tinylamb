@@ -14309,11 +14309,18 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
       if (col.schema.empty()) {
         const LogicalNode* s = scope;
         while (s != nullptr && s->kids.size() == 1 && s->kids[0] &&
-               rd::OneOf(s->expr.operation, LO::kSelection, LO::kSort,
-                         LO::kTopN, LO::kLimit, LO::kDistinct)) {
+               !s->sample_barrier && s->expr.derived_plan == nullptr &&
+               s->expr.relational_statement == nullptr &&
+               s->expr.output_schema.ColumnCount() == 0 &&
+               (rd::OneOf(s->expr.operation, LO::kSelection, LO::kSort,
+                          LO::kTopN, LO::kLimit) ||
+                (s->expr.operation == LO::kDistinct &&
+                 s->expr.target_list.empty()))) {
           s = s->kids[0].get();
         }
-        if (s == nullptr ||
+        if (s == nullptr || s->sample_barrier ||
+            s->expr.derived_plan != nullptr ||
+            s->expr.relational_statement != nullptr ||
             !rd::OneOf(s->expr.operation, LO::kProjection, LO::kAggregation)) {
           return std::nullopt;
         }
@@ -14401,17 +14408,24 @@ std::optional<CteArgType> CteExprArgType(  // NOLINT(misc-no-recursion)
       // Result types of the aggregates the hard-throw gate admits; grouped
       // modifiers and partial states (BYTES) stay unproven.
       const auto& a = e->AsAggregateExpression();
-      if (a.NeedsGroupContext() || a.HasInnerGroupBy() ||
-          a.GetPartialMode() != PartialAggMode::kNone || !a.Child()) {
+      if (a.NeedsGroupContext() || a.HasInnerGroupBy() || a.HavingCondition() ||
+          a.GetPartialMode() != PartialAggMode::kNone) {
         return std::nullopt;
       }
       const bool star =
           rd::IsCol(a.Child()) && rd::ColOf(a.Child()).name == "*";
-      if (rd::OneOf(a.GetType(), AT::kCount, AT::kCountIf)) {
+      if (a.GetType() == AT::kCount) {
+        if ((!a.Child() || star) &&
+            (a.Distinct() || (star && !rd::ColOf(a.Child()).schema.empty()))) {
+          return std::nullopt;
+        }
         return CteArgType{.type = VT::kInt64};
       }
-      if (star) {
+      if (!a.Child() || star) {
         return std::nullopt;
+      }
+      if (a.GetType() == AT::kCountIf) {
+        return CteArgType{.type = VT::kInt64};
       }
       const auto ct = CteExprArgType(m, a.Child(), depth + 1, scope);
       if (!ct) {
@@ -15000,7 +15014,9 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
       }
       const bool star_child =
           a.Child() && rd::IsCol(a.Child()) && rd::ColOf(a.Child()).name == "*";
-      if (star_child && a.GetType() != AT::kCount) {
+      if ((!a.Child() || star_child) &&
+          (a.GetType() != AT::kCount || a.Distinct() ||
+           (star_child && !rd::ColOf(a.Child()).schema.empty()))) {
         return true;
       }
       if (!star_child && a.GetType() != AT::kCount &&
