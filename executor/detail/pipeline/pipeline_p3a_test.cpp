@@ -17124,7 +17124,8 @@ TEST(PipelineP3aTest, StarDimDictCapsScaleWithBudgetAndGrowPast64K) {
       .slice_n = kFactRows,
   };
 
-  auto run_with_budget = [&](size_t grant_bytes, bool expect_fused) {
+  auto run_with_budget = [&](size_t grant_bytes, size_t warmup_groups,
+                             bool expect_fused) {
     QueryMemoryCoordinator coord(nullptr);
     ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
                           coord.AcquireGrant(grant_bytes, grant_bytes));
@@ -17137,6 +17138,37 @@ TEST(PipelineP3aTest, StarDimDictCapsScaleWithBudgetAndGrowPast64K) {
       ASSERT_SUCCESS(sink.Init(&ctx, 1));
       std::array<uint64_t, 1> hits{};
       std::array<uint64_t, 1> nrej{};
+      // Large (>64K) dimension dict builds are deferred until warmup proves
+      // cardinality stays within the 256-group fused-kernel ceiling.
+      ASSIGN_OR_ASSERT_FAIL(
+          std::optional<size_t>, pre_warmup,
+          sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
+      EXPECT_FALSE(pre_warmup.has_value());
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+
+      constexpr size_t kWarmupBatch = 1024;
+      constexpr size_t kWarmupBatches = 8;
+      DataChunk warmup_chunk(in_sc, kWarmupBatch);
+      std::map<std::string, int64_t> run_expected = expected;
+      const size_t half = warmup_groups / 2U;
+      for (size_t i = 0; i < kWarmupBatch; ++i) {
+        const size_t slot = i % warmup_groups;
+        const size_t fk =
+            (slot < half) ? slot : (kDimRows - 1U - (slot - half));
+        warmup_chunk.Append(
+            Row({Value("k_" + std::to_string(fk)), Value(int64_t{1})}));
+        run_expected["k_" + std::to_string(fk)] +=
+            static_cast<int64_t>(kWarmupBatches);
+      }
+      TileArena warmup_arena;
+      TileView warmup_tile;
+      ASSERT_SUCCESS(
+          TileViewFromDataChunk(warmup_chunk, warmup_arena, &warmup_tile));
+      for (size_t b = 0; b < kWarmupBatches; ++b) {
+        ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, warmup_tile));
+      }
+
+      const size_t used_before = ctx.grant.UsedBytes();
       ASSIGN_OR_ASSERT_FAIL(
           std::optional<size_t>, matched,
           sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
@@ -17158,16 +17190,18 @@ TEST(PipelineP3aTest, StarDimDictCapsScaleWithBudgetAndGrowPast64K) {
             got[std::string(row[0].AsStringView())] = row[1].AsInt64();
           }
         }
-        EXPECT_EQ(got, expected);
+        EXPECT_EQ(got, run_expected);
       } else {
         EXPECT_FALSE(matched.has_value());
+        EXPECT_EQ(ctx.grant.UsedBytes(), used_before);
       }
     }
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   };
 
-  run_with_budget(128 * kMiB, /*expect_fused=*/true);
-  run_with_budget(kMiB, /*expect_fused=*/false);
+  run_with_budget(128 * kMiB, /*warmup_groups=*/64, /*expect_fused=*/true);
+  run_with_budget(kMiB, /*warmup_groups=*/64, /*expect_fused=*/false);
+  run_with_budget(128 * kMiB, /*warmup_groups=*/300, /*expect_fused=*/false);
 }
 
 }  // namespace

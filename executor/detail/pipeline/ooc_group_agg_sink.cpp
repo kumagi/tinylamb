@@ -7452,6 +7452,13 @@ struct OocGroupAggSink::FusedMapPlan {
   // all run outside it. `ReleaseStarDimDicts` bumps the generation so a build
   // that was in flight is dropped instead of re-cached.
   static constexpr size_t kMaxStarDimDicts = 16;
+  // Matches RunFusedGroupedAggStage's 256-group ceiling in
+  // TryConsumeStarProbeLeaf; building a >kMaxDistinct (64K) dictionary is
+  // deferred until a worker has seen kLargeStarDimWarmupRows rows and stayed
+  // within this ceiling so high-cardinality aggregations do not stall workers
+  // behind single-flight AcquireStarDimDict only to bail out on batch 1.
+  static constexpr size_t kMaxFusedStarGroups = 256U;
+  static constexpr size_t kLargeStarDimWarmupRows = 8192U;
   struct StarDimDictEntry {
     StarDimStringDict::Source src;
     std::shared_ptr<const StarDimStringDict> dict;
@@ -7461,6 +7468,7 @@ struct OocGroupAggSink::FusedMapPlan {
   std::condition_variable star_dim_cv;
   uint64_t star_dim_gen{0};
   std::vector<StarDimDictEntry> star_dim_entries;
+  std::atomic<bool> star_dim_high_card{false};
 
   void ReleaseStarDimDicts() noexcept {
     std::vector<StarDimDictEntry> drop;
@@ -7468,6 +7476,7 @@ struct OocGroupAggSink::FusedMapPlan {
       std::scoped_lock lk(star_dim_mu);
       ++star_dim_gen;
       drop.swap(star_dim_entries);
+      star_dim_high_card.store(false, std::memory_order_relaxed);
     }
     star_dim_cv.notify_all();
   }
@@ -19455,6 +19464,14 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
       out_step_null_rej.size() < K) {
     return not_fused;
   }
+  if (compact_->num_groups > FusedMapPlan::kMaxFusedStarGroups) {
+    if (fused_map_plan_) {
+      fused_map_plan_->star_dim_high_card.store(true,
+                                                std::memory_order_relaxed);
+    }
+    RETURN_IF_FAIL(DecodeStarDimKeys());
+    return not_fused;
+  }
   if (child_stages_ && (child_stages_->has_affine || child_stages_->has_cond)) {
     return not_fused;
   }
@@ -19794,6 +19811,23 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
       return not_fused;
     }
     if (compact_->has_varchar_key) return not_fused;
+  } else if (num_pending_dims > 0) {
+    if (plan.star_dim_high_card.load(std::memory_order_relaxed)) {
+      return not_fused;
+    }
+    bool has_large_pending_dim = false;
+    for (size_t i = 0; i < num_pending_dims; ++i) {
+      const PendingDimKey& p = pending_dims[i];
+      if (p.col < p.tile->ColumnCount() &&
+          p.tile->Col(p.col).phys_rows > StarDimStringDict::kMaxDistinct) {
+        has_large_pending_dim = true;
+        break;
+      }
+    }
+    if (has_large_pending_dim &&
+        total_input_rows_ < FusedMapPlan::kLargeStarDimWarmupRows) {
+      return not_fused;
+    }
   }
 
   std::array<StageAggBinding, kMaxReduceStageAggs> agg_bindings{};
@@ -20028,6 +20062,10 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
   }
   if (!active_kernel) return not_fused;
 
+  if (num_pending_dims > 0 &&
+      plan.star_dim_high_card.load(std::memory_order_relaxed)) {
+    return not_fused;
+  }
   if (num_pending_dims > 1) {
     // A column whose dictionary was already refused fails the batch anyway,
     // so the other columns are not built first.
