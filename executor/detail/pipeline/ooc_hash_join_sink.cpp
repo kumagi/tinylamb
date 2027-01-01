@@ -830,7 +830,8 @@ bool HasPotentiallyThrowingProbeSource(const PipelineSource* src) noexcept {
     if (dynamic_cast<const EmptyPipelineSource*>(cur) != nullptr ||
         dynamic_cast<const TileVectorSource*>(cur) != nullptr ||
         dynamic_cast<const RowVectorSource*>(cur) != nullptr ||
-        dynamic_cast<const SpillableStoreSource*>(cur) != nullptr) {
+        dynamic_cast<const SpillableStoreSource*>(cur) != nullptr ||
+        dynamic_cast<const OocSharedCteSource*>(cur) != nullptr) {
       return false;
     }
     if (const auto* tc = dynamic_cast<const TupleCollectionSource*>(cur)) {
@@ -2081,8 +2082,8 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
     return Status::kSuccess;
   }
   if (!chunked_skew_mode && !state->matched_any && KeepProbeUnmatched(spec) &&
-      (spec.kind != JoinKind::kNullAwareAnti || !state->has_non_safe_null ||
-       facts.build_total_rows == 0)) {
+      (spec.kind != JoinKind::kNullAwareAnti || facts.build_total_rows == 0 ||
+       (!facts.build_has_null_key && !state->has_non_safe_null))) {
     if (out->Size() >= max_rows) {
       return Status::kSuccess;
     }
@@ -18140,6 +18141,9 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
             const bool null_aware_anti =
                 spec->kind == JoinKind::kNullAwareAnti && !any_null_safe &&
                 build_total_rows > 0;
+            if (null_aware_anti && build_has_null_key) {
+              continue;
+            }
             bool non_safe_null = false;
             if (null_aware_anti || spec->mark_null_aware) {
               const ExtractedJoinKey pk = ExtractJoinKey(
@@ -19328,7 +19332,7 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
     return StatusError(Sc::kInvalidArgument, kErrNoCtx);
   }
   auto& jc = *join_ctx_;
-  if (IsNullAntiEmpty(jc)) {
+  if (IsNullAntiEmpty(jc) || IsEmptyBuildShortCircuit(jc)) {
     if (HasPotentiallyThrowingProbeStream(jc, probe_source_.get(),
                                           probe_ops_)) {
       TileArena batch_arena = MakePipelineWireArena();
@@ -19478,7 +19482,8 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitionsParallel(
     return StatusError(Sc::kInvalidArgument, kErrNoCtx);
   }
   auto& jc = *join_ctx_;
-  const bool null_anti_empty = IsNullAntiEmpty(jc);
+  const bool null_anti_empty =
+      IsNullAntiEmpty(jc) || IsEmptyBuildShortCircuit(jc);
   if (null_anti_empty &&
       !HasPotentiallyThrowingProbeStream(jc, probe_source_.get(), probe_ops_)) {
     DropBuckets(&ctx->spill_store, jc.build_buckets);
@@ -20951,6 +20956,59 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
   auto& jc = *join_ctx_;
   const Spec& spec = jc.spec;
   const auto& probe_cols = ProbeCols(spec);
+  if (IsNullAntiEmpty(jc) || IsEmptyBuildShortCircuit(jc)) {
+    ScopeExit release_wire([&]() noexcept {
+      pw.scratch_tile.Reset();
+      ResetWireTile(ctx, pw.active_probe_arena, pw.active_probe_tile,
+                    /*release=*/true);
+    });
+    if (probe_source_ == nullptr) {
+      pw.probe_eof = true;
+    }
+    for (size_t iter = 0; !pw.probe_eof; ++iter) {
+      if (iter > 0) {
+        RETURN_IF_FAIL(PollCancel(ctx, iter));
+      }
+      pw.scratch_tile.Reset();
+      ResetWireTile(ctx, pw.active_probe_arena, pw.active_probe_tile);
+      ASSIGN_OR_RETURN(
+          bool, has,
+          probe_source_->NextTileParallel(ctx, worker_id, pw.active_probe_arena,
+                                          &pw.active_probe_tile));
+      if (!has) {
+        pw.probe_eof = true;
+        break;
+      }
+      probe_source_->RecordObservedRows(pw.active_probe_tile.Size());
+      if (!pw.probe_ops.empty()) {
+        RETURN_IF_FAIL(ApplyOperatorChainTile(
+            ctx, pw.probe_ops, pw.active_probe_arena, &pw.active_probe_tile,
+            &pw.scratch_tile, &pw.probe_eof, /*materialize_selection=*/true,
+            &pw.probe_ops_kernel));
+        if (pw.probe_eof) {
+          parallel_probe_early_stop_.store(true, std::memory_order_release);
+        }
+      }
+      if (!pw.active_probe_tile.Empty()) {
+        RETURN_IF_FAIL(
+            CheckSafeKeyGuardsOnProbeTile(ctx, jc, pw.active_probe_tile));
+      }
+    }
+    if (!pw.probe_finished_signaled) {
+      pw.probe_finished_signaled = true;
+      const bool last_probe_worker =
+          parallel_remaining_probe_workers_.fetch_sub(
+              1, std::memory_order_acq_rel) == 1;
+      if (last_probe_worker && jc.probe_opened &&
+          !parallel_probe_early_stop_.load(std::memory_order_acquire)) {
+        if (probe_source_) probe_source_->MarkObservedComplete();
+        for (const auto& op : probe_ops_) {
+          if (op) op->MarkObservedComplete();
+        }
+      }
+    }
+    return false;
+  }
   BuildIdEmitter id_emitter;
   if (emit_build_row_ids_ && !jc.spilled && jc.BuildRowCount() < UINT32_MAX) {
     id_emitter.out = &pw.surrogate_ids;
@@ -21516,6 +21574,43 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
   }
 
   // In-memory build streaming probe path.
+  if (IsNullAntiEmpty(jc) || IsEmptyBuildShortCircuit(jc)) {
+    rollback_snap.Release();
+    out_b.Discard();
+    ScopeExit release_wire([&]() noexcept {
+      ResetWireTile(ctx, active_probe_arena_, active_probe_tile_,
+                    /*release=*/true);
+    });
+    const bool use_reduced =
+        jc.semi_intake_completed && jc.reduced_probe_store != nullptr;
+    if (!use_reduced && probe_source_ == nullptr) {
+      probe_eof_ = true;
+    }
+    for (size_t iter = 0; !probe_eof_; ++iter) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      RETURN_IF_FAIL(
+          PullNextProbeTile(ctx, active_probe_arena_, &active_probe_tile_));
+      if (active_probe_tile_.Empty()) {
+        probe_eof_ = true;
+        break;
+      }
+      ResetWireTile(ctx, active_probe_arena_, active_probe_tile_);
+    }
+    ResetWireTile(ctx, active_probe_arena_, active_probe_tile_,
+                  /*release=*/true);
+    if (!emit_build_row_ids_) {
+      jc.ReleaseResidentMemory();
+      consumer_guard_.reset();
+    } else {
+      if (consumer_guard_.has_value() &&
+          (jc.resident_grant_cache != nullptr || jc.surrogate_dim != nullptr) &&
+          !jc.resident_guard.has_value()) {
+        jc.resident_guard = std::exchange(consumer_guard_, std::nullopt);
+      }
+      consumer_guard_.reset();
+    }
+    return false;
+  }
   const bool check_rf = CanCheckRf(jc, probe_cols);
   BuildIdEmitter id_emitter;
   if (emit_build_row_ids_ && !jc.spilled && jc.BuildRowCount() < UINT32_MAX) {

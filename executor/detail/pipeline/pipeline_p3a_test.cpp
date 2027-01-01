@@ -18084,5 +18084,199 @@ TEST(PipelineP3aTest, GraceHybridOpenParallelGuardsNullProbeSource) {
   EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
 }
 
+TEST(PipelineP3aTest,
+     ResidentNullAwareAntiAndEmptyBuildDrainThrowingProbeWithoutEmittingRows) {
+  auto run_probe = [](OocAdaptiveHashProbeSource& probe, PipelineContext& ctx,
+                      size_t workers, size_t* out_rows) -> Status {
+    *out_rows = 0;
+    if (workers > 1 && probe.SupportsParallelPull()) {
+      RETURN_IF_FAIL(probe.OpenParallel(&ctx, workers));
+      std::mutex mu;
+      Status first_err = Status::kSuccess;
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+        DataChunk out;
+        for (;;) {
+          auto more = TestNextChunkParallel(probe, &ctx, w, &out, 32);
+          if (!more.HasValue()) {
+            std::scoped_lock lk(mu);
+            if (first_err.ok()) first_err = more.GetStatus();
+            break;
+          }
+          if (!more.Value()) break;
+          std::scoped_lock lk(mu);
+          *out_rows += out.Size();
+        }
+        probe.ReleaseParallelWorker(w);
+      }));
+      return first_err;
+    }
+    RETURN_IF_FAIL(probe.Open(&ctx));
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_RETURN(bool, more, TestNextChunk(probe, &ctx, &out, 32));
+      if (!more) break;
+      *out_rows += out.Size();
+    }
+    return Status::kSuccess;
+  };
+
+  auto make_div_filter = [](const Schema& sc) {
+    const Expression denom =
+        BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kSubtract,
+                            ConstantValueExp(Value(int64_t{1})));
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                            BinaryOperation::kDivide, denom),
+        BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+    return std::make_shared<FilterOp>(pred, sc);
+  };
+
+  // 1. Resident kNullAwareAnti with NULL in build (INT64 and VARCHAR builds),
+  // serial & parallel: non-throwing FilterOp emits 0 rows, throwing FilterOp
+  // surfaces error, and safe probe still short-circuits.
+  for (const bool varchar_key : {false, true}) {
+    const Schema sc("t", {Column("k", varchar_key ? ValueType::kVarChar
+                                                  : ValueType::kInt64),
+                          Column("d", ValueType::kInt64)});
+    auto make_key = [&](int64_t v) {
+      return varchar_key ? Value("k_" + std::to_string(v)) : Value(v);
+    };
+    for (const size_t workers : {size_t{1}, size_t{4}}) {
+      for (const int mode : {0, 1, 2}) {
+        // mode 0: potentially throwing FilterOp, valid probe rows (d != 1)
+        // mode 1: potentially throwing FilterOp, one throwing row (d == 1)
+        // mode 2: no FilterOp (safe TileVectorSource short-circuits)
+        SCOPED_TRACE(testing::Message()
+                     << "naa varchar=" << varchar_key << " workers=" << workers
+                     << " mode=" << mode);
+        ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                              QueryMemoryCoordinator::Global().AcquireGrant(
+                                  16U << 20, 16U << 20));
+        PipelineContext ctx(nullptr, std::move(grant), workers);
+        size_t rows = 0;
+        Status st = Status::kSuccess;
+        bool probe_opened = false;
+        {
+          OocHashJoinSpec spec;
+          spec.kind = JoinKind::kNullAwareAnti;
+          spec.build_left = false;
+          spec.left_schema = spec.right_schema = sc;
+          spec.left_cols = spec.right_cols = {0};
+          auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+          OocHashBuildSink build(jc, "ResidentNaaBuild");
+          ASSERT_SUCCESS(build.Init(&ctx, 1));
+          DataChunk bchunk(sc, 4);
+          bchunk.Append(Row({make_key(9), Value(int64_t{2})}));
+          bchunk.Append(Row({Value(), Value(int64_t{2})}));
+          ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bchunk));
+          ASSERT_SUCCESS(build.Combine(&ctx));
+          ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+          ASSERT_FALSE(jc->spilled);
+          ASSERT_TRUE(jc->build_has_null_key);
+
+          std::vector<DataChunk> pchunks;
+          for (int64_t t = 0; t < 4; ++t) {
+            DataChunk pc(sc, 3);
+            pc.Append(Row({make_key(t * 10 + 1), Value(int64_t{2})}));
+            pc.Append(
+                Row({make_key(t * 10 + 2),
+                     Value(mode == 1 && t == 2 ? int64_t{1} : int64_t{3})}));
+            pc.Append(Row({Value(), Value(int64_t{4})}));
+            pchunks.push_back(std::move(pc));
+          }
+          std::vector<std::shared_ptr<PipelineOperator>> ops;
+          if (mode != 2) {
+            ops.push_back(make_div_filter(sc));
+          }
+          OocAdaptiveHashProbeSource probe(
+              jc, MakeTestTileSource(std::move(pchunks), "ResidentNaaProbe"),
+              std::move(ops), "ResidentNaaJoin");
+          st = run_probe(probe, ctx, workers, &rows);
+          probe_opened = jc->probe_opened;
+        }
+
+        if (mode == 1) {
+          EXPECT_FALSE(st.ok());
+          EXPECT_TRUE(probe_opened);
+        } else {
+          EXPECT_EQ(st, Status::kSuccess);
+          EXPECT_EQ(rows, 0U);
+          if (mode == 0) {
+            EXPECT_TRUE(probe_opened);
+          } else {
+            EXPECT_FALSE(probe_opened);
+            EXPECT_GE(ctx.r13_empty_bypasses.load(), 1U);
+          }
+        }
+        EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+        EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+      }
+    }
+  }
+
+  // 2. Resident IsEmptyBuildShortCircuit (kInner and kSemi, 0 build rows),
+  // serial & parallel: non-throwing FilterOp emits 0 rows, throwing FilterOp
+  // surfaces error.
+  const Schema sc(
+      "e", {Column("k", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kSemi}) {
+    for (const size_t workers : {size_t{1}, size_t{4}}) {
+      for (const bool inject_throw : {false, true}) {
+        SCOPED_TRACE(testing::Message()
+                     << "empty_build kind=" << static_cast<int>(kind)
+                     << " workers=" << workers << " throw=" << inject_throw);
+        ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                              QueryMemoryCoordinator::Global().AcquireGrant(
+                                  16U << 20, 16U << 20));
+        PipelineContext ctx(nullptr, std::move(grant), workers);
+        size_t rows = 0;
+        Status st = Status::kSuccess;
+        bool probe_opened = false;
+        {
+          OocHashJoinSpec spec;
+          spec.kind = kind;
+          spec.build_left = false;
+          spec.left_schema = spec.right_schema = sc;
+          spec.left_cols = spec.right_cols = {0};
+          auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+          OocHashBuildSink build(jc, "ResidentEmptyBuild");
+          ASSERT_SUCCESS(build.Init(&ctx, 1));
+          ASSERT_SUCCESS(build.Combine(&ctx));
+          ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+          ASSERT_FALSE(jc->spilled);
+          ASSERT_EQ(jc->build_total_rows, 0U);
+
+          std::vector<DataChunk> pchunks;
+          for (int64_t t = 0; t < 4; ++t) {
+            DataChunk pc(sc, 2);
+            pc.Append(Row({Value(t * 10 + 1), Value(int64_t{2})}));
+            pc.Append(
+                Row({Value(t * 10 + 2),
+                     Value(inject_throw && t == 2 ? int64_t{1} : int64_t{3})}));
+            pchunks.push_back(std::move(pc));
+          }
+          std::vector<std::shared_ptr<PipelineOperator>> ops;
+          ops.push_back(make_div_filter(sc));
+          OocAdaptiveHashProbeSource probe(
+              jc, MakeTestTileSource(std::move(pchunks), "ResidentEmptyProbe"),
+              std::move(ops), "ResidentEmptyJoin");
+          st = run_probe(probe, ctx, workers, &rows);
+          probe_opened = jc->probe_opened;
+        }
+
+        EXPECT_TRUE(probe_opened);
+        if (inject_throw) {
+          EXPECT_FALSE(st.ok());
+        } else {
+          EXPECT_EQ(st, Status::kSuccess);
+          EXPECT_EQ(rows, 0U);
+        }
+        EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+        EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
