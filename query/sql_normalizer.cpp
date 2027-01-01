@@ -2858,7 +2858,7 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
     for (size_t bi = 0; bi < branches.size(); ++bi) {
       Stmt* br = branches[bi];
       const bool allow_self_setop = (!use_tree && bi == 0);
-      if (br->Sources().empty() || br->IsGroupAll() ||
+      if (br->Sources().empty() || br->IsGroupAll() || br->IsGroupByAll() ||
           !br->GroupingSets().empty() || !br->GroupingSetKeys().empty() ||
           br->SelectList().size() != ncols || !br->OrderBy().empty() ||
           !IsSimpleBlock(*br, true, false, false, allow_self_setop)) {

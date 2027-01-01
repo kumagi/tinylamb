@@ -4179,5 +4179,49 @@ TEST_F(SelectRewritesTest,
   EXPECT_NE(stmt->Sources()[1].query, nullptr);
 }
 
+TEST_F(SelectRewritesTest, UnionBranchRestrictionRefusesGroupByAllBranch) {
+  for (const char* ddl : {"CREATE TABLE gba_u1 (k INT64, v INT64);",
+                          "CREATE TABLE gba_u2 (k INT64, v INT64);"}) {
+    auto res = engine_->Execute(*ctx_, ddl);
+    ASSERT_TRUE(res.HasValue()) << ddl;
+    res.Value().Drain();
+  }
+  const std::string sql =
+      "WITH u AS (SELECT k, v FROM gba_u1 UNION ALL SELECT k, v FROM gba_u2) "
+      "SELECT a.k FROM u a, u b WHERE a.k = b.k AND a.k = 1 AND b.k = 2";
+  const auto run = [&](int group_by_all_branch) -> size_t {
+    auto stmt = ParseSelect(sql);
+    EXPECT_NE(stmt, nullptr);
+    if (!stmt) {
+      return 0U;
+    }
+    if (group_by_all_branch >= 0) {
+      SelectStatement& body = *stmt->WithQueries().at("u");
+      const auto& tree = body.GetSetOperationTree();
+      const bool use_tree = tree != nullptr && tree->grouped;
+      SelectStatement* br = nullptr;
+      if (group_by_all_branch == 0) {
+        br = use_tree ? tree->first.get() : &body;
+      } else if (group_by_all_branch == 1) {
+        br = use_tree ? tree->branches[0].get() : body.UnionAll()[0].get();
+      }
+      EXPECT_NE(br, nullptr);
+      if (!br) {
+        return 0U;
+      }
+      br->SetGroupByAll(true);
+    }
+    return PushSharedCteRestrictions(stmt.get(), *ctx_);
+  };
+
+  const size_t plain = run(-1);
+  const size_t first_gba = run(0);
+  const size_t second_gba = run(1);
+
+  EXPECT_EQ(plain, 1U);
+  EXPECT_EQ(first_gba, 0U);
+  EXPECT_EQ(second_gba, 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb
