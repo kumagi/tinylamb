@@ -15520,5 +15520,235 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
 }
 
+TEST(PipelineP3bTest,
+     Exec01JoinPartitionChainPreservesThrowingPushedScanRowFilter) {
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+  const std::string db_name = "exec01_scan_rf_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const Schema a_s(
+      "a", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema b_s(
+      "b", {Column("kb", ValueType::kInt64), Column("vb", ValueType::kInt64)});
+  const Schema c_s(
+      "c", {Column("kc", ValueType::kInt64), Column("vc", ValueType::kInt64)});
+  const Schema ab_s = a_s + b_s;
+  const Schema abc_s = ab_s + c_s;
+  {
+    auto tx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(tx, a_s).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, a_tbl, db->GetTable(tx, "a"));
+    ASSERT_SUCCESS(
+        a_tbl.Insert(tx.txn_, Row({Value(int64_t{1}), Value(int64_t{0})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(tx, b_s).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, b_tbl, db->GetTable(tx, "b"));
+    ASSERT_SUCCESS(
+        b_tbl.Insert(tx.txn_, Row({Value(int64_t{1}), Value(int64_t{0})}))
+            .GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, a_tbl, db->GetTable(ro, "a"));
+  ASSIGN_OR_ASSERT_FAIL(Table, b_tbl, db->GetTable(ro, "b"));
+
+  const Expression throwing_a_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide, ColumnValueExp("v")),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression safe_a_pred =
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{-1})));
+  const Expression throwing_b_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide, ColumnValueExp("vb")),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+
+  auto make_filtered_scan = [](const Table& tbl, const Expression& pred,
+                               const char* label) {
+    auto scan = std::make_shared<ParallelTableScanSource>(
+        &tbl, tbl.GetSchema(), std::nullopt, std::vector<IntegerPeekCompare>{},
+        8, /*explain_as_parallel=*/false, std::nullopt, label);
+    std::vector<Expression> clauses{pred};
+    auto compiled =
+        relational_detail::CompileScanFilter(clauses, tbl.GetSchema());
+    auto worker_progs =
+        relational_detail::CompileWorkerFilter(compiled, tbl.GetSchema());
+    scan->SetRowFilter(std::move(clauses), std::move(compiled),
+                       std::move(worker_progs));
+    return scan;
+  };
+
+  auto run_case = [&](std::shared_ptr<PipelineSource> probe_src,
+                      std::shared_ptr<PipelineSource> b0_src,
+                      std::shared_ptr<PipelineSource> b1_src,
+                      bool reverse_builds, std::string* exp_out) {
+    OocHashJoinSpec sp0;
+    sp0.kind = JoinKind::kInner;
+    sp0.left_schema = a_s;
+    sp0.right_schema = b_s;
+    sp0.left_cols = {0};
+    sp0.right_cols = {0};
+    sp0.dynamic_filter = true;
+    sp0.estimated_build_bytes = size_t{16} << 20;
+    sp0.runtime_filter_probe_target = probe_src;
+    sp0.runtime_filter_probe_col = 0;
+    sp0.runtime_filter_probe_type = ValueType::kInt64;
+    OocHashJoinSpec sp1;
+    sp1.kind = JoinKind::kInner;
+    sp1.left_schema = ab_s;
+    sp1.right_schema = c_s;
+    sp1.left_cols = {0};
+    sp1.right_cols = {0};
+    sp1.dynamic_filter = true;
+    sp1.estimated_build_bytes = size_t{16} << 20;
+    sp1.runtime_filter_probe_target = probe_src;
+    sp1.runtime_filter_probe_col = 0;
+    sp1.runtime_filter_probe_type = ValueType::kInt64;
+    auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+    auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+    auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc0, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{}, "J0");
+    auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, p0, std::vector<std::shared_ptr<PipelineOperator>>{}, "J1");
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = abc_s;
+    g.requested_dop = 1;
+    g.estimated_grant_bytes = size_t{2} << 20;
+    if (reverse_builds) {
+      g.stages.push_back(PipelineStage{
+          .id = 0,
+          .name = "B1",
+          .source = std::move(b1_src),
+          .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+          .ready_after = 0,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 1,
+          .name = "B0",
+          .source = std::move(b0_src),
+          .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+          .ready_after = 1,
+      });
+    } else {
+      g.stages.push_back(PipelineStage{
+          .id = 0,
+          .name = "B0",
+          .source = std::move(b0_src),
+          .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+          .ready_after = 0,
+      });
+      g.stages.push_back(PipelineStage{
+          .id = 1,
+          .name = "B1",
+          .source = std::move(b1_src),
+          .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+          .ready_after = 0,
+      });
+    }
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "P",
+        .source = p1,
+        .ready_after = 2,
+    });
+    TestKnobsGuard guard(size_t{2} << 20, /*always_spill=*/false);
+    PipelineExecutor exec(&ro, std::move(g));
+    const auto out = DrainExecutor(&exec);
+    EXPECT_TRUE(out.empty());
+    if (exp_out != nullptr) *exp_out = exec.ExplainPipeline();
+    return exec.GetStatus();
+  };
+
+  // 1. Empty build must not short-circuit a throwing pushed probe RowFilter.
+  {
+    std::string exp;
+    const Status st = run_case(
+        make_filtered_scan(a_tbl, throwing_a_pred, "ProbeThrowing"),
+        std::make_shared<Exec01ParallelTestSource>(std::vector<Row>{}, 1),
+        std::make_shared<Exec01ParallelTestSource>(std::vector<Row>{}, 1),
+        /*reverse_builds=*/false, &exp);
+    EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity) << exp;
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+  }
+
+  // 2. All-NULL build (`reject_all_probe`) must still evaluate a throwing
+  // pushed probe RowFilter.
+  {
+    std::string exp;
+    const Status st = run_case(
+        make_filtered_scan(a_tbl, throwing_a_pred, "ProbeThrowingNull"),
+        std::make_shared<Exec01ParallelTestSource>(
+            std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})}, 1),
+        std::make_shared<Exec01ParallelTestSource>(
+            std::vector<Row>{Row({Value(), Value(int64_t{20})})}, 1),
+        /*reverse_builds=*/false, &exp);
+    EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity) << exp;
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+  }
+
+  // 3. Disjoint build RF must not suppress a throwing pushed probe RowFilter.
+  {
+    std::string exp;
+    const Status st = run_case(
+        make_filtered_scan(a_tbl, throwing_a_pred, "ProbeThrowingRf"),
+        std::make_shared<Exec01ParallelTestSource>(
+            std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{10})})}, 1),
+        std::make_shared<Exec01ParallelTestSource>(
+            std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{20})})}, 1),
+        /*reverse_builds=*/false, &exp);
+    EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity) << exp;
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+  }
+
+  // 4. Empty earlier build must not short-circuit a throwing pushed RowFilter
+  // on a remaining build scan.
+  {
+    std::string exp;
+    const Status st = run_case(
+        std::make_shared<Exec01ParallelTestSource>(
+            std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{1})})}, 1),
+        make_filtered_scan(b_tbl, throwing_b_pred, "BuildThrowing"),
+        std::make_shared<Exec01ParallelTestSource>(std::vector<Row>{}, 1),
+        /*reverse_builds=*/true, &exp);
+    EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity) << exp;
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+  }
+
+  // 5. Safe pushed probe RowFilter (`v > -1`) still permits empty-build
+  // short-circuit (`partition_chains=1/0`).
+  {
+    std::string exp;
+    const Status st = run_case(
+        make_filtered_scan(a_tbl, safe_a_pred, "ProbeSafe"),
+        std::make_shared<Exec01ParallelTestSource>(std::vector<Row>{}, 1),
+        std::make_shared<Exec01ParallelTestSource>(std::vector<Row>{}, 1),
+        /*reverse_builds=*/false, &exp);
+    EXPECT_EQ(st, Status::kSuccess) << exp;
+    EXPECT_NE(exp.find("partition_chains=1/0"), std::string::npos) << exp;
+  }
+
+  // 6. Unbound DeferredPipelineSource on a remaining build must fail closed
+  // rather than being silently short-circuited by an earlier empty build.
+  {
+    std::string exp;
+    auto unbound_b0 = std::make_shared<DeferredPipelineSource>("UnboundB0");
+    const Status st = run_case(
+        std::make_shared<Exec01ParallelTestSource>(
+            std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{1})})}, 1),
+        unbound_b0,
+        std::make_shared<Exec01ParallelTestSource>(std::vector<Row>{}, 1),
+        /*reverse_builds=*/true, &exp);
+    EXPECT_FALSE(st.ok()) << exp;
+    EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+  }
+
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  db->DeleteAll();
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
+}
+
 }  // namespace
 }  // namespace tinylamb

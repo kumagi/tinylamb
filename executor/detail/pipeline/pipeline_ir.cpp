@@ -5572,6 +5572,8 @@ class TileSegmentReaderSource final : public PipelineSource {
   bool eof_{false};
 };
 
+struct SharedSnapshotScanReaderTag {};
+
 // A4 (L12): Co-partitioned HashJoin -> ... -> HashJoin ->
 // [GroupAgg/Distinct/Window] chain source (or root HashJoin -> ... -> HashJoin
 // when `sink_factory` is null). Partitions every build stream and the leaf
@@ -6833,6 +6835,81 @@ class JoinPartitionChainSource final : public PipelineSource {
     return false;
   }
 
+  static bool HasPotentiallyThrowingSource(const PipelineSource* src,
+                                           size_t depth = 0) noexcept {
+    if (src == nullptr) return false;
+    if (depth > 16) return true;
+    if (const auto* deferred =
+            dynamic_cast<const DeferredPipelineSource*>(src)) {
+      if (deferred->OnDemand() || !deferred->Bound()) return true;
+      return HasPotentiallyThrowingSource(deferred->Bound().get(), depth + 1);
+    }
+    if (const auto* tc = dynamic_cast<const TupleCollectionSource*>(src)) {
+      return tc->HasFusedQualifyFilter();
+    }
+    if (dynamic_cast<const SharedSnapshotScanReaderTag*>(src) != nullptr) {
+      return true;
+    }
+    if (const auto* scan = dynamic_cast<const ParallelTableScanSource*>(src)) {
+      const auto& conjuncts = scan->RowFilterConjuncts();
+      if (!scan->HasRowFilter() && conjuncts.empty()) {
+        return false;
+      }
+      if (conjuncts.empty()) {
+        // Row filter attached without inspectable conjuncts: fail closed.
+        return true;
+      }
+      const Schema& out_schema = scan->OutputSchema();
+      const Schema* eval_schema =
+          out_schema.ColumnCount() > 0
+              ? &out_schema
+              : (scan->TablePtr() != nullptr ? &scan->TablePtr()->GetSchema()
+                                             : nullptr);
+      if (eval_schema == nullptr || eval_schema->ColumnCount() == 0) {
+        return true;
+      }
+      try {
+        for (const Expression& conj : conjuncts) {
+          if (!conj) return true;
+          for (const ColumnName& col : conj->TouchedColumns()) {
+            if (eval_schema->Offset(col) < 0) {
+              return true;
+            }
+          }
+          if (!SafeToReduceEvaluationCountWithSchema(conj, *eval_schema)) {
+            return true;
+          }
+        }
+      } catch (...) {
+        return true;
+      }
+      return false;
+    }
+    if (dynamic_cast<const StreamingExecutorSource*>(src) != nullptr ||
+        dynamic_cast<const LegacySource*>(src) != nullptr ||
+        dynamic_cast<const OocAdaptiveHashProbeSource*>(src) != nullptr ||
+        dynamic_cast<const OocStreamGroupAggSource*>(src) != nullptr ||
+        dynamic_cast<const OocApplySource*>(src) != nullptr ||
+        dynamic_cast<const OocMergeJoinSource*>(src) != nullptr ||
+        dynamic_cast<const OocBandJoinSource*>(src) != nullptr ||
+        dynamic_cast<const OocIEJoinSource*>(src) != nullptr ||
+        dynamic_cast<const OocFreeJoinSource*>(src) != nullptr ||
+        dynamic_cast<const OocDhjLookupSource*>(src) != nullptr ||
+        dynamic_cast<const OocDhjExpandSource*>(src) != nullptr ||
+        dynamic_cast<const OocLazyCrossJoinSource*>(src) != nullptr ||
+        dynamic_cast<const OocRecursiveCteSource*>(src) != nullptr ||
+        dynamic_cast<const OocBitmapScanSource*>(src) != nullptr ||
+        dynamic_cast<const OocMultiIndexCoveringSource*>(src) != nullptr ||
+        dynamic_cast<const OocConcatSource*>(src) != nullptr ||
+        dynamic_cast<const OocMergeAppendSource*>(src) != nullptr ||
+        dynamic_cast<const IncrementalSortSource*>(src) != nullptr ||
+        dynamic_cast<const PartitionWiseChainSource*>(src) != nullptr ||
+        dynamic_cast<const JoinPartitionChainSource*>(src) != nullptr) {
+      return true;
+    }
+    return false;
+  }
+
   Status OpenImpl(PipelineContext* ctx, size_t worker_count, bool parallel) {
     if (!ctx || steps_.empty() || !probe_source_ ||
         (!sink_factory_ && steps_.size() < 2)) {
@@ -6849,9 +6926,15 @@ class JoinPartitionChainSource final : public PipelineSource {
     spill_store_ = &ctx->spill_store;
     spill_store_alive_ = ctx->spill_store.LifetimeToken();
 
-    for (auto& step : steps_) {
-      step.has_throwing_build_ops = HasPotentiallyThrowingOp(step.build_ops);
-      step.has_throwing_probe_ops = HasPotentiallyThrowingOp(step.probe_ops);
+    const bool probe_source_may_throw =
+        HasPotentiallyThrowingSource(probe_source_.get());
+    for (size_t i = 0; i < steps_.size(); ++i) {
+      auto& step = steps_[i];
+      step.has_throwing_build_ops =
+          HasPotentiallyThrowingOp(step.build_ops) ||
+          HasPotentiallyThrowingSource(step.build_source.get());
+      step.has_throwing_probe_ops = HasPotentiallyThrowingOp(step.probe_ops) ||
+                                    (i == 0 && probe_source_may_throw);
       step.has_throwing_residual = step.orig_spec.residual_predicate &&
                                    !SafeToReduceEvaluationCountWithSchema(
                                        step.orig_spec.residual_predicate,
@@ -7094,8 +7177,8 @@ class JoinPartitionChainSource final : public PipelineSource {
       steps_[0].probe_ops.clear();
       probe_source_.reset();
     } else if (reject_all_probe) {
-      // Throwing ops on step 0's probe input must still execute on every row
-      // even though no non-NULL build key can match.
+      // Throwing ops or pushed scan filters on step 0's probe input must still
+      // execute on every row even though no non-NULL build key can match.
       probe_segs_.assign(num_parts_, kInvalidSpillSegmentId);
       probe_counts_.assign(num_parts_, 0);
       probe_bytes_.assign(num_parts_, 0);
@@ -7103,6 +7186,8 @@ class JoinPartitionChainSource final : public PipelineSource {
       for (const auto& op : steps_[0].probe_ops) {
         RETURN_IF_FAIL(op->Open(ctx));
       }
+      probe_source_->MarkObservedStarted();
+      for (const auto& op : steps_[0].probe_ops) op->MarkObservedStarted();
       TileArena pull_arena = MakePipelineWireArena();
       TileView batch;
       TileView scratch;
@@ -7119,8 +7204,18 @@ class JoinPartitionChainSource final : public PipelineSource {
         probe_source_->RecordObservedRows(batch.Size());
         if (batch.Empty()) continue;
         const TileView* cur = &batch;
-        RETURN_IF_FAIL(ApplyChainStageOps(ctx, steps_[0].probe_ops, pull_arena,
-                                          &batch, &scratch, &cur, &exhausted));
+        if (!steps_[0].probe_ops.empty()) {
+          RETURN_IF_FAIL(ApplyChainStageOps(ctx, steps_[0].probe_ops,
+                                            pull_arena, &batch, &scratch, &cur,
+                                            &exhausted));
+        }
+      }
+      if (!exhausted) {
+        probe_source_->MarkObservedComplete();
+        for (const auto& op : steps_[0].probe_ops) {
+          op->MarkObservedComplete();
+          op->OnInputDrained();
+        }
       }
       batch.Reset();
       scratch.Reset();
@@ -11502,7 +11597,9 @@ void RenderStreamTreeDirect(
   RenderSourceOrSnapshot(out, cur, is_dump, weak_src, snapshot, direct_src);
 }
 
-class SharedSnapshotScanHub::ReaderSource final : public PipelineSource {
+class SharedSnapshotScanHub::ReaderSource final
+    : public PipelineSource,
+      public SharedSnapshotScanReaderTag {
  public:
   ReaderSource(std::shared_ptr<SharedSnapshotScanHub> hub, size_t reader_id)
       : hub_(std::move(hub)), reader_id_(reader_id) {}
