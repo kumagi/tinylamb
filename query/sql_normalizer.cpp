@@ -2839,6 +2839,68 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       }
       branch_types.push_back(std::move(lookup));
     }
+    // The set operation unifies every column row by row (CommonSetValueType /
+    // CoerceValuesToTypes): STRING parses into DATE/TIMESTAMP/DATETIME/TIME/
+    // INTERVAL and any other mixed pair fails, so a pruned row could hide a
+    // coercion error in any column, pushed or not. Only one type per column,
+    // or widening among INT64/UINT64/NUMERIC/DOUBLE, coerces infallibly.
+    const auto set_op_type = [&](const auto& self, const Expr& e,
+                                 size_t bi) -> optional<VT> {
+      if (const auto bt = BranchExprType(e, branch_types[bi])) {
+        return bt->type;
+      }
+      if (IsCol(e) && !IsStarColumn(e)) {
+        Str q, tname;
+        const Column* col = nullptr;
+        if (!ResolveCteSourceCol(branches[bi]->Sources(), Col(e), ctx, &q,
+                                 &tname, &col) ||
+            col->Type() == VT::kNull) {
+          return nullopt;
+        }
+        return col->Type();
+      }
+      if (e && e->Type() == TT::kAggregateExp) {
+        const auto& a = e->AsAggregateExpression();
+        switch (a.GetType()) {
+          case AT::kCount:
+            return VT::kInt64;
+          case AT::kMin:
+          case AT::kMax:
+          case AT::kAnyValue:
+            return self(self, a.Child(), bi);
+          case AT::kAvg: {
+            const auto ct = self(self, a.Child(), bi);
+            return ct && In(*ct, VT::kInt64, VT::kDouble, VT::kNumeric)
+                       ? optional<VT>(VT::kDouble)
+                       : nullopt;
+          }
+          default:
+            return nullopt;
+        }
+      }
+      return nullopt;
+    };
+    for (size_t ci = 0; ci < ncols; ++ci) {
+      optional<VT> seen;
+      bool same = true;
+      bool numeric = true;
+      for (size_t bi = 0; bi < branches.size(); ++bi) {
+        const auto t = set_op_type(
+            set_op_type, branches[bi]->SelectList()[ci].expression, bi);
+        if (!t) {
+          return false;
+        }
+        if (*t == VT::kNull) {
+          continue;
+        }
+        same &= !seen || *seen == *t;
+        numeric &= In(*t, VT::kInt64, VT::kDouble, VT::kNumeric);
+        seen = seen ? seen : t;
+      }
+      if (!same && !numeric) {
+        return false;
+      }
+    }
     if (grouped_body != nullptr) {
       // Without LIMIT an ORDER BY only sorts, yet it still evaluates its keys
       // (possibly raising or volatile, possibly over output aliases) on every

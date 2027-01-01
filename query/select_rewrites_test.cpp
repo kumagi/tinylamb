@@ -3905,5 +3905,38 @@ TEST_F(SelectRewritesTest, GroupedUnionRestrictionRefusesOrderedBody) {
   EXPECT_EQ(volatile_order, 0U);
 }
 
+TEST_F(SelectRewritesTest, UnionBranchRestrictionRefusesFallibleSetOpCoercion) {
+  SqlEngine engine(*db_);
+  for (const char* ddl :
+       {"CREATE TABLE sc1 (k INT64, i INT64, d DATE, s STRING);",
+        "CREATE TABLE sc2 (k INT64, f DOUBLE, s STRING, ts TIMESTAMP);"}) {
+    auto res = engine.Execute(*ctx_, ddl);
+    ASSERT_TRUE(res.HasValue()) << ddl;
+    res.Value().Drain();
+  }
+  const auto pushes = [&](const std::string& b1, const std::string& b2) {
+    const std::string sql = "WITH u AS (SELECT k, " + b1 +
+                            " AS x FROM sc1 UNION ALL SELECT k, " + b2 +
+                            " AS x FROM sc2) SELECT a.k FROM u a, u b "
+                            "WHERE a.k = b.k AND a.k = 1 AND b.k = 2";
+    auto stmt = ParseSelect(sql);
+    EXPECT_NE(stmt, nullptr) << sql;
+    return stmt ? PushSharedCteRestrictions(stmt.get(), *ctx_) : size_t{0};
+  };
+
+  const size_t same_type = pushes("s", "s");
+  const size_t widened = pushes("i", "f");
+  const size_t null_branch = pushes("NULL", "ts");
+
+  EXPECT_EQ(same_type, 1U);
+  EXPECT_EQ(widened, 1U);
+  EXPECT_EQ(null_branch, 1U);
+  // STRING -> DATE/TIMESTAMP parsing (and every other mixed pair) can fail on
+  // a pruned row, even though only `k` is restricted.
+  EXPECT_EQ(pushes("d", "s"), 0U);
+  EXPECT_EQ(pushes("s", "ts"), 0U);
+  EXPECT_EQ(pushes("i", "s"), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb
