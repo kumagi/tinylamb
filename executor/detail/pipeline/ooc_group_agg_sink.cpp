@@ -19465,7 +19465,8 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
     return not_fused;
   }
   if (compact_->num_groups > FusedMapPlan::kMaxFusedStarGroups) {
-    if (fused_map_plan_) {
+    if (fused_map_plan_ &&
+        !fused_map_plan_->star_dim_high_card.load(std::memory_order_relaxed)) {
       fused_map_plan_->star_dim_high_card.store(true,
                                                 std::memory_order_relaxed);
     }
