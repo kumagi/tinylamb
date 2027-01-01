@@ -35467,4 +35467,65 @@ TEST(JitTest, Utf8LikeSimdAndScalarParityWithoutValidUtf8Deopt) {
   }
 }
 
+TEST(JitTest, Jit20CompilerPoolScalingAndDeferredSlabFree) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Mode = jit_detail::JitCacheRegistry::Mode;
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  DrainBackgroundTasksForTest();
+  (void)cache.Reclaim(SIZE_MAX, Mode::kReleaseCode);
+  const size_t baseline_col = budget.ColumnarUsed();
+  const size_t baseline_high = budget.ColumnarHighPriorityUsed();
+  const ScopeExit cleanup([&] {
+    DrainBackgroundTasksForTest();
+    (void)cache.Reclaim(SIZE_MAX, Mode::kReleaseCode);
+  });
+  const size_t workers = ParallelWorkerCount(8);
+  std::vector<std::optional<JitInt64Kernels>> kernels(workers);
+  std::atomic<size_t> failures{0};
+
+  const Status st = RunParallelTasks(workers, [&](size_t w) {
+    const int64_t imm = 9410000 + static_cast<int64_t>(w);
+    const LambScalar prog(
+        {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {},
+        {}, {}, {imm});
+    auto k = JitInt64Kernels::CompileStage(prog);
+    if (!k || !WarmStage(k, /*variant=*/0)) {
+      failures.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    std::vector<int64_t> x(64, static_cast<int64_t>(w));
+    std::vector<int64_t> out(64, 0);
+    uint64_t out_null = ~0ULL;
+    const LambScalar::Input in{x.data(), nullptr};
+    if (k->RunStage(&in, nullptr, nullptr, x.size(), out.data(), &out_null) !=
+            x.size() ||
+        out[0] != static_cast<int64_t>(w) + imm || out_null != 0ULL) {
+      failures.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    kernels[w] = std::move(k);
+  });
+  ASSERT_EQ(st, Status::kSuccess);
+  const size_t idle_ctx = jit_detail::IdleJitContextsForTest();
+  (void)cache.Reclaim(SIZE_MAX, Mode::kReleaseCode);
+  const Status drop_st =
+      RunParallelTasks(workers, [&](size_t w) { kernels[w].reset(); });
+  ASSERT_EQ(drop_st, Status::kSuccess);
+  (void)cache.Reclaim(SIZE_MAX, Mode::kReleaseCode);
+  const auto stats = jit_detail::GetJitSlabStatsForTest();
+
+  EXPECT_EQ(failures.load(std::memory_order_relaxed), 0U);
+  EXPECT_GE(idle_ctx, 1U);
+  EXPECT_LE(idle_ctx, std::clamp<size_t>(ParallelWorkerCount(16), 1U, 16U));
+  EXPECT_EQ(jit_detail::IdleJitContextsForTest(), 0U);
+  EXPECT_EQ(stats.committed_bytes, 0U);
+  EXPECT_EQ(stats.live_span_count, 0U);
+  EXPECT_EQ(stats.free_span_count, 1U);
+  EXPECT_EQ(budget.ColumnarHighPriorityUsed(), baseline_high);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_col);
+}
+
 }  // namespace tinylamb

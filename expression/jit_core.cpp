@@ -4,6 +4,8 @@
 #ifdef TINYLAMB_HAS_LLVM
 #include <sys/mman.h>
 #include <unistd.h>
+
+#include <thread>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcpp"
 #include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
@@ -1217,12 +1219,13 @@ SharedOrcJitEngine& SharedOrcJitEngine::Global() {
   return *instance;
 }
 struct SharedOrcJitEngine::CompilerPool {
-  static constexpr size_t kMaxPerTier = 4;
+  static constexpr size_t kMaxPerTier = 16;
   // M12: bounded LLVMContext pool; retire each context after kMaxContextReuses
   // compiles so interned constants, types, and MDNodes stay strictly bounded.
-  // At most kMaxContexts (4) idle contexts (each <= 64 reuses) are retained
-  // outside ProcessMemoryBudget so cold/warm compiles avoid allocator churn.
-  static constexpr size_t kMaxContexts = 4;
+  // At most EffectivePoolCap() (up to kMaxContexts) idle contexts (each <= 64
+  // reuses) are retained outside ProcessMemoryBudget so cold/warm compiles
+  // avoid allocator churn.
+  static constexpr size_t kMaxContexts = 16;
   static constexpr uint32_t kMaxContextReuses = 64;
   static constexpr size_t kIdleEntryEstBytes = size_t{256} << 10;
   static constexpr size_t kIdleContextEstBytes = size_t{128} << 10;
@@ -1296,8 +1299,17 @@ struct SharedOrcJitEngine::CompilerPool {
     }
   };
 
-  static constexpr size_t CapFor(JitCompileTier tier) noexcept {
-    return tier == JitCompileTier::kTierD ? 1U : kMaxPerTier;
+  static size_t EffectivePoolCap() noexcept {
+    try {
+      return std::clamp<size_t>(ParallelWorkerCount(kMaxPerTier), size_t{1},
+                                kMaxPerTier);
+    } catch (...) {
+      return size_t{4};
+    }
+  }
+
+  static size_t CapFor(JitCompileTier tier) noexcept {
+    return tier == JitCompileTier::kTierD ? size_t{1} : EffectivePoolCap();
   }
 
   std::unique_ptr<Entry> Acquire(
@@ -1354,12 +1366,16 @@ struct SharedOrcJitEngine::CompilerPool {
     if (!entry || IsJitProcessExiting()) return;
     const size_t idx = SlotIndex(tier, shape);
     const size_t cap = CapFor(tier);
+    auto& reg = JitCacheRegistry::Global();
+    const size_t idle_budget = reg.EffectiveGlobalBudgetBytes() / 2U;
     {
       std::scoped_lock lk(mu_);
       auto& slot = idle_[idx];
-      if (slot.count < cap) {
+      if (slot.count < cap &&
+          (slot.count == 0 ||
+           reg.IdlePoolBytes() + kIdleEntryEstBytes <= idle_budget)) {
         slot.items[slot.count++] = std::move(entry);
-        JitCacheRegistry::Global().AddIdlePoolBytes(kIdleEntryEstBytes);
+        reg.AddIdlePoolBytes(kIdleEntryEstBytes);
       }
     }
     // `entry` is destroyed outside mu_.
@@ -1387,11 +1403,16 @@ struct SharedOrcJitEngine::CompilerPool {
         IsJitProcessExiting()) {
       return;
     }
+    const size_t cap = EffectivePoolCap();
+    auto& reg = JitCacheRegistry::Global();
+    const size_t idle_budget = reg.EffectiveGlobalBudgetBytes() / 2U;
     {
       std::scoped_lock lk(mu_);
-      if (idle_ctx_count_ < kMaxContexts) {
+      if (idle_ctx_count_ < cap &&
+          (idle_ctx_count_ == 0 ||
+           reg.IdlePoolBytes() + kIdleContextEstBytes <= idle_budget)) {
         idle_ctx_[idle_ctx_count_++] = std::move(pooled);
-        JitCacheRegistry::Global().AddIdlePoolBytes(kIdleContextEstBytes);
+        reg.AddIdlePoolBytes(kIdleContextEstBytes);
       }
     }
     // `pooled.ctx` is destroyed outside mu_.
@@ -1461,9 +1482,72 @@ struct SharedOrcJitEngine::CompilerPool {
 //   never calls TryReserveWithReclaim, mprotect, madvise, or LLJIT.
 class SlabJitLinkMemoryManager final
     : public llvm::jitlink::JITLinkMemoryManager {
+  struct Span {
+    size_t offset{0};
+    size_t bytes{0};
+  };
+
  public:
   static constexpr size_t kDefaultSlabBytes =
       (size_t{2} << 30) - (size_t{64} << 20);  // 2 GiB - 64 MiB (< INT32_MAX)
+
+  // Collects spans freed while SharedOrcJitEngine::link_mu_ is held so
+  // madvise(MADV_DONTNEED) + mprotect(PROT_NONE) (TLB shootdowns), free-list
+  // coalescing, and ProcessMemoryBudget::Release run strictly outside link_mu_
+  // before the caller returns. Spans stay reserved (never reallocated) until
+  // flushed. Strictly noexcept with zero heap allocation.
+  class DeferredFrees {
+   public:
+    static constexpr size_t kInlineCap = 16;
+
+    explicit DeferredFrees(SlabJitLinkMemoryManager& owner) noexcept
+        : owner_(owner) {}
+    DeferredFrees(const DeferredFrees&) = delete;
+    DeferredFrees& operator=(const DeferredFrees&) = delete;
+    DeferredFrees(DeferredFrees&&) = delete;
+    DeferredFrees& operator=(DeferredFrees&&) = delete;
+    ~DeferredFrees() noexcept { Flush(); }
+
+    void Flush() noexcept {
+      for (size_t i = 0; i < count_; ++i) {
+        owner_.FreeSpanImmediate(spans_[i], /*from_deferred=*/true);
+      }
+      count_ = 0;
+    }
+
+   private:
+    friend class SlabJitLinkMemoryManager;
+    [[nodiscard]] bool TryPush(Span span) noexcept {
+      if (count_ >= kInlineCap) return false;
+      spans_[count_++] = span;
+      return true;
+    }
+
+    SlabJitLinkMemoryManager& owner_;
+    array<Span, kInlineCap> spans_{};
+    size_t count_{0};
+  };
+
+  class ScopedDeferredFrees {
+   public:
+    ScopedDeferredFrees(SlabJitLinkMemoryManager& mm,
+                        DeferredFrees* deferred) noexcept
+        : mm_(mm) {
+      std::scoped_lock lk(mm_.mu_);
+      prev_ = mm_.active_deferred_;
+      mm_.active_deferred_ = deferred;
+    }
+    ScopedDeferredFrees(const ScopedDeferredFrees&) = delete;
+    ScopedDeferredFrees& operator=(const ScopedDeferredFrees&) = delete;
+    ~ScopedDeferredFrees() noexcept {
+      std::scoped_lock lk(mm_.mu_);
+      mm_.active_deferred_ = prev_;
+    }
+
+   private:
+    SlabJitLinkMemoryManager& mm_;
+    DeferredFrees* prev_{nullptr};
+  };
 
   struct LinkBudgetScope {
     // Points directly at CompileModule's `pre_reserved` counter so `pre_guard`
@@ -1473,6 +1557,7 @@ class SlabJitLinkMemoryManager final
     size_t shortfall{0};
     size_t slab_needed{0};
     bool slab_exhausted{false};
+    bool had_pending_frees{false};
   };
 
   class ScopedLinkBudget {
@@ -1711,11 +1796,6 @@ class SlabJitLinkMemoryManager final
   }
 
  private:
-  struct Span {
-    size_t offset{0};
-    size_t bytes{0};
-  };
-
   struct FinalizedAllocInfo {
     Span std_span{};
     vector<llvm::orc::shared::WrapperFunctionCall> dealloc_actions;
@@ -1922,6 +2002,7 @@ class SlabJitLinkMemoryManager final
       active_scope_->slab_exhausted = true;
       active_scope_->slab_needed =
           std::max(active_scope_->slab_needed, std_bytes + fin_bytes);
+      active_scope_->had_pending_frees = pending_free_bytes_ > 0;
     }
     return false;
   }
@@ -1984,6 +2065,18 @@ class SlabJitLinkMemoryManager final
 
   void FreeSpan(Span span) noexcept {
     if (span.bytes == 0) return;
+    {
+      std::scoped_lock lk(mu_);
+      if (active_deferred_ != nullptr && active_deferred_->TryPush(span)) {
+        pending_free_bytes_ += span.bytes;
+        return;
+      }
+    }
+    FreeSpanImmediate(span, /*from_deferred=*/false);
+  }
+
+  void FreeSpanImmediate(Span span, bool from_deferred) noexcept {
+    if (span.bytes == 0) return;
     uint8_t* ptr = base_ + span.offset;
     // Release backing pages and revert to PROT_NONE before returning the span
     // to the free-list so no concurrent allocator can observe stale pages.
@@ -1992,6 +2085,9 @@ class SlabJitLinkMemoryManager final
     {
       std::scoped_lock lk(mu_);
       ReturnOneLocked(span);
+      if (from_deferred) {
+        pending_free_bytes_ -= span.bytes;
+      }
     }
     if (!IsJitProcessExiting()) {
       ProcessMemoryBudget::Global().Release(
@@ -2007,10 +2103,12 @@ class SlabJitLinkMemoryManager final
   size_t committed_bytes_{0};
   size_t max_committed_bytes_{0};
   size_t live_spans_{0};
+  size_t pending_free_bytes_{0};
   uint64_t total_allocs_{0};
   uint64_t total_frees_{0};
   uint64_t exhaustion_count_{0};
   LinkBudgetScope* active_scope_{nullptr};
+  DeferredFrees* active_deferred_{nullptr};
 };
 
 SharedOrcJitEngine::~SharedOrcJitEngine() = default;
@@ -2301,9 +2399,12 @@ shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     SlabJitLinkMemoryManager::LinkBudgetScope scope{.pre_reserved =
                                                         &pre_reserved};
     bool ok = true;
+    const auto t_link = SteadyClock::now();
     {
-      const auto t_link = SteadyClock::now();
+      SlabJitLinkMemoryManager::DeferredFrees deferred(*slab_mm_);
       std::scoped_lock lk(link_mu_);
+      SlabJitLinkMemoryManager::ScopedDeferredFrees defer_guard(*slab_mm_,
+                                                                &deferred);
       SlabJitLinkMemoryManager::ScopedLinkBudget scope_guard(*slab_mm_, &scope);
       try {
         rt = jit_->getMainJITDylib().createResourceTracker();
@@ -2332,8 +2433,8 @@ shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
         }
         throw;
       }
-      compile_us.jitlink += ElapsedUs(t_link);
     }
+    compile_us.jitlink += ElapsedUs(t_link);
     if (ok) {
       charge = scope.committed_standard;
       linked = true;
@@ -2345,10 +2446,14 @@ shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     if (scope.slab_exhausted) {
       const size_t want = std::max(scope.slab_needed, page_sz);
       if (JitCacheRegistry::Global().Reclaim(
-              want, JitCacheRegistry::Mode::kReleaseCode) == 0) {
-        break;
+              want, JitCacheRegistry::Mode::kReleaseCode) > 0) {
+        continue;
       }
-      continue;
+      if (scope.had_pending_frees) {
+        std::this_thread::yield();
+        continue;
+      }
+      break;
     }
     if (scope.shortfall > 0) {
       if (!mem_budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar,
@@ -2399,10 +2504,13 @@ shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
 }
 void SharedOrcJitEngine::RemoveTracker(
     const llvm::orc::ResourceTrackerSP& tracker) noexcept {
-  if (!tracker || !jit_ || IsJitProcessExiting()) {
+  if (!tracker || !jit_ || !slab_mm_ || IsJitProcessExiting()) {
     return;
   }
+  SlabJitLinkMemoryManager::DeferredFrees deferred(*slab_mm_);
   std::scoped_lock lk(link_mu_);
+  SlabJitLinkMemoryManager::ScopedDeferredFrees defer_guard(*slab_mm_,
+                                                            &deferred);
   llvm::consumeError(tracker->remove());
   total_removals_.fetch_add(1, kRlx);
 }
