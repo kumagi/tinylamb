@@ -2306,6 +2306,9 @@ TransactionManager::IndexReadGuard::IndexReadGuard(IndexGate& gate)
     tls_read_gates.emplace_back(&gate, created);
     owner_count_ = std::move(created);
   } catch (const std::bad_alloc&) {
+    gate.UnlockShared();
+    lock_owned_ = false;
+    tracked_gate_ = nullptr;
     owner_count_.reset();
   }
 }
