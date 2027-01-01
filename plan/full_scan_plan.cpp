@@ -250,13 +250,9 @@ bool FullScanPlan::IsOrderedBy(const Exprs& expressions,
   }
   const int off = table_.GetSchema().Offset(
       expressions.front()->AsColumnValue().GetColumnName());
-  if (off < 0 || !ColumnIsClustered(table_, stats_, static_cast<slot_t>(off))) {
-    return false;
-  }
-  // Ensure a secondary clustered column cannot report a different collation
-  // from OrderCollation() (which reflects ClusteredColumn()).
-  return ColumnOrderCollation(table_.GetSchema().GetColumn(
-             static_cast<slot_t>(off))) == OrderCollation();
+  const slot_t clustered = ClusteredColumn();
+  return off >= 0 && clustered != kNoClusteredColumn &&
+         static_cast<slot_t>(off) == clustered;
 }
 
 bool FullScanPlan::IsOrderedBy(const Exprs& expressions, const Bools& ascending,

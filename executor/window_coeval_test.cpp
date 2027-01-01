@@ -59,8 +59,12 @@
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/aggregation_plan.hpp"
+#include "plan/band_join_plan.hpp"
 #include "plan/empty_plan.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/late_materialization_join_plan.hpp"
+#include "plan/merge_join_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/sample_plan.hpp"
 #include "plan/set_operation_plan.hpp"
@@ -4279,6 +4283,313 @@ TEST_F(ParallelPartitionWindowTest,
     const LambOp* uu_wop = find_window(uu_prog);
     ASSERT_NE(uu_wop, nullptr);
     EXPECT_FALSE(uu_wop->Window()->ordered);
+  }
+}
+
+TEST_F(WindowCoEvalTest, HighProgramOrderRound3Fixes) {
+  const Schema left_schema(
+      "l", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64),
+            Column("a", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema right_schema(
+      "r", {Column("rid", ValueType::kInt64), Column("ra", ValueType::kInt64)});
+  const std::vector<Row> left_rows{
+      Row({Value(1), Value(0), Value(30), Value(10)}),
+      Row({Value(2), Value(1), Value(10), Value(20)}),
+      Row({Value(3), Value(0), Value(20), Value(30)})};
+  const std::vector<Row> right_rows{Row({Value(10), Value(10)}),
+                                    Row({Value(20), Value(20)})};
+  Plan left_values = std::make_shared<ValuesPlan>(left_schema, left_rows);
+  Plan right_values = std::make_shared<ValuesPlan>(right_schema, right_rows);
+
+  const Expression expr_key = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  Plan expr_sort = std::make_shared<SortPlan>(
+      left_values,
+      std::vector<SortKey>{SortKey{
+          .expression = expr_key, .ascending = true, .nulls_first = true}});
+
+  auto win_call = std::make_shared<WindowFunctionCallExpression>();
+  win_call->function = "ROW_NUMBER";
+  win_call->order_by = {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                        .ascending = false,
+                                        .nulls_first = false}};
+  const std::vector<NamedExpression> win_outs{{"rn", win_call}};
+
+  auto find_window = [](const HighProgram& prog) -> const LambOp* {
+    const LambOp* found = nullptr;
+    for (const auto& op : prog.Instructions()) {
+      if (op.op == HighOp::kWindow) {
+        EXPECT_EQ(found, nullptr);
+        found = &op;
+      }
+    }
+    return found;
+  };
+
+  // R3-P1-1: MergeJoin, BandJoin, and LateMaterializationJoin propagate
+  // opaque_order from their left child (while RIGHT OUTER and IEJoin do not).
+  {
+    Plan mj_inner = std::make_shared<MergeJoinPlan>(
+        expr_sort, std::vector<ColumnName>{ColumnName("a")}, right_values,
+        std::vector<ColumnName>{ColumnName("ra")}, JoinKind::kInner);
+    Plan mj_inner_win = std::make_shared<WindowPlan>(mj_inner, win_outs);
+    const HighProgram mj_inner_prog = ImportHigh(mj_inner_win);
+    const LambOp* mj_inner_wop = find_window(mj_inner_prog);
+    ASSERT_NE(mj_inner_wop, nullptr);
+    EXPECT_TRUE(mj_inner_wop->Window()->ordered);
+
+    Plan mj_right = std::make_shared<MergeJoinPlan>(
+        expr_sort, std::vector<ColumnName>{ColumnName("a")}, right_values,
+        std::vector<ColumnName>{ColumnName("ra")}, JoinKind::kRightOuter);
+    Plan mj_right_win = std::make_shared<WindowPlan>(mj_right, win_outs);
+    const HighProgram mj_right_prog = ImportHigh(mj_right_win);
+    const LambOp* mj_right_wop = find_window(mj_right_prog);
+    ASSERT_NE(mj_right_wop, nullptr);
+    EXPECT_FALSE(mj_right_wop->Window()->ordered);
+
+    Plan col_sort = std::make_shared<SortPlan>(
+        left_values,
+        std::vector<SortKey>{SortKey{.expression = ColumnValueExp("a"),
+                                     .ascending = true,
+                                     .nulls_first = true}});
+    Plan mj_naa = std::make_shared<MergeJoinPlan>(
+        col_sort, std::vector<ColumnName>{ColumnName("a")}, right_values,
+        std::vector<ColumnName>{ColumnName("ra")}, JoinKind::kNullAwareAnti);
+    Plan mj_naa_win = std::make_shared<WindowPlan>(mj_naa, win_outs);
+    ASSERT_TRUE(mj_naa_win->IsOrderedBy({ColumnValueExp("a")}, {true}, {true}));
+    const HighProgram mj_naa_prog = ImportHigh(mj_naa_win);
+    const LambOp* mj_naa_wop = find_window(mj_naa_prog);
+    ASSERT_NE(mj_naa_wop, nullptr);
+    EXPECT_TRUE(mj_naa_wop->Window()->ordered);
+
+    const Expression band_pred = BinaryExpressionExp(
+        ColumnValueExp("a"), BinaryOperation::kLessThan, ColumnValueExp("ra"));
+    Plan bj_inner = std::make_shared<BandJoinPlan>(
+        expr_sort, std::vector<ColumnName>{ColumnName("a")}, right_values,
+        std::vector<ColumnName>{ColumnName("ra")}, JoinKind::kInner,
+        BinaryOperation::kLessThan, band_pred);
+    Plan bj_inner_win = std::make_shared<WindowPlan>(bj_inner, win_outs);
+    const HighProgram bj_inner_prog = ImportHigh(bj_inner_win);
+    const LambOp* bj_inner_wop = find_window(bj_inner_prog);
+    ASSERT_NE(bj_inner_wop, nullptr);
+    EXPECT_TRUE(bj_inner_wop->Window()->ordered);
+
+    Plan bj_ie = std::make_shared<BandJoinPlan>(
+        expr_sort, std::vector<ColumnName>{ColumnName("a")}, right_values,
+        std::vector<ColumnName>{ColumnName("ra")}, JoinKind::kInner,
+        BinaryOperation::kLessThan, ColumnValueExp("id"), ColumnValueExp("rid"),
+        BinaryOperation::kLessThan, band_pred);
+    Plan bj_ie_win = std::make_shared<WindowPlan>(bj_ie, win_outs);
+    const HighProgram bj_ie_prog = ImportHigh(bj_ie_win);
+    const LambOp* bj_ie_wop = find_window(bj_ie_prog);
+    ASSERT_NE(bj_ie_wop, nullptr);
+    EXPECT_FALSE(bj_ie_wop->Window()->ordered);
+
+    const Schema lm_schema("lm", {Column("rk", ValueType::kInt64),
+                                  Column("pay", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, lm_db,
+                          Database::Create("win_lm_" + RandomString()));
+    const ScopeExit cleanup_lm_db([&] { lm_db->DeleteAll(); });
+    {
+      TransactionContext tx = lm_db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, created, lm_db->CreateTable(tx, lm_schema));
+      ASSERT_SUCCESS(
+          created.Insert(tx.txn_, Row({Value(10), Value(99)})).GetStatus());
+      ASSERT_SUCCESS(lm_db->CreateIndex(
+          tx, "lm", IndexSchema("idx_rk", {0}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    TransactionContext lm_rtx = lm_db->BeginReadOnlyContext();
+    const ScopeExit abort_lm_rtx([&] { (void)lm_rtx.Abort(); });
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, lm_table,
+                          lm_rtx.GetTable("lm"));
+    ASSERT_GE(lm_table->IndexCount(), 1U);
+    Plan lm_join = std::make_shared<LateMaterializationJoinPlan>(
+        expr_sort, std::vector<ColumnName>{ColumnName("a")}, *lm_table,
+        lm_table->GetIndex(0), std::vector<ColumnName>{ColumnName("rk")},
+        TableStatistics(lm_schema), Expression{});
+    Plan lm_win = std::make_shared<WindowPlan>(lm_join, win_outs);
+    const HighProgram lm_prog = ImportHigh(lm_win);
+    const LambOp* lm_wop = find_window(lm_prog);
+    ASSERT_NE(lm_wop, nullptr);
+    EXPECT_TRUE(lm_wop->Window()->ordered);
+  }
+
+  // R3-P1-2: Stacked projections over a pinned IndexScanPlan preserve
+  // opaque_order when proj1 keeps a and replaces b with b * 1 AS expr_b, and
+  // proj2 drops a while keeping expr_b.
+  {
+    const Schema ix_schema(
+        "ix", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+               Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, ix_db,
+                          Database::Create("win_r3_ix_" + RandomString()));
+    const ScopeExit cleanup_ix_db([&] { ix_db->DeleteAll(); });
+    {
+      TransactionContext tx = ix_db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, created, ix_db->CreateTable(tx, ix_schema));
+      ASSERT_SUCCESS(
+          created
+              .Insert(tx.txn_, Row({Value(5), Value(2), Value(1), Value(10)}))
+              .GetStatus());
+      ASSERT_SUCCESS(ix_db->CreateIndex(
+          tx, "ix", IndexSchema("idx_ab", {0, 1}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    TransactionContext ix_rtx = ix_db->BeginReadOnlyContext();
+    const ScopeExit abort_ix_rtx([&] { (void)ix_rtx.Abort(); });
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ix_table,
+                          ix_rtx.GetTable("ix"));
+    ASSERT_GE(ix_table->IndexCount(), 1U);
+    Plan pin_scan = std::make_shared<IndexScanPlan>(
+        *ix_table, ix_table->GetIndex(0), TableStatistics(ix_schema),
+        std::vector<Value>{Value(5)}, std::vector<Value>{Value(5)},
+        /*ascending=*/true, Expression{},
+        std::vector<ColumnName>{ColumnName("ix", "b")});
+
+    const Expression affine_b = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("ix", "b")), BinaryOperation::kMultiply,
+        ConstantValueExp(Value(1)));
+    Plan proj1 = std::make_shared<ProjectionPlan>(
+        pin_scan, std::vector<NamedExpression>{
+                      {"a", ColumnValueExp(ColumnName("ix", "a"))},
+                      {"expr_b", affine_b},
+                      {"p", ColumnValueExp(ColumnName("ix", "p"))},
+                      {"v", ColumnValueExp(ColumnName("ix", "v"))}});
+    Plan proj2 = std::make_shared<ProjectionPlan>(
+        proj1,
+        std::vector<NamedExpression>{{"expr_b", ColumnValueExp("expr_b")},
+                                     {"p", ColumnValueExp("p")},
+                                     {"v", ColumnValueExp("v")}});
+    Plan stacked_win = std::make_shared<WindowPlan>(proj2, win_outs);
+    const HighProgram stacked_prog = ImportHigh(stacked_win);
+    const LambOp* stacked_wop = find_window(stacked_prog);
+    ASSERT_NE(stacked_wop, nullptr);
+    EXPECT_TRUE(stacked_wop->Window()->ordered);
+
+    Plan proj1_drop = std::make_shared<ProjectionPlan>(
+        pin_scan, std::vector<NamedExpression>{
+                      {"a", ColumnValueExp(ColumnName("ix", "a"))},
+                      {"p", ColumnValueExp(ColumnName("ix", "p"))},
+                      {"v", ColumnValueExp(ColumnName("ix", "v"))}});
+    Plan proj2_drop = std::make_shared<ProjectionPlan>(
+        proj1_drop, std::vector<NamedExpression>{{"p", ColumnValueExp("p")},
+                                                 {"v", ColumnValueExp("v")}});
+    Plan drop_win = std::make_shared<WindowPlan>(proj2_drop, win_outs);
+    const HighProgram drop_prog = ImportHigh(drop_win);
+    const LambOp* drop_wop = find_window(drop_prog);
+    ASSERT_NE(drop_wop, nullptr);
+    EXPECT_FALSE(drop_wop->Window()->ordered);
+
+    // Stacked projections where proj1 preserves all keys (order.size() ==
+    // keys.size()) while also computing an order-preserving expression over a
+    // key (`ix.a * 1 AS expr_a`), and proj2 drops `a` while keeping `expr_a`.
+    Plan idx_scan = std::make_shared<IndexScanPlan>(
+        *ix_table, ix_table->GetIndex(0), TableStatistics(ix_schema),
+        std::vector<Value>{}, std::vector<Value>{}, /*ascending=*/true,
+        Expression{},
+        std::vector<ColumnName>{ColumnName("ix", "a"), ColumnName("ix", "b")});
+    const Expression affine_a = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("ix", "a")), BinaryOperation::kMultiply,
+        ConstantValueExp(Value(1)));
+    Plan proj_keep_a = std::make_shared<ProjectionPlan>(
+        idx_scan, std::vector<NamedExpression>{
+                      {"a", ColumnValueExp(ColumnName("ix", "a"))},
+                      {"expr_a", affine_a},
+                      {"p", ColumnValueExp(ColumnName("ix", "p"))},
+                      {"v", ColumnValueExp(ColumnName("ix", "v"))}});
+    Plan proj_drop_a = std::make_shared<ProjectionPlan>(
+        proj_keep_a,
+        std::vector<NamedExpression>{{"expr_a", ColumnValueExp("expr_a")},
+                                     {"p", ColumnValueExp("p")},
+                                     {"v", ColumnValueExp("v")}});
+    Plan keep_drop_win = std::make_shared<WindowPlan>(proj_drop_a, win_outs);
+    ASSERT_TRUE(
+        keep_drop_win->IsOrderedBy({ColumnValueExp("expr_a")}, {true}, {true}));
+    const HighProgram keep_drop_prog = ImportHigh(keep_drop_win);
+    const LambOp* keep_drop_wop = find_window(keep_drop_prog);
+    ASSERT_NE(keep_drop_wop, nullptr);
+    EXPECT_TRUE(keep_drop_wop->Window()->ordered);
+
+    const Expression non_key_p1 =
+        BinaryExpressionExp(ColumnValueExp(ColumnName("ix", "p")),
+                            BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+    Plan proj_keep_a_p1 = std::make_shared<ProjectionPlan>(
+        idx_scan, std::vector<NamedExpression>{
+                      {"a", ColumnValueExp(ColumnName("ix", "a"))},
+                      {"p1", non_key_p1},
+                      {"p", ColumnValueExp(ColumnName("ix", "p"))},
+                      {"v", ColumnValueExp(ColumnName("ix", "v"))}});
+    Plan proj_drop_a_p1 = std::make_shared<ProjectionPlan>(
+        proj_keep_a_p1,
+        std::vector<NamedExpression>{{"p1", ColumnValueExp("p1")},
+                                     {"v", ColumnValueExp("v")}});
+    Plan p1_win = std::make_shared<WindowPlan>(proj_drop_a_p1, win_outs);
+    const HighProgram p1_prog = ImportHigh(p1_win);
+    const LambOp* p1_wop = find_window(p1_prog);
+    ASSERT_NE(p1_wop, nullptr);
+    EXPECT_FALSE(p1_wop->Window()->ordered);
+  }
+
+  // R3-P1-3: FullScanPlan::IsOrderedBy reports only ClusteredColumn() (c0), not
+  // a secondary ascending UNIQUE NOT NULL column (c1).
+  {
+    Column c0("c0", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    Column c1("c1", ValueType::kInt64, Constraint(Constraint::kUnique));
+    c1.SetNotNull(true);
+    const Schema cl_schema("two_cl", {c0, c1, Column("v", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, cl_db,
+                          Database::Create("win_r3_cl_" + RandomString()));
+    const ScopeExit cleanup_cl_db([&] { cl_db->DeleteAll(); });
+    {
+      TransactionContext tx = cl_db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, created, cl_db->CreateTable(tx, cl_schema));
+      for (int64_t i = 0; i < 20; ++i) {
+        ASSERT_SUCCESS(created
+                           .Insert(tx.txn_, Row({Value(i), Value(100 + i),
+                                                 Value(200 - i)}))
+                           .GetStatus());
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    {
+      TransactionContext stx = cl_db->BeginContext();
+      ASSERT_SUCCESS(cl_db->RefreshStatistics(stx, "two_cl"));
+      ASSERT_SUCCESS(stx.PreCommit());
+    }
+    TransactionContext cl_rtx = cl_db->BeginReadOnlyContext();
+    const ScopeExit abort_cl_rtx([&] { (void)cl_rtx.Abort(); });
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, cl_table,
+                          cl_rtx.GetTable("two_cl"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, cl_stats,
+                          cl_rtx.GetStats("two_cl"));
+    const FullScanPlan fs(*cl_table, *cl_stats);
+    EXPECT_EQ(fs.ClusteredColumn(), 0);
+    EXPECT_TRUE(
+        fs.IsOrderedBy({ColumnValueExp(ColumnName("two_cl", "c0"))}, {true}));
+    EXPECT_FALSE(
+        fs.IsOrderedBy({ColumnValueExp(ColumnName("two_cl", "c1"))}, {true}));
+
+    Plan scan = std::make_shared<FullScanPlan>(*cl_table, *cl_stats);
+    Plan proj_c1 = std::make_shared<ProjectionPlan>(
+        scan, std::vector<NamedExpression>{
+                  {"c1", ColumnValueExp(ColumnName("two_cl", "c1"))},
+                  {"v", ColumnValueExp(ColumnName("two_cl", "v"))}});
+    Plan c1_win = std::make_shared<WindowPlan>(proj_c1, win_outs);
+    const HighProgram c1_prog = ImportHigh(c1_win);
+    const LambOp* c1_wop = find_window(c1_prog);
+    ASSERT_NE(c1_wop, nullptr);
+    EXPECT_FALSE(c1_wop->Window()->ordered);
+
+    Plan proj_c0 = std::make_shared<ProjectionPlan>(
+        scan, std::vector<NamedExpression>{
+                  {"c0", ColumnValueExp(ColumnName("two_cl", "c0"))},
+                  {"v", ColumnValueExp(ColumnName("two_cl", "v"))}});
+    Plan c0_win = std::make_shared<WindowPlan>(proj_c0, win_outs);
+    const HighProgram c0_prog = ImportHigh(c0_win);
+    const LambOp* c0_wop = find_window(c0_prog);
+    ASSERT_NE(c0_wop, nullptr);
+    EXPECT_TRUE(c0_wop->Window()->ordered);
   }
 }
 

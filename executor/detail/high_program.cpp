@@ -8502,32 +8502,48 @@ void HighProgram::AnalyzeOrder() {
         if (!n.shared_cte && !input.shared_cte) {
           if (input_opaque) {
             opaque_order[i] = true;
-          } else if (order.empty() && !keys.empty()) {
+          } else if (!keys.empty()) {
             // ProjectionPlan::IsOrderedBy can drop a pinned leading index
             // column (via IndexPinnedSkip) or translate order-preserving
             // expressions (e.g. k * 1) back to an underlying ordered column.
             // Check n.projection (populated by AnalyzeLiveness for bare-column
-            // maps) or n.columns against every slot in keys.
-            auto matches_key = [&](size_t slot) noexcept {
-              return std::ranges::any_of(keys, [&](const LambOrderKey& key) {
+            // maps) against the unmapped suffix of keys. For computed maps
+            // (n.projection empty), check bare mappings against the unmapped
+            // suffix and computed expressions against every slot in keys so a
+            // stacked map that keeps `a` while computing `a * 1 AS expr_a`
+            // still propagates opaque_order when a parent drops `a`.
+            const auto unmapped = std::span(keys).subspan(order.size());
+            auto matches_span = [&](std::span<const LambOrderKey> target,
+                                    size_t slot) noexcept {
+              return std::ranges::any_of(target, [&](const LambOrderKey& key) {
                 return key.slot == slot;
               });
             };
             if (!n.projection.empty()) {
               for (const size_t src_slot : n.projection) {
-                if (matches_key(src_slot)) {
+                if (matches_span(unmapped, src_slot)) {
                   opaque_order[i] = true;
                   break;
                 }
               }
             } else {
-              for (const auto& col : n.columns) {
+              for (size_t ci = 0; ci < n.columns.size(); ++ci) {
+                const auto& col = n.columns[ci];
                 if (!col.expression) continue;
+                if (ci < n.schema.ColumnCount()) {
+                  if (const auto mapped = MapInputSlot(n, input.schema, ci)) {
+                    if (matches_span(unmapped, *mapped)) {
+                      opaque_order[i] = true;
+                      break;
+                    }
+                    continue;
+                  }
+                }
                 bool touches_key = false;
                 for (const ColumnName& cn : col.expression->TouchedColumns()) {
                   const auto slot =
                       high_detail::ResolveColumnOffset(input.schema, cn);
-                  if (slot && matches_key(*slot)) {
+                  if (slot && matches_span(keys, *slot)) {
                     touches_key = true;
                     break;
                   }
@@ -8581,8 +8597,7 @@ void HighProgram::AnalyzeOrder() {
             (n.op == HighOp::kBandJoin && join->ie_left_expr2 != nullptr))
           break;
         const JoinKind kind = join->kind;
-        if (kind != JoinKind::kInner && kind != JoinKind::kLeftOuter &&
-            kind != JoinKind::kSemi && kind != JoinKind::kAnti) {
+        if (kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter) {
           break;
         }
         for (const auto& key : keys) {
@@ -8592,6 +8607,7 @@ void HighProgram::AnalyzeOrder() {
           }
           order.push_back(key);
         }
+        opaque_order[i] = input_opaque;
         break;
       }
       case HighOp::kJoin: {
@@ -8645,6 +8661,7 @@ void HighProgram::AnalyzeOrder() {
           }
           order.push_back(key);
         }
+        opaque_order[i] = input_opaque;
         break;
       }
       case HighOp::kReduce: {
