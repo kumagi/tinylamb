@@ -11035,6 +11035,7 @@ void OocHashJoinContext::SetProbeOpsExplain(
 
 void OocHashJoinContext::ReleaseResidentMemory() noexcept {
   grace_bloom = {};
+  runtime_filter.reset();
   // swap releases capacity without allocating (shrink_to_fit may throw).
   build_tile.reset();
   tuple_index_ready = false;
