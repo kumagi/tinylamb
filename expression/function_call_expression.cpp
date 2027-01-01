@@ -2929,13 +2929,6 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
   *handled = false;
   return Value();
 }
-inline optional<size_t> Utf8ByteStart1Based(SV s, int64_t pos_1,
-                                            bool byte_mode) {
-  RET_IF(byte_mode, ToU64(pos_1) <= s.size() + 1
-                        ? optional<size_t>(ToSz(pos_1 - 1))
-                        : nullopt);
-  return Utf8ByteOff(s, ToSz(pos_1 - 1));
-}
 size_t Utf8Len(SV s) noexcept { return ToSz(Utf8CodePointCountSwar(s)); }
 inline Status CheckTextKind(const Value& v, SV lbl, bool byte_only,
                             bool utf8_only) {
@@ -5216,26 +5209,7 @@ StatusOr<SV> SubstringView(SV text, bool bytes, SF id, int64_t start,
 
 StatusOr<optional<SV>> RegexExtractView(SV input, bool bytes, SV pattern,
                                         int64_t position, int64_t occurrence) {
-  FAIL_IF(position <= 0 || occurrence <= 0,
-          "REGEXP_EXTRACT position and occurrence must be positive");
-  const auto start = Utf8ByteStart1Based(input, position, bytes);
-  if (!start) return optional<SV>{};
-  if (input.empty()) input = "";
-  return WithCachedRegex<optional<SV>>(
-      pattern, bytes, [&](const regex& re) -> StatusOr<optional<SV>> {
-        TRY(CheckSingleRegexGroup(re, "REGEXP_EXTRACT"));
-        std::cregex_iterator it(input.data() + *start,
-                                input.data() + input.size(), re),
-            end;
-        while (it != end && occurrence > 1) {
-          ++it;
-          --occurrence;
-        }
-        if (it == end) return optional<SV>{};
-        const auto& group = (*it)[it->size() > 1 ? 1 : 0];
-        if (!group.matched) return optional<SV>{};
-        return optional<SV>{SV(group.first, ToSz(group.length()))};
-      });
+  return CheckedRegexExtract(input, pattern, position, occurrence, bytes);
 }
 
 ValOr ExecuteSliceBuiltin(SF id, bool is_b, SV hay, SV needle,
@@ -5245,10 +5219,8 @@ ValOr ExecuteSliceBuiltin(SF id, bool is_b, SV hay, SV needle,
     return Value(found);
   }
   if (In(id, SF::kRegexpMatch, SF::kByteRegexpMatch)) {
-    if (hay.empty()) hay = "";
-    return WithCachedRegex(needle, is_b, [&](const regex& re) {
-      return Value(std::regex_match(hay.data(), hay.data() + hay.size(), re));
-    });
+    LET(bool, matched, CheckedRegexMatch(hay, needle, is_b));
+    return Value(matched);
   }
   if (In(id, SF::kRegexpInstr, SF::kByteRegexpInstr))
     return RegexPosition(hay, is_b, needle, position);

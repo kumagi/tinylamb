@@ -768,4 +768,377 @@ TEST(RegexGuardTest, TlsCachesEnforceEntryAndByteCapsAcross500Patterns) {
   EXPECT_LE(after_huge_pat.contains.bytes, kRegexTlsCacheMaxBytes);
 }
 
+TEST(RegexGuardTest, CheckedRegexMatchAndExtractParityWithFallback) {
+  struct FastRegexGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ~FastRegexGuard() { SetFastRegexDisabledForTest(false); }
+  } guard;
+  SCOPED_TRACE(RegexEngineHasRe2ForTest() ? "re2=on" : "re2=off");
+
+  const std::vector<std::string> patterns{
+      "",
+      "google",
+      "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82",
+      "[0-9]+",
+      "([0-9]+)",
+      "a(b)c",
+      "(b)|a",
+      "(b?)",
+      "(a){2}",
+      "^b",
+      R"(\bb)",
+      R"(\s+)",
+      R"(\d+\s+\w+)",
+      "[[:digit:]]+",
+      "a.b",
+      "(?i)abc",
+      "(?s)a.b",
+      "(?m)^bar$",
+      "(a)\\1",
+      "a(?=b)",
+      "[^/]+",
+      R"(^https?://(?:www\.)?([^/]+)/.*$)",
+      "\xD1\x89(.).",
+  };
+  const std::vector<std::string> inputs{
+      "",
+      "a",
+      "aa",
+      "ab",
+      "abc",
+      "abc123def456",
+      "a\vb",
+      "a\nb",
+      "a\rb",
+      "a\xE2\x80\xA7"
+      "b",
+      "a\xE2\x80\xA8"
+      "b",
+      "a\xE2\x80\xA9"
+      "b",
+      "foo\nbar\nbaz",
+      "ABC",
+      "https://www.example.com/"
+      "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82",
+      "\xD1\x89\xD1\x86\xD1\x84\xD1\x89\xD1\x84\xD1\x84",
+      std::string("\xff"
+                  "a1b\0c",
+                  6),
+  };
+
+  for (bool byte_mode : {false, true}) {
+    for (const std::string& pat : patterns) {
+      for (const std::string& in : inputs) {
+        SCOPED_TRACE(byte_mode ? "bytes" : "utf8");
+        SCOPED_TRACE(pat);
+        SCOPED_TRACE(in);
+        SetFastRegexDisabledForTest(true);
+        auto m_off = CheckedRegexMatch(in, pat, byte_mode);
+        auto e_off = CheckedRegexExtract(in, pat, 1, 1, byte_mode);
+        auto e2_off = CheckedRegexExtract(in, pat, 2, 1, byte_mode);
+        auto eo_off = CheckedRegexExtract(in, pat, 1, 2, byte_mode);
+        SetFastRegexDisabledForTest(false);
+        auto m_on = CheckedRegexMatch(in, pat, byte_mode);
+        auto e_on = CheckedRegexExtract(in, pat, 1, 1, byte_mode);
+        auto e2_on = CheckedRegexExtract(in, pat, 2, 1, byte_mode);
+        auto eo_on = CheckedRegexExtract(in, pat, 1, 2, byte_mode);
+
+        ASSERT_EQ(m_on.HasValue(), m_off.HasValue());
+        if (m_on.HasValue()) {
+          EXPECT_EQ(m_on.Value(), m_off.Value());
+        }
+        ASSERT_EQ(e_on.HasValue(), e_off.HasValue());
+        if (e_on.HasValue()) {
+          EXPECT_EQ(e_on.Value(), e_off.Value());
+          if (e_on.Value().has_value() && !in.empty()) {
+            const std::string_view v = *e_on.Value();
+            EXPECT_GE(v.data(), in.data());
+            EXPECT_LE(v.data() + v.size(), in.data() + in.size());
+          }
+        }
+        ASSERT_EQ(e2_on.HasValue(), e2_off.HasValue());
+        if (e2_on.HasValue()) {
+          EXPECT_EQ(e2_on.Value(), e2_off.Value());
+        }
+        ASSERT_EQ(eo_on.HasValue(), eo_off.HasValue());
+        if (eo_on.HasValue()) {
+          EXPECT_EQ(eo_on.Value(), eo_off.Value());
+        }
+      }
+    }
+  }
+
+  EXPECT_FALSE(CheckedRegexExtract("abc", "a", 0, 1, false).HasValue());
+  EXPECT_FALSE(CheckedRegexExtract("abc", "a", 1, 0, false).HasValue());
+  EXPECT_FALSE(
+      CheckedRegexExtract("nomatch", "prefix(a)(b)", 1, 1, false).HasValue());
+  EXPECT_FALSE(CheckedRegexPosition("nomatch", "prefix(a)(b)", 1, 1, 0, false)
+                   .HasValue());
+  EXPECT_FALSE(CheckedRegexExtract("aaa", "(a+)+", 1, 1, false).HasValue());
+  EXPECT_FALSE(CheckedRegexMatch("abc", "([unclosed", false).HasValue());
+  ASSIGN_OR_ASSERT_FAIL(std::optional<std::string_view>, past_end,
+                        CheckedRegexExtract("abc", "([unclosed", 10, 1, false));
+  EXPECT_FALSE(past_end.has_value());
+  ASSIGN_OR_ASSERT_FAIL(std::optional<std::string_view>, at_end_empty,
+                        CheckedRegexExtract("abc", "", 4, 1, false));
+  ASSERT_TRUE(at_end_empty.has_value());
+  EXPECT_EQ(*at_end_empty, "");
+  ASSIGN_OR_ASSERT_FAIL(std::optional<std::string_view>, repeated_group,
+                        CheckedRegexExtract("abaa", "(a){2}", 1, 1, false));
+  ASSERT_TRUE(repeated_group.has_value());
+  EXPECT_EQ(*repeated_group, "a");
+}
+
+TEST(RegexGuardTest, CheckedRegexPositionAndContainsUtf8Parity) {
+  struct FastRegexGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ~FastRegexGuard() { SetFastRegexDisabledForTest(false); }
+  } guard;
+
+  const std::string cyr_url =
+      "https://\xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x80."
+      "\xD1\x80\xD1\x84/checkout-42-vip";
+  const std::vector<std::string> patterns{
+      "",
+      "checkout",
+      "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x80",
+      "checkout-[0-9]+-vip",
+      R"(^https://.*-vip$)",
+      R"(^https://.*\d+$)",
+      R"(\s+)",
+      "[^/]+",
+      "(a)\\1",
+      R"(\bb)",
+      "a.b",
+  };
+  const std::vector<std::string> inputs{
+      "",
+      cyr_url,
+      "https://example.com/123",
+      "https://example.com/\xD1\x82"
+      "99",
+      "a\vb",
+      "a b",
+      "a\xE2\x80\xA8"
+      "b",
+      "\xE7\x8C\xAB",
+  };
+
+  for (const std::string& pat : patterns) {
+    for (const std::string& in : inputs) {
+      SCOPED_TRACE(pat);
+      SCOPED_TRACE(in);
+      SetFastRegexDisabledForTest(true);
+      auto c_off = CheckedRegexContains(in, pat);
+      auto p_off = CheckedRegexPosition(in, pat, 1, 1, 0, false);
+      SetFastRegexDisabledForTest(false);
+      auto c_on = CheckedRegexContains(in, pat);
+      auto p_on = CheckedRegexPosition(in, pat, 1, 1, 0, false);
+
+      ASSERT_EQ(c_on.HasValue(), c_off.HasValue());
+      if (c_on.HasValue()) {
+        EXPECT_EQ(c_on.Value(), c_off.Value());
+      }
+      ASSERT_EQ(p_on.HasValue(), p_off.HasValue());
+      if (p_on.HasValue()) {
+        EXPECT_EQ(p_on.Value(), p_off.Value());
+      }
+    }
+  }
+
+  const std::string cyr = "\xD1\x89\xD1\x86\xD1\x84\xD1\x89\xD1\x84\xD1\x84";
+  EXPECT_EQ(CheckedRegexPosition(cyr, "\xD1\x89(.).", 1, 2, 0, false).Value(),
+            5);
+  EXPECT_EQ(CheckedRegexPosition(cyr, "\xD1\x89(.).", 1, 2, 0, true).Value(),
+            9);
+  EXPECT_EQ(CheckedRegexPosition("aaa", "aa", 1, 2, 0, false).Value(), 0);
+  EXPECT_EQ(CheckedRegexPosition("abcabc", "b", 1, 2, 1, false).Value(), 6);
+  EXPECT_EQ(
+      CheckedRegexPosition("\xE7\x8C\xAB", "[a-z]", 2, 1, 0, false).Value(), 0);
+  EXPECT_FALSE(
+      CheckedRegexPosition("\xE7\x8C\xAB", "([a-z])([0-9])", 2, 1, 0, false)
+          .HasValue());
+}
+
+TEST(RegexGuardTest, ReplaceUtf8DotTailAndSinglePassSliceBoundaries) {
+  struct Buffer {
+    size_t calls = 0;
+    std::string storage;
+  } buf;
+  const RegexOutput output{&buf, [](void* ctx, size_t size) -> StatusOr<char*> {
+                             auto& b = *static_cast<Buffer*>(ctx);
+                             ++b.calls;
+                             b.storage.resize(size);
+                             return b.storage.data();
+                           }};
+  const std::string_view q29 = R"(^https?://(?:www\.)?([^/]+)/.*$)";
+  const std::string utf8_url =
+      "https://www.example.com/\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82"
+      "/page";
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::string_view, borrowed,
+      ReplaceCheckedRegexInto(utf8_url, q29, R"(\1)", false, output));
+  const std::string with_lf = utf8_url + "\ntail";
+  ASSIGN_OR_ASSERT_FAIL(
+      std::string_view, lf_out,
+      ReplaceCheckedRegexInto(with_lf, q29, R"(\1)", false, output));
+  const std::string with_ls = utf8_url + "\xE2\x80\xA8" + "tail";
+  ASSIGN_OR_ASSERT_FAIL(
+      std::string_view, ls_utf8,
+      ReplaceCheckedRegexInto(with_ls, q29, R"(\1)", false, output));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::string_view, ls_byte,
+      ReplaceCheckedRegexInto(with_ls, q29, R"(\1)", true, output));
+  const std::string with_2027 = utf8_url + "\xE2\x80\xA7" + "tail";
+  ASSIGN_OR_ASSERT_FAIL(
+      std::string_view, ok_2027,
+      ReplaceCheckedRegexInto(with_2027, q29, R"(\1)", false, output));
+
+  EXPECT_EQ(borrowed, "example.com");
+  EXPECT_EQ(borrowed.data(), utf8_url.data() + 12);
+  EXPECT_EQ(lf_out, with_lf);
+  EXPECT_EQ(ls_utf8, with_ls);
+  EXPECT_EQ(ls_byte, "example.com");
+  EXPECT_EQ(ok_2027, "example.com");
+  EXPECT_EQ(buf.calls, 0U);
+  EXPECT_EQ(ReplaceCheckedRegex("\xE7\x8C\xAB", "^[^/].*$", "X", false).Value(),
+            "\xE7\x8C\xAB");
+  EXPECT_EQ(ReplaceCheckedRegex("\xE7\x8C\xAB", "^[^/].*$", "X", true).Value(),
+            "X");
+  EXPECT_EQ(ReplaceCheckedRegex("a\vb", R"(\s+)", "_", false).Value(), "a_b");
+  EXPECT_EQ(ReplaceCheckedRegex("a12b34", "[[:digit:]]+", "#", false).Value(),
+            "a#b#");
+
+  for (size_t count : {size_t{1}, size_t{63}, size_t{64}, size_t{65},
+                       size_t{128}, size_t{200}}) {
+    std::string input;
+    std::string expected;
+    for (size_t i = 0; i < count; ++i) {
+      input += "a.";
+      expected += "XY.";
+    }
+    buf.calls = 0;
+    ASSIGN_OR_ASSERT_FAIL(
+        std::string_view, replaced,
+        ReplaceCheckedRegexInto(input, "a", "XY", false, output));
+    EXPECT_EQ(replaced, expected);
+    EXPECT_EQ(buf.calls, 1U);
+  }
+
+  buf.calls = 0;
+  ASSIGN_OR_ASSERT_FAIL(std::string_view, erased,
+                        ReplaceCheckedRegexInto("aaa", "a", "", false, output));
+  EXPECT_EQ(erased, "");
+  EXPECT_EQ(buf.calls, 0U);
+
+  const RegexTlsCacheSnapshot snap = CurrentThreadRegexCacheStatsForTest();
+  EXPECT_LE(snap.byte_pattern.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(snap.byte_pattern.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_LE(snap.utf8_pattern.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(snap.utf8_pattern.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_LE(snap.replacement.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(snap.replacement.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_LE(snap.contains.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(snap.contains.bytes, kRegexTlsCacheMaxBytes);
+}
+
+TEST(RegexGuardTest, VerifierEdgeCasesShorthandRangesQuantifiersAndRe2Parity) {
+  struct FastRegexGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ~FastRegexGuard() { SetFastRegexDisabledForTest(false); }
+  } guard;
+
+  // Shorthand-class ranges are invalid in ECMAScript std::regex; trailing/
+  // leading dashes remain valid literals.
+  for (const char* bad : {R"([\d-z])", R"([\w-z])", R"([\s-z])", R"([\D-z])",
+                          R"([\W-z])", R"([\S-z])", R"([\d-z]x)"}) {
+    SCOPED_TRACE(bad);
+    EXPECT_EQ(CheckedRegexContains("5", bad).GetStatus(),
+              StatusCode::kInvalidArgument);
+    EXPECT_EQ(CheckedRegexMatch("5", bad, false).GetStatus(),
+              StatusCode::kInvalidArgument);
+    EXPECT_EQ(CheckedRegexPosition("5", bad, 1, 1, 0, false).GetStatus(),
+              StatusCode::kInvalidArgument);
+    EXPECT_EQ(CheckedRegexExtract("5", bad, 1, 1, false).GetStatus(),
+              StatusCode::kInvalidArgument);
+    EXPECT_EQ(ReplaceCheckedRegex("5", bad, "X", false).GetStatus(),
+              StatusCode::kInvalidArgument);
+  }
+  EXPECT_TRUE(CheckedRegexContains("-", R"([\d-])").Value());
+  EXPECT_TRUE(CheckedRegexContains("-", R"([-\d])").Value());
+
+  // LinearPrefixVM must preserve '+' and '*' on literals before '.*$'.
+  EXPECT_EQ(ReplaceCheckedRegex("abbc", "^ab+c.*$", "Z", false).Value(), "Z");
+  EXPECT_EQ(ReplaceCheckedRegex("ac", "^ab+c.*$", "Z", false).Value(), "ac");
+  EXPECT_EQ(ReplaceCheckedRegex("ac", "^ab*c.*$", "Z", false).Value(), "Z");
+  EXPECT_EQ(ReplaceCheckedRegex("abbc", "^ab*c.*$", "Z", false).Value(), "Z");
+  EXPECT_EQ(ReplaceCheckedRegex("abbc", "^ab+c$", "Z", false).Value(), "Z");
+  EXPECT_EQ(ReplaceCheckedRegex("ac", "^ab*c$", "Z", false).Value(), "Z");
+  EXPECT_EQ(ReplaceCheckedRegex("abbc", R"(^ab+c[\s\S]*$)", "Z", false).Value(),
+            "Z");
+
+  // RE2 vs RewriteRe2InlineFlags + std::regex parity across POSIX classes,
+  // scoped/mid-pattern/disabled multiline, non-word-boundary on UTF-8,
+  // case-insensitive POSIX/escaped ranges, and ungreedy non-capturing groups.
+  const std::vector<std::pair<std::string, std::string>> parity_cases{
+      {"[[:word:]]", "a"},
+      {"[[:digit:]-z]", "5"},
+      {"[a-[:digit:]]", "5"},
+      {"[[:digit:]-]", "-"},
+      {"[-[:digit:]]", "-"},
+      {"(?m)^a(?-m)$", "a\nb"},
+      {"^a(?m)$", "x\na\nb"},
+      {"((?m)^a)|^b", "x\nb"},
+      {R"([^/]+\B)",
+       "\xE7\x8C\xAB"
+       "a"},
+      {R"(\S+\B)",
+       "\xE7\x8C\xAB"
+       "a"},
+      {R"([\s\S]+\B)",
+       "\xE7\x8C\xAB"
+       "a"},
+      {R"(\B[^/]+)", "a\xE7\x8C\xAB"},
+      {R"(\B)",
+       "a\xE7\x8C\xAB"
+       "b"},
+      {"(?i)[[:lower:]]", "A"},
+      {"(?i)[[:upper:]]", "a"},
+      {R"((?i)[A-\[])", "a"},
+      {R"((?i)[A-\\])", "a"},
+      {R"((?i)[A-\~])", "B"},
+      {R"((?i)[\--Z])", "a"},
+      {"(?U)(?:a)", "a"},
+  };
+  for (const auto& [pat, in] : parity_cases) {
+    SCOPED_TRACE(pat);
+    SCOPED_TRACE(in);
+    SetFastRegexDisabledForTest(true);
+    auto c_off = CheckedRegexContains(in, pat);
+    auto m_off = CheckedRegexMatch(in, pat, false);
+    auto p_off = CheckedRegexPosition(in, pat, 1, 1, 0, false);
+    auto e_off = CheckedRegexExtract(in, pat, 1, 1, false);
+    SetFastRegexDisabledForTest(false);
+    auto c_on = CheckedRegexContains(in, pat);
+    auto m_on = CheckedRegexMatch(in, pat, false);
+    auto p_on = CheckedRegexPosition(in, pat, 1, 1, 0, false);
+    auto e_on = CheckedRegexExtract(in, pat, 1, 1, false);
+
+    ASSERT_EQ(c_on.HasValue(), c_off.HasValue());
+    if (c_on.HasValue()) {
+      EXPECT_EQ(c_on.Value(), c_off.Value());
+    }
+    ASSERT_EQ(m_on.HasValue(), m_off.HasValue());
+    if (m_on.HasValue()) {
+      EXPECT_EQ(m_on.Value(), m_off.Value());
+    }
+    ASSERT_EQ(p_on.HasValue(), p_off.HasValue());
+    if (p_on.HasValue()) {
+      EXPECT_EQ(p_on.Value(), p_off.Value());
+    }
+    ASSERT_EQ(e_on.HasValue(), e_off.HasValue());
+    if (e_on.HasValue()) {
+      EXPECT_EQ(e_on.Value(), e_off.Value());
+    }
+  }
+}
+
 }  // namespace tinylamb

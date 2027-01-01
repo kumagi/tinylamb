@@ -116,6 +116,78 @@ bool IsAllAscii(std::string_view input) noexcept {
   return (acc & 0x80U) == 0;
 }
 
+bool IsPlainLiteralPattern(std::string_view pattern) noexcept {
+  return pattern.find_first_of(R"(.*+?^$()[]{}|\)") == std::string_view::npos;
+}
+
+bool IsRegexEvaluationCanceled() noexcept {
+  const auto* flag = ThreadStatementCancelFlag();
+  const auto deadline = ThreadStatementDeadlineNs();
+  return (flag && flag->load(std::memory_order_acquire)) ||
+         (deadline && std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                              .count() >= deadline);
+}
+
+// Returns the 0-based byte offset in [0, input.size()] for 1-based `position`,
+// or std::nullopt when `position` lies past the end of `input`.
+std::optional<size_t> ByteStart1BasedInclusive(std::string_view input,
+                                               int64_t position,
+                                               bool byte_mode) noexcept {
+  if (position <= 0) {
+    return std::nullopt;
+  }
+  const auto target = static_cast<uint64_t>(position - 1);
+  if (byte_mode) {
+    return target <= input.size()
+               ? std::optional<size_t>(static_cast<size_t>(target))
+               : std::nullopt;
+  }
+  uint64_t cp = 0;
+  for (size_t i = 0; i < input.size(); ++i) {
+    if ((UByte(input[i]) & 0xC0U) != 0x80U) {
+      if (cp == target) {
+        return i;
+      }
+      ++cp;
+    }
+  }
+  return cp == target ? std::optional<size_t>(input.size()) : std::nullopt;
+}
+
+std::optional<size_t> ByteStart1BasedExclusive(std::string_view input,
+                                               int64_t position,
+                                               bool byte_mode) noexcept {
+  if (position <= 0 || std::cmp_greater(position, input.size())) {
+    return std::nullopt;
+  }
+  if (byte_mode) {
+    return static_cast<size_t>(position - 1);
+  }
+  size_t start = 0;
+  for (int64_t i = 1; i < position && start < input.size(); ++i) {
+    start += Utf8SequenceLength(UByte(input[start]));
+  }
+  return start < input.size() ? std::optional<size_t>(start) : std::nullopt;
+}
+
+std::optional<size_t> FindNthLiteral(std::string_view haystack,
+                                     std::string_view needle, size_t start,
+                                     int64_t occurrence) noexcept {
+  size_t pos = start;
+  for (int64_t rem = occurrence; rem > 0; --rem) {
+    const size_t found = haystack.find(needle, pos);
+    if (found == std::string_view::npos) {
+      return std::nullopt;
+    }
+    if (rem == 1) {
+      return found;
+    }
+    pos = found + needle.size();
+  }
+  return std::nullopt;
+}
+
 char ControlEscapeChar(char e) noexcept {
   const size_t i = std::string_view("ntrfv").find(e);
   return i == std::string_view::npos ? '\0' : "\n\t\r\f\v"[i];
@@ -343,6 +415,10 @@ bool ParseBracketCharClass(std::string_view pat, size_t& pos,
       return false;
     }
     if (!single) {
+      if (mode != CharClassMode::kFull && pos + 1 < pat.size() &&
+          pat[pos] == '-' && pat[pos + 1] != ']') {
+        return false;
+      }
       continue;
     }
     if (pos + 1 < pat.size() && pat[pos] == '-' && pat[pos + 1] != ']') {
@@ -526,7 +602,7 @@ class LinearPrefixVM {
         p.opt_count > 6 || vm.steps_.size() > 32) {
       return std::nullopt;
     }
-    vm.accept_prefix_ = p.accept_prefix;
+    vm.tail_mode_ = p.tail_mode;
     for (size_t i = 0; i < vm.steps_.size(); ++i) {
       const Step& s = vm.steps_[i];
       if (s.kind != Kind::kClass || s.max_rep != 255) {
@@ -549,15 +625,19 @@ class LinearPrefixVM {
       }
     }
     std::array<std::string_view, 10> empty_caps{};
-    return vm.Match("", empty_caps) ? std::nullopt
-                                    : std::optional<LinearPrefixVM>(vm);
+    return vm.Match("", empty_caps, true) ? std::nullopt
+                                          : std::optional<LinearPrefixVM>(vm);
   }
 
-  bool Match(std::string_view input,
-             std::array<std::string_view, 10>& captures) const noexcept {
+  [[nodiscard]] bool HasNoLineTermTail() const noexcept {
+    return tail_mode_ == TailMode::kNoLineTerm;
+  }
+
+  bool Match(std::string_view input, std::array<std::string_view, 10>& captures,
+             bool byte_or_ascii_tail) const noexcept {
     captures.fill("");
     std::array<size_t, 10> cap_starts{};
-    if (!ExecuteFrom(0, 0, input, cap_starts, captures)) {
+    if (!ExecuteFrom(0, 0, input, byte_or_ascii_tail, cap_starts, captures)) {
       return false;
     }
     captures[0] = input;
@@ -565,11 +645,14 @@ class LinearPrefixVM {
   }
 
  private:
+  enum class TailMode : uint8_t { kExact, kAny, kNoLineTerm };
+
   struct Parser {
     std::string_view pat;
     size_t pos = 0, opt_count = 0, depth = 0;
     uint8_t next_capture = 1;
-    bool saw_end_anchor = false, accept_prefix = false;
+    bool saw_end_anchor = false;
+    TailMode tail_mode = TailMode::kExact;
 
     static bool IsQuant(char c) noexcept {
       return std::string_view("?*+{}").find(c) != std::string_view::npos;
@@ -603,12 +686,16 @@ class LinearPrefixVM {
         if (end_on_rparen && c == ')') {
           return true;
         }
-        if (c == '$' || (!end_on_rparen && pos + 8 == n &&
-                         pat.substr(pos, 8) == R"([\s\S]*$)")) {
+        if (c == '$' ||
+            (!end_on_rparen && pos + 8 == n &&
+             pat.substr(pos, 8) == R"([\s\S]*$)") ||
+            (!end_on_rparen && pos + 3 == n && pat.substr(pos, 3) == ".*$")) {
           if (end_on_rparen || (c == '$' && pos + 1 != n)) {
             return false;
           }
-          accept_prefix = (c != '$');
+          tail_mode = (c == '$')
+                          ? TailMode::kExact
+                          : (c == '.' ? TailMode::kNoLineTerm : TailMode::kAny);
           saw_end_anchor = true;
           pos = n;
           return true;
@@ -670,7 +757,7 @@ class LinearPrefixVM {
           return false;
         }
         if (steps.size() > merge_floor && steps.back().kind == Kind::kLit &&
-            steps.back().min_rep == 1 && q != '?') {
+            steps.back().min_rep == 1 && q == '\0') {
           steps.back().literal.push_back(lit);
         } else if (q == '+' || q == '*') {
           cs.set(UByte(lit));
@@ -686,7 +773,7 @@ class LinearPrefixVM {
   };
 
   bool ExecuteFrom(size_t step_idx, size_t pos, std::string_view input,
-                   std::array<size_t, 10>& cap_starts,
+                   bool byte_or_ascii_tail, std::array<size_t, 10>& cap_starts,
                    std::array<std::string_view, 10>& captures) const noexcept {
     const size_t n = input.size();
     for (; step_idx < steps_.size(); ++step_idx) {
@@ -726,7 +813,8 @@ class LinearPrefixVM {
         } else if (ok) {
           const auto ss = cap_starts;
           const auto sc = captures;
-          if (ExecuteFrom(step_idx + 1, pos + m, input, cap_starts, captures)) {
+          if (ExecuteFrom(step_idx + 1, pos + m, input, byte_or_ascii_tail,
+                          cap_starts, captures)) {
             return true;
           }
           cap_starts = ss;
@@ -746,53 +834,553 @@ class LinearPrefixVM {
                                               pos - cap_starts[s.capture_id]);
       }
     }
-    return accept_prefix_ || pos == n;
+    if (tail_mode_ == TailMode::kAny) {
+      return true;
+    }
+    if (tail_mode_ == TailMode::kExact) {
+      return pos == n;
+    }
+    const std::string_view tail = input.substr(pos);
+    if (tail.find_first_of("\r\n") != std::string_view::npos) {
+      return false;
+    }
+    if (byte_or_ascii_tail) {
+      return true;
+    }
+    // Caller validated the full input as UTF-8, so a suffix matches UTF-8 dot*
+    // iff it begins on a non-continuation byte and avoids U+2028 / U+2029.
+    if (!tail.empty() && (UByte(tail.front()) & 0xC0U) == 0x80U) {
+      return false;
+    }
+    return tail.find("\xE2\x80\xA8") == std::string_view::npos &&
+           tail.find("\xE2\x80\xA9") == std::string_view::npos;
   }
 
   std::vector<Step> steps_;
-  bool accept_prefix_ = false;
+  TailMode tail_mode_ = TailMode::kExact;
 };
 
 #ifdef TINYLAMB_HAVE_RE2
 constexpr size_t kRe2MaxMemBytes = size_t{64} << 10;
 
-std::optional<std::string> LinearPattern(std::string_view pattern) {
-  std::string result;
-  result.reserve(pattern.size());
+bool IsAsciiPrintablePunct(char c) noexcept {
+  return !IsAsciiAlnum(c) && UByte(c) >= 0x21U && UByte(c) <= 0x7EU;
+}
+
+absl::string_view ToAbslView(std::string_view sv) noexcept {
+  return sv.empty() ? absl::string_view("", 0)
+                    : absl::string_view(sv.data(), sv.size());
+}
+
+bool IsStandardPosixClass(std::string_view cls) noexcept {
+  constexpr std::array<std::string_view, 12> kClasses = {
+      "alnum", "alpha", "blank", "cntrl", "digit", "graph",
+      "lower", "print", "punct", "space", "upper", "xdigit"};
+  return std::ranges::find(kClasses, cls) != kClasses.end();
+}
+
+bool IsRe2QuantStart(char c) noexcept {
+  return c == '*' || c == '+' || c == '?' || c == '{';
+}
+
+bool AtomMayBeEmpty(std::string_view pat, size_t next_pos) noexcept {
+  if (next_pos >= pat.size()) {
+    return false;
+  }
+  const char q = pat[next_pos];
+  return q == '?' || q == '*' ||
+         (q == '{' && (next_pos + 1 >= pat.size() || pat[next_pos + 1] == '0'));
+}
+
+bool AtomMayRepeat(std::string_view pat, size_t next_pos) noexcept {
+  if (next_pos >= pat.size()) {
+    return false;
+  }
+  const char q = pat[next_pos];
+  return q == '+' || q == '*' || q == '{';
+}
+
+bool IsGreedyUnboundedQuant(std::string_view pat, size_t next_pos,
+                            bool ungreedy) noexcept {
+  if (ungreedy || next_pos >= pat.size()) {
+    return false;
+  }
+  const char q = pat[next_pos];
+  if (q != '+' && q != '*') {
+    return false;
+  }
+  return next_pos + 1 >= pat.size() || pat[next_pos + 1] != '?';
+}
+
+struct TranslatedRe2Pattern {
+  std::string pattern;
+  bool require_ascii_input = false;
+  bool require_valid_utf8_input = false;
+  bool has_word_boundary = false;
+  bool has_multiline = false;
+};
+
+// Translates an ECMAScript-plus-RE2-inline-flag pattern into an RE2 pattern
+// with identical match semantics, returning std::nullopt for constructs where
+// RE2 differs or fails closed (backreferences, lookarounds, `[]`/`[^]`,
+// unknown escapes, scoped multiline).
+std::optional<TranslatedRe2Pattern> TranslatePatternForRe2(
+    std::string_view pattern, bool byte_mode) {
+  struct GroupFrame {
+    Re2FlagState flags{};
+    bool entry_mid_utf8 = false;
+    bool cur_mid_utf8 = false;
+    bool exit_mid_utf8 = false;
+    bool any_negated = false;
+  };
+  constexpr size_t kMaxDepth = 64;
+  std::vector<GroupFrame> stack(1);
+  TranslatedRe2Pattern translated;
+  std::string& out = translated.pattern;
+  out.reserve(pattern.size());
+
+  const size_t n = pattern.size();
   bool in_class = false;
-  for (size_t i = 0; i < pattern.size(); ++i) {
-    const char c = pattern[i];
-    if (UByte(c) >= 128 || pattern.substr(i, 2) == "[:") {
-      return std::nullopt;
+  bool class_negated = false;
+  bool seen_anchor = false;
+  size_t class_body_start = 0;
+
+  auto record_negated_byte_atom = [&](size_t next_pos) {
+    if (byte_mode) {
+      return;
     }
-    if (!in_class && pattern.substr(i, 6) == R"([\s\S])") {
-      result += "(?s:.)";
+    GroupFrame& top = stack.back();
+    translated.require_valid_utf8_input = true;
+    top.any_negated = true;
+    if (!IsGreedyUnboundedQuant(pattern, next_pos, top.flags.ungreedy) ||
+        top.cur_mid_utf8) {
+      translated.require_ascii_input = true;
+    }
+    top.cur_mid_utf8 = true;
+  };
+
+  auto record_aligned_atom = [&](size_t next_pos) {
+    if (!byte_mode && !AtomMayBeEmpty(pattern, next_pos)) {
+      stack.back().cur_mid_utf8 = false;
+    }
+  };
+
+  for (size_t i = 0; i < n; ++i) {
+    GroupFrame& top = stack.back();
+    const char c = pattern[i];
+    if (in_class) {
+      if (c == ']') {
+        in_class = false;
+        out.push_back(']');
+        if (class_negated) {
+          record_negated_byte_atom(i + 1);
+        } else {
+          record_aligned_atom(i + 1);
+        }
+        continue;
+      }
+      if (c == '[' && i + 1 < n &&
+          (pattern[i + 1] == ':' || pattern[i + 1] == '.' ||
+           pattern[i + 1] == '=')) {
+        if (pattern[i + 1] != ':') {
+          return std::nullopt;
+        }
+        const size_t pe = FindPosixBracketEnd(pattern, i);
+        if (pe == std::string_view::npos) {
+          return std::nullopt;
+        }
+        const std::string_view cls = pattern.substr(i + 2, pe - i - 3);
+        const bool dash_before = i > class_body_start && pattern[i - 1] == '-';
+        const bool dash_after = pe + 1 < n && pattern[pe + 1] == '-' &&
+                                (pe + 2 >= n || pattern[pe + 2] != ']');
+        if (!IsStandardPosixClass(cls) || dash_before || dash_after ||
+            (top.flags.ignore_case && (cls == "lower" || cls == "upper"))) {
+          return std::nullopt;
+        }
+        out.append(pattern.substr(i, pe - i + 1));
+        i = pe;
+        continue;
+      }
+      if (c == '\\') {
+        if (i + 1 >= n) {
+          return std::nullopt;
+        }
+        const char esc = pattern[i + 1];
+        const bool dash_before = i > class_body_start && pattern[i - 1] == '-';
+        const bool dash_after = i + 2 < n && pattern[i + 2] == '-' &&
+                                (i + 3 >= n || pattern[i + 3] != ']');
+        if (esc == 'd' || esc == 'w' || esc == 's') {
+          if (dash_before || dash_after) {
+            return std::nullopt;
+          }
+          out += (esc == 'd')   ? "0-9"
+                 : (esc == 'w') ? "0-9A-Za-z_"
+                                : R"( \t\n\v\f\r)";
+          ++i;
+          continue;
+        }
+        if (esc == 'n' || esc == 't' || esc == 'r' || esc == 'f' ||
+            esc == 'v' || IsAsciiPrintablePunct(esc)) {
+          if (top.flags.ignore_case && (dash_before || dash_after)) {
+            return std::nullopt;
+          }
+          out.append({'\\', esc});
+          ++i;
+          continue;
+        }
+        return std::nullopt;
+      }
+      if (UByte(c) >= 128U) {
+        if (!byte_mode) {
+          return std::nullopt;
+        }
+        out.push_back(c);
+        continue;
+      }
+      if (top.flags.ignore_case && IsAsciiAlpha(c)) {
+        translated.require_ascii_input = true;
+      }
+      out.push_back(c);
+      continue;
+    }
+
+    if (pattern.substr(i, 6) == R"([\s\S])" ||
+        pattern.substr(i, 6) == R"([\S\s])") {
+      out += "(?s:.)";
+      record_negated_byte_atom(i + 6);
       i += 5;
       continue;
     }
-    if (c == '\\') {
-      ++i;
-      if (i == pattern.size() || IsAsciiAlnum(pattern[i])) {
-        return std::nullopt;
-      }
-      result.append({'\\', pattern[i]});
-      continue;
-    }
-    if (!in_class && c == '[') {
-      const size_t first =
-          (i + 1 < pattern.size() && pattern[i + 1] == '^') ? i + 2 : i + 1;
-      if (first < pattern.size() && pattern[first] == ']') {
+    if (c == '[') {
+      const bool neg = (i + 1 < n && pattern[i + 1] == '^');
+      const size_t first = neg ? i + 2 : i + 1;
+      if (first >= n || pattern[first] == ']') {
         return std::nullopt;
       }
       in_class = true;
-    } else if (in_class && c == ']') {
-      in_class = false;
-    } else if (c == '.' && !in_class) {
-      return std::nullopt;
+      class_negated = neg;
+      class_body_start = first;
+      if (top.flags.ignore_case) {
+        translated.require_ascii_input = true;
+      }
+      out.push_back('[');
+      if (neg) {
+        out.push_back('^');
+        ++i;
+      }
+      continue;
     }
-    result.push_back(c);
+    if (c == '(') {
+      if (i + 1 < n && pattern[i + 1] == '?') {
+        if (i + 2 < n && pattern[i + 2] == ':') {
+          if (top.flags.ungreedy || stack.size() >= kMaxDepth) {
+            return std::nullopt;
+          }
+          const GroupFrame cur = top;
+          stack.push_back(
+              {cur.flags, cur.cur_mid_utf8, cur.cur_mid_utf8, false, false});
+          out += "(?:";
+          i += 2;
+          continue;
+        }
+        Re2FlagState next = top.flags;
+        bool scoped = false;
+        size_t end_pos = 0;
+        if (!TryParseRe2FlagHeader(pattern, i + 2, &next, &scoped, &end_pos)) {
+          return std::nullopt;
+        }
+        if (next.multiline != top.flags.multiline &&
+            (scoped || stack.size() != 1 || !next.multiline || seen_anchor)) {
+          return std::nullopt;
+        }
+        if (next.ignore_case) {
+          translated.require_ascii_input = true;
+        }
+        if (next.multiline) {
+          translated.has_multiline = true;
+        }
+        if (scoped) {
+          if (stack.size() >= kMaxDepth) {
+            return std::nullopt;
+          }
+          const bool mid = top.cur_mid_utf8;
+          stack.push_back({next, mid, mid, false, false});
+        } else {
+          top.flags = next;
+        }
+        out.append(pattern.substr(i, end_pos - i + 1));
+        i = end_pos;
+        continue;
+      }
+      if (stack.size() >= kMaxDepth) {
+        return std::nullopt;
+      }
+      const GroupFrame cur = top;
+      stack.push_back(
+          {cur.flags, cur.cur_mid_utf8, cur.cur_mid_utf8, false, false});
+      out.push_back('(');
+      continue;
+    }
+    if (c == ')') {
+      if (stack.size() <= 1) {
+        return std::nullopt;
+      }
+      const GroupFrame finished = stack.back();
+      stack.pop_back();
+      GroupFrame& parent = stack.back();
+      const bool branch_exit = finished.exit_mid_utf8 || finished.cur_mid_utf8;
+      parent.any_negated = parent.any_negated || finished.any_negated;
+      if (!byte_mode) {
+        parent.cur_mid_utf8 = AtomMayBeEmpty(pattern, i + 1)
+                                  ? (branch_exit || finished.entry_mid_utf8)
+                                  : branch_exit;
+        if (finished.any_negated && AtomMayRepeat(pattern, i + 1)) {
+          translated.require_ascii_input = true;
+        }
+      }
+      out.push_back(')');
+      continue;
+    }
+    if (c == '|') {
+      top.exit_mid_utf8 = top.exit_mid_utf8 || top.cur_mid_utf8;
+      top.cur_mid_utf8 = top.entry_mid_utf8;
+      out.push_back('|');
+      continue;
+    }
+    if (c == '.') {
+      if (top.flags.dotall) {
+        out.push_back('.');
+        if (!byte_mode) {
+          translated.require_valid_utf8_input = true;
+        }
+      } else if (byte_mode) {
+        out += R"([^\r\n])";
+      } else {
+        out += R"([^\r\n\x{2028}\x{2029}])";
+        translated.require_valid_utf8_input = true;
+      }
+      record_aligned_atom(i + 1);
+      continue;
+    }
+    if (c == '^' || c == '$') {
+      if (i + 1 < n && IsRe2QuantStart(pattern[i + 1])) {
+        return std::nullopt;
+      }
+      seen_anchor = true;
+      out.push_back(c);
+      continue;
+    }
+    if (c == '{') {
+      size_t tmp = i;
+      int lo = 0, hi = 0;
+      if (!TryParseBrace(pattern, tmp, lo, hi, 1000, true)) {
+        return std::nullopt;
+      }
+      out.append(pattern.substr(i, tmp - i));
+      i = tmp - 1;
+      continue;
+    }
+    if (c == '\\') {
+      if (i + 1 >= n) {
+        return std::nullopt;
+      }
+      const char esc = pattern[++i];
+      if (esc == 'd' || esc == 'w' || esc == 's') {
+        out += (esc == 'd')   ? "[0-9]"
+               : (esc == 'w') ? "[0-9A-Za-z_]"
+                              : R"([ \t\n\v\f\r])";
+        record_aligned_atom(i + 1);
+      } else if (esc == 'D' || esc == 'W' || esc == 'S') {
+        out += (esc == 'D')   ? "[^0-9]"
+               : (esc == 'W') ? "[^0-9A-Za-z_]"
+                              : R"([^ \t\n\v\f\r])";
+        record_negated_byte_atom(i + 1);
+      } else if (esc == 'b' || esc == 'B') {
+        if (i + 1 < n && IsRe2QuantStart(pattern[i + 1])) {
+          return std::nullopt;
+        }
+        if (esc == 'b') {
+          translated.has_word_boundary = true;
+        } else if (!byte_mode) {
+          // Byte-oriented std::regex treats non-ASCII UTF-8 bytes as \W, so \B
+          // can succeed between continuation bytes of one code point.
+          translated.require_ascii_input = true;
+        }
+        out.append({'\\', esc});
+      } else if (esc == 'n' || esc == 't' || esc == 'r' || esc == 'f' ||
+                 esc == 'v' || IsAsciiPrintablePunct(esc)) {
+        out.append({'\\', esc});
+        record_aligned_atom(i + 1);
+      } else {
+        return std::nullopt;
+      }
+      continue;
+    }
+    if (UByte(c) >= 128U) {
+      if (byte_mode) {
+        if (top.flags.ignore_case) {
+          translated.require_ascii_input = true;
+        }
+        out.push_back(c);
+        continue;
+      }
+      if (top.flags.ignore_case) {
+        return std::nullopt;
+      }
+      const size_t seq_len = Utf8SequenceLength(UByte(c));
+      if (seq_len < 2 || i + seq_len > n ||
+          !IsValidUtf8Text(pattern.substr(i, seq_len)) ||
+          (i + seq_len < n && IsRe2QuantStart(pattern[i + seq_len]))) {
+        return std::nullopt;
+      }
+      out.append(pattern.substr(i, seq_len));
+      top.cur_mid_utf8 = false;
+      i += seq_len - 1;
+      continue;
+    }
+    if (top.flags.ignore_case && IsAsciiAlpha(c)) {
+      translated.require_ascii_input = true;
+    }
+    out.push_back(c);
+    if (!IsRe2QuantStart(c)) {
+      record_aligned_atom(i + 1);
+    }
   }
-  return result;
+  if (in_class || stack.size() != 1) {
+    return std::nullopt;
+  }
+  return translated;
+}
+
+struct CompiledRe2 {
+  std::shared_ptr<const RE2> engine;
+  size_t mark_count = 0;
+  bool require_ascii_input = false;
+  bool require_valid_utf8_input = false;
+  bool can_match_empty = false;
+  bool has_multiline = false;
+};
+
+// Bounded weak-pointer intern table so worker threads share compiled RE2
+// objects without keeping strong references past per-thread LRU eviction or
+// holding a mutex while compiling.
+std::shared_ptr<const RE2> GetOrCompileSharedRe2(std::string_view translated,
+                                                 bool byte_mode) {
+  struct InternEntry {
+    std::string pattern;
+    bool byte_mode = false;
+    std::weak_ptr<const RE2> weak;
+  };
+  struct InternTable {
+    std::mutex mu;
+    std::vector<InternEntry> entries;
+  };
+  constexpr size_t kMaxInternEntries = 256;
+  static auto* table =
+      new InternTable();  // NOLINT(cppcoreguidelines-owning-memory)
+  constexpr size_t kMaxInternKeyBytes = 4096;
+  if (translated.size() <= kMaxInternKeyBytes) {
+    std::scoped_lock lock(table->mu);
+    for (const InternEntry& entry : table->entries) {
+      if (entry.byte_mode == byte_mode && entry.pattern == translated) {
+        if (auto shared = entry.weak.lock()) {
+          return shared;
+        }
+      }
+    }
+  }
+  RE2::Options opts;
+  opts.set_encoding(byte_mode ? RE2::Options::EncodingLatin1
+                              : RE2::Options::EncodingUTF8);
+  opts.set_log_errors(false);
+  opts.set_max_mem(static_cast<int64_t>(kRe2MaxMemBytes));
+  auto compiled = std::make_shared<RE2>(ToAbslView(translated), opts);
+  if (!compiled->ok()) {
+    return nullptr;
+  }
+  if (translated.size() <= kMaxInternKeyBytes) {
+    std::scoped_lock lock(table->mu);
+    std::erase_if(table->entries,
+                  [](const InternEntry& e) { return e.weak.expired(); });
+    for (const InternEntry& entry : table->entries) {
+      if (entry.byte_mode == byte_mode && entry.pattern == translated) {
+        if (auto shared = entry.weak.lock()) {
+          return shared;
+        }
+      }
+    }
+    if (table->entries.size() < kMaxInternEntries) {
+      table->entries.push_back({.pattern = std::string(translated),
+                                .byte_mode = byte_mode,
+                                .weak = compiled});
+    }
+  }
+  return compiled;
+}
+
+CompiledRe2 TryCompileRe2(std::string_view pattern, bool byte_mode) {
+  const auto translated = TranslatePatternForRe2(pattern, byte_mode);
+  if (!translated.has_value()) {
+    return {};
+  }
+  auto engine = GetOrCompileSharedRe2(translated->pattern, byte_mode);
+  if (engine == nullptr) {
+    return {};
+  }
+  const int nc = engine->NumberOfCapturingGroups();
+  if (nc < 0) {
+    return {};
+  }
+  // Only `\b` can match an empty slice inside a non-empty string without also
+  // matching "" under the allowed RE2 subset.
+  const bool empty = translated->has_word_boundary ||
+                     engine->Match(absl::string_view("", 0), 0, 0,
+                                   RE2::ANCHOR_BOTH, nullptr, 0);
+  return {.engine = std::move(engine),
+          .mark_count = static_cast<size_t>(nc),
+          .require_ascii_input = translated->require_ascii_input,
+          .require_valid_utf8_input = translated->require_valid_utf8_input,
+          .can_match_empty = empty,
+          .has_multiline = translated->has_multiline};
+}
+
+bool Re2CanRunOnInput(const CompiledRe2& re2, std::string_view input,
+                      bool byte_mode) {
+  if (re2.has_multiline && input.find('\r') != std::string_view::npos) {
+    return false;
+  }
+  if (!re2.require_ascii_input && !re2.require_valid_utf8_input) {
+    return true;
+  }
+  if (IsAllAscii(input)) {
+    return true;
+  }
+  return !re2.require_ascii_input && !byte_mode && IsValidUtf8Text(input);
+}
+
+StatusOr<std::optional<absl::string_view>> Re2FindNthMatch(
+    const RE2& re, absl::string_view text, size_t startpos, int64_t occurrence,
+    size_t group) {
+  std::array<absl::string_view, 2> groups{};
+  size_t pos = startpos;
+  size_t steps = 0;
+  for (int64_t rem = occurrence; rem > 0; --rem) {
+    if ((steps++ & 1023U) == 0 && IsRegexEvaluationCanceled()) {
+      return Status::kQueryCanceled;
+    }
+    groups.fill({});
+    if (pos > text.size() ||
+        !re.Match(text, pos, text.size(), RE2::UNANCHORED, groups.data(),
+                  static_cast<int>(group + 1))) {
+      return std::optional<absl::string_view>{};
+    }
+    if (rem == 1) {
+      return std::optional<absl::string_view>{groups[group]};
+    }
+    pos =
+        static_cast<size_t>(groups[0].data() - text.data()) + groups[0].size();
+  }
+  return std::optional<absl::string_view>{};
 }
 
 bool IsAnchoredSingleMatchPattern(std::string_view pat) {
@@ -808,7 +1396,13 @@ bool IsAnchoredSingleMatchPattern(std::string_view pat) {
         return false;
       }
     } else if (in_class) {
-      in_class = (c != ']');
+      if (const size_t pe =
+              c == '[' ? FindPosixBracketEnd(pat, i) : std::string_view::npos;
+          pe != std::string_view::npos) {
+        i = pe;
+      } else {
+        in_class = (c != ']');
+      }
     } else if (c == '[') {
       in_class = true;
     } else if (c == '(') {
@@ -832,11 +1426,9 @@ bool IsAnchoredSingleMatchPattern(std::string_view pat) {
 }
 #endif
 
-StatusOr<std::regex> CompileModeRegex(std::string_view pattern,
-                                      bool byte_mode) {
-  return byte_mode ? CompileCheckedRegex(std::string(pattern))
-                   : CompileCheckedUtf8Regex(std::string(pattern));
-}
+StatusOr<const std::regex*> LookupModeRegexRef(
+    std::string_view pattern, bool byte_mode,
+    std::optional<std::regex>* temporary);
 
 struct ReplacementProgram {
   std::optional<std::regex> compiled;
@@ -844,42 +1436,49 @@ struct ReplacementProgram {
   std::optional<uint8_t> single_capture;
   uint8_t nsubmatch = 1;
   std::optional<LinearPrefixVM> prefix_vm;
-  bool has_dot = false;
 #ifdef TINYLAMB_HAVE_RE2
-  std::unique_ptr<RE2> linear;
+  CompiledRe2 re2;
   bool anchored_both = false;
 #endif
 };
 
 using Captures = std::array<std::string_view, 10>;
 
-// Enumerate matches using the same engine on both passes. Capture views point
-// into the input, so neither pass needs a list of matches or an output buffer.
+// Enumerate matches deterministically. Capture views always point into `input`.
 template <typename Visit>
-Status VisitReplacements(ReplacementProgram& program, std::string_view input,
-                         std::string_view pattern, bool byte_mode,
-                         Visit visit) {
-  const bool linear_ok = byte_mode || !program.has_dot || IsAllAscii(input);
+Status VisitReplacements(const ReplacementProgram& program,
+                         std::string_view input, std::string_view pattern,
+                         bool byte_mode, Visit visit) {
   Captures captures{};
-  if (program.prefix_vm && linear_ok) {
-    if (program.prefix_vm->Match(input, captures))
-      return visit(0, input.size(), captures);
-    return Status::kSuccess;
+  if (program.prefix_vm) {
+    const bool no_lt = program.prefix_vm->HasNoLineTermTail();
+    const bool ascii = no_lt && !byte_mode && IsAllAscii(input);
+    if (!no_lt || byte_mode || ascii || IsValidUtf8Text(input)) {
+      if (program.prefix_vm->Match(input, captures, byte_mode || ascii)) {
+        return visit(0, input.size(), captures);
+      }
+      return Status::kSuccess;
+    }
   }
 #ifdef TINYLAMB_HAVE_RE2
-  if (program.linear && linear_ok) {
+  if (program.re2.engine && Re2CanRunOnInput(program.re2, input, byte_mode)) {
     std::array<absl::string_view, 10> groups{};
-    const absl::string_view text(input.data(), input.size());
+    const absl::string_view text = ToAbslView(input);
     const auto anchor =
         program.anchored_both ? RE2::ANCHOR_BOTH : RE2::UNANCHORED;
-    size_t pos = 0, last_end = std::string_view::npos;
-    while (program.linear->Match(text, pos, input.size(), anchor, groups.data(),
-                                 program.nsubmatch)) {
-      const size_t begin = groups[0].data() - text.data();
+    size_t pos = 0;
+    while (pos <= input.size()) {
+      if (program.nsubmatch > 1) {
+        groups.fill({});
+      }
+      if (!program.re2.engine->Match(text, pos, text.size(), anchor,
+                                     groups.data(),
+                                     static_cast<int>(program.nsubmatch))) {
+        break;
+      }
+      const size_t begin = static_cast<size_t>(groups[0].data() - text.data());
       const size_t end = begin + groups[0].size();
-      // GlobalReplace suppresses a second empty match at the same boundary.
-      // The RE2 program uses Latin1, so advancing consumes exactly one byte.
-      if (begin == end && begin == last_end) {
+      if (begin == end) {
         if (end == input.size()) break;
         pos = end + 1;
         continue;
@@ -891,17 +1490,20 @@ Status VisitReplacements(ReplacementProgram& program, std::string_view input,
       }
       RETURN_IF_FAIL(visit(begin, end, captures));
       if (program.anchored_both) break;
-      pos = last_end = end;
+      pos = end;
     }
     return Status::kSuccess;
   }
 #endif
-  if (!program.compiled) {
-    ASSIGN_OR_RETURN(std::regex, re, CompileModeRegex(pattern, byte_mode));
-    program.compiled.emplace(std::move(re));
+  const std::regex* compiled = program.compiled ? &*program.compiled : nullptr;
+  std::optional<std::regex> temp_re;
+  if (compiled == nullptr) {
+    ASSIGN_OR_RETURN(const std::regex*, re,
+                     LookupModeRegexRef(pattern, byte_mode, &temp_re));
+    compiled = re;
   }
   for (std::cregex_iterator
-           it(input.data(), input.data() + input.size(), *program.compiled),
+           it(input.data(), input.data() + input.size(), *compiled),
        end;
        it != end; ++it) {
     for (size_t i = 0; i < program.nsubmatch; ++i) {
@@ -909,7 +1511,7 @@ Status VisitReplacements(ReplacementProgram& program, std::string_view input,
       captures[i] =
           std::string_view(part.first, static_cast<size_t>(part.length()));
     }
-    const size_t begin = captures[0].data() - input.data();
+    const size_t begin = static_cast<size_t>(captures[0].data() - input.data());
     RETURN_IF_FAIL(visit(begin, begin + captures[0].size(), captures));
   }
   return Status::kSuccess;
@@ -927,28 +1529,22 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
   size_t mark_count = 0;
   bool need_std_regex = true;
 #ifdef TINYLAMB_HAVE_RE2
-  std::unique_ptr<RE2> linear;
+  CompiledRe2 re2 = TryCompileRe2(pattern, byte_mode);
   bool anchored_both = false;
-  if (const auto lp = LinearPattern(pattern)) {
-    RE2::Options opts;
-    opts.set_encoding(RE2::Options::EncodingLatin1);
-    opts.set_log_errors(false);
-    opts.set_max_mem(static_cast<int64_t>(kRe2MaxMemBytes));
-    auto cand = std::make_unique<RE2>(*lp, opts);
-    if (cand->ok() && !RE2::FullMatch("", *cand)) {
-      if (const int nc = cand->NumberOfCapturingGroups(); nc >= 0) {
-        mark_count = static_cast<size_t>(nc);
-        anchored_both = IsAnchoredSingleMatchPattern(pattern);
-        linear = std::move(cand);
-        need_std_regex = false;
-      }
-    }
+  if (re2.engine != nullptr && !re2.can_match_empty) {
+    mark_count = re2.mark_count;
+    anchored_both = IsAnchoredSingleMatchPattern(pattern);
+    need_std_regex = false;
+  } else {
+    re2 = {};
   }
 #endif
   if (need_std_regex) {
-    ASSIGN_OR_RETURN(std::regex, re, CompileModeRegex(pattern, byte_mode));
-    mark_count = re.mark_count();
-    compiled.emplace(std::move(re));
+    std::optional<std::regex> temp_re;
+    ASSIGN_OR_RETURN(const std::regex*, re,
+                     LookupModeRegexRef(pattern, byte_mode, &temp_re));
+    mark_count = re->mark_count();
+    compiled.emplace(temp_re ? std::move(*temp_re) : *re);
   }
 
   std::vector<RewritePiece> pieces;
@@ -981,9 +1577,9 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
     }
   }
 #ifdef TINYLAMB_HAVE_RE2
-  if (linear != nullptr) {
+  if (re2.engine != nullptr) {
     std::string error;
-    if (!linear->CheckRewriteString(replacement, &error)) {
+    if (!re2.engine->CheckRewriteString(ToAbslView(replacement), &error)) {
       return StatusError(StatusCode::kInvalidArgument, error);
     }
   }
@@ -992,34 +1588,14 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
   if (pieces.size() == 1 && pieces[0].is_capture) {
     single_capture = pieces[0].capture_index;
   }
-  bool has_unescaped_dot = false;
-  {
-    bool in_class = false;
-    for (size_t i = 0; i < pattern.size(); ++i) {
-      const char c = pattern[i];
-      if (c == '\\') {
-        ++i;
-        continue;
-      }
-      if (!in_class && c == '[') {
-        in_class = true;
-      } else if (in_class && c == ']') {
-        in_class = false;
-      } else if (!in_class && c == '.') {
-        has_unescaped_dot = true;
-        break;
-      }
-    }
-  }
   return ReplacementProgram{
       .compiled = std::move(compiled),
       .rewrite_pieces = std::move(pieces),
       .single_capture = single_capture,
       .nsubmatch = nsubmatch,
       .prefix_vm = LinearPrefixVM::TryCompile(pattern, mark_count),
-      .has_dot = has_unescaped_dot,
 #ifdef TINYLAMB_HAVE_RE2
-      .linear = std::move(linear),
+      .re2 = std::move(re2),
       .anchored_both = anchored_both,
 #endif
   };
@@ -1054,7 +1630,7 @@ StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
     AddSat(bytes, sizeof(RewritePiece) + p.literal.size());
   }
 #ifdef TINYLAMB_HAVE_RE2
-  if (compiled.linear != nullptr) {
+  if (compiled.re2.engine != nullptr) {
     AddSat(bytes, kRe2MaxMemBytes);
   }
 #endif
@@ -1100,12 +1676,36 @@ struct BitsetThompsonNfa {
     }
     return false;
   }
+
+  // Exact on arbitrary bytes (including UTF-8) when the compiled pattern can
+  // only consume ASCII bytes (0..127); any byte >= 128 resets to `start_mask`.
+  [[nodiscard]] bool ContainsAsciiOnlyPattern(
+      std::string_view input) const noexcept {
+    if (start_can_accept) {
+      return true;
+    }
+    uint64_t active = start_mask;
+    for (const char ch : input) {
+      const uint8_t b = UByte(ch);
+      uint64_t matched = b < 128U ? (active & byte_consume_mask[b]) : 0;
+      uint64_t next = start_mask;
+      while (matched != 0) {
+        next |= after_consume[static_cast<unsigned>(std::countr_zero(matched))];
+        matched &= (matched - 1);
+      }
+      if ((next & accept_mask) != 0) {
+        return true;
+      }
+      active = next;
+    }
+    return false;
+  }
 };
 
 struct ContainsCompiler {
   std::string_view pat;
-  size_t pos = 0, depth = 0, num_states = 0;
-  bool aborted = false;
+  size_t pos = 0, depth = 0, num_states = 0, num_captures = 0;
+  bool aborted = false, matches_non_ascii = false;
   std::array<uint64_t, 64> eps_adj{};
   std::array<uint8_t, 64> consume_target{};
   std::array<uint64_t, 128> byte_consume_mask{};
@@ -1165,6 +1765,14 @@ struct ContainsCompiler {
     for (size_t b = 0; b < 128; ++b) {
       if (cs.test(b)) {
         byte_consume_mask[b] |= uint64_t{1} << *u;
+      }
+    }
+    if (!matches_non_ascii) {
+      for (size_t b = 128; b < 256; ++b) {
+        if (cs.test(b)) {
+          matches_non_ascii = true;
+          break;
+        }
       }
     }
     consume_target[*u] = *v;
@@ -1312,7 +1920,14 @@ struct ContainsCompiler {
     }
     const size_t saved_pos = pos;
     auto atom_or_copy = [&](bool first) {
-      return first ? atom : (pos = atom_start, ParseAtom());
+      if (first) {
+        return atom;
+      }
+      const size_t saved_caps = num_captures;
+      pos = atom_start;
+      Frag copy = ParseAtom();
+      num_captures = saved_caps;
+      return copy;
     };
     Frag cur = EmptyFrag();
     for (int i = 0; cur.nfa_ok && i < lo; ++i) {
@@ -1336,6 +1951,9 @@ struct ContainsCompiler {
       bool non_cap = false;
       if (depth >= 64 || !ConsumeSimpleGroupOpen(pat, pos, non_cap)) {
         return Abort();
+      }
+      if (!non_cap) {
+        ++num_captures;
       }
       ++depth;
       Frag inner = ParseAlt();
@@ -1419,42 +2037,94 @@ struct ContainsCompiler {
   }
 };
 
-struct ContainsProgram {
+struct SearchProgram {
   std::string pattern;
-  std::regex regex;
+  bool byte_mode{false};
+  bool is_plain_literal{false};
+  bool has_mark_count{false};
+  bool nfa_matches_non_ascii{false};
+  size_t mark_count{0};
   std::string mandatory_literal{};
   std::optional<BitsetThompsonNfa> nfa{std::nullopt};
+#ifdef TINYLAMB_HAVE_RE2
+  CompiledRe2 re2{};
+#endif
   size_t bytes{0};
   uint64_t stamp{0};
+
+  [[nodiscard]] std::string_view RequiredLiteral() const noexcept {
+    return is_plain_literal ? std::string_view(pattern)
+                            : std::string_view(mandatory_literal);
+  }
 };
 
-ContainsProgram BuildContainsProgram(std::string_view pattern,
-                                     std::regex compiled_regex) {
-  ContainsProgram prog{.pattern = std::string(pattern),
-                       .regex = std::move(compiled_regex)};
-  ContainsCompiler cc{.pat = pattern};
-  const auto root = cc.ParseAlt();
-  if (!cc.aborted && cc.pos == pattern.size()) {
-    for (const std::string& lit : root.lits) {
-      if (lit.size() > prog.mandatory_literal.size()) {
-        prog.mandatory_literal = lit;
-      }
+StatusOr<const SearchProgram*> LookupOrCompileSearchProgram(
+    std::string_view pattern, bool byte_mode,
+    std::optional<SearchProgram>* temporary) {
+  auto& state = TlsCache<SearchProgram>();
+  if (const auto* hit = FindTlsLruEntry(state, [&](const auto& slot) {
+        return slot.byte_mode == byte_mode && slot.pattern == pattern;
+      })) {
+    return hit;
+  }
+  SearchProgram built{.pattern = std::string(pattern), .byte_mode = byte_mode};
+  size_t built_bytes = 0;
+  if (IsPlainLiteralPattern(pattern)) {
+    built.is_plain_literal = true;
+    built.has_mark_count = true;
+    built.mark_count = 0;
+    built_bytes = EstimateEntryBytes(sizeof(SearchProgram), pattern.size(), 0);
+  } else {
+    if (RegexPatternHasNestedRepetition(pattern)) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "regular expression has nested repetition: " + std::string(pattern));
     }
-    prog.nfa = cc.Build(root);
+    ContainsCompiler cc{.pat = pattern};
+    const auto root = cc.ParseAlt();
+    const bool cc_ok = !cc.aborted && cc.pos == pattern.size();
+    if (cc_ok) {
+      for (const std::string& lit : root.lits) {
+        if (lit.size() > built.mandatory_literal.size()) {
+          built.mandatory_literal = lit;
+        }
+      }
+      built.nfa = cc.Build(root);
+      built.nfa_matches_non_ascii = cc.matches_non_ascii;
+      built.has_mark_count = true;
+      built.mark_count = cc.num_captures;
+    }
+    bool validated = cc_ok;
+#ifdef TINYLAMB_HAVE_RE2
+    built.re2 = TryCompileRe2(pattern, byte_mode);
+    if (built.re2.engine != nullptr) {
+      built.has_mark_count = true;
+      built.mark_count = built.re2.mark_count;
+      validated = true;
+    }
+#endif
+    if (!validated) {
+      std::optional<std::regex> temp_re;
+      ASSIGN_OR_RETURN(const std::regex*, re,
+                       LookupModeRegexRef(pattern, byte_mode, &temp_re));
+      built.has_mark_count = true;
+      built.mark_count = re->mark_count();
+    }
+    built_bytes = EstimateEntryBytes(
+        sizeof(SearchProgram),
+        built.pattern.size() + built.mandatory_literal.size(),
+        built.pattern.size());
+#ifdef TINYLAMB_HAVE_RE2
+    if (built.re2.engine != nullptr) {
+      AddSat(built_bytes, kRe2MaxMemBytes);
+    }
+#endif
   }
-  return prog;
-}
-
-bool ExecuteContainsProgram(const ContainsProgram& prog,
-                            std::string_view input) {
-  if (!prog.mandatory_literal.empty() &&
-      input.find(prog.mandatory_literal) == std::string_view::npos) {
-    return false;
+  if (const SearchProgram* cached = InsertTlsLruEntry(
+          state, built_bytes, [&] { return std::move(built); })) {
+    return cached;
   }
-  if (prog.nfa.has_value() && IsAllAscii(input)) {
-    return prog.nfa->ContainsAscii(input);
-  }
-  return std::regex_search(input.begin(), input.end(), prog.regex);
+  return &temporary->emplace(std::move(built));
 }
 
 Status CurrentRegexExceptionToStatus(
@@ -1527,21 +2197,22 @@ std::string Utf8PatternTransform(const std::string& original,
   return RewriteRe2InlineFlags(original, true, out_flags);
 }
 
-StatusOr<std::regex> CompileCheckedPatternImpl(PatternCacheStateBase& state,
-                                               const std::string& pattern,
-                                               PatternTransformFn transform) {
+StatusOr<const std::regex*> LookupOrCompileCheckedPatternRef(
+    PatternCacheStateBase& state, std::string_view pattern,
+    PatternTransformFn transform, std::optional<std::regex>* temporary) {
   try {
     if (auto* hit = FindTlsLruEntry(
             state, [&](const auto& e) { return e.pattern == pattern; })) {
-      return hit->compiled;
+      return &hit->compiled;
     }
     if (RegexPatternHasNestedRepetition(pattern)) {
       return StatusError(
           StatusCode::kInvalidArgument,
-          "regular expression has nested repetition: " + pattern);
+          "regular expression has nested repetition: " + std::string(pattern));
     }
     auto flags = std::regex_constants::ECMAScript;
-    const std::string compiled_pattern = transform(pattern, &flags);
+    std::string owned_pattern(pattern);
+    const std::string compiled_pattern = transform(owned_pattern, &flags);
     std::regex compiled;
     {
       std::scoped_lock lock(RegexCompileMutex());
@@ -1558,15 +2229,17 @@ StatusOr<std::regex> CompileCheckedPatternImpl(PatternCacheStateBase& state,
       (void)warmed;
       compiled.assign(compiled_pattern, flags);
     }
-    InsertTlsLruEntry(
-        state,
+    const size_t bytes =
         EstimateEntryBytes(sizeof(PatternCacheEntry),
-                           pattern.size() + compiled_pattern.size(),
-                           compiled_pattern.size()),
-        [&] {
-          return PatternCacheEntry{.pattern = pattern, .compiled = compiled};
-        });
-    return compiled;
+                           owned_pattern.size() + compiled_pattern.size(),
+                           compiled_pattern.size());
+    if (auto* cached = InsertTlsLruEntry(state, bytes, [&] {
+          return PatternCacheEntry{.pattern = std::move(owned_pattern),
+                                   .compiled = std::move(compiled)};
+        })) {
+      return &cached->compiled;
+    }
+    return &temporary->emplace(std::move(compiled));
   } catch (const std::bad_alloc&) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "regular expression compilation ran out of memory");
@@ -1581,11 +2254,21 @@ StatusOr<std::regex> CompileCheckedPatternImpl(PatternCacheStateBase& state,
           "regular expression compilation exceeded engine limits");
     }
     return StatusError(StatusCode::kInvalidArgument,
-                       "invalid regular expression: " + pattern);
+                       "invalid regular expression: " + std::string(pattern));
   } catch (...) {
     return StatusError(StatusCode::kRuntimeError,
                        "regular expression compilation failed unexpectedly");
   }
+}
+
+StatusOr<std::regex> CompileCheckedPatternImpl(PatternCacheStateBase& state,
+                                               const std::string& pattern,
+                                               PatternTransformFn transform) {
+  std::optional<std::regex> temporary;
+  ASSIGN_OR_RETURN(
+      const std::regex*, compiled,
+      LookupOrCompileCheckedPatternRef(state, pattern, transform, &temporary));
+  return temporary.has_value() ? std::move(*temporary) : *compiled;
 }
 
 std::string RewriteRe2InlineFlags(std::string_view pattern, bool utf8_dot,
@@ -1704,6 +2387,25 @@ std::string RewriteRe2InlineFlags(std::string_view pattern, bool utf8_dot,
 }
 
 }  // namespace regex_guard_detail
+
+namespace {
+
+StatusOr<const std::regex*> LookupModeRegexRef(
+    std::string_view pattern, bool byte_mode,
+    std::optional<std::regex>* temporary) {
+  if (byte_mode || pattern.find('.') == std::string_view::npos) {
+    return regex_guard_detail::LookupOrCompileCheckedPatternRef(
+        regex_guard_detail::PatternCacheState<
+            &regex_guard_detail::BytePatternTransform>::ThreadLocal(),
+        pattern, &regex_guard_detail::BytePatternTransform, temporary);
+  }
+  return regex_guard_detail::LookupOrCompileCheckedPatternRef(
+      regex_guard_detail::PatternCacheState<
+          &regex_guard_detail::Utf8PatternTransform>::ThreadLocal(),
+      pattern, &regex_guard_detail::Utf8PatternTransform, temporary);
+}
+
+}  // namespace
 
 bool RegexPatternHasNestedRepetition(std::string_view pattern) {
   constexpr int64_t kVar = -1;
@@ -1904,31 +2606,78 @@ StatusOr<std::regex> CompileCheckedUtf8Regex(const std::string& pattern) {
 
 StatusOr<bool> CheckedRegexContains(std::string_view input,
                                     std::string_view pattern) try {
-  if (FastRegexDisabledFlag().load(std::memory_order_relaxed)) {
-    ASSIGN_OR_RETURN(std::regex, re,
-                     CompileCheckedUtf8Regex(std::string(pattern)));
-    return std::regex_search(input.begin(), input.end(), re);
+  if (input.empty()) {
+    input = "";
   }
-  auto& state = TlsCache<ContainsProgram>();
-  if (const auto* hit = FindTlsLruEntry(
-          state, [&](const auto& slot) { return slot.pattern == pattern; })) {
-    return ExecuteContainsProgram(*hit, input);
+  if (!FastRegexDisabledFlag().load(std::memory_order_relaxed)) {
+    std::optional<SearchProgram> temp_prog;
+    ASSIGN_OR_RETURN(const SearchProgram*, prog,
+                     LookupOrCompileSearchProgram(pattern, false, &temp_prog));
+    const std::string_view req = prog->RequiredLiteral();
+    if (!req.empty() && input.find(req) == std::string_view::npos) {
+      return false;
+    }
+    if (prog->is_plain_literal) {
+      return true;
+    }
+    if (prog->nfa.has_value()) {
+      if (!prog->nfa_matches_non_ascii) {
+        return prog->nfa->ContainsAsciiOnlyPattern(input);
+      }
+      if (IsAllAscii(input)) {
+        return prog->nfa->ContainsAscii(input);
+      }
+    }
+#ifdef TINYLAMB_HAVE_RE2
+    if (prog->re2.engine && Re2CanRunOnInput(prog->re2, input, false)) {
+      const absl::string_view text = ToAbslView(input);
+      return prog->re2.engine->Match(text, 0, text.size(), RE2::UNANCHORED,
+                                     nullptr, 0);
+    }
+#endif
   }
-  ASSIGN_OR_RETURN(std::regex, re,
-                   CompileCheckedUtf8Regex(std::string(pattern)));
-  ContainsProgram built = BuildContainsProgram(pattern, std::move(re));
-  const size_t built_bytes =
-      EstimateEntryBytes(sizeof(ContainsProgram),
-                         built.pattern.size() + built.mandatory_literal.size(),
-                         built.pattern.size());
-  if (ContainsProgram* cached = InsertTlsLruEntry(
-          state, built_bytes, [&] { return std::move(built); })) {
-    return ExecuteContainsProgram(*cached, input);
-  }
-  return ExecuteContainsProgram(built, input);
+  std::optional<std::regex> temp_re;
+  ASSIGN_OR_RETURN(const std::regex*, re,
+                   LookupModeRegexRef(pattern, false, &temp_re));
+  return std::regex_search(input.data(), input.data() + input.size(), *re);
 } catch (...) {
   return CurrentRegexExceptionToStatus(
       "REGEXP_CONTAINS ran out of memory",
+      "regular expression evaluation failed unexpectedly");
+}
+
+StatusOr<bool> CheckedRegexMatch(std::string_view input,
+                                 std::string_view pattern, bool byte_mode) try {
+  if (input.empty()) {
+    input = "";
+  }
+  if (!FastRegexDisabledFlag().load(std::memory_order_relaxed)) {
+    std::optional<SearchProgram> temp_prog;
+    ASSIGN_OR_RETURN(
+        const SearchProgram*, prog,
+        LookupOrCompileSearchProgram(pattern, byte_mode, &temp_prog));
+    if (prog->is_plain_literal) {
+      return input == prog->pattern;
+    }
+    const std::string_view req = prog->RequiredLiteral();
+    if (!req.empty() && input.find(req) == std::string_view::npos) {
+      return false;
+    }
+#ifdef TINYLAMB_HAVE_RE2
+    if (prog->re2.engine && Re2CanRunOnInput(prog->re2, input, byte_mode)) {
+      const absl::string_view text = ToAbslView(input);
+      return prog->re2.engine->Match(text, 0, text.size(), RE2::ANCHOR_BOTH,
+                                     nullptr, 0);
+    }
+#endif
+  }
+  std::optional<std::regex> temp_re;
+  ASSIGN_OR_RETURN(const std::regex*, re,
+                   LookupModeRegexRef(pattern, byte_mode, &temp_re));
+  return std::regex_match(input.data(), input.data() + input.size(), *re);
+} catch (...) {
+  return CurrentRegexExceptionToStatus(
+      "REGEXP_MATCH ran out of memory",
       "regular expression evaluation failed unexpectedly");
 }
 
@@ -1948,27 +2697,87 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
   if (pattern.empty() || std::cmp_greater(position, input.size())) {
     return int64_t{0};
   }
-  ASSIGN_OR_RETURN(std::regex, compiled, CompileModeRegex(pattern, byte_mode));
-  const size_t group = compiled.mark_count();
+  auto to_result_pos = [&](size_t boundary) -> int64_t {
+    return byte_mode ? static_cast<int64_t>(boundary) + 1
+                     : Utf8CodePointCountSwar(input.substr(0, boundary)) + 1;
+  };
+  const SearchProgram* prog = nullptr;
+  std::optional<SearchProgram> temp_prog;
+  std::optional<size_t> start_opt;
+  auto resolve_start = [&]() -> std::optional<size_t> {
+    if (!start_opt.has_value()) {
+      start_opt = ByteStart1BasedExclusive(input, position, byte_mode);
+    }
+    return start_opt;
+  };
+  if (!FastRegexDisabledFlag().load(std::memory_order_relaxed)) {
+    ASSIGN_OR_RETURN(
+        const SearchProgram*, looked_up,
+        LookupOrCompileSearchProgram(pattern, byte_mode, &temp_prog));
+    prog = looked_up;
+    if (prog->has_mark_count && prog->mark_count > 1) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REGEXP_INSTR supports at most one capturing group");
+    }
+    const auto start = resolve_start();
+    if (!start.has_value()) {
+      return int64_t{0};
+    }
+    if (prog->is_plain_literal) {
+      const auto found =
+          FindNthLiteral(input, prog->pattern, *start, occurrence);
+      if (!found.has_value()) {
+        return int64_t{0};
+      }
+      return to_result_pos(*found +
+                           (return_position == 0 ? 0 : prog->pattern.size()));
+    }
+    if (prog->has_mark_count) {
+      const std::string_view req = prog->RequiredLiteral();
+      if (!req.empty() && input.find(req, *start) == std::string_view::npos) {
+        return int64_t{0};
+      }
+    }
+#ifdef TINYLAMB_HAVE_RE2
+    if (prog->re2.engine && (occurrence == 1 || !prog->re2.can_match_empty) &&
+        Re2CanRunOnInput(prog->re2, input, byte_mode)) {
+      const absl::string_view text = ToAbslView(input);
+      ASSIGN_OR_RETURN(std::optional<absl::string_view>, matched,
+                       Re2FindNthMatch(*prog->re2.engine, text, *start,
+                                       occurrence, prog->re2.mark_count));
+      if (!matched.has_value() || matched->data() == nullptr) {
+        return int64_t{0};
+      }
+      const size_t boundary =
+          static_cast<size_t>(matched->data() - text.data()) +
+          (return_position == 0 ? 0 : matched->size());
+      return to_result_pos(boundary);
+    }
+#endif
+  }
+  std::optional<std::regex> temp_re;
+  ASSIGN_OR_RETURN(const std::regex*, compiled,
+                   LookupModeRegexRef(pattern, byte_mode, &temp_re));
+  const size_t group = compiled->mark_count();
   if (group > 1) {
     return StatusError(StatusCode::kInvalidArgument,
                        "REGEXP_INSTR supports at most one capturing group");
   }
-  auto start = static_cast<size_t>(position - 1);
-  if (!byte_mode) {
-    start = 0;
-    for (int64_t i = 1; i < position && start < input.size(); ++i) {
-      start += Utf8SequenceLength(UByte(input[start]));
-    }
-    if (start >= input.size()) {
+  const auto start = resolve_start();
+  if (!start.has_value()) {
+    return int64_t{0};
+  }
+  if (prog != nullptr) {
+    const std::string_view req = prog->RequiredLiteral();
+    if (!req.empty() && input.find(req, *start) == std::string_view::npos) {
       return int64_t{0};
     }
   }
   const char* const begin = input.data();
-  const auto flags = start > 0 ? (std::regex_constants::match_prev_avail |
-                                  std::regex_constants::match_not_bol)
-                               : std::regex_constants::match_default;
-  std::cregex_iterator cur(begin + start, begin + input.size(), compiled,
+  const auto flags = *start > 0 ? (std::regex_constants::match_prev_avail |
+                                   std::regex_constants::match_not_bol)
+                                : std::regex_constants::match_default;
+  std::cregex_iterator cur(begin + *start, begin + input.size(), *compiled,
                            flags);
   const std::cregex_iterator end;
   for (; cur != end && occurrence > 1; --occurrence) {
@@ -1979,16 +2788,110 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
   }
   const char* const boundary =
       return_position == 0 ? (*cur)[group].first : (*cur)[group].second;
-  if (byte_mode) {
-    return static_cast<int64_t>(boundary - begin) + 1;
-  }
-  return static_cast<int64_t>(std::count_if(
-             begin, boundary,
-             [](char ch) { return (UByte(ch) & 0xC0U) != 0x80U; })) +
-         1;
+  return to_result_pos(static_cast<size_t>(boundary - begin));
 } catch (...) {
   return CurrentRegexExceptionToStatus("REGEXP_INSTR ran out of memory",
                                        "REGEXP_INSTR failed");
+}
+
+StatusOr<std::optional<std::string_view>> CheckedRegexExtract(
+    std::string_view input, std::string_view pattern, int64_t position,
+    int64_t occurrence, bool byte_mode) try {
+  if (position <= 0 || occurrence <= 0) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "REGEXP_EXTRACT position and occurrence must be positive");
+  }
+  const auto start = ByteStart1BasedInclusive(input, position, byte_mode);
+  if (!start.has_value()) {
+    return std::optional<std::string_view>{};
+  }
+  if (input.empty()) {
+    input = "";
+  }
+  const std::string_view slice = input.substr(*start);
+  const SearchProgram* prog = nullptr;
+  std::optional<SearchProgram> temp_prog;
+  if (!FastRegexDisabledFlag().load(std::memory_order_relaxed)) {
+    ASSIGN_OR_RETURN(
+        const SearchProgram*, looked_up,
+        LookupOrCompileSearchProgram(pattern, byte_mode, &temp_prog));
+    prog = looked_up;
+    if (prog->has_mark_count && prog->mark_count > 1) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "REGEXP_EXTRACT: regular expression contains more than 1 capturing "
+          "group");
+    }
+    if (prog->is_plain_literal) {
+      if (prog->pattern.empty()) {
+        if (std::cmp_greater(occurrence - 1, slice.size())) {
+          return std::optional<std::string_view>{};
+        }
+        return std::optional<std::string_view>{
+            slice.substr(static_cast<size_t>(occurrence - 1), 0)};
+      }
+      const auto found = FindNthLiteral(slice, prog->pattern, 0, occurrence);
+      if (!found.has_value()) {
+        return std::optional<std::string_view>{};
+      }
+      return std::optional<std::string_view>{
+          slice.substr(*found, prog->pattern.size())};
+    }
+    if (prog->has_mark_count) {
+      const std::string_view req = prog->RequiredLiteral();
+      if (!req.empty() && slice.find(req) == std::string_view::npos) {
+        return std::optional<std::string_view>{};
+      }
+    }
+#ifdef TINYLAMB_HAVE_RE2
+    if (prog->re2.engine && (occurrence == 1 || !prog->re2.can_match_empty) &&
+        Re2CanRunOnInput(prog->re2, slice, byte_mode)) {
+      const absl::string_view text = ToAbslView(slice);
+      ASSIGN_OR_RETURN(std::optional<absl::string_view>, matched,
+                       Re2FindNthMatch(*prog->re2.engine, text, 0, occurrence,
+                                       prog->re2.mark_count));
+      if (!matched.has_value() || matched->data() == nullptr) {
+        return std::optional<std::string_view>{};
+      }
+      return std::optional<std::string_view>{slice.substr(
+          static_cast<size_t>(matched->data() - text.data()), matched->size())};
+    }
+#endif
+  }
+  std::optional<std::regex> temp_re;
+  ASSIGN_OR_RETURN(const std::regex*, compiled,
+                   LookupModeRegexRef(pattern, byte_mode, &temp_re));
+  if (compiled->mark_count() > 1) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "REGEXP_EXTRACT: regular expression contains more than 1 capturing "
+        "group");
+  }
+  if (prog != nullptr) {
+    const std::string_view req = prog->RequiredLiteral();
+    if (!req.empty() && slice.find(req) == std::string_view::npos) {
+      return std::optional<std::string_view>{};
+    }
+  }
+  std::cregex_iterator it(slice.data(), slice.data() + slice.size(), *compiled),
+      end;
+  while (it != end && occurrence > 1) {
+    ++it;
+    --occurrence;
+  }
+  if (it == end) {
+    return std::optional<std::string_view>{};
+  }
+  const auto& group = (*it)[it->size() > 1 ? 1 : 0];
+  if (!group.matched) {
+    return std::optional<std::string_view>{};
+  }
+  return std::optional<std::string_view>{
+      std::string_view(group.first, static_cast<size_t>(group.length()))};
+} catch (...) {
+  return CurrentRegexExceptionToStatus("REGEXP_EXTRACT ran out of memory",
+                                       "REGEXP_EXTRACT failed");
 }
 
 StatusOr<std::string_view> ReplaceCheckedRegexInto(std::string_view input,
@@ -2002,56 +2905,84 @@ StatusOr<std::string_view> ReplaceCheckedRegexInto(std::string_view input,
   ASSIGN_OR_RETURN(
       ReplacementProgram*, program,
       LookupOrCompileReplacement(pattern, replacement, byte_mode, &temporary));
-  size_t size = 0;
-  char* buffer = nullptr;
-  for (int pass = 0; pass < 2; ++pass) {
-    size_t written = 0, previous = 0, matches = 0;
-    std::optional<std::string_view> borrowed;
-    auto append = [&](std::string_view part) -> Status {
-      if (part.size() > UINT32_MAX - written) return Status::kTooBigData;
-      if (buffer && !part.empty()) {
-        if (part.size() > size - written) return Status::kCorrupt;
-        std::memcpy(buffer + written, part.data(), part.size());
+  struct RecordedSlice {
+    const char* data;
+    size_t size;
+  };
+  constexpr size_t kInlineReplacementSlices = 128;
+  std::array<RecordedSlice, kInlineReplacementSlices> slices{};
+  size_t slice_count = 0;
+  bool overflowed_slices = false;
+  size_t written = 0, matches = 0;
+  std::optional<std::string_view> borrowed;
+  auto visit_pass = [&](auto&& emit) -> Status {
+    size_t previous = 0;
+    matches = 0;
+    borrowed.reset();
+    auto on_match = [&](size_t begin, size_t end,
+                        const Captures& groups) -> Status {
+      if ((matches++ & 1023U) == 0 && IsRegexEvaluationCanceled()) {
+        return Status::kQueryCanceled;
       }
-      written += part.size();
-      return Status::kSuccess;
-    };
-    auto match = [&](size_t begin, size_t end,
-                     const Captures& groups) -> Status {
-      if ((matches++ & 1023U) == 0) {
-        const auto* flag = ThreadStatementCancelFlag();
-        const auto deadline = ThreadStatementDeadlineNs();
-        if ((flag && flag->load(std::memory_order_acquire)) ||
-            (deadline &&
-             std::chrono::duration_cast<std::chrono::nanoseconds>(
-                 std::chrono::steady_clock::now().time_since_epoch())
-                     .count() >= deadline))
-          return Status::kQueryCanceled;
-      }
-      RETURN_IF_FAIL(append(input.substr(previous, begin - previous)));
-      if (begin == 0 && end == input.size() && program->single_capture)
+      RETURN_IF_FAIL(emit(input.substr(previous, begin - previous)));
+      if (begin == 0 && end == input.size() && program->single_capture) {
         borrowed = groups[*program->single_capture];
-      for (const auto& piece : program->rewrite_pieces)
-        RETURN_IF_FAIL(append(piece.is_capture
-                                  ? groups[piece.capture_index]
-                                  : std::string_view(piece.literal)));
+      }
+      for (const auto& piece : program->rewrite_pieces) {
+        RETURN_IF_FAIL(emit(piece.is_capture
+                                ? groups[piece.capture_index]
+                                : std::string_view(piece.literal)));
+      }
       previous = end;
       return Status::kSuccess;
     };
     RETURN_IF_FAIL(
-        VisitReplacements(*program, input, pattern, byte_mode, match));
-    if (!matches) return input;
-    if (matches == 1 && borrowed) return *borrowed;
-    RETURN_IF_FAIL(append(input.substr(previous)));
-    if (pass == 0) {
-      if (!written) return input.substr(0, 0);
-      size = written;
-      ASSIGN_OR_RETURN(char*, data, output.allocate(output.context, size));
-      if (!data) return Status::kMemoryLimitExceeded;
-      buffer = data;
-    } else if (written != size)
-      return Status::kCorrupt;
+        VisitReplacements(*program, input, pattern, byte_mode, on_match));
+    if (!matches || (matches == 1 && borrowed)) {
+      return Status::kSuccess;
+    }
+    return emit(input.substr(previous));
+  };
+  auto record = [&](std::string_view part) -> Status {
+    if (part.size() > UINT32_MAX - written) return Status::kTooBigData;
+    written += part.size();
+    if (!part.empty() && !overflowed_slices) {
+      if (slice_count < slices.size()) {
+        slices[slice_count++] = {part.data(), part.size()};
+      } else {
+        overflowed_slices = true;
+      }
+    }
+    return Status::kSuccess;
+  };
+  RETURN_IF_FAIL(visit_pass(record));
+  if (!matches) return input;
+  if (matches == 1 && borrowed) return *borrowed;
+  if (!written) return input.substr(0, 0);
+  const size_t size = written;
+  ASSIGN_OR_RETURN(char*, buffer, output.allocate(output.context, size));
+  if (!buffer) return Status::kMemoryLimitExceeded;
+  if (!overflowed_slices) {
+    size_t offset = 0;
+    for (size_t i = 0; i < slice_count; ++i) {
+      if (slices[i].size > size - offset) return Status::kCorrupt;
+      std::memcpy(buffer + offset, slices[i].data, slices[i].size);
+      offset += slices[i].size;
+    }
+    if (offset != size) return Status::kCorrupt;
+    return std::string_view(buffer, size);
   }
+  size_t copied = 0;
+  auto write = [&](std::string_view part) -> Status {
+    if (part.size() > size - copied) return Status::kCorrupt;
+    if (!part.empty()) {
+      std::memcpy(buffer + copied, part.data(), part.size());
+      copied += part.size();
+    }
+    return Status::kSuccess;
+  };
+  RETURN_IF_FAIL(visit_pass(write));
+  if (copied != size) return Status::kCorrupt;
   return std::string_view(buffer, size);
 } catch (...) {
   return CurrentRegexExceptionToStatus(
@@ -2095,6 +3026,14 @@ StatusOr<std::string> ReplaceCheckedRegex(std::string_view input,
       "regular expression replacement failed unexpectedly");
 }
 
+bool RegexEngineHasRe2ForTest() noexcept {
+#ifdef TINYLAMB_HAVE_RE2
+  return true;
+#else
+  return false;
+#endif
+}
+
 size_t ReplacementProgramFullCompilesForTest() {
   return g_replacement_full_compiles;
 }
@@ -2105,7 +3044,7 @@ RegexTlsCacheSnapshot CurrentThreadRegexCacheStatsForTest() noexcept {
   const auto& utf8_st = regex_guard_detail::PatternCacheState<
       &regex_guard_detail::Utf8PatternTransform>::ThreadLocal();
   const auto& rep_st = TlsCache<ReplacementCacheEntry>();
-  const auto& con_st = TlsCache<ContainsProgram>();
+  const auto& con_st = TlsCache<SearchProgram>();
   return {
       .byte_pattern = {.entries = byte_st.entries.size(),
                        .bytes = byte_st.used_bytes},

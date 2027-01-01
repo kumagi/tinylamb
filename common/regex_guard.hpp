@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #if defined(__GNUC__) && !defined(__clang__)
 // GCC 15 reports -Wmaybe-uninitialized inside <regex>'s NFA construction when
 // instantiating std::regex in sanitizer builds; the library code is fine.
@@ -136,14 +137,27 @@ inline void ReloadFastRegexDisabledFromEnv() noexcept {
 
 StatusOr<bool> CheckedRegexContains(std::string_view input,
                                     std::string_view pattern);
+StatusOr<bool> CheckedRegexMatch(std::string_view input,
+                                 std::string_view pattern,
+                                 bool byte_mode = false);
 StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
                                        std::string_view pattern,
                                        int64_t position, int64_t occurrence,
                                        int64_t return_position, bool byte_mode);
+// Extracts the 1-based `occurrence` starting at 1-based `position` (code points
+// when `!byte_mode`, bytes when `byte_mode`). Returns the single capturing
+// group when present, otherwise the full match; returns std::nullopt when no
+// match occurs or the capturing group did not participate. Returned views
+// borrow `input`.
+[[nodiscard]] StatusOr<std::optional<std::string_view>> CheckedRegexExtract(
+    std::string_view input, std::string_view pattern, int64_t position = 1,
+    int64_t occurrence = 1, bool byte_mode = false);
 StatusOr<std::string> ReplaceCheckedRegex(std::string_view input,
                                           std::string_view pattern,
                                           std::string_view replacement,
                                           bool byte_mode = false);
+
+[[nodiscard]] bool RegexEngineHasRe2ForTest() noexcept;
 
 [[nodiscard]] size_t ReplacementProgramFullCompilesForTest();
 [[nodiscard]] RegexTlsCacheSnapshot
