@@ -649,7 +649,7 @@ def run_bi(suite, args, work, sizes):
                     engine.load(table, work / (table.name + ".csv"))
                 if hasattr(engine, "analyze"):
                     engine.analyze()
-                if hasattr(engine, "switch_to_embedded_adbc"):
+                if suite != "pbench" and hasattr(engine, "switch_to_embedded_adbc"):
                     engine.switch_to_embedded_adbc()
                 records = []
                 label = {"public_bi": "Public BI", "iceberg": "Iceberg SQL", "pbench": "PBench"}[suite]
