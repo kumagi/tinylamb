@@ -754,7 +754,8 @@ bool IsNullAntiEmpty(const JoinCtx& jc) noexcept {
          jc.build_has_null_key;
 }
 // R13: do not suppress observable Strict-mode probe-side filter/projection
-// errors (e.g. division by zero) when short-circuiting an empty build.
+// errors (e.g. division by zero) when short-circuiting an empty build or
+// NULL-bearing NOT IN build.
 bool HasPotentiallyThrowingProbeOp(
     const std::vector<std::shared_ptr<PipelineOperator>>& ops) noexcept {
   for (const auto& op : ops) {
@@ -771,9 +772,82 @@ bool HasPotentiallyThrowingProbeOp(
           return true;
         }
       }
+    } else if (!op->IsPassThrough() &&
+               dynamic_cast<const RenameOp*>(op.get()) == nullptr) {
+      return true;
     }
   }
   return false;
+}
+bool HasPotentiallyThrowingProbeSource(const PipelineSource* src) noexcept {
+  const PipelineSource* cur = src;
+  for (size_t depth = 0; cur != nullptr && depth < 16; ++depth) {
+    if (const auto* def = dynamic_cast<const DeferredPipelineSource*>(cur)) {
+      cur = def->Bound().get();
+      if (cur == nullptr) {
+        return true;
+      }
+      continue;
+    }
+    if (const auto* scan = dynamic_cast<const ParallelTableScanSource*>(cur)) {
+      if (scan->HasRowFilter()) {
+        const auto& conjs = scan->RowFilterConjuncts();
+        if (conjs.empty()) {
+          return true;
+        }
+        const Schema& filter_schema = scan->TablePtr() != nullptr
+                                          ? scan->TablePtr()->GetSchema()
+                                          : scan->OutputSchema();
+        for (const Expression& conj : conjs) {
+          if (!conj ||
+              !SafeToReduceEvaluationCountWithSchema(conj, filter_schema)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    if (const auto* hj = dynamic_cast<const OocAdaptiveHashProbeSource*>(cur)) {
+      if (HasPotentiallyThrowingProbeOp(hj->ProbeOps())) {
+        return true;
+      }
+      const OocHashJoinContext* hj_ctx = hj->State();
+      if (hj_ctx == nullptr) {
+        return true;
+      }
+      if (!hj_ctx->spec.safe_key_guards.empty() &&
+          hj_ctx->build_total_rows > 0) {
+        return true;
+      }
+      if (hj_ctx->spec.residual_predicate &&
+          !SafeToReduceEvaluationCountWithSchema(
+              hj_ctx->spec.residual_predicate, hj_ctx->spec.residual_schema)) {
+        return true;
+      }
+      cur = hj->ProbeInput();
+      continue;
+    }
+    if (dynamic_cast<const EmptyPipelineSource*>(cur) != nullptr ||
+        dynamic_cast<const TileVectorSource*>(cur) != nullptr ||
+        dynamic_cast<const RowVectorSource*>(cur) != nullptr ||
+        dynamic_cast<const SpillableStoreSource*>(cur) != nullptr) {
+      return false;
+    }
+    if (const auto* tc = dynamic_cast<const TupleCollectionSource*>(cur)) {
+      return tc->HasFusedQualifyFilter();
+    }
+    return true;
+  }
+  return cur != nullptr;
+}
+bool HasPotentiallyThrowingProbeStream(
+    const JoinCtx& jc, const PipelineSource* src,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops) noexcept {
+  if (!jc.spec.safe_key_guards.empty() && jc.build_total_rows > 0) {
+    return true;
+  }
+  return HasPotentiallyThrowingProbeOp(ops) ||
+         HasPotentiallyThrowingProbeSource(src);
 }
 // R14: residual-free existence and mark joins building the right side only
 // inspect key membership (plus build_has_null_key), so duplicate build keys
@@ -18940,8 +19014,36 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   }
   auto& jc = *join_ctx_;
   if (IsNullAntiEmpty(jc)) {
+    if (HasPotentiallyThrowingProbeStream(jc, probe_source_.get(),
+                                          probe_ops_)) {
+      TileArena batch_arena = MakePipelineWireArena();
+      TileView batch;
+      ScopeExit release_wire([&]() noexcept {
+        ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
+      });
+      while (true) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+        Status pull_st = PullNextProbeTile(ctx, batch_arena, &batch);
+        if (!pull_st.ok() && pull_st.GetCode() == Sc::kMemoryLimitExceeded) {
+          const bool had_relief = batch_arena.CapacityBytes() > 0;
+          ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
+          if (had_relief) {
+            pull_st = PullNextProbeTile(ctx, batch_arena, &batch);
+          }
+        }
+        RETURN_IF_FAIL(pull_st);
+        if (batch.Empty()) {
+          break;
+        }
+      }
+      ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
+    }
     DropBuckets(&ctx->spill_store, jc.build_buckets);
+    jc.grace_bloom = {};
     probe_eof_ = true;
+    if (consumer_guard_.has_value()) {
+      consumer_guard_->UpdateResidentBytes(ResidentGrantBytes(jc));
+    }
     return Status::kSuccess;
   }
   const size_t fanout = jc.build_buckets.size();
@@ -19061,8 +19163,11 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitionsParallel(
     return StatusError(Sc::kInvalidArgument, kErrNoCtx);
   }
   auto& jc = *join_ctx_;
-  if (IsNullAntiEmpty(jc)) {
+  const bool null_anti_empty = IsNullAntiEmpty(jc);
+  if (null_anti_empty &&
+      !HasPotentiallyThrowingProbeStream(jc, probe_source_.get(), probe_ops_)) {
     DropBuckets(&ctx->spill_store, jc.build_buckets);
+    jc.grace_bloom = {};
     probe_eof_ = true;
     return Status::kSuccess;
   }
@@ -19147,7 +19252,9 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitionsParallel(
     pw.result.status = RunAllocSafe(
         [&]() -> Status {
           GraceBucketSet gb;
-          gb.Init(&ctx->spill_store, fanout, wbuf, pw_budget);
+          if (!null_anti_empty) {
+            gb.Init(&ctx->spill_store, fanout, wbuf, pw_budget);
+          }
           BatchCache wcache(&ctx->grant, refill);
           ScopeExit release_wcache([&]() noexcept {
             AbortWriters(gb.writers, gb.batches, &gb.tile_stages);
@@ -19176,8 +19283,10 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitionsParallel(
               const bool had_relief = gb.total_bytes > 0 ||
                                       batch_arena.CapacityBytes() > 0 ||
                                       wcache.HeldBytes() > 0;
-              RETURN_IF_FAIL(gb.Ref().FlushAll(&wcache, 0, &ctx->grant));
-              wcache.ReleaseAll();
+              if (!null_anti_empty) {
+                RETURN_IF_FAIL(gb.Ref().FlushAll(&wcache, 0, &ctx->grant));
+                wcache.ReleaseAll();
+              }
               ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
               if (had_relief) {
                 has_or = probe_source_->NextTileParallel(ctx, wi, batch_arena,
@@ -19202,6 +19311,9 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitionsParallel(
               continue;
             }
             RETURN_IF_FAIL(CheckSafeKeyGuardsOnProbeTile(ctx, jc, batch));
+            if (null_anti_empty) {
+              continue;
+            }
             const uint32_t n = batch.Size();
             uint64_t* hptr = stack_hashes.data();
             if (n > kDefaultVectorSize) {
@@ -19232,6 +19344,9 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitionsParallel(
           scratch.Reset();
           ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
           release_this_lane();
+          if (null_anti_empty) {
+            return Status::kSuccess;
+          }
           FinishWorkerProbeBuckets(ctx, jc, gb.Ref(), &wcache, /*start=*/0,
                                    &pw.result);
           return pw.result.status;
@@ -19249,6 +19364,15 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitionsParallel(
     for (const auto& op : probe_ops_) {
       if (op) op->MarkObservedComplete();
     }
+  }
+  if (null_anti_empty) {
+    DropBuckets(&ctx->spill_store, jc.build_buckets);
+    probe_eof_ = true;
+    jc.grace_bloom = {};
+    if (consumer_guard_.has_value()) {
+      consumer_guard_->UpdateResidentBytes(ResidentGrantBytes(jc));
+    }
+    return Status::kSuccess;
   }
   for (const auto& pw : workers) {
     jc.probe_stats.dynamic_filter_probe_rows += pw.df_probe;
@@ -19873,7 +19997,7 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   probe_eof_ = false;
   AdoptConsumerGuard(ctx, jc.resident_guard, consumer_guard_);
   if ((IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) &&
-      !HasPotentiallyThrowingProbeOp(probe_ops_)) {
+      !HasPotentiallyThrowingProbeStream(jc, probe_source_.get(), probe_ops_)) {
     if (jc.spilled) {
       DropBuckets(&ctx->spill_store, jc.build_buckets);
     }
@@ -20099,7 +20223,8 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
       probe_eof_ = false;
       AdoptConsumerGuard(ctx, jc.resident_guard, consumer_guard_);
       if ((IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) &&
-          !HasPotentiallyThrowingProbeOp(probe_ops_)) {
+          !HasPotentiallyThrowingProbeStream(jc, probe_source_.get(),
+                                             probe_ops_)) {
         DropBuckets(&ctx->spill_store, jc.build_buckets);
         jc.probe_opened = false;
         probe_eof_ = true;
@@ -20196,7 +20321,7 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
     jc.build_matched.assign(jc.BuildRowCount(), 0);
   }
   if ((IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) &&
-      !HasPotentiallyThrowingProbeOp(probe_ops_)) {
+      !HasPotentiallyThrowingProbeStream(jc, probe_source_.get(), probe_ops_)) {
     jc.probe_opened = false;
     for (auto& pw : parallel_workers_) {
       pw->probe_eof = true;
