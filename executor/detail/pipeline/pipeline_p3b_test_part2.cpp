@@ -39525,13 +39525,16 @@ TEST(PipelineP3bTest, FreeJoinFallbackPinOomCombineSpillPrePassAndCancel) {
         .vars = {0}, .cover_atom = 0, .probe_atoms = {1}});
     spec.output_map = {{0, 0}, {1, 1}};
 
+    // Row 0 carries a single 512 KiB string (> TileArena::kMaxRetainedSlabBytes
+    // = 256 KiB) so TileArena::AllocRaw cannot fall back to unbilled <= 256 KiB
+    // slabs under TileArenaBilling::kWire; rows 1..count-1 are inline so total
+    // chunk size stays ~550 KiB while exceeding kDefaultVectorSize (1024).
     auto make_wide_chunk = [&](int64_t base, int64_t count) {
       DataChunk chunk(wide_schema, static_cast<size_t>(count));
       for (int64_t i = 0; i < count; ++i) {
         const int64_t k = base + i;
         std::string payload =
-            std::to_string(k) + ":" +
-            std::string(340, static_cast<char>('a' + (k % 26)));
+            i == 0 ? std::string(size_t{512} << 10, 'x') : std::string("x");
         chunk.Append(
             Row({Value(static_cast<double>(k)), Value(std::move(payload))}));
       }
@@ -39551,13 +39554,13 @@ TEST(PipelineP3bTest, FreeJoinFallbackPinOomCombineSpillPrePassAndCancel) {
       }
 
       ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
-      mb.ResetForTest(size_t{6} << 20, 0, 0, false);
+      mb.ResetForTest(size_t{10} << 20, 0, 0, false);
       const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
 
       QueryMemoryCoordinator coord(&mb);
       ASSIGN_OR_ASSERT_FAIL(
           QueryMemoryGrant, grant,
-          coord.AcquireGrant(size_t{1536} << 10, size_t{1536} << 10, 50));
+          coord.AcquireGrant(size_t{4} << 20, size_t{4} << 20, 50));
       PipelineContext ctx(nullptr, std::move(grant), 1);
       auto state = std::make_shared<OocFreeJoinState>(spec);
 
@@ -39576,11 +39579,12 @@ TEST(PipelineP3bTest, FreeJoinFallbackPinOomCombineSpillPrePassAndCancel) {
       }
       ASSERT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
 
-      // Leave 650 KiB in kQuery: enough for store.NextTile's ~525 KiB wire
-      // slab to succeed, but starving the subsequent ~525 KiB kWire clone.
+      // Leave 640 KiB in kQuery: enough for store.NextTile's 512 KiB wire slab
+      // to succeed, while starving the subsequent 512 KiB kWire clone
+      // (remaining <= 128 KiB < 512 KiB).
       const size_t avail = mb.Limit() - mb.TotalUsed();
-      ASSERT_GT(avail, size_t{650} << 10);
-      const size_t pin_bytes = avail - (size_t{650} << 10);
+      ASSERT_GT(avail, size_t{640} << 10);
+      const size_t pin_bytes = avail - (size_t{640} << 10);
       ASSERT_TRUE(mb.TryReserve(MemoryPoolKind::kQuery, pin_bytes, false));
       const ScopeExit unpin(
           [&mb, pin_bytes] { mb.Release(MemoryPoolKind::kQuery, pin_bytes); });
@@ -39594,9 +39598,11 @@ TEST(PipelineP3bTest, FreeJoinFallbackPinOomCombineSpillPrePassAndCancel) {
       EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
     }
 
-    // 1b. Parallel (2-worker) spilled SpillableStores: tight 256 KiB grant
-    //     caps ReturnUnusedGrant to <= 192 KiB so even across concurrent lane
-    //     reclaim, post-advance kWire pin OOM fails closed deterministically.
+    // 1b. Parallel (2-worker) in-memory SpillableStores: pad unused grant down
+    //     to 256 KiB so ReturnUnusedGrant releases <= 192 KiB. With 640 KiB in
+    //     kQuery, whichever lane runs store.NextTile first claims 512 KiB and
+    //     leaves <= 320 KiB < 512 KiB for CloneTileToPinned under any
+    //     interleaving, failing closed on retry with zero skipped batches.
     {
       constexpr int64_t kPerShard = 1500;
       constexpr size_t kWorkers = 2;
@@ -39606,19 +39612,17 @@ TEST(PipelineP3bTest, FreeJoinFallbackPinOomCombineSpillPrePassAndCancel) {
       }
 
       ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
-      mb.ResetForTest(size_t{4} << 20, 0, 0, false);
+      mb.ResetForTest(size_t{12} << 20, 0, 0, false);
       const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
 
       QueryMemoryCoordinator coord(&mb);
       ASSIGN_OR_ASSERT_FAIL(
           QueryMemoryGrant, grant,
-          coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+          coord.AcquireGrant(size_t{6} << 20, size_t{6} << 20, 50));
       PipelineContext ctx(nullptr, std::move(grant), kWorkers);
       auto state = std::make_shared<OocFreeJoinState>(spec);
 
       {
-        const TestKnobsGuard spill_knobs(size_t{256} << 10,
-                                         /*force_spill=*/true);
         OocFreeJoinAtomSink sink0(state, 0);
         ASSERT_SUCCESS(sink0.Init(&ctx, kWorkers));
         for (size_t w = 0; w < kWorkers; ++w) {
@@ -39635,17 +39639,29 @@ TEST(PipelineP3bTest, FreeJoinFallbackPinOomCombineSpillPrePassAndCancel) {
         ASSERT_SUCCESS(sink1.Combine(&ctx));
         ASSERT_SUCCESS(sink1.Finalize(&ctx).GetStatus());
       }
-      ASSERT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+      ASSERT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+
+      const size_t grant_free =
+          ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+      ASSERT_GT(grant_free, size_t{256} << 10);
+      const size_t grant_pad = grant_free - (size_t{256} << 10);
+      ASSERT_TRUE(ctx.grant.TryConsume(grant_pad));
+      bool pad_held = true;
+      const ScopeExit release_pad([&ctx, grant_pad, &pad_held] {
+        if (pad_held) ctx.grant.ReleaseConsumed(grant_pad);
+      });
 
       const size_t avail = mb.Limit() - mb.TotalUsed();
-      ASSERT_GT(avail, size_t{600} << 10);
-      const size_t pin_bytes = avail - (size_t{600} << 10);
+      ASSERT_GT(avail, size_t{640} << 10);
+      const size_t pin_bytes = avail - (size_t{640} << 10);
       ASSERT_TRUE(mb.TryReserve(MemoryPoolKind::kQuery, pin_bytes, false));
       const ScopeExit unpin(
           [&mb, pin_bytes] { mb.Release(MemoryPoolKind::kQuery, pin_bytes); });
 
       OocFreeJoinSource src(state, "FreeJoinPinOomParallel");
       const Status open_st = src.OpenParallel(&ctx, kWorkers);
+      ctx.grant.ReleaseConsumed(grant_pad);
+      pad_held = false;
 
       EXPECT_EQ(open_st.GetCode(), StatusCode::kMemoryLimitExceeded);
       EXPECT_TRUE(state->released.load(std::memory_order_acquire));
