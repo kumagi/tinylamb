@@ -1863,10 +1863,30 @@ FromInputColumns CollectSelectOutputColumnNames(  // NOLINT(misc-no-recursion)
       out.complete = false;
       continue;
     }
-    if (item.expression->Type() == TypeTag::kColumnValue &&
-        item.expression->AsColumnValue().GetColumnName().name == "*") {
-      const string& schema =
-          item.expression->AsColumnValue().GetColumnName().schema;
+    Expression expr = item.expression;
+    if (expr->Type() == TypeTag::kFunctionCallExp) {
+      const auto& fn = expr->AsFunctionCallExpression();
+      if (fn.FuncName() == "__value_table_value") {
+        // Standalone `SELECT t.*` is wrapped in `__value_table_value(t.*)` by
+        // VisitQueryBody so value-table queries can be distinguished at bind
+        // time; unwrap star arguments (matching UnwrapValueTableStar in
+        // sql_engine.cpp) and fail closed on non-star value-table projections.
+        if (fn.Args().size() == 1 && fn.Args()[0] &&
+            fn.Args()[0]->Type() == TypeTag::kColumnValue &&
+            fn.Args()[0]->AsColumnValue().GetColumnName().name == "*") {
+          expr = fn.Args()[0];
+        } else {
+          out.complete = false;
+          continue;
+        }
+      } else if (fn.FuncName() == "__proto_new") {
+        out.complete = false;
+        continue;
+      }
+    }
+    if (expr->Type() == TypeTag::kColumnValue &&
+        expr->AsColumnValue().GetColumnName().name == "*") {
+      const string& schema = expr->AsColumnValue().GetColumnName().schema;
       std::optional<string> qual_lower;
       if (!schema.empty()) {
         qual_lower = Lower(schema);
@@ -1877,12 +1897,6 @@ FromInputColumns CollectSelectOutputColumnNames(  // NOLINT(misc-no-recursion)
                                  : std::nullopt);
       out.names.insert(star.names.begin(), star.names.end());
       out.complete = out.complete && star.complete;
-      continue;
-    }
-    if (item.expression->Type() == TypeTag::kFunctionCallExp &&
-        item.expression->AsFunctionCallExpression().FuncName() ==
-            "__value_table_value") {
-      out.complete = false;
       continue;
     }
     if (const string out_name = ProjectionOutputName(item); !out_name.empty()) {
