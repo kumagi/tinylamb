@@ -1683,6 +1683,11 @@ Status RecursivePartitioner::SplitOversizedTilePartition(
           RETURN_IF_FAIL(FlushAllTileBuckets(
               &writers, &write_scratch, bounded_writer_buf, &split_stage_bytes,
               /*flush_writer_if_unreserved=*/true, /*release_arena=*/true));
+          for (BucketWriter& bw : writers) {
+            if (bw.writer != nullptr) {
+              RETURN_IF_FAIL(bw.writer->Flush());
+            }
+          }
           if (grant_cache_.has_value()) {
             grant_cache_->ReleaseAll();
           }
@@ -1706,11 +1711,16 @@ Status RecursivePartitioner::SplitOversizedTilePartition(
           }
           read_scratch.resize(frame_bytes);
           RETURN_IF_FAIL(reader.ReadExact(read_scratch.data(), frame_bytes));
+          // Retry at most once per frame: on the first OOM relieve the grant,
+          // and on later frames drop any undersized slab retained by Reset().
+          const bool had_retained_slab = read_arena.CapacityBytes() > 0;
           Status decoded = decode_frame();
           if (decoded.GetCode() == StatusCode::kMemoryLimitExceeded &&
-              !grant_relieved) {
+              (!grant_relieved || had_retained_slab)) {
             read_arena.ReleaseAll();
-            RETURN_IF_FAIL(relieve_grant());
+            if (!grant_relieved) {
+              RETURN_IF_FAIL(relieve_grant());
+            }
             decoded = decode_frame();
           }
           RETURN_IF_FAIL(decoded);

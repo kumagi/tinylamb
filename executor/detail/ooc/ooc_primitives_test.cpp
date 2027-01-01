@@ -8299,4 +8299,100 @@ TEST(RecursivePartitionerTest,
   grant.ReleaseConsumed(kSibling);
 }
 
+TEST(RecursivePartitionerTest,
+     TileSplitDropsUndersizedRetainedReadSlabAfterRelief) {
+  TempDirGuard dir("ooc_part_split_slab");
+  SpillStore store(
+      SpillStoreOptions{.temp_dir = dir.path, .temp_dir_set = true});
+  QueryMemoryCoordinator coord(nullptr);
+  // Leave 30 KiB free during Finalize: with fanout=4 and 3 KiB writer buffers,
+  // IO reservation takes 15 KiB, leaving 15 KiB free. An ~11.5 KiB frame
+  // triggers grant relief and retains a 16 KiB slab in read_arena.Reset(); the
+  // following ~18 KiB frame cannot fit in or alongside that 16 KiB slab unless
+  // read_arena.ReleaseAll() drops it before retrying once.
+  constexpr size_t kGrant = 96ULL << 10;
+  constexpr size_t kSibling = 66ULL << 10;
+  constexpr size_t kBudget = 24ULL << 10;
+  constexpr int64_t kNumMid = 24;
+  constexpr int64_t kNumBig = 16;
+  constexpr size_t kMidPayload = 11500;
+  constexpr size_t kBigPayload = 18000;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(kGrant, kGrant));
+  const Schema schema("s", {Column("id", ValueType::kInt64),
+                            Column("msg", ValueType::kVarChar)});
+  RecursivePartitioner part(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = kBudget,
+          .grant = &grant,
+          .force_spill = true,
+          .fixed_root_fanout_bits = 2,
+      },
+      [](const TileView& t, uint64_t* out) {
+        for (uint32_t r = 0; r < t.Size(); ++r) {
+          out[r] = SplitMix64(static_cast<uint64_t>(t.RowAt(r)[0].AsInt64()));
+        }
+      });
+  std::vector<int64_t> expected;
+  expected.reserve(static_cast<size_t>(kNumMid + kNumBig));
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  const auto add_one = [&](int64_t id, std::string payload) {
+    arena.Reset();
+    const std::vector<Row> rows = {Row({Value(id), Value(std::move(payload))})};
+    const std::vector<RowPosition> positions = {
+        RowPosition(static_cast<page_id_t>(id + 1), 0)};
+    const std::vector<uint64_t> hashes = {
+        SplitMix64(static_cast<uint64_t>(id))};
+    TileView tile;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, rows, arena, &tile, positions));
+    ASSERT_SUCCESS(part.AddTile(tile, hashes));
+    expected.push_back(id);
+  };
+  for (int64_t i = 0; i < kNumMid; ++i) {
+    add_one(i, "mid_" + std::string(kMidPayload, 'm'));
+    ASSERT_FALSE(HasFatalFailure());
+  }
+  for (int64_t i = 0; i < kNumBig; ++i) {
+    add_one(kNumMid + i, "big_" + std::string(kBigPayload, 'b'));
+    ASSERT_FALSE(HasFatalFailure());
+  }
+  ASSERT_SUCCESS(part.FlushStagedTiles());
+  ASSERT_TRUE(grant.TryConsume(kSibling));
+
+  PartitionLeafSet leaves;
+  ASSERT_SUCCESS(part.Finalize(&leaves));
+  const size_t used_after_finalize = grant.UsedBytes();
+  std::vector<int64_t> got;
+  got.reserve(expected.size());
+  for (size_t li = 0; li < leaves.leaves.size(); ++li) {
+    ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+        &store, leaves.leaves[li], [&](TileView&& out_tile) -> Status {
+          for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+            const Row row = out_tile.RowAt(r);
+            const int64_t id = row[0].AsInt64();
+            const std::string_view msg = row[1].AsStringView();
+            if (id < kNumMid) {
+              EXPECT_EQ(msg.size(), 4U + kMidPayload);
+              EXPECT_TRUE(msg.starts_with("mid_"));
+            } else {
+              EXPECT_EQ(msg.size(), 4U + kBigPayload);
+              EXPECT_TRUE(msg.starts_with("big_"));
+            }
+            got.push_back(id);
+          }
+          return Status::kSuccess;
+        }));
+    leaves.DropLeaf(li);
+  }
+  std::sort(got.begin(), got.end());
+
+  EXPECT_GT(part.MaxObservedDepth(), 0U);
+  EXPECT_EQ(used_after_finalize, kSibling);
+  EXPECT_EQ(got, expected);
+  EXPECT_EQ(grant.UsedBytes(), kSibling);
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+  grant.ReleaseConsumed(kSibling);
+}
+
 }  // namespace tinylamb
