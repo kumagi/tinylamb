@@ -2516,4 +2516,213 @@ TEST_F(SqlGroupingSetsTest,
   }
 }
 
+TEST_F(SqlGroupingSetsTest, GroupingSetsRoundFourAuditEdgeCases) {
+  Run("CREATE TABLE gs_r4 (a INT64, v INT64, z INT64)");
+  Run("INSERT INTO gs_r4 VALUES (1, 10, 100), (3, 20, 200)");
+
+  auto parse_select = [](const std::string& sql) -> std::unique_ptr<Statement> {
+    const auto parsed = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(parsed.ok) << sql;
+    if (!parsed.ok) {
+      return nullptr;
+    }
+    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+    EXPECT_TRUE(ast.HasValue()) << sql;
+    if (!ast.HasValue()) {
+      return nullptr;
+    }
+    auto stmt_or = GoogleSqlAstVisitor::Visit(*ast.Value());
+    EXPECT_TRUE(stmt_or.HasValue()) << stmt_or.GetStatus().GetMessage();
+    return stmt_or.HasValue() ? stmt_or.MoveValue() : nullptr;
+  };
+
+  // R3-P1-9: Qualified `u.*` over STRUCT and scalar UNNEST matches
+  // UnnestStarSchema (keeps offset_alias for STRUCT and elem+offset for
+  // scalar).
+  const auto qual_struct_off =
+      Run("SELECT MOD(off, 2) AS off, COUNT(*) AS c, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM (SELECT u.* FROM UNNEST([STRUCT(1 AS a, 2 AS b), "
+          "      STRUCT(3 AS a, 4 AS b)]) AS u WITH OFFSET AS off) sub "
+          "GROUP BY ROLLUP(off) ORDER BY c, off NULLS LAST");
+  const auto qual_scalar_shadow =
+      Run("SELECT MOD(u, 2) AS u, COUNT(*) AS c, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM (SELECT u.* FROM UNNEST([1, 3]) AS u WITH OFFSET AS off) sub "
+          "GROUP BY ROLLUP(u) ORDER BY c, r");
+  const auto qual_scalar_alias =
+      Run("SELECT MOD(u, 2) AS k, COUNT(*) AS c, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM (SELECT u.* FROM UNNEST([1, 3]) AS u WITH OFFSET AS off) sub "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  ASSERT_EQ(qual_struct_off.size(), 3U);
+  EXPECT_EQ(qual_struct_off[0],
+            Row({Value(int64_t{0}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_EQ(qual_struct_off[1],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(qual_struct_off[2][0].IsNull());
+  EXPECT_EQ(qual_struct_off[2][1], Value(int64_t{2}));
+  EXPECT_EQ(qual_struct_off[2][2], Value(int64_t{1}));
+  ASSERT_EQ(qual_scalar_shadow.size(), 3U);
+  EXPECT_EQ(qual_scalar_shadow[0],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_EQ(qual_scalar_shadow[1],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(qual_scalar_shadow[2][0].IsNull());
+  EXPECT_EQ(qual_scalar_shadow[2][1], Value(int64_t{2}));
+  EXPECT_EQ(qual_scalar_shadow[2][2], Value(int64_t{1}));
+  ASSERT_EQ(qual_scalar_alias.size(), 2U);
+  EXPECT_EQ(qual_scalar_alias[0],
+            Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{1})}));
+  EXPECT_TRUE(qual_scalar_alias[1][0].IsNull());
+  EXPECT_EQ(qual_scalar_alias[1][1], Value(int64_t{2}));
+  EXPECT_EQ(qual_scalar_alias[1][2], Value(int64_t{1}));
+
+  // R3-P1-10: Braced JSON-like strings and CAST(... AS STRING) inside UNNEST
+  // fail closed instead of assuming scalar, while strict scalar CAST succeeds.
+  for (const std::string& braced_sql : {
+           std::string("SELECT 1 AS k, COUNT(*) AS c "
+                       "FROM UNNEST(['{\"a\":1}']) GROUP BY ROLLUP(k)"),
+           std::string("SELECT 1 AS k, COUNT(*) AS c "
+                       "FROM UNNEST([CAST('{\"a\":1}' AS STRING)]) "
+                       "GROUP BY ROLLUP(k)"),
+           std::string("SELECT 1 AS k, COUNT(*) AS c "
+                       "FROM UNNEST([CAST(NULL AS INT64), STRUCT(1 AS x)]) "
+                       "GROUP BY ROLLUP(k)"),
+       }) {
+    try {
+      (void)Run(braced_sql);
+      FAIL() << "expected fail-closed error for: " << braced_sql;
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("cannot disambiguate"),
+                std::string::npos)
+          << e.what();
+    }
+  }
+  const auto strict_scalar_cast =
+      Run("SELECT 1 AS k, COUNT(*) AS c "
+          "FROM UNNEST([CAST(1 AS INT64), CAST(3 AS INT64)]) AS u "
+          "GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  ASSERT_EQ(strict_scalar_cast.size(), 2U);
+  EXPECT_EQ(strict_scalar_cast[0], Row({Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_TRUE(strict_scalar_cast[1][0].IsNull());
+  EXPECT_EQ(strict_scalar_cast[1][1], Value(int64_t{2}));
+
+  // R3-P1-11: REPLACE does not re-insert EXCEPTed or non-existent columns on a
+  // complete star, so an outer alias with the EXCEPTed name stays a pure alias.
+  {
+    auto raw = parse_select(
+        "SELECT 1 AS z, COUNT(*) AS c "
+        "FROM (SELECT * EXCEPT (z) FROM gs_r4) sub GROUP BY ROLLUP(z)");
+    auto* sel = dynamic_cast<SelectStatement*>(raw.get());
+    ASSERT_NE(sel, nullptr);
+    auto sub_list = sel->Sources()[0].query->SelectList();
+    ASSERT_EQ(sub_list.size(), 1U);
+    auto mods = std::make_shared<StarModifiers>();
+    mods->except_columns = {"z"};
+    mods->replace_items = {StarReplaceItem{
+        .column = "z", .expression = ConstantValueExp(Value(1))}};
+    sub_list[0].star_modifiers = std::move(mods);
+    sel->Sources()[0].query->SetSelectList(std::move(sub_list));
+    ASSERT_EQ(ExpandStoredGroupingSets(sel, context_.get()), Status::kSuccess);
+    ASSERT_EQ(sel->UnionAll().size(), 1U);
+    const Expression& grand_z = sel->UnionAll()[0]->SelectList()[0].expression;
+    ASSERT_NE(grand_z, nullptr);
+    EXPECT_EQ(grand_z->Type(), TypeTag::kConstantValue);
+    EXPECT_TRUE(grand_z->AsConstantValue().GetValue().IsNull());
+  }
+
+  // R3-P1-12: TABLESAMPLE WITH WEIGHT exposes `weight` (and explicit alias) in
+  // FROM scope and `SELECT *`.
+  const auto sample_default_weight =
+      Run("SELECT COALESCE(weight, 99.0) AS weight, COUNT(*) AS c "
+          "FROM gs_r4 TABLESAMPLE BERNOULLI (100 PERCENT) WITH WEIGHT "
+          "GROUP BY ROLLUP(weight) ORDER BY weight");
+  const auto sample_aliased_weight =
+      Run("SELECT COALESCE(w, 99.0) AS w, COUNT(*) AS c "
+          "FROM (SELECT * FROM gs_r4 TABLESAMPLE BERNOULLI (100 PERCENT) "
+          "      WITH WEIGHT AS w) sub GROUP BY ROLLUP(w) ORDER BY w");
+  ASSERT_EQ(sample_default_weight.size(), 2U);
+  EXPECT_EQ(sample_default_weight[0],
+            Row({Value(double{1.0}), Value(int64_t{2})}));
+  EXPECT_EQ(sample_default_weight[1],
+            Row({Value(double{99.0}), Value(int64_t{2})}));
+  ASSERT_EQ(sample_aliased_weight.size(), 2U);
+  EXPECT_EQ(sample_aliased_weight[0],
+            Row({Value(double{1.0}), Value(int64_t{2})}));
+  EXPECT_EQ(sample_aliased_weight[1],
+            Row({Value(double{99.0}), Value(int64_t{2})}));
+
+  // R3-P2-2: Balanced STRUCT<...> fallback parses parameterized DECIMAL(5,1)
+  // and JSON fields on NULL-only typed struct arrays.
+  for (const std::string& struct_sql : {
+           std::string("SELECT COALESCE(b, 99) AS b, COUNT(*) AS c "
+                       "FROM UNNEST(ARRAY<STRUCT<a DECIMAL(5, 1), b INT64>>"
+                       "[NULL]) GROUP BY ROLLUP(b)"),
+           std::string("SELECT COALESCE(b, 99) AS b, COUNT(*) AS c "
+                       "FROM UNNEST(ARRAY<STRUCT<a JSON, b INT64>>[NULL]) "
+                       "GROUP BY ROLLUP(b)"),
+       }) {
+    auto raw = parse_select(struct_sql);
+    auto* sel = dynamic_cast<SelectStatement*>(raw.get());
+    ASSERT_NE(sel, nullptr);
+    ASSERT_EQ(ExpandStoredGroupingSets(sel, context_.get()), Status::kSuccess);
+    ASSERT_EQ(sel->UnionAll().size(), 1U);
+    const Expression& grand_b = sel->UnionAll()[0]->SelectList()[0].expression;
+    ASSERT_NE(grand_b, nullptr);
+    EXPECT_NE(grand_b->Type(), TypeTag::kConstantValue) << struct_sql;
+  }
+
+  // R3-P2-3: Single-set windowed qualified identity `t.a AS a` over an opaque
+  // FROM source (`UNION ALL BY NAME`) executes without false-positive
+  // rejection.
+  const auto opaque_qual_id =
+      Run("SELECT t.a AS a, COUNT(*) AS c, "
+          "RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+          "FROM (SELECT a, v FROM gs_r4 UNION ALL BY NAME "
+          "      SELECT v, a FROM gs_r4) t "
+          "GROUP BY GROUPING SETS ((a)) ORDER BY a");
+  ASSERT_EQ(opaque_qual_id.size(), 2U);
+  EXPECT_EQ(opaque_qual_id[0],
+            Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{1})}));
+  EXPECT_EQ(opaque_qual_id[1],
+            Row({Value(int64_t{3}), Value(int64_t{2}), Value(int64_t{1})}));
+
+  // R3-P2-4: ExpandStoredGroupingSets visits deferred grouping-set subqueries
+  // inside TableSampleSpec (size, repeatable_seed, partition_by).
+  {
+    auto make_deferred = [&]() -> std::shared_ptr<SelectStatement> {
+      auto raw = parse_select(
+          "SELECT MOD(a, 2) AS a, SUM(v) AS s, "
+          "RANK() OVER (ORDER BY SUM(v) DESC) AS r "
+          "FROM gs_r4 GROUP BY GROUPING SETS ((a))");
+      return std::shared_ptr<SelectStatement>(
+          dynamic_cast<SelectStatement*>(raw.release()));
+    };
+    auto s_size = make_deferred();
+    auto s_seed = make_deferred();
+    auto s_part = make_deferred();
+    ASSERT_NE(s_size, nullptr);
+    ASSERT_NE(s_seed, nullptr);
+    ASSERT_NE(s_part, nullptr);
+    ASSERT_FALSE(s_size->GroupingSets().empty());
+    ASSERT_FALSE(s_seed->GroupingSets().empty());
+    ASSERT_FALSE(s_part->GroupingSets().empty());
+    SelectStatement outer;
+    SelectSource src("gs_r4", "gs_r4");
+    TableSampleSpec spec;
+    spec.size = QueryExpressionExp(s_size);
+    spec.repeatable_seed = QueryExpressionExp(s_seed);
+    spec.partition_by.push_back(QueryExpressionExp(s_part));
+    src.sample = std::move(spec);
+    outer.SetSources({std::move(src)});
+    outer.SetSelectList({NamedExpression("a", ColumnValueExp("a"))});
+    ASSERT_EQ(ExpandStoredGroupingSets(&outer, context_.get()),
+              Status::kSuccess);
+    EXPECT_TRUE(s_size->GroupingSets().empty());
+    EXPECT_TRUE(s_seed->GroupingSets().empty());
+    EXPECT_TRUE(s_part->GroupingSets().empty());
+  }
+}
+
 }  // namespace tinylamb
