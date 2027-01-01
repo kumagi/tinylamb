@@ -14985,9 +14985,23 @@ bool CteSubtreeHasHardThrow(  // NOLINT(misc-no-recursion)
     return CteExprHasHardThrow(m, x, 0, pp);
   };
   // An aggregation's HAVING predicate reads the node's own output, where an
-  // output alias may shadow a base column of `input`, so it takes the strict
-  // gate rather than `input`'s column bounds.
-  const bool pred_reads_output = n.expr.operation == LO::kAggregation;
+  // output alias may shadow a base column of `input`, so a column read outside
+  // an aggregate takes the strict gate rather than `input`'s column bounds.
+  // Aggregate arguments always read `input` rows (HAVING SUM(amt) > 0 keeps
+  // the snapshot proof).
+  const auto reads_output = [](const auto& self,  // NOLINT(misc-no-recursion)
+                               const Expr& x) -> bool {
+    if (!x || x->Type() == TT::kAggregateExp) {
+      return false;
+    }
+    return rd::OneOf(x->Type(), TT::kColumnValue, TT::kQueryExp,
+                     TT::kLambdaExp) ||
+           rg::any_of(ExpressionChildren(x),
+                      [&](const Expr& c) { return self(self, c); });
+  };
+  const bool pred_reads_output = n.expr.operation == LO::kAggregation &&
+                                 rd::HasPred(n.expr) &&
+                                 reads_output(reads_output, *n.expr.predicate);
   if (hard(n.scan_filter) ||
       (rd::HasPred(n.expr) &&
        CteExprHasHardThrow(m, *n.expr.predicate, 0,
