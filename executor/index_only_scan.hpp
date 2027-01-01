@@ -69,6 +69,7 @@ class IndexOnlyScan : public ExecutorBase {
 
   void OpenRange(const std::vector<Value>& begin_key,
                  const std::vector<Value>& end_key);
+  [[nodiscard]] bool MissingIndexReadGuard() const;
   const Table& table_;
   const Index& index_;
   Transaction& txn_;

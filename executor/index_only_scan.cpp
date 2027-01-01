@@ -89,9 +89,11 @@ IndexOnlyScan::IndexOnlyScan(
       txn_(txn),
       index_read_guard_(AcquireOnlyScanIndexReadGuard(
           txn, index, std::move(index_read_guard))),
-      iter_(std::make_unique<IndexScanIterator>(table, index, txn, begin_key,
-                                                end_key, ascending, false,
-                                                &index_read_guard_)),
+      iter_(MissingIndexReadGuard()
+                ? nullptr
+                : std::make_unique<IndexScanIterator>(
+                      table, index, txn, begin_key, end_key, ascending, false,
+                      &index_read_guard_)),
       cond_(std::move(where)),
       cond_conjuncts_(SplitConjuncts(cond_)),
       key_schema_(KeySchema(index, sc)),
@@ -104,6 +106,10 @@ IndexOnlyScan::IndexOnlyScan(
       nonunique_keys_(index.sc_.mode_ == IndexMode::kNonUnique) {
   was_stale_ = txn_.IndexKeysMayBeStale(index_.Root());
   initial_mutation_epoch_ = txn_.IndexMutationEpoch(index_.Root());
+  if (MissingIndexReadGuard()) {
+    FailWith(Status::kConflicts);
+    return;
+  }
   constant_true_ = cond_ && cond_->Type() == TypeTag::kConstantValue &&
                    cond_->AsConstantValue().GetValue().Truthy();
   key_only_condition_ = nonunique_keys_ && !cond_conjuncts_.empty();
@@ -144,6 +150,10 @@ IndexOnlyScan::IndexOnlyScan(
       nonunique_keys_(index.sc_.mode_ == IndexMode::kNonUnique) {
   was_stale_ = txn_.IndexKeysMayBeStale(index_.Root());
   initial_mutation_epoch_ = txn_.IndexMutationEpoch(index_.Root());
+  if (MissingIndexReadGuard()) {
+    FailWith(Status::kConflicts);
+    return;
+  }
   constant_true_ = cond_ && cond_->Type() == TypeTag::kConstantValue &&
                    cond_->AsConstantValue().GetValue().Truthy();
   key_only_condition_ = nonunique_keys_ && !cond_conjuncts_.empty();
@@ -176,6 +186,13 @@ void IndexOnlyScan::OpenRange(const std::vector<Value>& begin_key,
   iter_ = std::make_unique<IndexScanIterator>(table_, index_, txn_, begin_key,
                                               end_key, ascending_, false,
                                               &index_read_guard_);
+}
+
+bool IndexOnlyScan::MissingIndexReadGuard() const {
+  // Mirror IndexScan: fail closed if the scan-owned guard could not be taken
+  // (e.g. TryLockShared under a higher shard) so IndexScanIterator never
+  // retries into an unreleasable internal L3 lock.
+  return !index_read_guard_.HoldsLock() && txn_.HasTransactionManager();
 }
 
 Schema IndexOnlyScan::KeySchema(const Index& idx, const Schema& input_schema) {
@@ -252,7 +269,7 @@ bool IndexOnlyScan::AttachRuntimeFilter(
 bool IndexOnlyScan::TryEnableKeyDeduplication() {
   // A residual or INCLUDE payload can distinguish rows sharing a key. Keep
   // those scans on the ordinary row-wise path rather than picking one row.
-  if (!nonunique_keys_ || range_count_ > 1 || !iter_ ||
+  if (!ok() || !nonunique_keys_ || range_count_ > 1 || !iter_ ||
       key_schema_.ColumnCount() != 1 || value_schema_.ColumnCount() != 0 ||
       (cond_ && !constant_true_)) {
     return false;
