@@ -4126,6 +4126,7 @@ class OocFreeJoinAtomSink final : public PipelineSink {
  public:
   OocFreeJoinAtomSink(std::shared_ptr<OocFreeJoinState> state, size_t atom_idx,
                       std::string label = "FreeJoinBuild");
+  ~OocFreeJoinAtomSink() override;
 
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
     return true;
@@ -4136,6 +4137,7 @@ class OocFreeJoinAtomSink final : public PipelineSink {
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
                      const TileView& input) override;
+  Status Combine(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
@@ -4145,11 +4147,19 @@ class OocFreeJoinAtomSink final : public PipelineSink {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
+  struct WorkerState;
+
+  Status EnsureWorkerSpillStore(PipelineContext* ctx, WorkerState& w,
+                                bool force_spill) const;
+  Status SpillWorkerTuples(const PipelineContext* ctx, WorkerState& w) const;
+
   std::shared_ptr<OocFreeJoinState> state_;
   size_t atom_idx_{0};
   std::string label_;
   bool initialized_{false};
-  std::vector<std::vector<uint32_t>> worker_keep_sel_;
+  bool combined_{false};
+  size_t worker_count_{0};
+  std::unique_ptr<WorkerState[]> workers_;
 };
 
 class OocFreeJoinSource final : public PipelineSource {
@@ -4158,11 +4168,12 @@ class OocFreeJoinSource final : public PipelineSource {
                     std::string label = "FreeJoin");
   ~OocFreeJoinSource() override;
 
+  [[nodiscard]] bool CanReset() const noexcept override { return false; }
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
-    return true;
+    return !opened_.load(std::memory_order_acquire) && !open_failed_;
   }
   [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
-    return true;
+    return !opened_.load(std::memory_order_acquire) && !open_failed_;
   }
   Status Open(PipelineContext* ctx) override;
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
@@ -4171,6 +4182,7 @@ class OocFreeJoinSource final : public PipelineSource {
   StatusOr<bool> NextTileParallel(
       PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
       size_t max_rows = kDefaultVectorSize) override;
+  void ReleaseParallelWorker(size_t worker_id) noexcept override;
   [[nodiscard]] std::string Describe() const override { return label_; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
@@ -4202,10 +4214,11 @@ class OocFreeJoinSource final : public PipelineSource {
     std::vector<ActiveSlice> saved_ranges;
   };
 
-  struct PullCursor {
+  struct alignas(64) PullCursor {
     bool have_leaf{false};
     bool exhausted{false};
-    bool eof_reported{false};
+    uint32_t pending_emit_count{0};
+    std::atomic<uint8_t> released{0};
     std::vector<LevelFrame> frames;
     std::vector<ActiveSlice> cur_ranges;
     std::vector<uint32_t> leaf_pos;
@@ -4221,11 +4234,12 @@ class OocFreeJoinSource final : public PipelineSource {
   bool AdvanceToNextLeaf(PipelineContext* ctx, PullCursor& cursor, Status* err);
   Status EmitBufferedBatch(PullCursor& cursor, TileArena& arena, TileView* out,
                            uint32_t count);
+  void ReleaseShared() noexcept;
   void RenderTree(std::ostream& out, int indent, bool is_dump) const;
 
   std::shared_ptr<OocFreeJoinState> state_;
   std::string label_;
-  bool opened_{false};
+  std::atomic<bool> opened_{false};
   bool open_failed_{false};
   bool empty_short_circuit_{false};
   bool use_fallback_{false};
@@ -4240,9 +4254,13 @@ class OocFreeJoinSource final : public PipelineSource {
   std::vector<ActiveSlice> root_init_ranges_;
   std::atomic<uint64_t> next_root_pos_{0};
   std::atomic<size_t> active_workers_{0};
-  std::vector<PullCursor> workers_;
+  std::atomic<bool> failed_{false};
+  size_t worker_count_{0};
+  std::unique_ptr<PullCursor[]> workers_;
   std::mutex fallback_mu_;
   bool fallback_parallel_{false};
+  bool fallback_serial_eof_{false};
+  size_t fallback_workers_{1};
   std::shared_ptr<PipelineSource> fallback_root_;
   std::vector<size_t> fallback_output_slots_;
 };

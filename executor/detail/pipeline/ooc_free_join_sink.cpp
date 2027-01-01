@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -16,11 +17,15 @@
 #include <utility>
 #include <vector>
 
+#include "common/container_util.hpp"
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
+#include "common/scope_exit.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
+#include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "expression/phys_type.hpp"
@@ -33,6 +38,8 @@ namespace {
 
 constexpr uint32_t kFjNil = UINT32_MAX;
 constexpr size_t kFjLinearThreshold = 8;
+constexpr size_t kFjWorkerShardRollBytes = size_t{16} << 20;
+constexpr size_t kFjSingleWorkerShardRollBytes = size_t{4} << 20;
 
 template <typename C>
 void FreeContainer(C& c) noexcept {
@@ -305,11 +312,443 @@ size_t NextPow2(size_t n) noexcept {
 }
 
 Status PollFjCancel(const PipelineContext* ctx, uint64_t iter) {
-  if ((iter & 1023U) == 0 && ctx != nullptr) {
-    return ctx->CheckCancelled();
+  if ((iter & 1023U) == 0) {
+    return CheckOocCancel(ctx);
   }
   return Status::kSuccess;
 }
+
+size_t AtomWorkerBudgetBytes(const PipelineContext* ctx,
+                             size_t workers) noexcept {
+  const size_t op_budget = ctx != nullptr ? ctx->OperatorBudgetBytes() : 0;
+  if (op_budget == 0) return 0;
+  return PipelineContext::WorkerBudgetBytes(op_budget,
+                                            std::max<size_t>(1, workers));
+}
+
+SpillableStore::Options MakeAtomSpillOptions(PipelineContext* ctx,
+                                             size_t workers, bool force_spill) {
+  const size_t wc = std::max<size_t>(1, workers);
+  const size_t op_budget = ctx->OperatorBudgetBytes();
+  const size_t worker_budget = AtomWorkerBudgetBytes(ctx, wc);
+  SpillableStore::Options opts;
+  opts.spill_store = &ctx->spill_store;
+  opts.memory_budget_bytes = worker_budget;
+  opts.grant = &ctx->grant;
+  if (wc > 1 && op_budget > 0 && wc > op_budget / (size_t{256} << 10)) {
+    opts.io_buffer_bytes =
+        std::min<size_t>(SpillStore::kBlockSize,
+                         std::max<size_t>(size_t{4} << 10, worker_budget / 4));
+  }
+  opts.force_spill = force_spill;
+  opts.register_consumer_guard = false;
+  return opts;
+}
+
+bool ShouldSpillResidentForFallback(const PipelineContext* ctx,
+                                    bool force_spill) noexcept {
+  if (force_spill || ctx == nullptr) return force_spill;
+  if (ctx->grant.SpillRequested()) return true;
+  const size_t granted = ctx->grant.GrantedBytes();
+  return granted > 0 && ctx->grant.UsedBytes() > granted / 2;
+}
+
+Status SpillTupleRangeToStore(const PipelineContext* ctx,
+                              const ooc::TupleDataCollection& tuples,
+                              size_t begin_block, size_t end_block,
+                              SpillableStore* store) {
+  TileArena spill_arena = MakePipelineWireArena();
+  TileView bt;
+  ScopeExit release_arena([&]() noexcept {
+    bt.Reset();
+    spill_arena.ReleaseAll();
+  });
+  for (size_t b = begin_block; b < end_block; ++b) {
+    RETURN_IF_FAIL(PollFjCancel(ctx, b - begin_block));
+    ResetWireTile(ctx, spill_arena, bt);
+    RETURN_IF_FAIL(
+        tuples.ScatterBlockToTile(b, spill_arena, &bt, /*copy_strings=*/true));
+    if (!bt.Empty()) {
+      RETURN_IF_FAIL(store->AppendTile(bt));
+    }
+  }
+  return Status::kSuccess;
+}
+
+// Parallel-pull, lock-free source over one materialized FreeJoin atom's
+// resident TupleDataCollection blocks and/or sealed SpillableStore shards.
+// Lanes claim disjoint work units via an atomic cursor; each unit is either
+// one read-only TupleDataCollection block or one SpillableStore shard.
+class FreeJoinAtomSource final : public PipelineSource {
+ public:
+  FreeJoinAtomSource(
+      std::optional<ooc::TupleDataCollection> tuples,
+      std::optional<QueryMemoryGrant::LocalBatchCache> tuple_cache,
+      std::vector<std::unique_ptr<SpillableStore>> stores, uint64_t row_count,
+      std::string label)
+      : tuples_(std::move(tuples)),
+        tuple_cache_(std::move(tuple_cache)),
+        stores_(std::move(stores)),
+        block_count_(tuples_.has_value() ? tuples_->BlockCount() : 0),
+        row_count_(row_count),
+        label_(std::move(label)) {
+    uint64_t bytes = tuples_.has_value() ? tuples_->MemoryBytes() : 0;
+    for (const auto& s : stores_) {
+      if (s != nullptr) {
+        bytes += s->InMemoryBytes() + s->SpilledBytes();
+      }
+    }
+    state_bytes_ = bytes;
+  }
+
+  ~FreeJoinAtomSource() override {
+    if (parallel_ != nullptr) {
+      for (size_t w = 0; w < parallel_->lane_count; ++w) {
+        ReleaseParallelWorker(w);
+      }
+      parallel_.reset();
+    }
+    ReleaseLane(serial_lane_);
+    ReleaseShared();
+  }
+
+  [[nodiscard]] bool CanReset() const noexcept override { return false; }
+
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return !opened_.load(std::memory_order_acquire) && TotalUnits() > 1;
+  }
+
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return !opened_.load(std::memory_order_acquire) && TotalUnits() > 1;
+  }
+
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* /*ctx*/) override {
+    return SupportsParallelPull() ? std::optional<size_t>(TotalUnits())
+                                  : std::optional<size_t>(size_t{1});
+  }
+
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return row_count_;
+  }
+
+  [[nodiscard]] std::optional<uint64_t> ObservedStateBytes()
+      const noexcept override {
+    return state_bytes_;
+  }
+
+  [[nodiscard]] std::string Describe() const override { return label_; }
+
+  Status Open(PipelineContext* ctx) override {
+    if (opened_.exchange(true, std::memory_order_acq_rel)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FreeJoinAtomSource is already open and cannot reset");
+    }
+    return CheckOocCancel(ctx);
+  }
+
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override {
+    if (opened_.load(std::memory_order_acquire)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FreeJoinAtomSource is already open and cannot reset");
+    }
+    if (TotalUnits() <= 1) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FreeJoinAtomSource cannot pull in parallel");
+    }
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    const size_t n = std::max<size_t>(1, worker_count);
+    std::unique_ptr<ParallelPull> pull;
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          pull = std::make_unique<ParallelPull>();
+          pull->lanes = std::make_unique<Lane[]>(n);
+          pull->lane_count = n;
+          return Status::kSuccess;
+        },
+        "FreeJoinAtomSource parallel pull alloc failed"));
+    if (opened_.exchange(true, std::memory_order_acq_rel)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FreeJoinAtomSource is already open and cannot reset");
+    }
+    parallel_ = std::move(pull);
+    return Status::kSuccess;
+  }
+
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    out->Reset();
+    if (parallel_ != nullptr) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FreeJoinAtomSource is open for parallel pull");
+    }
+    if (!opened_.load(std::memory_order_acquire)) {
+      RETURN_IF_FAIL(Open(ctx));
+    }
+    if (serial_eof_ || max_rows == 0) return false;
+    StatusOr<bool> got = PullFromLane(ctx, serial_lane_, arena, out, max_rows);
+    if (!got.HasValue()) {
+      if (got.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+        ReleaseLane(serial_lane_);
+        ReleaseShared();
+        serial_eof_ = true;
+      }
+      return got;
+    }
+    if (!got.Value()) {
+      ReleaseLane(serial_lane_);
+      ReleaseShared();
+      serial_eof_ = true;
+    }
+    return got;
+  }
+
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override {
+    out->Reset();
+    if (max_rows == 0) return false;
+    if (parallel_ == nullptr) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FreeJoinAtomSource parallel pull is not open");
+    }
+    if (worker_id >= parallel_->lane_count) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FreeJoinAtomSource worker_id out of range");
+    }
+    Lane& lane = parallel_->lanes[worker_id];
+    if (lane.released.load(std::memory_order_acquire) != 0) {
+      return false;
+    }
+    if (parallel_->failed.load(std::memory_order_acquire)) {
+      ReleaseParallelWorker(worker_id);
+      return false;
+    }
+    StatusOr<bool> got = PullFromLane(ctx, lane, arena, out, max_rows);
+    if (!got.HasValue()) {
+      if (got.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+        parallel_->failed.store(true, std::memory_order_release);
+        ReleaseParallelWorker(worker_id);
+      }
+      return got;
+    }
+    if (!got.Value()) {
+      ReleaseParallelWorker(worker_id);
+    }
+    return got;
+  }
+
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    if (parallel_ == nullptr || worker_id >= parallel_->lane_count) return;
+    Lane& lane = parallel_->lanes[worker_id];
+    if (lane.released.exchange(1, std::memory_order_acq_rel) != 0) {
+      return;
+    }
+    ReleaseLane(lane);
+    if (parallel_->finished.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+        parallel_->lane_count) {
+      ReleaseShared();
+    }
+  }
+
+ private:
+  struct alignas(64) Lane {
+    TileView active_tile;
+    uint32_t active_row{0};
+    std::optional<size_t> retry_block;
+    std::optional<size_t> active_store_idx;
+    std::atomic<uint8_t> released{0};
+  };
+
+  struct ParallelPull {
+    std::unique_ptr<Lane[]> lanes;
+    size_t lane_count{0};
+    std::atomic<size_t> finished{0};
+    std::atomic<bool> failed{false};
+  };
+
+  [[nodiscard]] size_t TotalUnits() const noexcept {
+    return block_count_ + stores_.size();
+  }
+
+  void ReleaseLane(Lane& lane) noexcept {
+    lane.active_tile.Reset();
+    lane.active_row = 0;
+    lane.retry_block.reset();
+    if (lane.active_store_idx.has_value()) {
+      const size_t si = *lane.active_store_idx;
+      if (si < stores_.size()) {
+        stores_[si].reset();
+      }
+      lane.active_store_idx.reset();
+    }
+  }
+
+  void ReleaseShared() noexcept {
+    // Free-before-release: drop stores and tuples before tuple_cache_.
+    for (auto& s : stores_) {
+      s.reset();
+    }
+    FreeContainer(stores_);
+    tuples_.reset();
+    tuple_cache_.reset();
+  }
+
+  Status LoadTupleBlock(size_t bi, Lane& lane, TileArena& arena, TileView* out,
+                        size_t max_rows) const {
+    const size_t cnt = tuples_->RowsInBlock(bi);
+    if (cnt == 0) {
+      out->Reset();
+      return Status::kSuccess;
+    }
+    if (cnt <= max_rows) {
+      const TileArena::Watermark mark = arena.Mark();
+      const Status st = tuples_->ScatterBlockToTile(bi, arena, out,
+                                                    /*copy_strings=*/true);
+      if (!st.ok()) {
+        out->Reset();
+        arena.Rewind(mark);
+      }
+      return st;
+    }
+    TileArena pull_arena = MakePipelineWireArena();
+    TileView pulled;
+    RETURN_IF_FAIL(tuples_->ScatterBlockToTile(bi, pull_arena, &pulled,
+                                               /*copy_strings=*/true));
+    ASSIGN_OR_RETURN(BufferPin, pin, pull_arena.FreezeToPin());
+    if (pin) pulled.AddPin(std::move(pin));
+    lane.active_tile = std::move(pulled);
+    lane.active_row = 0;
+    return Status::kSuccess;
+  }
+
+  StatusOr<bool> LoadStoreTile(SpillableStore& store, Lane& lane,
+                               TileArena& arena, TileView* out,
+                               size_t max_rows) const {
+    if (max_rows >= kDefaultVectorSize) {
+      const TileArena::Watermark mark = arena.Mark();
+      TileView direct;
+      StatusOr<bool> has_or = store.NextTile(arena, &direct);
+      if (!has_or.HasValue()) {
+        direct.Reset();
+        arena.Rewind(mark);
+        return has_or.GetStatus();
+      }
+      if (!has_or.Value()) {
+        arena.Rewind(mark);
+        return false;
+      }
+      if (direct.Empty()) {
+        arena.Rewind(mark);
+        return true;
+      }
+      if (direct.Size() <= max_rows) {
+        *out = std::move(direct);
+        return true;
+      }
+      const Status pin_st = CloneTileToPinned(direct, &lane.active_tile);
+      direct.Reset();
+      arena.Rewind(mark);
+      RETURN_IF_FAIL(pin_st);
+      lane.active_row = 0;
+      return true;
+    }
+    TileArena pull_arena = MakePipelineWireArena();
+    TileView pulled;
+    ASSIGN_OR_RETURN(bool, has, store.NextTile(pull_arena, &pulled));
+    if (!has) return false;
+    if (pulled.Empty()) return true;
+    ASSIGN_OR_RETURN(BufferPin, pin, pull_arena.FreezeToPin());
+    if (pin) pulled.AddPin(std::move(pin));
+    lane.active_tile = std::move(pulled);
+    lane.active_row = 0;
+    return true;
+  }
+
+  StatusOr<bool> PullFromLane(PipelineContext* ctx, Lane& lane,
+                              TileArena& arena, TileView* out,
+                              size_t max_rows) {
+    while (lane.active_tile.Empty() ||
+           lane.active_row >= lane.active_tile.Size()) {
+      lane.active_tile.Reset();
+      lane.active_row = 0;
+      if (lane.retry_block.has_value()) {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+        const size_t bi = *lane.retry_block;
+        RETURN_IF_FAIL(LoadTupleBlock(bi, lane, arena, out, max_rows));
+        lane.retry_block.reset();
+        if (!out->Empty()) return true;
+        continue;
+      }
+      if (lane.active_store_idx.has_value()) {
+        const size_t si = *lane.active_store_idx;
+        SpillableStore* store =
+            si < stores_.size() ? stores_[si].get() : nullptr;
+        if (store == nullptr) {
+          lane.active_store_idx.reset();
+          continue;
+        }
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+        ASSIGN_OR_RETURN(bool, got,
+                         LoadStoreTile(*store, lane, arena, out, max_rows));
+        if (got) {
+          if (!out->Empty()) return true;
+          continue;
+        }
+        stores_[si].reset();
+        lane.active_store_idx.reset();
+        continue;
+      }
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      const size_t unit = next_unit_.fetch_add(1, std::memory_order_relaxed);
+      if (unit >= TotalUnits()) {
+        return false;
+      }
+      if (unit < block_count_) {
+        const Status st = LoadTupleBlock(unit, lane, arena, out, max_rows);
+        if (!st.ok()) {
+          if (st.GetCode() == StatusCode::kMemoryLimitExceeded) {
+            lane.retry_block = unit;
+          }
+          return st;
+        }
+        if (!out->Empty()) return true;
+      } else {
+        lane.active_store_idx = unit - block_count_;
+      }
+    }
+    if (lane.active_row == 0 && lane.active_tile.Size() <= max_rows) {
+      *out = std::move(lane.active_tile);
+      lane.active_tile.Reset();
+      return true;
+    }
+    const auto take = static_cast<uint32_t>(
+        std::min<size_t>(lane.active_tile.Size() - lane.active_row, max_rows));
+    TileView slice = lane.active_tile;
+    RETURN_IF_FAIL(slice.SliceInPlace(lane.active_row, take, arena));
+    *out = std::move(slice);
+    lane.active_row += take;
+    if (lane.active_row >= lane.active_tile.Size()) {
+      lane.active_tile.Reset();
+      lane.active_row = 0;
+    }
+    return true;
+  }
+
+  std::optional<ooc::TupleDataCollection> tuples_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> tuple_cache_;
+  std::vector<std::unique_ptr<SpillableStore>> stores_;
+  size_t block_count_{0};
+  uint64_t row_count_{0};
+  uint64_t state_bytes_{0};
+  std::string label_;
+  std::atomic<bool> opened_{false};
+  std::atomic<size_t> next_unit_{0};
+  bool serial_eof_{false};
+  Lane serial_lane_;
+  std::unique_ptr<ParallelPull> parallel_;
+};
 
 }  // namespace
 
@@ -333,12 +772,10 @@ struct OocFreeJoinState::AtomTrieTable {
 };
 
 struct OocFreeJoinState::AtomData {
-  std::mutex atom_mu;
   ooc::TupleRowLayout layout;
   std::optional<ooc::TupleDataCollection> tuples;
-  size_t spilled_blocks{0};
   std::vector<const uint8_t*> ptrs;
-  std::unique_ptr<SpillableStore> spill_store;
+  std::vector<std::unique_ptr<SpillableStore>> spill_stores;
   std::vector<AtomTrieGroup> groups;
   std::vector<uint32_t> level_to_group;
   std::vector<AtomTrieTable> tables;
@@ -348,40 +785,46 @@ struct OocFreeJoinState::AtomData {
   bool finalized{false};
   uint64_t row_count{0};
   std::optional<QueryMemoryGrant::LocalBatchCache> cache;
+  std::optional<QueryMemoryGrant::LocalBatchCache> trie_cache;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard;
 
   void Release() noexcept {
+    // Free-before-release: drop trie arrays, tuple blocks, and spill stores
+    // before resetting their grant caches and active consumer guard.
     FreeContainer(tables);
     FreeContainer(ptrs);
+    trie_cache.reset();
     tuples.reset();
-    spilled_blocks = 0;
-    spill_store.reset();
+    FreeContainer(spill_stores);
     cache.reset();
     guard.reset();
   }
 };
 
-Status SpillAtomTuplesLocked(PipelineContext* ctx,
-                             OocFreeJoinState::AtomData& atom) {
-  if (atom.tuples.has_value() && !atom.tuples->Empty()) {
-    TileArena spill_arena(nullptr, TileArenaBilling::kExternallyAccounted);
-    const size_t block_count = atom.tuples->BlockCount();
-    while (atom.spilled_blocks < block_count) {
-      RETURN_IF_FAIL(PollFjCancel(ctx, atom.spilled_blocks));
-      spill_arena.Reset();
-      TileView bt;
-      RETURN_IF_FAIL(atom.tuples->ScatterBlockToTile(
-          atom.spilled_blocks, spill_arena, &bt, /*copy_strings=*/true));
-      RETURN_IF_FAIL(atom.spill_store->AppendTile(bt));
-      ++atom.spilled_blocks;
-    }
+struct alignas(64) OocFreeJoinAtomSink::WorkerState {
+  std::vector<uint32_t> keep_sel;
+  TileArena filter_arena{MakePipelineWireArena()};
+  std::optional<ooc::TupleDataCollection> tuples;
+  size_t spilled_blocks{0};
+  std::unique_ptr<SpillableStore> spill_store;
+  std::vector<std::unique_ptr<SpillableStore>> sealed_stores;
+  std::optional<QueryMemoryGrant::LocalBatchCache> cache;
+  bool spilled{false};
+  uint64_t row_count{0};
+
+  ~WorkerState() { Release(); }
+
+  void Release() noexcept {
+    FreeContainer(keep_sel);
+    filter_arena.ReleaseAll();
+    tuples.reset();
+    spilled_blocks = 0;
+    spill_store.reset();
+    FreeContainer(sealed_stores);
+    cache.reset();
+    row_count = 0;
   }
-  atom.tuples.reset();
-  atom.spilled_blocks = 0;
-  atom.cache.reset();
-  atom.guard.reset();
-  return Status::kSuccess;
-}
+};
 
 OocFreeJoinState::OocFreeJoinState(OocFreeJoinSpec spec_in)
     : spec(std::move(spec_in)) {
@@ -404,21 +847,66 @@ OocFreeJoinAtomSink::OocFreeJoinAtomSink(
     std::shared_ptr<OocFreeJoinState> state, size_t atom_idx, std::string label)
     : state_(std::move(state)), atom_idx_(atom_idx), label_(std::move(label)) {}
 
+OocFreeJoinAtomSink::~OocFreeJoinAtomSink() {
+  workers_.reset();
+  worker_count_ = 0;
+}
+
+Status OocFreeJoinAtomSink::EnsureWorkerSpillStore(PipelineContext* ctx,
+                                                   WorkerState& w,
+                                                   bool force_spill) const {
+  if (w.spill_store != nullptr) return Status::kSuccess;
+  return RunAllocSafe([&]() -> Status {
+    w.spill_store = std::make_unique<SpillableStore>(
+        MakeAtomSpillOptions(ctx, worker_count_, force_spill));
+    return Status::kSuccess;
+  });
+}
+
+Status OocFreeJoinAtomSink::SpillWorkerTuples(const PipelineContext* ctx,
+                                              WorkerState& w) const {
+  if (w.tuples.has_value() && !w.tuples->Empty()) {
+    TileArena spill_arena = MakePipelineWireArena();
+    TileView bt;
+    ScopeExit release_arena([&]() noexcept {
+      bt.Reset();
+      spill_arena.ReleaseAll();
+    });
+    const size_t block_count = w.tuples->BlockCount();
+    while (w.spilled_blocks < block_count) {
+      RETURN_IF_FAIL(PollFjCancel(ctx, w.spilled_blocks));
+      ResetWireTile(ctx, spill_arena, bt);
+      RETURN_IF_FAIL(w.tuples->ScatterBlockToTile(w.spilled_blocks, spill_arena,
+                                                  &bt, /*copy_strings=*/true));
+      if (!bt.Empty()) {
+        RETURN_IF_FAIL(w.spill_store->AppendTile(bt));
+      }
+      ++w.spilled_blocks;
+    }
+  }
+  w.tuples.reset();
+  w.spilled_blocks = 0;
+  w.cache.reset();
+  return Status::kSuccess;
+}
+
 Status OocFreeJoinAtomSink::Init(PipelineContext* ctx, size_t worker_count) {
   if (ctx == nullptr || !state_ || atom_idx_ >= state_->atoms.size()) {
     return Status::kInvalidArgument;
   }
-  RETURN_IF_FAIL(ctx->CheckCancelled());
-  std::lock_guard<std::mutex> lk(state_->atoms[atom_idx_]->atom_mu);
+  RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (initialized_) return Status::kSuccess;
   const size_t wc = std::max<size_t>(1, worker_count);
   RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
-    worker_keep_sel_.assign(wc, {});
+    workers_ = std::make_unique<WorkerState[]>(wc);
+    worker_count_ = wc;
     return Status::kSuccess;
   }));
   auto& atom = *state_->atoms[atom_idx_];
   const auto& aspec = state_->spec.atoms[atom_idx_];
-  atom.cache.emplace(&ctx->grant);
+  const size_t refill =
+      ComputeOocGrantRefillBytes(ctx->OperatorBudgetBytes(), 4096);
+  atom.cache.emplace(&ctx->grant, refill);
   atom.guard.emplace(&ctx->grant);
   const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
   atom.can_use_trie = !force_spill &&
@@ -450,27 +938,29 @@ Status OocFreeJoinAtomSink::Init(PipelineContext* ctx, size_t worker_count) {
 
 Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                         const TileView& input) {
-  if (ctx == nullptr || !state_ || !initialized_) {
+  if (ctx == nullptr || !state_ || !initialized_ || combined_) {
     return Status::kInvalidArgument;
   }
-  RETURN_IF_FAIL(ctx->CheckCancelled());
+  if (!workers_ || worker_id >= worker_count_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "FreeJoin sink worker_id out of range");
+  }
+  RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (input.Empty()) return Status::kSuccess;
+  const auto& atom = *state_->atoms[atom_idx_];
   const auto& aspec = state_->spec.atoms[atom_idx_];
   if (input.ColumnCount() != aspec.schema.ColumnCount()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "FreeJoin input tile width mismatch");
   }
+  WorkerState& w = workers_[worker_id];
   const uint32_t n = input.Size();
   bool any_null = false;
   const bool has_sel = input.HasSelection();
   const std::span<const uint32_t> in_sel = input.Selection();
-  std::vector<uint32_t> local_keep_sel;
-  std::vector<uint32_t>& keep_sel = worker_id < worker_keep_sel_.size()
-                                        ? worker_keep_sel_[worker_id]
-                                        : local_keep_sel;
   RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
-    keep_sel.clear();
-    keep_sel.reserve(n);
+    w.keep_sel.clear();
+    w.keep_sel.reserve(n);
     for (uint32_t r = 0; r < n; ++r) {
       const uint32_t pr = has_sel ? in_sel[r] : r;
       bool null_key = (pr == kNullRowIndex);
@@ -485,66 +975,103 @@ Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       if (null_key) {
         any_null = true;
       } else {
-        keep_sel.push_back(r);
+        w.keep_sel.push_back(r);
       }
     }
     return Status::kSuccess;
   }));
-  if (keep_sel.empty()) return Status::kSuccess;
+  if (w.keep_sel.empty()) return Status::kSuccess;
 
   TileView filtered = input;
-  TileArena tmp_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  ScopeExit reset_filter(
+      [&]() noexcept { ResetWireTile(ctx, w.filter_arena, filtered); });
   if (any_null) {
-    RETURN_IF_FAIL(TileView::GatherInto(input, keep_sel, tmp_arena, &filtered,
-                                        {}, /*copy_strings=*/false,
+    RETURN_IF_FAIL(TileView::GatherInto(input, w.keep_sel, w.filter_arena,
+                                        &filtered, {}, /*copy_strings=*/false,
                                         /*preserve_dict=*/true));
   }
-  std::lock_guard<std::mutex> lk(state_->atoms[atom_idx_]->atom_mu);
-  auto& atom = *state_->atoms[atom_idx_];
   const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
   const bool spill_req = ctx->grant.SpillRequested();
-  if (atom.can_use_trie && !atom.spilled && !spill_req &&
+  if (atom.can_use_trie && !w.spilled && !spill_req &&
       !state_->force_fallback.load(std::memory_order_acquire) && !force_spill &&
       CanUseTrieForTile(atom.layout, aspec.schema, aspec.key_slots, filtered)) {
-    const size_t need = atom.tuples->AppendAllocationBytes(filtered);
-    if (atom.cache.has_value() && atom.cache->Reserve(need)) {
+    if (!w.tuples.has_value()) {
+      RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+        w.tuples.emplace(atom.layout);
+        return Status::kSuccess;
+      }));
+    }
+    if (!w.cache.has_value()) {
+      const size_t w_budget = AtomWorkerBudgetBytes(ctx, worker_count_);
+      w.cache.emplace(&ctx->grant, ComputeOocGrantRefillBytes(w_budget, 4096));
+    }
+    const size_t need = w.tuples->AppendAllocationBytes(filtered);
+    if (w.cache->Reserve(need)) {
       bool appended = false;
       const Status ast = RunAllocSafe([&]() -> Status {
-        appended = atom.tuples->AppendTile(filtered);
+        appended = w.tuples->AppendTile(filtered);
         return Status::kSuccess;
       });
       if (!ast.ok()) {
-        atom.cache->Release(need);
+        w.cache->Release(need);
         return ast;
       }
       if (appended) {
-        atom.row_count += filtered.Size();
+        w.row_count += filtered.Size();
         return Status::kSuccess;
       }
-      atom.cache->Release(need);
+      w.cache->Release(need);
     }
   }
 
-  // Spill / fallback path.
-  atom.spilled = true;
+  // Worker-local spill / fallback path (no cross-worker lock).
+  w.spilled = true;
   state_->force_fallback.store(true, std::memory_order_release);
-  if (!atom.spill_store) {
+  RETURN_IF_FAIL(EnsureWorkerSpillStore(ctx, w, force_spill));
+  RETURN_IF_FAIL(SpillWorkerTuples(ctx, w));
+  if (spill_req) {
+    RETURN_IF_FAIL(w.spill_store->ForceSpill());
+  }
+  RETURN_IF_FAIL(w.spill_store->AppendTile(filtered));
+  w.row_count += filtered.Size();
+  const size_t roll_bytes = worker_count_ == 1 ? kFjSingleWorkerShardRollBytes
+                                               : kFjWorkerShardRollBytes;
+  if (w.spill_store->Spilled() && w.spill_store->SpilledBytes() >= roll_bytes) {
+    RETURN_IF_FAIL(w.spill_store->Seal());
     RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
-      SpillableStore::Options opts;
-      opts.spill_store = &ctx->spill_store;
-      opts.memory_budget_bytes = ctx->OperatorBudgetBytes();
-      opts.grant = &ctx->grant;
-      opts.force_spill = force_spill;
-      atom.spill_store = std::make_unique<SpillableStore>(opts);
+      w.sealed_stores.push_back(std::move(w.spill_store));
       return Status::kSuccess;
     }));
   }
-  RETURN_IF_FAIL(SpillAtomTuplesLocked(ctx, atom));
-  if (spill_req) {
-    RETURN_IF_FAIL(atom.spill_store->ForceSpill());
+  return Status::kSuccess;
+}
+
+Status OocFreeJoinAtomSink::OnSpillRequested(PipelineContext* ctx,
+                                             size_t worker_id) {
+  if (ctx == nullptr || !state_ || !initialized_) {
+    return Status::kSuccess;
   }
-  RETURN_IF_FAIL(atom.spill_store->AppendTile(filtered));
-  atom.row_count += filtered.Size();
+  if (combined_) {
+    return worker_id == 0 ? OnSpillRequested(ctx) : Status::kSuccess;
+  }
+  if (!workers_ || worker_id >= worker_count_) {
+    return Status::kSuccess;
+  }
+  WorkerState& w = workers_[worker_id];
+  w.filter_arena.ReleaseAll();
+  w.spilled = true;
+  state_->force_fallback.store(true, std::memory_order_release);
+  if (w.tuples.has_value() && !w.tuples->Empty()) {
+    RETURN_IF_FAIL(EnsureWorkerSpillStore(ctx, w, /*force_spill=*/true));
+    RETURN_IF_FAIL(SpillWorkerTuples(ctx, w));
+    return w.spill_store->ForceSpill();
+  }
+  w.tuples.reset();
+  w.spilled_blocks = 0;
+  w.cache.reset();
+  if (w.spill_store != nullptr) {
+    return w.spill_store->ForceSpill();
+  }
   return Status::kSuccess;
 }
 
@@ -552,32 +1079,199 @@ Status OocFreeJoinAtomSink::OnSpillRequested(PipelineContext* ctx) {
   if (ctx == nullptr || !state_ || !initialized_) {
     return Status::kSuccess;
   }
-  std::lock_guard<std::mutex> lk(state_->atoms[atom_idx_]->atom_mu);
   auto& atom = *state_->atoms[atom_idx_];
   if (atom.finalized) {
     return Status::kSuccess;
   }
+  if (!combined_) {
+    for (size_t wi = 0; wi < worker_count_; ++wi) {
+      RETURN_IF_FAIL(OnSpillRequested(ctx, wi));
+    }
+    return Status::kSuccess;
+  }
   atom.spilled = true;
   state_->force_fallback.store(true, std::memory_order_release);
-  const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-  if (!atom.spill_store) {
+  if (atom.tuples.has_value() && !atom.tuples->Empty()) {
+    std::unique_ptr<SpillableStore> store;
     RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
-      SpillableStore::Options opts;
-      opts.spill_store = &ctx->spill_store;
-      opts.memory_budget_bytes = ctx->OperatorBudgetBytes();
-      opts.grant = &ctx->grant;
-      opts.force_spill = force_spill;
-      atom.spill_store = std::make_unique<SpillableStore>(opts);
+      store = std::make_unique<SpillableStore>(
+          MakeAtomSpillOptions(ctx, 1, /*force_spill=*/true));
+      return Status::kSuccess;
+    }));
+    RETURN_IF_FAIL(SpillTupleRangeToStore(
+        ctx, *atom.tuples, 0, atom.tuples->BlockCount(), store.get()));
+    RETURN_IF_FAIL(store->ForceSpill());
+    RETURN_IF_FAIL(store->Seal());
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      atom.spill_stores.push_back(std::move(store));
       return Status::kSuccess;
     }));
   }
-  RETURN_IF_FAIL(SpillAtomTuplesLocked(ctx, atom));
-  return atom.spill_store->ForceSpill();
+  atom.tuples.reset();
+  atom.cache.reset();
+  for (auto& s : atom.spill_stores) {
+    if (s != nullptr) {
+      RETURN_IF_FAIL(s->ForceSpill());
+    }
+  }
+  return Status::kSuccess;
 }
 
-Status OocFreeJoinAtomSink::OnSpillRequested(PipelineContext* ctx,
-                                             size_t /*worker_id*/) {
-  return OnSpillRequested(ctx);
+Status OocFreeJoinAtomSink::Combine(PipelineContext* ctx) {
+  if (ctx == nullptr || !state_ || !initialized_) {
+    return Status::kInvalidArgument;
+  }
+  if (combined_) return Status::kSuccess;
+  RETURN_IF_FAIL(CheckOocCancel(ctx));
+  auto& atom = *state_->atoms[atom_idx_];
+  bool any_spilled = atom.spilled || !atom.can_use_trie;
+  for (size_t wi = 0; wi < worker_count_; ++wi) {
+    WorkerState& w = workers_[wi];
+    w.filter_arena.ReleaseAll();
+    FreeContainer(w.keep_sel);
+    if (w.cache.has_value()) {
+      w.cache->FlushUnusedCache();
+    }
+    if (w.spilled || w.spill_store != nullptr || !w.sealed_stores.empty()) {
+      any_spilled = true;
+    }
+  }
+
+  if (!any_spilled && atom.can_use_trie) {
+    for (size_t wi = 0; wi < worker_count_; ++wi) {
+      WorkerState& w = workers_[wi];
+      if (w.tuples.has_value() && !w.tuples->Empty()) {
+        RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+          atom.tuples->AdoptFrom(std::move(*w.tuples));
+          return Status::kSuccess;
+        }));
+        if (w.cache.has_value() && atom.cache.has_value()) {
+          atom.cache->Absorb(std::move(*w.cache));
+        }
+      }
+      w.tuples.reset();
+      w.cache.reset();
+    }
+    if (!atom.tuples.has_value() || atom.tuples->Empty()) {
+      atom.cache.reset();
+    }
+  } else {
+    atom.spilled = true;
+    state_->force_fallback.store(true, std::memory_order_release);
+    const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    const bool spill_req = ctx->grant.SpillRequested();
+    const bool spill_resident =
+        ShouldSpillResidentForFallback(ctx, force_spill) || spill_req;
+    std::vector<size_t> spill_indices;
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      spill_indices.reserve(worker_count_);
+      for (size_t wi = 0; wi < worker_count_; ++wi) {
+        const WorkerState& w = workers_[wi];
+        const bool has_tuples = w.tuples.has_value() && !w.tuples->Empty();
+        if (w.spill_store != nullptr || (spill_resident && has_tuples)) {
+          spill_indices.push_back(wi);
+        }
+      }
+      return Status::kSuccess;
+    }));
+    if (!spill_indices.empty()) {
+      std::vector<Status> statuses(spill_indices.size(), Status::kSuccess);
+      std::atomic<bool> stop{false};
+      auto run_one = [&](size_t idx) {
+        if (stop.load(std::memory_order_acquire)) return;
+        Status st = CheckOocCancel(ctx);
+        if (st.ok()) {
+          st = RunExceptionSafe(
+              [&]() -> Status {
+                WorkerState& w = workers_[spill_indices[idx]];
+                const bool has_tuples =
+                    w.tuples.has_value() && !w.tuples->Empty();
+                if (spill_resident && has_tuples) {
+                  RETURN_IF_FAIL(
+                      EnsureWorkerSpillStore(ctx, w, force_spill || spill_req));
+                  RETURN_IF_FAIL(SpillWorkerTuples(ctx, w));
+                  if (force_spill || spill_req) {
+                    RETURN_IF_FAIL(w.spill_store->ForceSpill());
+                  }
+                } else if (w.spill_store != nullptr && has_tuples) {
+                  RETURN_IF_FAIL(SpillWorkerTuples(ctx, w));
+                }
+                if (w.spill_store != nullptr) {
+                  RETURN_IF_FAIL(w.spill_store->Seal());
+                }
+                return Status::kSuccess;
+              },
+              "FreeJoin combine spill failed");
+        }
+        if (!st.ok()) {
+          statuses[idx] = std::move(st);
+          stop.store(true, std::memory_order_release);
+        }
+      };
+      if (ParallelWorkerCount(spill_indices.size()) > 1) {
+        RETURN_IF_FAIL(RunParallelTasks(spill_indices.size(), run_one));
+      } else {
+        for (size_t i = 0; i < spill_indices.size(); ++i) run_one(i);
+      }
+      for (const Status& st : statuses) {
+        RETURN_IF_FAIL(st);
+      }
+    }
+    size_t extra_stores = 0;
+    for (size_t wi = 0; wi < worker_count_; ++wi) {
+      const WorkerState& w = workers_[wi];
+      for (const auto& s : w.sealed_stores) {
+        if (s != nullptr && !s->Empty()) ++extra_stores;
+      }
+      if (w.spill_store != nullptr && !w.spill_store->Empty()) ++extra_stores;
+    }
+    if (extra_stores > 0) {
+      RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+        ReserveGeometric(atom.spill_stores, extra_stores);
+        return Status::kSuccess;
+      }));
+    }
+    for (size_t wi = 0; wi < worker_count_; ++wi) {
+      WorkerState& w = workers_[wi];
+      for (auto& s : w.sealed_stores) {
+        if (s != nullptr && !s->Empty()) {
+          atom.spill_stores.push_back(std::move(s));
+        }
+      }
+      FreeContainer(w.sealed_stores);
+      if (w.spill_store != nullptr && !w.spill_store->Empty()) {
+        atom.spill_stores.push_back(std::move(w.spill_store));
+      } else {
+        w.spill_store.reset();
+      }
+      if (!spill_resident && atom.tuples.has_value() && w.tuples.has_value() &&
+          !w.tuples->Empty()) {
+        RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+          atom.tuples->AdoptFrom(std::move(*w.tuples));
+          return Status::kSuccess;
+        }));
+        if (w.cache.has_value() && atom.cache.has_value()) {
+          atom.cache->Absorb(std::move(*w.cache));
+        }
+      }
+      w.tuples.reset();
+      w.cache.reset();
+    }
+    if (!atom.tuples.has_value() || atom.tuples->Empty()) {
+      atom.tuples.reset();
+      atom.cache.reset();
+    }
+  }
+
+  workers_.reset();
+  worker_count_ = 0;
+  uint64_t total_rows = atom.tuples.has_value() ? atom.tuples->RowCount() : 0;
+  for (const auto& s : atom.spill_stores) {
+    if (s != nullptr) total_rows += s->RowCount();
+  }
+  atom.row_count = total_rows;
+  combined_ = true;
+  return Status::kSuccess;
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocFreeJoinAtomSink::Finalize(
@@ -585,15 +1279,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFreeJoinAtomSink::Finalize(
   if (ctx == nullptr || !state_ || !initialized_) {
     return Status::kInvalidArgument;
   }
-  RETURN_IF_FAIL(ctx->CheckCancelled());
-  std::lock_guard<std::mutex> lk(state_->atoms[atom_idx_]->atom_mu);
-  auto& atom = *state_->atoms[atom_idx_];
-  if (atom.spill_store != nullptr) {
-    RETURN_IF_FAIL(SpillAtomTuplesLocked(ctx, atom));
-    RETURN_IF_FAIL(atom.spill_store->Seal());
+  RETURN_IF_FAIL(CheckOocCancel(ctx));
+  if (!combined_) {
+    RETURN_IF_FAIL(Combine(ctx));
   }
-  atom.row_count = (atom.spill_store ? atom.spill_store->RowCount() : 0) +
-                   (atom.tuples ? atom.tuples->RowCount() : 0);
+  auto& atom = *state_->atoms[atom_idx_];
+  uint64_t total_rows = atom.tuples.has_value() ? atom.tuples->RowCount() : 0;
+  for (const auto& s : atom.spill_stores) {
+    if (s != nullptr) total_rows += s->RowCount();
+  }
+  atom.row_count = total_rows;
   atom.finalized = true;
   return std::shared_ptr<PipelineSource>{};
 }
@@ -633,7 +1328,19 @@ OocFreeJoinSource::OocFreeJoinSource(std::shared_ptr<OocFreeJoinState> state,
 }
 
 OocFreeJoinSource::~OocFreeJoinSource() {
-  fallback_root_.reset();
+  for (size_t w = 0; w < worker_count_; ++w) {
+    ReleaseParallelWorker(w);
+  }
+  workers_.reset();
+  worker_count_ = 0;
+  ReleaseShared();
+}
+
+void OocFreeJoinSource::ReleaseShared() noexcept {
+  {
+    std::lock_guard<std::mutex> lk(fallback_mu_);
+    fallback_root_.reset();
+  }
   if (state_ != nullptr) {
     state_->ReleaseAll();
   }
@@ -654,7 +1361,8 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
     for (size_t a = 0; a < num_atoms; ++a) {
       auto& atom = *state_->atoms[a];
       if (!atom.finalized || atom.spilled || !atom.can_use_trie ||
-          !atom.tuples.has_value() || !atom.cache.has_value()) {
+          !atom.tuples.has_value() || !atom.cache.has_value() ||
+          !atom.spill_stores.empty()) {
         return Status::kSuccess;
       }
       const auto& aspec = spec.atoms[a];
@@ -748,7 +1456,7 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
       const size_t row_bytes = static_cast<size_t>(len) * kPerRowBytes;
       if (bucket_bytes > kMaxSize - row_bytes) return false;
       const size_t est_bytes = bucket_bytes + row_bytes;
-      if (!atom.cache->Reserve(est_bytes)) {
+      if (!atom.trie_cache->Reserve(est_bytes)) {
         return false;
       }
       OocFreeJoinState::AtomTrieTable tbl;
@@ -781,7 +1489,7 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
         }
         if (e == kFjNil) {
           if (tbl.entries.size() >= static_cast<size_t>(kFjNil)) {
-            atom.cache->Release(est_bytes);
+            atom.trie_cache->Release(est_bytes);
             return false;
           }
           e = static_cast<uint32_t>(tbl.entries.size());
@@ -817,7 +1525,7 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
       std::memcpy(atom.ptrs.data() + begin, reordered.data(),
                   len * sizeof(const uint8_t*));
       if (atom.tables.size() >= static_cast<size_t>(kFjNil)) {
-        atom.cache->Release(est_bytes);
+        atom.trie_cache->Release(est_bytes);
         return false;
       }
       *out_table_id = static_cast<uint32_t>(atom.tables.size());
@@ -837,7 +1545,12 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
         return Status::kSuccess;
       }
       const size_t ptr_bytes = n * sizeof(const uint8_t*);
-      if (!atom.cache->Reserve(ptr_bytes)) return Status::kSuccess;
+      if (!atom.trie_cache.has_value()) {
+        atom.trie_cache.emplace(
+            &ctx->grant,
+            ComputeOocGrantRefillBytes(ctx->OperatorBudgetBytes(), 4096));
+      }
+      if (!atom.trie_cache->Reserve(ptr_bytes)) return Status::kSuccess;
       RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
         atom.tuples->BuildRowIndex(&atom.ptrs);
         return Status::kSuccess;
@@ -919,8 +1632,10 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
                              1U, static_cast<uint32_t>(
                                      std::min<size_t>(wc, 1024U) * 4U))));
     next_root_pos_.store(0, std::memory_order_release);
-    workers_.assign(wc, {});
-    for (auto& cursor : workers_) {
+    workers_ = std::make_unique<PullCursor[]>(wc);
+    worker_count_ = wc;
+    for (size_t w = 0; w < wc; ++w) {
+      PullCursor& cursor = workers_[w];
       cursor.frames.resize(spec.levels.size());
       for (auto& f : cursor.frames) {
         f.initialized = false;
@@ -942,40 +1657,94 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx,
     state_->used_fallback.store(true, std::memory_order_release);
     const auto& spec = state_->spec;
     const size_t num_atoms = spec.atoms.size();
-    // Drop resident tries and convert any still-resident TupleDataCollections
-    // into grant-tracked SpillableStores, releasing atom guards so the fallback
-    // OocHashBuildSink chain never double-counts ActiveConsumerGuard.
+    const size_t team = std::max<size_t>(
+        1, ParallelWorkerCount(std::max<size_t>(1, worker_count)));
+    const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+
+    // Drop any partial resident tries first (free-before-release), then spill
+    // remaining resident TupleDataCollections into sharded SpillableStores in
+    // parallel when under memory pressure or force_spill. Otherwise move them
+    // directly into parallel-pull FreeJoinAtomSources (zero copy) and release
+    // atom guards so the fallback OocHashBuildSink chain never double-counts
+    // ActiveConsumerGuard.
+    std::vector<std::shared_ptr<FreeJoinAtomSource>> atom_sources(num_atoms);
     for (size_t a = 0; a < num_atoms; ++a) {
       auto& atom = *state_->atoms[a];
       FreeContainer(atom.tables);
       FreeContainer(atom.ptrs);
-      if (!atom.spill_store) {
-        RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
-          SpillableStore::Options opts;
-          opts.spill_store = &ctx->spill_store;
-          opts.memory_budget_bytes = ctx->OperatorBudgetBytes();
-          opts.grant = &ctx->grant;
-          opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-          atom.spill_store = std::make_unique<SpillableStore>(opts);
-          return Status::kSuccess;
-        }));
-        if (atom.tuples.has_value() && !atom.tuples->Empty()) {
-          TileArena wire_arena(nullptr, TileArenaBilling::kExternallyAccounted);
-          for (size_t b = 0; b < atom.tuples->BlockCount(); ++b) {
-            RETURN_IF_FAIL(PollFjCancel(ctx, b));
-            wire_arena.Reset();
-            TileView bt;
-            RETURN_IF_FAIL(atom.tuples->ScatterBlockToTile(
-                b, wire_arena, &bt, /*copy_strings=*/true));
-            RETURN_IF_FAIL(atom.spill_store->AppendTile(bt));
+      atom.trie_cache.reset();
+      if (atom.tuples.has_value() && !atom.tuples->Empty() &&
+          ShouldSpillResidentForFallback(ctx, force_spill)) {
+        const size_t blocks = atom.tuples->BlockCount();
+        const size_t op_budget = ctx->OperatorBudgetBytes();
+        const size_t budget_cap =
+            (ctx->grant.GrantedBytes() > 0 && op_budget < (size_t{1} << 20))
+                ? std::max<size_t>(1, op_budget / (size_t{128} << 10))
+                : team;
+        const size_t shards =
+            std::max<size_t>(1, std::min({team, blocks, budget_cap}));
+        std::vector<std::unique_ptr<SpillableStore>> new_stores(shards);
+        std::vector<Status> statuses(shards, Status::kSuccess);
+        std::atomic<bool> stop{false};
+        auto spill_shard = [&](size_t s) {
+          if (stop.load(std::memory_order_acquire)) return;
+          const size_t b0 = (blocks * s) / shards;
+          const size_t b1 = (blocks * (s + 1)) / shards;
+          if (b0 >= b1) return;
+          Status st = CheckOocCancel(ctx);
+          if (st.ok()) {
+            st = RunExceptionSafe(
+                [&]() -> Status {
+                  auto store = std::make_unique<SpillableStore>(
+                      MakeAtomSpillOptions(ctx, shards, /*force_spill=*/true));
+                  RETURN_IF_FAIL(SpillTupleRangeToStore(ctx, *atom.tuples, b0,
+                                                        b1, store.get()));
+                  RETURN_IF_FAIL(store->ForceSpill());
+                  RETURN_IF_FAIL(store->Seal());
+                  if (!store->Empty()) {
+                    new_stores[s] = std::move(store);
+                  }
+                  return Status::kSuccess;
+                },
+                "FreeJoin fallback atom spill failed");
+          }
+          if (!st.ok()) {
+            statuses[s] = std::move(st);
+            stop.store(true, std::memory_order_release);
+          }
+        };
+        if (shards > 1) {
+          RETURN_IF_FAIL(RunParallelTasks(shards, spill_shard));
+        } else {
+          spill_shard(0);
+        }
+        for (const Status& st : statuses) {
+          RETURN_IF_FAIL(st);
+        }
+        ReserveGeometric(atom.spill_stores, shards);
+        for (auto& ns : new_stores) {
+          if (ns != nullptr && !ns->Empty()) {
+            atom.spill_stores.push_back(std::move(ns));
           }
         }
-        RETURN_IF_FAIL(atom.spill_store->Seal());
+        atom.tuples.reset();
+        atom.cache.reset();
+      } else if (!atom.tuples.has_value() || atom.tuples->Empty()) {
+        atom.tuples.reset();
+        atom.cache.reset();
       }
+      atom.guard.reset();
+      std::vector<std::unique_ptr<SpillableStore>> stores =
+          std::move(atom.spill_stores);
+      FreeContainer(atom.spill_stores);
+      std::erase_if(stores, [](const std::unique_ptr<SpillableStore>& s) {
+        return s == nullptr || s->Empty();
+      });
+      atom_sources[a] = std::make_shared<FreeJoinAtomSource>(
+          std::move(atom.tuples), std::move(atom.cache), std::move(stores),
+          atom.row_count, "FreeJoinFallbackAtom" + std::to_string(a));
       atom.tuples.reset();
       atom.cache.reset();
-      atom.guard.reset();
-      RETURN_IF_FAIL(atom.spill_store->ResetCursor());
     }
 
     // Pick a connected atom join order minimizing atom row_count at each step
@@ -1001,9 +1770,7 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx,
     Schema cur_schema = spec.atoms[start_atom].schema;
     register_vars(start_atom, 0);
     std::shared_ptr<PipelineSource> cur_src =
-        std::make_shared<SpillableStoreSource>(
-            std::move(state_->atoms[start_atom]->spill_store),
-            "FreeJoinFallbackAtom" + std::to_string(start_atom));
+        std::move(atom_sources[start_atom]);
     for (size_t step = 1; step < num_atoms; ++step) {
       size_t next_atom = kFjNil;
       uint64_t best_rows = std::numeric_limits<uint64_t>::max();
@@ -1045,25 +1812,126 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx,
       auto build_sink = std::make_shared<OocHashBuildSink>(
           jctx,
           build_left ? "FreeJoinFallbackBuildLeft" : "FreeJoinFallbackBuild");
-      RETURN_IF_FAIL(build_sink->Init(ctx, 1));
-      auto right_src = std::make_shared<SpillableStoreSource>(
-          std::move(state_->atoms[next_atom]->spill_store),
-          "FreeJoinFallbackAtom" + std::to_string(next_atom));
+      std::shared_ptr<PipelineSource> right_src =
+          std::move(atom_sources[next_atom]);
       std::shared_ptr<PipelineSource> build_src =
           build_left ? cur_src : right_src;
       std::shared_ptr<PipelineSource> probe_src =
           build_left ? right_src : cur_src;
-      RETURN_IF_FAIL(build_src->Open(ctx));
-      TileArena wire_arena(nullptr, TileArenaBilling::kExternallyAccounted);
-      TileView tile;
-      while (true) {
-        RETURN_IF_FAIL(PollFjCancel(ctx, 0));
-        wire_arena.Reset();
-        ASSIGN_OR_RETURN(
-            bool, got,
-            build_src->NextTile(ctx, wire_arena, &tile, kDefaultVectorSize));
-        if (!got) break;
-        RETURN_IF_FAIL(build_sink->ConsumeTile(ctx, 0, tile));
+
+      size_t build_workers = 1;
+      if (team > 1 && build_src->SupportsParallelPull() &&
+          build_sink->SupportsParallelConsume()) {
+        size_t cap = team;
+        if (auto mw = build_src->MaxParallelWorkers(ctx); mw.has_value()) {
+          cap = std::min(cap, *mw);
+        }
+        if (ctx->grant.GrantedBytes() > 0) {
+          cap = std::min(cap, QueryMemoryGrant::ComputeEffectiveDop(
+                                  cap, ctx->OperatorBudgetBytes(),
+                                  build_sink->MinWorkerBudgetBytes()));
+        }
+        build_workers = std::max<size_t>(1, cap);
+      }
+      RETURN_IF_FAIL(build_sink->Init(ctx, build_workers));
+      if (build_workers > 1) {
+        RETURN_IF_FAIL(build_src->OpenParallel(ctx, build_workers));
+        std::vector<Status> statuses(build_workers, Status::kSuccess);
+        std::atomic<bool> stop{false};
+        auto pump_worker = [&](size_t wid) {
+          ScopeExit release_lane(
+              [&]() noexcept { build_src->ReleaseParallelWorker(wid); });
+          TileArena wire_arena = MakePipelineWireArena();
+          TileView tile;
+          ScopeExit release_arena([&]() noexcept {
+            tile.Reset();
+            wire_arena.ReleaseAll();
+          });
+          const Status st = RunExceptionSafe(
+              [&]() -> Status {
+                bool retried = false;
+                while (!stop.load(std::memory_order_acquire)) {
+                  RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  ResetWireTile(ctx, wire_arena, tile);
+                  StatusOr<bool> got_or = build_src->NextTileParallel(
+                      ctx, wid, wire_arena, &tile, kDefaultVectorSize);
+                  if (!got_or.HasValue()) {
+                    if (got_or.GetStatus().GetCode() ==
+                            StatusCode::kMemoryLimitExceeded &&
+                        !retried) {
+                      retried = true;
+                      ResetWireTile(ctx, wire_arena, tile, /*release=*/true);
+                      RETURN_IF_FAIL(ctx->Reclaim(
+                          *build_sink, wid,
+                          PipelineContext::ReclaimCause::kFailedPull));
+                      continue;
+                    }
+                    return got_or.GetStatus();
+                  }
+                  retried = false;
+                  if (!got_or.Value()) break;
+                  RETURN_IF_FAIL(build_sink->ConsumeTile(ctx, wid, tile));
+                  if (ctx->grant.SpillRequested()) {
+                    ResetWireTile(ctx, wire_arena, tile, /*release=*/true);
+                    RETURN_IF_FAIL(ctx->Reclaim(*build_sink, wid));
+                  }
+                }
+                return Status::kSuccess;
+              },
+              "FreeJoin fallback parallel hash build failed");
+          if (!st.ok()) {
+            statuses[wid] = st;
+            stop.store(true, std::memory_order_release);
+          }
+        };
+        RETURN_IF_FAIL(RunParallelTasks(build_workers, pump_worker));
+        for (const Status& st : statuses) {
+          RETURN_IF_FAIL(st);
+        }
+      } else {
+        RETURN_IF_FAIL(build_src->Open(ctx));
+        TileArena wire_arena = MakePipelineWireArena();
+        TileView tile;
+        ScopeExit release_arena([&]() noexcept {
+          tile.Reset();
+          wire_arena.ReleaseAll();
+        });
+        bool retried = false;
+        while (true) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+          ResetWireTile(ctx, wire_arena, tile);
+          StatusOr<bool> got_or =
+              build_src->NextTile(ctx, wire_arena, &tile, kDefaultVectorSize);
+          if (!got_or.HasValue()) {
+            if (got_or.GetStatus().GetCode() ==
+                    StatusCode::kMemoryLimitExceeded &&
+                !retried) {
+              retried = true;
+              ResetWireTile(ctx, wire_arena, tile, /*release=*/true);
+              RETURN_IF_FAIL(
+                  ctx->Reclaim(*build_sink, std::nullopt,
+                               PipelineContext::ReclaimCause::kFailedPull));
+              continue;
+            }
+            return got_or.GetStatus();
+          }
+          retried = false;
+          if (!got_or.Value()) break;
+          RETURN_IF_FAIL(build_sink->ConsumeTile(ctx, 0, tile));
+          if (ctx->grant.SpillRequested()) {
+            ResetWireTile(ctx, wire_arena, tile, /*release=*/true);
+            RETURN_IF_FAIL(ctx->Reclaim(*build_sink));
+          }
+        }
+      }
+      RETURN_IF_FAIL(build_sink->Combine(ctx));
+      // Release the consumed build source (and its stores/tuples) before
+      // Finalize constructs the hash index.
+      build_src.reset();
+      if (build_left) {
+        cur_src.reset();
+      } else {
+        right_src.reset();
       }
       RETURN_IF_FAIL(build_sink->Finalize(ctx).GetStatus());
       cur_src = std::make_shared<OocAdaptiveHashProbeSource>(
@@ -1080,10 +1948,19 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx,
     for (const auto& ref : spec.output_map) {
       fallback_output_slots_.push_back(atom_offset[ref.atom] + ref.col);
     }
-    fallback_parallel_ = worker_count > 1 && cur_src->SupportsParallelPull();
+    size_t fb_workers = 1;
+    if (worker_count > 1 && cur_src->SupportsParallelPull()) {
+      size_t cap = worker_count;
+      if (auto mw = cur_src->MaxParallelWorkers(ctx); mw.has_value()) {
+        cap = std::min(cap, *mw);
+      }
+      fb_workers = std::max<size_t>(1, cap);
+    }
+    fallback_parallel_ = fb_workers > 1;
+    fallback_workers_ = fb_workers;
     fallback_root_ = std::move(cur_src);
     if (fallback_parallel_) {
-      return fallback_root_->OpenParallel(ctx, worker_count);
+      return fallback_root_->OpenParallel(ctx, fb_workers);
     }
     return fallback_root_->Open(ctx);
   });
@@ -1096,14 +1973,16 @@ Status OocFreeJoinSource::Open(PipelineContext* ctx) {
 Status OocFreeJoinSource::OpenParallel(PipelineContext* ctx,
                                        size_t worker_count) {
   RETURN_IF_FAIL(PollFjCancel(ctx, 0));
+  if (ctx == nullptr || !state_) return Status::kInvalidArgument;
+  std::lock_guard<std::mutex> lk(state_->mu);
   if (open_failed_) {
     return StatusError(StatusCode::kInvalidArgument,
                        "FreeJoin source already failed to open");
   }
-  if (opened_) return Status::kSuccess;
-  if (ctx == nullptr || !state_) return Status::kInvalidArgument;
-  std::lock_guard<std::mutex> lk(state_->mu);
-  if (opened_) return Status::kSuccess;
+  if (opened_.load(std::memory_order_acquire)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "FreeJoin source is already open and cannot be reset");
+  }
   if (state_->released.load(std::memory_order_acquire)) {
     open_failed_ = true;
     return StatusError(StatusCode::kInvalidArgument,
@@ -1111,7 +1990,9 @@ Status OocFreeJoinSource::OpenParallel(PipelineContext* ctx,
   }
   auto fail_open = [&](const Status& st) -> Status {
     open_failed_ = true;
-    state_->ReleaseAll();
+    workers_.reset();
+    worker_count_ = 0;
+    ReleaseShared();
     return st;
   };
   const Status vst = ValidateFreeJoinSpec(state_->spec);
@@ -1128,11 +2009,12 @@ Status OocFreeJoinSource::OpenParallel(PipelineContext* ctx,
     if (state_->atoms[a]->row_count == 0) {
       state_->ReleaseAll();
       empty_short_circuit_ = true;
-      opened_ = true;
+      opened_.store(true, std::memory_order_release);
       return Status::kSuccess;
     }
   }
   const size_t wc = std::max<size_t>(1, worker_count);
+  failed_.store(false, std::memory_order_relaxed);
   if (!state_->force_fallback.load(std::memory_order_acquire) &&
       !ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
     bool ok = false;
@@ -1140,19 +2022,20 @@ Status OocFreeJoinSource::OpenParallel(PipelineContext* ctx,
     if (!bst.ok()) return fail_open(bst);
     if (ok) {
       active_workers_.store(wc, std::memory_order_release);
-      opened_ = true;
+      opened_.store(true, std::memory_order_release);
       return Status::kSuccess;
     }
   }
-  const Status fst = OpenFallbackChain(ctx, wc);
-  if (!fst.ok()) return fail_open(fst);
   const Status wst = RunAllocSafe([&]() -> Status {
-    workers_.assign(wc, {});
+    workers_ = std::make_unique<PullCursor[]>(wc);
+    worker_count_ = wc;
     return Status::kSuccess;
   });
   if (!wst.ok()) return fail_open(wst);
+  const Status fst = OpenFallbackChain(ctx, wc);
+  if (!fst.ok()) return fail_open(fst);
   active_workers_.store(wc, std::memory_order_release);
-  opened_ = true;
+  opened_.store(true, std::memory_order_release);
   return Status::kSuccess;
 }
 
@@ -1364,8 +2247,8 @@ Status OocFreeJoinSource::EmitBufferedBatch(PullCursor& cursor,
     for (size_t a = 0; a < num_atoms; ++a) {
       if (!atom_referenced_[a]) continue;
       RETURN_IF_FAIL(state_->atoms[a]->tuples->GatherRowsToTile(
-          cursor.atom_out_ptrs[a], arena, &gathered[a], atom_proj_slots_[a],
-          /*copy_strings=*/true));
+          std::span<const uint8_t* const>(cursor.atom_out_ptrs[a]).first(count),
+          arena, &gathered[a], atom_proj_slots_[a], /*copy_strings=*/true));
     }
     std::vector<TileColumnView> out_cols;
     out_cols.reserve(output_atom_col_.size());
@@ -1387,6 +2270,22 @@ StatusOr<bool> OocFreeJoinSource::NextResidentTile(PipelineContext* ctx,
   const size_t num_atoms = state_->atoms.size();
   const uint32_t cap =
       static_cast<uint32_t>(std::min<size_t>(max_rows, kDefaultVectorSize));
+  if (cursor.pending_emit_count > 0) {
+    const uint32_t emit_n = std::min(cursor.pending_emit_count, cap);
+    RETURN_IF_FAIL(EmitBufferedBatch(cursor, arena, out, emit_n));
+    const uint32_t rem = cursor.pending_emit_count - emit_n;
+    if (rem > 0) {
+      for (size_t a = 0; a < num_atoms; ++a) {
+        if (!atom_referenced_[a]) continue;
+        std::memmove(cursor.atom_out_ptrs[a].data(),
+                     cursor.atom_out_ptrs[a].data() + emit_n,
+                     static_cast<size_t>(rem) * sizeof(const uint8_t*));
+        cursor.atom_out_ptrs[a].resize(rem);
+      }
+    }
+    cursor.pending_emit_count = rem;
+    return true;
+  }
   for (size_t a = 0; a < num_atoms; ++a) {
     cursor.atom_out_ptrs[a].clear();
     if (atom_referenced_[a]) {
@@ -1428,13 +2327,38 @@ StatusOr<bool> OocFreeJoinSource::NextResidentTile(PipelineContext* ctx,
   if (count == 0) {
     return false;
   }
+  cursor.pending_emit_count = count;
   RETURN_IF_FAIL(EmitBufferedBatch(cursor, arena, out, count));
+  cursor.pending_emit_count = 0;
   return true;
+}
+
+void OocFreeJoinSource::ReleaseParallelWorker(size_t worker_id) noexcept {
+  if (!workers_ || worker_id >= worker_count_) return;
+  PullCursor& cursor = workers_[worker_id];
+  if (cursor.released.exchange(1, std::memory_order_acq_rel) != 0) {
+    return;
+  }
+  FreeContainer(cursor.frames);
+  FreeContainer(cursor.cur_ranges);
+  FreeContainer(cursor.leaf_pos);
+  FreeContainer(cursor.atom_out_ptrs);
+  cursor.pending_emit_count = 0;
+  if (use_fallback_ && fallback_parallel_ && worker_id < fallback_workers_ &&
+      fallback_root_ != nullptr) {
+    fallback_root_->ReleaseParallelWorker(worker_id);
+  }
+  if (active_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    ReleaseShared();
+  }
 }
 
 StatusOr<bool> OocFreeJoinSource::NextTile(PipelineContext* ctx,
                                            TileArena& arena, TileView* out,
                                            size_t max_rows) {
+  if (!opened_.load(std::memory_order_acquire)) {
+    RETURN_IF_FAIL(Open(ctx));
+  }
   return NextTileParallel(ctx, 0, arena, out, max_rows);
 }
 
@@ -1443,60 +2367,75 @@ StatusOr<bool> OocFreeJoinSource::NextTileParallel(PipelineContext* ctx,
                                                    TileArena& arena,
                                                    TileView* out,
                                                    size_t max_rows) {
-  if (!opened_) RETURN_IF_FAIL(Open(ctx));
+  out->Reset();
+  if (!opened_.load(std::memory_order_acquire)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "FreeJoin source parallel pull is not open");
+  }
   if (max_rows == 0 || empty_short_circuit_) return false;
-  if (worker_id >= workers_.size()) {
+  if (!workers_ || worker_id >= worker_count_) {
     return StatusError(StatusCode::kInvalidArgument,
                        "FreeJoin pull worker_id out of range");
   }
-  if (workers_[worker_id].eof_reported) {
+  if (workers_[worker_id].released.load(std::memory_order_acquire) != 0) {
     return false;
   }
-  auto mark_worker_eof = [&](size_t wid) noexcept {
-    if (wid >= workers_.size() || workers_[wid].eof_reported) {
-      return;
-    }
-    workers_[wid].eof_reported = true;
-    if (active_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      {
-        std::lock_guard<std::mutex> lk(fallback_mu_);
-        fallback_root_.reset();
-      }
-      if (state_) {
-        state_->ReleaseAll();
-      }
-    }
-  };
+  if (failed_.load(std::memory_order_acquire)) {
+    ReleaseParallelWorker(worker_id);
+    return false;
+  }
   if (use_fallback_) {
-    if (!fallback_root_) return false;
+    if (fallback_parallel_ && worker_id >= fallback_workers_) {
+      ReleaseParallelWorker(worker_id);
+      return false;
+    }
     TileView tmp;
     StatusOr<bool> got_or(false);
     if (fallback_parallel_) {
+      if (!fallback_root_) {
+        ReleaseParallelWorker(worker_id);
+        return false;
+      }
       got_or = fallback_root_->NextTileParallel(ctx, worker_id, arena, &tmp,
                                                 max_rows);
     } else {
       std::lock_guard<std::mutex> lk(fallback_mu_);
-      if (!fallback_root_) return false;
-      got_or = fallback_root_->NextTile(ctx, arena, &tmp, max_rows);
+      if (fallback_root_ && !fallback_serial_eof_) {
+        got_or = fallback_root_->NextTile(ctx, arena, &tmp, max_rows);
+        if (got_or.HasValue() && !got_or.Value()) {
+          fallback_serial_eof_ = true;
+        }
+      }
     }
-    ASSIGN_OR_RETURN(bool, got, std::move(got_or));
-    if (!got) {
-      mark_worker_eof(worker_id);
+    if (!got_or.HasValue()) {
+      if (got_or.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+        failed_.store(true, std::memory_order_release);
+        ReleaseParallelWorker(worker_id);
+      }
+      return got_or;
+    }
+    if (!got_or.Value()) {
+      ReleaseParallelWorker(worker_id);
       return false;
     }
     tmp.ProjectSlotsInPlace(fallback_output_slots_);
-    out->Reset();
     *out = std::move(tmp);
     state_->output_rows.fetch_add(out->Size(), std::memory_order_relaxed);
     return true;
   }
-  ASSIGN_OR_RETURN(
-      bool, got,
-      NextResidentTile(ctx, workers_[worker_id], arena, out, max_rows));
-  if (!got) {
-    mark_worker_eof(worker_id);
+  StatusOr<bool> got_or =
+      NextResidentTile(ctx, workers_[worker_id], arena, out, max_rows);
+  if (!got_or.HasValue()) {
+    if (got_or.GetStatus().GetCode() != StatusCode::kMemoryLimitExceeded) {
+      failed_.store(true, std::memory_order_release);
+      ReleaseParallelWorker(worker_id);
+    }
+    return got_or;
   }
-  return got;
+  if (!got_or.Value()) {
+    ReleaseParallelWorker(worker_id);
+  }
+  return got_or;
 }
 
 void OocFreeJoinSource::RenderTree(std::ostream& out, int indent,
