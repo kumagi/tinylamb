@@ -6051,3 +6051,103 @@ TEST(RboSargPropagationTest, CteDisjPushChecksOperandTypesInHardThrowGate) {
 
 }  // namespace
 }  // namespace tinylamb
+
+namespace tinylamb {
+namespace {
+
+// HAVING MAX/MIN compares the HAVING values with TryLess, which raises on
+// incomparable values, so an aggregate with a grouped modifier or a partial
+// state keeps a may-throw CTE body unfiltered; the plain aggregate pushes.
+TEST(RboSargPropagationTest, CteDisjPushRejectsGroupedAggregateModifiers) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using AT = AggregationType;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+  const auto run_case = [](Expression agg_expr) {
+    cascades::Memo memo;
+    const Schema p_sc("p", {Column(ColumnName("p", "k"), ValueType::kInt64),
+                            Column(ColumnName("p", "i"), ValueType::kInt64),
+                            Column(ColumnName("p", "s"), ValueType::kVarChar)});
+    const Schema c_sc("c",
+                      {Column(ColumnName("", "k"), ValueType::kInt64),
+                       Column(ColumnName("", "total"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"p", p_sc}, {"c1", c_sc}, {"c2", c_sc}});
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    meta.may_throw_must_preserve = true;
+    meta.output_schema = c_sc;
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    NodePtr agg = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {
+               NamedExpression("k", ColumnValueExp(ColumnName("p", "k"))),
+               NamedExpression("__gw_agg_0", std::move(agg_expr))},
+           .grouping_sets = {ColumnValueExp(ColumnName("p", "k"))}},
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "p"}, {},
+                                   {"p"}));
+    NodePtr body = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("k", ColumnValueExp(ColumnName("p", "k"))),
+               NamedExpression("total",
+                               ColumnValueExp(ColumnName("", "__gw_agg_0")))}},
+        std::move(agg));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(body));
+    std::vector<NodePtr> jkids;
+    for (const auto& [alias, key] :
+         {std::pair{"c1", int64_t{1}}, std::pair{"c2", int64_t{2}}}) {
+      NodePtr c = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = alias,
+                                                .cte_name = "c",
+                                                .cte_id = cid},
+                                             {}, {alias});
+      c->scan_filter =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(alias, "k")),
+                              BO::kEquals, ConstantValueExp(Value(key)));
+      jkids.push_back(std::move(c));
+    }
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "total")), BO::kLessThan,
+               ColumnValueExp(ColumnName("c2", "total"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    return (tree.root->rbo_flags & normalize::kRboCteDisjPushed) != 0;
+  };
+  const auto max_i = [] {
+    return std::make_shared<AggregateExpression>(
+        AT::kMax, ColumnValueExp(ColumnName("p", "i")));
+  };
+  auto having = max_i();
+  having->SetHaving(AggregateHavingModifier::kMax,
+                    ColumnValueExp(ColumnName("p", "s")));
+  auto partial = max_i();
+  partial->SetPartialMode(PartialAggMode::kPartial);
+
+  const bool plain_pushed = run_case(max_i());
+  const bool having_pushed = run_case(having);
+  const bool partial_pushed = run_case(partial);
+
+  EXPECT_TRUE(plain_pushed);
+  EXPECT_FALSE(having_pushed);
+  EXPECT_FALSE(partial_pushed);
+}
+
+}  // namespace
+}  // namespace tinylamb

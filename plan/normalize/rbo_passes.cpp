@@ -14785,7 +14785,9 @@ bool ProvenSumNoOverflow(const Memo& m, const AggregateExpression& a,
 // over ARRAY/STRUCT raise as well. So `+ - *` is admitted only where
 // SafePlannerExpression proves it total, SUM never, and aggregates need a
 // proven argument type: AVG over INT64/UINT64/DOUBLE (Int128 / ExactF64Sum),
-// MIN/MAX over a non-container, BIT_* over INT64, LOGICAL_*/COUNTIF over BOOL.
+// MIN/MAX over a non-container, BIT_* over INT64, LOGICAL_*/COUNTIF over BOOL,
+// and none may carry grouped modifiers (HAVING MAX/MIN, inner ORDER BY/LIMIT/
+// GROUP BY, trailing arguments) or a partial aggregation mode.
 // With `proof`, `+ - * /` and unary `-` that interval arithmetic over
 // snapshot-exact column bounds proves in range, and SUM whose every group
 // total provably stays in range, are admitted as well (OverflowProof).
@@ -14865,6 +14867,13 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
     }
     case TT::kAggregateExp: {
       const auto& a = e->AsAggregateExpression();
+      // Grouped modifiers (HAVING MAX/MIN compares incomparable values via
+      // TryLess, inner ORDER BY/LIMIT, trailing arguments), multi-level
+      // aggregation and partial states are not proven total.
+      if (a.NeedsGroupContext() || a.HasInnerGroupBy() || a.HavingCondition() ||
+          a.GetPartialMode() != PartialAggMode::kNone) {
+        return true;
+      }
       if (!rd::OneOf(a.GetType(), AT::kSum, AT::kAvg, AT::kMin, AT::kMax,
                      AT::kCount, AT::kAnyValue, AT::kBitAnd, AT::kBitOr,
                      AT::kBitXor, AT::kLogicalAnd, AT::kLogicalOr,
@@ -14914,28 +14923,8 @@ bool CteExprHasHardThrow(  // NOLINT(misc-no-recursion)
             break;
         }
       }
-      if ((a.Child() && hard(a.Child())) ||
-          (a.WhereFilter() && hard(a.WhereFilter())) ||
-          (a.HavingCondition() && hard(a.HavingCondition())) ||
-          (a.SecondaryArg() && hard(a.SecondaryArg()))) {
-        return true;
-      }
-      for (const Expr& ta : a.TrailingArgs()) {
-        if (hard(ta)) {
-          return true;
-        }
-      }
-      for (const WindowOrderTerm& ot : a.InnerOrderBy()) {
-        if (hard(ot.expression)) {
-          return true;
-        }
-      }
-      for (const Expr& gb : a.InnerGroupBy()) {
-        if (hard(gb)) {
-          return true;
-        }
-      }
-      return false;
+      return (a.Child() && hard(a.Child())) ||
+             (a.WhereFilter() && hard(a.WhereFilter()));
     }
     case TT::kCaseExp: {
       // WHEN conditions must be BOOL, and the THEN/ELSE values must share one
