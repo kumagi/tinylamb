@@ -16086,5 +16086,472 @@ TEST(
   EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
 }
 
+TEST(PipelineP3bTest,
+     Exec01AutoDopHeavyChainsSpillFlushAllBucketsAndParallelObservedComplete) {
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+  const size_t par_dop = ParallelWorkerCount(4);
+
+  // Subtest A: With `auto_dop_minimum` set (`auto_dop_sizing == true`) and an
+  // estimated row count of 40,000 (>= 2 * kHeavyRowsPerWorker=32,768,
+  // < 2 * kLightRowsPerWorker=65,536), root PartitionWiseChain and
+  // JoinPartitionChain must classify as heavy and achieve effective_dop > 1.
+  if (par_dop >= 2) {
+    const Schema in_s(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema agg_s(
+        "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    std::vector<Row> pw_rows;
+    pw_rows.reserve(2048);
+    for (int64_t i = 0; i < 2048; ++i) {
+      pw_rows.push_back(Row({Value(i % 64), Value(i)}));
+    }
+    auto chain = std::make_shared<PipelinePartitionChain>();
+    chain->stage_begin = 0;
+    chain->stage_end = 2;
+    chain->input_schema = in_s;
+    chain->key_spec = {
+        PartitionKeyColumn{.slot = 0, .type = ValueType::kInt64}};
+    chain->only_when_constrained = false;
+    chain->force_spill = true;
+    chain->estimated_working_set_bytes = size_t{8} << 20;
+    chain->telemetry = std::make_shared<PipelinePartitionChain::Telemetry>();
+    chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<OocGroupAggSink>(
+                  in_s, std::vector<Expression>{ColumnValueExp("k")},
+                  std::vector<Expression>{AggregateExpressionExp(
+                      AggregationType::kSum, ColumnValueExp("v"))},
+                  agg_s, "Agg"));
+        });
+    chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<OocDistinctSink>(
+                  agg_s, std::vector<slot_t>{0, 1}, "Dist"));
+        });
+    auto s0_out = std::make_shared<DeferredPipelineSource>("s0");
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = agg_s;
+    g.requested_dop = par_dop;
+    g.auto_dop_minimum = size_t{1};
+    g.estimated_grant_bytes = size_t{8} << 20;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "S0",
+        .source = std::make_shared<Exec01ParallelTestSource>(pw_rows, par_dop,
+                                                             uint64_t{40000}),
+        .output_binding = s0_out,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "S1",
+        .source = s0_out,
+    });
+    g.partition_chains.push_back(chain);
+    ASSERT_EQ(g.Verify(), Status::kSuccess);
+    TestKnobsGuard guard(size_t{8} << 20, /*always_spill=*/false);
+    PipelineExecutor exec(nullptr, std::move(g));
+    const auto out = DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(out.size(), 64U);
+    EXPECT_GT(exec.Metrics().effective_dop, 1U) << exec.ExplainPipeline();
+    EXPECT_NE(exec.ExplainPipeline().find("PartitionWiseChain("),
+              std::string::npos);
+  }
+
+  // Subtest B: Under `SpillRequested()`, `PartitionStreamToSegments` must flush
+  // ALL non-empty staged buckets immediately even when the current tile touches
+  // only a single bucket.
+  {
+    class TriggerSpillSingleBucketSource final : public PipelineSource {
+     public:
+      TriggerSpillSingleBucketSource(ProcessMemoryBudget* budget,
+                                     size_t pressure_bytes,
+                                     size_t reclaim_probe_bytes)
+          : budget_(budget),
+            pressure_bytes_(pressure_bytes),
+            reclaim_probe_bytes_(reclaim_probe_bytes) {}
+
+      ~TriggerSpillSingleBucketSource() override { ReleasePressure(); }
+
+      Status Open(PipelineContext* /*ctx*/) override {
+        step_ = 0;
+        return Status::kSuccess;
+      }
+
+      StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena,
+                              TileView* out, size_t /*max_rows*/) override {
+        out->Reset();
+        if (step_ == 0) {
+          // Warm all active buckets so their SpillSegmentWriters are opened
+          // once before staging; this ensures writer reservations do not mask
+          // staged-arena release when SpillRequested() fires on step 2.
+          std::vector<Row> batch;
+          batch.reserve(1024);
+          for (int64_t i = 0; i < 1024; ++i) {
+            batch.push_back(Row({Value(i % 64), Value(std::string(700, 'w'))}));
+          }
+          RETURN_IF_FAIL(BuildTileFromRows(batch, arena, out));
+          ++step_;
+          return true;
+        }
+        if (step_ == 1) {
+          // Spread 256 small rows across the same 64 keys to stage arenas
+          // across every active bucket without hitting worker_bucket_cap.
+          std::vector<Row> batch;
+          batch.reserve(256);
+          for (int64_t i = 0; i < 256; ++i) {
+            batch.push_back(Row({Value(i % 64), Value(std::string(120, 'p'))}));
+          }
+          RETURN_IF_FAIL(BuildTileFromRows(batch, arena, out));
+          ++step_;
+          return true;
+        }
+        if (step_ == 2) {
+          used_before_pressure = ctx ? ctx->grant.UsedBytes() : 0;
+          if (budget_ != nullptr) {
+            if (budget_->TryReserve(MemoryPoolKind::kStorage, pressure_bytes_,
+                                    /*enforce_soft_limit=*/false)) {
+              reserved_pressure_ += pressure_bytes_;
+            }
+            // Exceed the full grant so Phase 0 trims all unused credit and
+            // Phase 1 arms SpillRequested().
+            if (budget_->TryReserveWithReclaim(MemoryPoolKind::kStorage,
+                                               reclaim_probe_bytes_)) {
+              budget_->Release(MemoryPoolKind::kStorage, reclaim_probe_bytes_);
+            }
+            // Keep TotalUsed() above SoftLimit() (within Limit()) after unused
+            // grant credit is trimmed so UnderMemoryPressure() stays true and
+            // ResetSpillRequestedIfSubsided() cannot clear SpillRequested().
+            const size_t cur_used = budget_->TotalUsed();
+            const size_t target_used =
+                budget_->SoftLimit() + (size_t{128} << 10);
+            if (cur_used < target_used && target_used < budget_->Limit()) {
+              const size_t topup = target_used - cur_used;
+              if (budget_->TryReserve(MemoryPoolKind::kStorage, topup,
+                                      /*enforce_soft_limit=*/false)) {
+                reserved_pressure_ += topup;
+              }
+            }
+            constexpr size_t kSecondProbe = size_t{512} << 10;
+            if (budget_->TryReserveWithReclaim(MemoryPoolKind::kStorage,
+                                               kSecondProbe)) {
+              budget_->Release(MemoryPoolKind::kStorage, kSecondProbe);
+            }
+          }
+          spill_was_requested = ctx != nullptr && ctx->grant.SpillRequested();
+          // Emit a single row (key 0), touching only one bucket.
+          std::vector<Row> one{
+              Row({Value(int64_t{0}), Value(std::string(80, 'q'))})};
+          RETURN_IF_FAIL(BuildTileFromRows(one, arena, out));
+          ++step_;
+          return true;
+        }
+        if (step_ == 3) {
+          used_after_single_bucket_tile = ctx ? ctx->grant.UsedBytes() : 0;
+          ReleasePressure();
+          ++step_;
+        }
+        return false;
+      }
+
+      [[nodiscard]] std::string Describe() const override {
+        return "TriggerSpillSingleBucketSource";
+      }
+
+      size_t used_before_pressure{0};
+      size_t used_after_single_bucket_tile{0};
+      bool spill_was_requested{false};
+
+     private:
+      static Status BuildTileFromRows(const std::vector<Row>& rows,
+                                      TileArena& arena, TileView* out) {
+        DataChunk chunk;
+        for (const Row& r : rows) chunk.Append(r);
+        return TileViewFromDataChunk(chunk, arena, out);
+      }
+
+      void ReleasePressure() noexcept {
+        if (budget_ != nullptr && reserved_pressure_ > 0) {
+          budget_->Release(MemoryPoolKind::kStorage, reserved_pressure_);
+          reserved_pressure_ = 0;
+        }
+      }
+
+      ProcessMemoryBudget* budget_{nullptr};
+      size_t pressure_bytes_{0};
+      size_t reclaim_probe_bytes_{0};
+      size_t reserved_pressure_{0};
+      size_t step_{0};
+    };
+
+    const Schema a_s("a", {Column("k", ValueType::kInt64),
+                           Column("va", ValueType::kVarChar)});
+    const Schema b_s("b", {Column("kb", ValueType::kInt64),
+                           Column("vb", ValueType::kInt64)});
+    const Schema c_s("c", {Column("kc", ValueType::kInt64),
+                           Column("vc", ValueType::kInt64)});
+    const Schema ab_s = a_s + b_s;
+    const Schema abc_s = ab_s + c_s;
+    std::vector<Row> b0_rows;
+    std::vector<Row> b1_rows;
+    for (int64_t k = 0; k < 64; ++k) {
+      b0_rows.push_back(Row({Value(k), Value(k * 2)}));
+      b1_rows.push_back(Row({Value(k), Value(k * 3)}));
+    }
+
+    auto& mb = ProcessMemoryBudget::Global();
+    const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+    mb.ResetForTest(/*limit_bytes=*/size_t{4} << 20, 0, 0,
+                    /*check_rss_pressure=*/false);
+    QueryMemoryCoordinator local_coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        local_coord.AcquireGrant(size_t{2} << 20, size_t{64} << 10));
+    OocHashJoinSpec sp0;
+    sp0.kind = JoinKind::kInner;
+    sp0.left_schema = a_s;
+    sp0.right_schema = b_s;
+    sp0.left_cols = {0};
+    sp0.right_cols = {0};
+    sp0.estimated_build_bytes = size_t{16} << 20;
+    OocHashJoinSpec sp1;
+    sp1.kind = JoinKind::kInner;
+    sp1.left_schema = ab_s;
+    sp1.right_schema = c_s;
+    sp1.left_cols = {0};
+    sp1.right_cols = {0};
+    sp1.estimated_build_bytes = size_t{16} << 20;
+    auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+    auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+    auto probe_src = std::make_shared<TriggerSpillSingleBucketSource>(
+        &mb, size_t{1800} << 10, size_t{2048} << 10);
+    auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc0, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{}, "J0");
+    auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, p0, std::vector<std::shared_ptr<PipelineOperator>>{}, "J1");
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = abc_s;
+    g.requested_dop = 1;
+    g.estimated_grant_bytes = size_t{2} << 20;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "B0",
+        .source = std::make_shared<Exec01ParallelTestSource>(b0_rows, 1),
+        .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+        .ready_after = 0,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "B1",
+        .source = std::make_shared<Exec01ParallelTestSource>(b1_rows, 1),
+        .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+        .ready_after = 0,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "P",
+        .source = p1,
+        .ready_after = 2,
+    });
+    PipelineExecutor exec(nullptr, std::move(g), std::move(grant));
+    const auto out = DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(out.size(), 1281U);
+    EXPECT_NE(exec.ExplainPipeline().find("JoinPartitionChain("),
+              std::string::npos);
+    EXPECT_TRUE(probe_src->spill_was_requested);
+    EXPECT_GT(probe_src->used_before_pressure, 0U);
+    EXPECT_LT(probe_src->used_after_single_bucket_tile,
+              probe_src->used_before_pressure);
+    EXPECT_GE(probe_src->used_before_pressure -
+                  probe_src->used_after_single_bucket_tile,
+              size_t{64} << 10);
+  }
+
+  // Subtest C: Parallel JoinPartitionChain and PartitionWiseChain operators
+  // must receive `MarkObservedComplete()` and `OnInputDrained()` matching the
+  // serial path once all lanes reach EOF cleanly.
+  {
+    const Schema a_s(
+        "a", {Column("k", ValueType::kInt64), Column("va", ValueType::kInt64)});
+    const Schema b_s("b", {Column("kb", ValueType::kInt64),
+                           Column("vb", ValueType::kInt64)});
+    const Schema c_s("c", {Column("kc", ValueType::kInt64),
+                           Column("vc", ValueType::kInt64)});
+    const Schema ab_s = a_s + b_s;
+    const Schema abc_s = ab_s + c_s;
+    std::vector<Row> probe_rows;
+    probe_rows.reserve(4096);
+    for (int64_t i = 0; i < 4096; ++i) {
+      probe_rows.push_back(Row({Value(i % 128), Value(i)}));
+    }
+    std::vector<Row> b0_rows;
+    std::vector<Row> b1_rows;
+    for (int64_t k = 0; k < 128; ++k) {
+      b0_rows.push_back(Row({Value(k), Value(k + 1)}));
+      b1_rows.push_back(Row({Value(k), Value(k + 2)}));
+    }
+
+    const Expression step1_pred =
+        BinaryExpressionExp(ColumnValueExp("vb"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0})));
+    const Expression post_pred =
+        BinaryExpressionExp(ColumnValueExp("vc"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0})));
+    auto step1_filter = std::make_shared<FilterOp>(
+        step1_pred, ab_s, std::nullopt,
+        FilterOp::Estimate{.origin = {}, .input = 4096, .output = 4096});
+    auto post_filter = std::make_shared<FilterOp>(
+        post_pred, abc_s, std::nullopt,
+        FilterOp::Estimate{.origin = {}, .input = 4096, .output = 4096});
+    auto step1_counter = std::make_shared<RuntimeFactCounter>();
+    auto post_counter = std::make_shared<RuntimeFactCounter>();
+    step1_filter->SetRuntimeFactCounter(step1_counter);
+    post_filter->SetRuntimeFactCounter(post_counter);
+
+    OocHashJoinSpec sp0;
+    sp0.kind = JoinKind::kInner;
+    sp0.left_schema = a_s;
+    sp0.right_schema = b_s;
+    sp0.left_cols = {0};
+    sp0.right_cols = {0};
+    sp0.estimated_build_bytes = size_t{16} << 20;
+    OocHashJoinSpec sp1;
+    sp1.kind = JoinKind::kInner;
+    sp1.left_schema = ab_s;
+    sp1.right_schema = c_s;
+    sp1.left_cols = {0};
+    sp1.right_cols = {0};
+    sp1.estimated_build_bytes = size_t{16} << 20;
+    auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+    auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+    auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc0,
+        std::make_shared<Exec01ParallelTestSource>(probe_rows, par_dop,
+                                                   uint64_t{40000}),
+        std::vector<std::shared_ptr<PipelineOperator>>{}, "J0");
+    auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, p0, std::vector<std::shared_ptr<PipelineOperator>>{step1_filter},
+        "J1");
+
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = abc_s;
+    g.requested_dop = par_dop;
+    g.auto_dop_minimum = size_t{1};
+    g.estimated_grant_bytes = size_t{4} << 20;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "B0",
+        .source = std::make_shared<Exec01ParallelTestSource>(b0_rows, par_dop),
+        .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+        .ready_after = 0,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "B1",
+        .source = std::make_shared<Exec01ParallelTestSource>(b1_rows, par_dop),
+        .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+        .ready_after = 0,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "P",
+        .source = p1,
+        .operators = {post_filter},
+        .ready_after = 2,
+    });
+    TestKnobsGuard guard(size_t{4} << 20, /*always_spill=*/false);
+    PipelineExecutor exec(nullptr, std::move(g));
+    const auto out = DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(out.size(), 4096U);
+    EXPECT_NE(exec.ExplainPipeline().find("JoinPartitionChain("),
+              std::string::npos);
+    if (par_dop >= 2) {
+      EXPECT_GT(exec.Metrics().effective_dop, 1U) << exec.ExplainPipeline();
+    }
+    EXPECT_TRUE(step1_counter->complete.load(std::memory_order_acquire));
+    EXPECT_TRUE(post_counter->complete.load(std::memory_order_acquire));
+    ASSERT_TRUE(step1_filter->ObservedRows().has_value());
+    EXPECT_TRUE(step1_filter->ObservedRows()->complete);
+    ASSERT_TRUE(post_filter->ObservedRows().has_value());
+    EXPECT_TRUE(post_filter->ObservedRows()->complete);
+
+    // Also verify PartitionWiseChain stage_ops completion in parallel mode.
+    const Schema pw_in(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema pw_agg(
+        "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    auto stage1_project = std::make_shared<ProjectOp>(
+        std::vector<NamedExpression>{NamedExpression("k", ColumnName("k")),
+                                     NamedExpression("s", ColumnName("s"))},
+        pw_agg);
+    auto stage1_counter = std::make_shared<RuntimeFactCounter>();
+    stage1_project->SetRuntimeFactCounter(stage1_counter);
+    auto pw_chain = std::make_shared<PipelinePartitionChain>();
+    pw_chain->stage_begin = 0;
+    pw_chain->stage_end = 2;
+    pw_chain->input_schema = pw_in;
+    pw_chain->key_spec = {
+        PartitionKeyColumn{.slot = 0, .type = ValueType::kInt64}};
+    pw_chain->only_when_constrained = false;
+    pw_chain->force_spill = true;
+    pw_chain->estimated_working_set_bytes = size_t{8} << 20;
+    pw_chain->telemetry = std::make_shared<PipelinePartitionChain::Telemetry>();
+    pw_chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<OocGroupAggSink>(
+                  pw_in, std::vector<Expression>{ColumnValueExp("k")},
+                  std::vector<Expression>{AggregateExpressionExp(
+                      AggregationType::kSum, ColumnValueExp("v"))},
+                  pw_agg, "Agg"));
+        });
+    pw_chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<OocDistinctSink>(
+                  pw_agg, std::vector<slot_t>{0, 1}, "Dist"));
+        });
+    auto s0_out = std::make_shared<DeferredPipelineSource>("s0");
+    PipelineGraph pg;
+    pg.capture_explain = true;
+    pg.output_schema = pw_agg;
+    pg.requested_dop = par_dop;
+    pg.estimated_grant_bytes = size_t{4} << 20;
+    pg.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "S0",
+        .source =
+            std::make_shared<Exec01ParallelTestSource>(probe_rows, par_dop),
+        .output_binding = s0_out,
+    });
+    pg.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "S1",
+        .source = s0_out,
+        .operators = {stage1_project},
+    });
+    pg.partition_chains.push_back(pw_chain);
+    ASSERT_EQ(pg.Verify(), Status::kSuccess);
+    PipelineExecutor pw_exec(nullptr, std::move(pg));
+    const auto pw_out = DrainExecutor(&pw_exec);
+    EXPECT_EQ(pw_exec.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(pw_out.size(), 128U);
+    EXPECT_TRUE(stage1_counter->complete.load(std::memory_order_acquire));
+  }
+
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
+}
+
 }  // namespace
 }  // namespace tinylamb

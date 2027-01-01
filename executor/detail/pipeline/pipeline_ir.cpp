@@ -1707,6 +1707,11 @@ void PipelineGraph::SetAutoDop(const HighMemory& memory) {
   requested_dop = memory.input.RequestedDop(memory.minimum);
 }
 
+namespace {
+[[nodiscard]] bool IsPartitionChainSource(
+    const PipelineSource* source) noexcept;
+}  // namespace
+
 size_t AutoStageRowsPerWorker(
     const PipelineSource* source,
     std::span<const std::shared_ptr<PipelineOperator>> operators,
@@ -1722,7 +1727,8 @@ size_t AutoStageRowsPerWorker(
   }
   if (source != nullptr &&
       (dynamic_cast<const OocAdaptiveHashProbeSource*>(source) != nullptr ||
-       dynamic_cast<const OocLazyCrossJoinSource*>(source) != nullptr)) {
+       dynamic_cast<const OocLazyCrossJoinSource*>(source) != nullptr ||
+       IsPartitionChainSource(source))) {
     return kHeavyRowsPerWorker;
   }
   size_t compute_ops = 0;
@@ -4552,6 +4558,7 @@ class PartitionWiseChainSource final : public PipelineSource {
     std::shared_ptr<PipelineSource> active_source;
     std::vector<OpVec> stage_ops;
     bool has_live_partition{false};
+    bool eof_counted{false};
     std::atomic<uint8_t> released{0};
   };
 
@@ -4744,7 +4751,10 @@ class PartitionWiseChainSource final : public PipelineSource {
       }
       if (!any_exhausted.load(std::memory_order_relaxed)) {
         input_source_->MarkObservedComplete();
-        for (const auto& op : input_ops_) op->MarkObservedComplete();
+        for (const auto& op : input_ops_) {
+          op->MarkObservedComplete();
+          op->OnInputDrained();
+        }
       }
       release_wops.Release();
       release_wops_fn();
@@ -4855,7 +4865,10 @@ class PartitionWiseChainSource final : public PipelineSource {
       }
       if (!exhausted) {
         input_source_->MarkObservedComplete();
-        for (const auto& op : input_ops_) op->MarkObservedComplete();
+        for (const auto& op : input_ops_) {
+          op->MarkObservedComplete();
+          op->OnInputDrained();
+        }
       }
       batch.Reset();
       scratch.Reset();
@@ -4917,7 +4930,7 @@ class PartitionWiseChainSource final : public PipelineSource {
           RETURN_IF_FAIL(op->Open(ctx));
           op->MarkObservedStarted();
         }
-        lanes_[0]->stage_ops[s] = std::move(stage_ops_[s]);
+        lanes_[0]->stage_ops[s] = stage_ops_[s];
       }
     } else {
       for (size_t s = 0; s < stage_ops_.size(); ++s) {
@@ -4931,11 +4944,12 @@ class PartitionWiseChainSource final : public PipelineSource {
         }
       }
     }
-    stage_ops_.clear();
     if (parallel) {
       retry_groups_.reserve(groups_.size());
     }
     next_group_.store(0, std::memory_order_release);
+    active_lanes_.store(lane_count, std::memory_order_release);
+    any_early_stop_.store(false, std::memory_order_release);
     {
       std::lock_guard<std::mutex> lock(fatal_mu_);
       fatal_parallel_status_ = Status::kSuccess;
@@ -5253,6 +5267,9 @@ class PartitionWiseChainSource final : public PipelineSource {
               part_st = ApplyChainStageOps(ctx, ops, feed_arena, &batch,
                                            &scratch, &cur, &exhausted);
               if (!part_st.ok()) break;
+              if (exhausted) {
+                any_early_stop_.store(true, std::memory_order_release);
+              }
             }
             if (!cur->Empty()) {
               part_st = sink->ConsumeTile(ctx, 0, *cur);
@@ -5316,6 +5333,21 @@ class PartitionWiseChainSource final : public PipelineSource {
       }
       return part_st;
     }
+    if (!lane.eof_counted) {
+      lane.eof_counted = true;
+      if (active_lanes_.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+          !failed_.load(std::memory_order_acquire) &&
+          !any_early_stop_.load(std::memory_order_acquire)) {
+        for (const auto& ops : stage_ops_) {
+          for (const auto& op : ops) {
+            if (op) {
+              op->MarkObservedComplete();
+              op->OnInputDrained();
+            }
+          }
+        }
+      }
+    }
     return Status::kSuccess;
   }
 
@@ -5332,6 +5364,8 @@ class PartitionWiseChainSource final : public PipelineSource {
   std::mutex retry_mu_;
   std::vector<size_t> retry_groups_;
   std::atomic<size_t> next_group_{0};
+  std::atomic<size_t> active_lanes_{0};
+  std::atomic<bool> any_early_stop_{false};
   std::atomic<uint64_t> live_partitions_{0};
   std::mutex fatal_mu_;
   Status fatal_parallel_status_{Status::kSuccess};
@@ -5743,6 +5777,7 @@ class JoinPartitionChainSource final : public PipelineSource {
     std::vector<OpVec> step_probe_ops;
     OpVec post_join_ops;
     bool has_live_partition{false};
+    bool eof_counted{false};
     std::atomic<uint8_t> released{0};
   };
 
@@ -6437,6 +6472,40 @@ class JoinPartitionChainSource final : public PipelineSource {
         return Status::kSuccess;
       };
 
+      auto flush_all_shared_buckets = [&]() -> Status {
+        if (shared_staged_bytes.load(std::memory_order_relaxed) == 0) {
+          return Status::kSuccess;
+        }
+        for (size_t b = 0; b < num_parts_; ++b) {
+          std::unique_ptr<ChainBucketStage> drained;
+          {
+            std::unique_lock<std::mutex> lock(buckets[b].mu, std::defer_lock);
+            if (use_locks) lock.lock();
+            if (buckets[b].stage) drained = std::move(buckets[b].stage);
+          }
+          if (!drained) continue;
+          const size_t before = drained->charged_bytes;
+          const Status fst =
+              flush_stage_to_bucket(b, drained.get(), &write_scratch);
+          drained->Clear();
+          sync_shared_delta(before, 0);
+          drained.reset();
+          RETURN_IF_FAIL(fst);
+        }
+        return Status::kSuccess;
+      };
+
+      auto flush_staged_on_pressure = [&]() -> Status {
+        if (use_worker_stage && worker_staged_bytes > 0) {
+          return flush_all_worker_buckets();
+        }
+        if (use_shared_stage &&
+            shared_staged_bytes.load(std::memory_order_relaxed) > 0) {
+          return flush_all_shared_buckets();
+        }
+        return Status::kSuccess;
+      };
+
       ScopeExit clear_worker_stages([&]() noexcept {
         for (auto& st : worker_stages) {
           if (st) st->Clear();
@@ -6452,6 +6521,11 @@ class JoinPartitionChainSource final : public PipelineSource {
       while (!exhausted) {
         st = ctx->CheckCancelled();
         if (!st.ok()) break;
+        if (ctx->grant.SpillRequested() ||
+            ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+          st = flush_staged_on_pressure();
+          if (!st.ok()) break;
+        }
         batch.Reset();
         scratch.Reset();
         pull_arena.Reset();
@@ -6542,6 +6616,10 @@ class JoinPartitionChainSource final : public PipelineSource {
         const bool spill_now =
             ctx->grant.SpillRequested() ||
             ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+        if (spill_now) {
+          st = flush_staged_on_pressure();
+          if (!st.ok()) break;
+        }
 
         for (size_t b = 0; b < num_parts_; ++b) {
           const size_t start = counts[b];
@@ -6749,7 +6827,10 @@ class JoinPartitionChainSource final : public PipelineSource {
           });
       if (st.ok() && !any_exhausted.load(std::memory_order_relaxed)) {
         src->MarkObservedComplete();
-        for (const auto& op : ops) op->MarkObservedComplete();
+        for (const auto& op : ops) {
+          op->MarkObservedComplete();
+          op->OnInputDrained();
+        }
       }
       release_wops.Release();
       release_wops_fn();
@@ -6766,7 +6847,10 @@ class JoinPartitionChainSource final : public PipelineSource {
       st = run_worker(0, ops, /*parallel_pull=*/false, &ex);
       if (st.ok() && !ex) {
         src->MarkObservedComplete();
-        for (const auto& op : ops) op->MarkObservedComplete();
+        for (const auto& op : ops) {
+          op->MarkObservedComplete();
+          op->OnInputDrained();
+        }
       }
     }
     for (const auto& op : ops) op->ReleaseScratch();
@@ -7265,13 +7349,13 @@ class JoinPartitionChainSource final : public PipelineSource {
           RETURN_IF_FAIL(op->Open(ctx));
           op->MarkObservedStarted();
         }
-        lanes_[0]->step_probe_ops[i] = std::move(steps_[i].probe_ops);
+        lanes_[0]->step_probe_ops[i] = steps_[i].probe_ops;
       }
       for (const auto& op : post_join_ops_) {
         RETURN_IF_FAIL(op->Open(ctx));
         op->MarkObservedStarted();
       }
-      lanes_[0]->post_join_ops = std::move(post_join_ops_);
+      lanes_[0]->post_join_ops = post_join_ops_;
     } else {
       for (size_t i = 1; i < steps_.size(); ++i) {
         for (const auto& op : steps_[i].probe_ops) {
@@ -7283,7 +7367,6 @@ class JoinPartitionChainSource final : public PipelineSource {
         for (size_t w = 0; w < lane_count; ++w) {
           lanes_[w]->step_probe_ops[i] = std::move(cloned[w]);
         }
-        steps_[i].probe_ops.clear();
       }
       for (const auto& op : post_join_ops_) {
         op->MarkObservedStarted();
@@ -7293,13 +7376,14 @@ class JoinPartitionChainSource final : public PipelineSource {
       for (size_t w = 0; w < lane_count; ++w) {
         lanes_[w]->post_join_ops = std::move(cloned_post[w]);
       }
-      post_join_ops_.clear();
     }
 
     if (parallel) {
       retry_parts_.reserve(num_parts_);
     }
     next_part_.store(0, std::memory_order_release);
+    active_lanes_.store(lane_count, std::memory_order_release);
+    any_early_stop_.store(false, std::memory_order_release);
     {
       std::lock_guard<std::mutex> lock(fatal_mu_);
       fatal_parallel_status_ = Status::kSuccess;
@@ -7589,6 +7673,7 @@ class JoinPartitionChainSource final : public PipelineSource {
         }
         lane.pending_post_batch.Reset();
         if (exhausted) {
+          any_early_stop_.store(true, std::memory_order_release);
           ReleaseLanePartition(lane);
           if (out->Empty()) continue;
         }
@@ -7839,6 +7924,9 @@ class JoinPartitionChainSource final : public PipelineSource {
                                             feed_arena, &batch, &scratch, &cur,
                                             &exhausted);
               if (!probe_st.ok()) break;
+              if (exhausted) {
+                any_early_stop_.store(true, std::memory_order_release);
+              }
             }
             if (ctx->grant.SpillRequested()) {
               batch.Reset();
@@ -7934,6 +8022,9 @@ class JoinPartitionChainSource final : public PipelineSource {
               probe_st = ApplyChainStageOps(ctx, lane.post_join_ops, feed_arena,
                                             &batch, &scratch, &cur, &exhausted);
               if (!probe_st.ok()) break;
+              if (exhausted) {
+                any_early_stop_.store(true, std::memory_order_release);
+              }
             }
             if (!cur->Empty()) {
               probe_st = sink->ConsumeTile(ctx, 0, *cur);
@@ -7992,13 +8083,26 @@ class JoinPartitionChainSource final : public PipelineSource {
       lane.active_source = std::move(out_src);
       return Status::kSuccess;
     }
-    if (!is_parallel) {
-      for (size_t i = 1; i < lane.step_probe_ops.size(); ++i) {
-        for (const auto& op : lane.step_probe_ops[i]) {
-          op->MarkObservedComplete();
+    if (!lane.eof_counted) {
+      lane.eof_counted = true;
+      if (active_lanes_.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+          !failed_.load(std::memory_order_acquire) &&
+          !any_early_stop_.load(std::memory_order_acquire)) {
+        for (size_t i = 1; i < steps_.size(); ++i) {
+          for (const auto& op : steps_[i].probe_ops) {
+            if (op) {
+              op->MarkObservedComplete();
+              op->OnInputDrained();
+            }
+          }
+        }
+        for (const auto& op : post_join_ops_) {
+          if (op) {
+            op->MarkObservedComplete();
+            op->OnInputDrained();
+          }
         }
       }
-      for (const auto& op : lane.post_join_ops) op->MarkObservedComplete();
     }
     return Status::kSuccess;
   }
@@ -8028,6 +8132,8 @@ class JoinPartitionChainSource final : public PipelineSource {
   std::mutex retry_mu_;
   std::vector<size_t> retry_parts_;
   std::atomic<size_t> next_part_{0};
+  std::atomic<size_t> active_lanes_{0};
+  std::atomic<bool> any_early_stop_{false};
   std::atomic<uint64_t> live_partitions_{0};
   std::mutex fatal_mu_;
   Status fatal_parallel_status_{Status::kSuccess};
@@ -8037,6 +8143,15 @@ class JoinPartitionChainSource final : public PipelineSource {
   Status fatal_error_{Status::kSuccess};
   std::vector<std::unique_ptr<WorkerLane>> lanes_;
 };
+
+bool IsPartitionChainSource(const PipelineSource* source) noexcept {
+  if (const auto* deferred =
+          dynamic_cast<const DeferredPipelineSource*>(source)) {
+    source = deferred->Bound().get();
+  }
+  return dynamic_cast<const PartitionWiseChainSource*>(source) != nullptr ||
+         dynamic_cast<const JoinPartitionChainSource*>(source) != nullptr;
+}
 
 [[nodiscard]] bool MapPartitionKeysBackwardThroughOps(
     std::span<const std::shared_ptr<PipelineOperator>> ops,
