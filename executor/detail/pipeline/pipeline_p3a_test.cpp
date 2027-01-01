@@ -18526,5 +18526,219 @@ TEST(PipelineP3aTest,
   }
 }
 
+TEST(
+    PipelineP3aTest,
+    SemiReductionNullAntiCollationConflictAndDhjLookupEmptyBuildThrowingProbe) {
+  // 1. R3-P1-6: Semi-reduced kNullAwareAnti build with NULL before a
+  // conflicting VARCHAR key must retain the build row and surface "Collation
+  // conflict" (while non-conflicting NULL-bearing joins still emit 0 rows).
+  {
+    const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    const auto bin = static_cast<uint8_t>(Collation::kBinary);
+    const Schema sc("s", {Column("k", ValueType::kVarChar),
+                          Column("v", ValueType::kInt64)});
+
+    for (const bool conflict : {true, false}) {
+      SCOPED_TRACE(testing::Message() << "semi_naa conflict=" << conflict);
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(16U << 20, 16U << 20));
+      PipelineContext ctx(nullptr, std::move(grant), 2);
+      Status st = Status::kSuccess;
+      size_t out_rows = 0;
+      {
+        OocHashJoinSpec spec;
+        spec.kind = JoinKind::kNullAwareAnti;
+        spec.build_left = false;
+        spec.semi_reduction = true;
+        spec.left_schema = spec.right_schema = sc;
+        spec.left_cols = spec.right_cols = {0};
+        auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+
+        OocSemiProbeIntakeSink intake(jc, "SemiNaaIntake");
+        ASSERT_SUCCESS(intake.Init(&ctx, 1));
+        DataChunk pchunk(sc, 2);
+        pchunk.Append(
+            Row({Value("FOO").WithCollation(ci), Value(int64_t{10})}));
+        pchunk.Append(Row({Value("bar"), Value(int64_t{11})}));
+        ASSERT_SUCCESS(TestConsumeChunk(intake, &ctx, 0, pchunk));
+        ASSERT_SUCCESS(intake.Combine(&ctx));
+        ASSERT_TRUE(intake.Finalize(&ctx).HasValue());
+        ASSERT_TRUE(jc->semi_intake_completed);
+        ASSERT_NE(jc->semi_probe_domain, nullptr);
+
+        OocHashBuildSink build(jc, "SemiNaaBuild");
+        ASSERT_SUCCESS(build.Init(&ctx, 2));
+        DataChunk bchunk(sc, 2);
+        bchunk.Append(Row({Value(), Value(int64_t{1})}));
+        Value bkey = conflict ? Value("foo").WithCollation(bin) : Value("foo");
+        bchunk.Append(Row({std::move(bkey), Value(int64_t{2})}));
+        ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bchunk));
+        ASSERT_SUCCESS(build.Combine(&ctx));
+        ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+        ASSERT_TRUE(jc->build_has_null_key);
+
+        OocAdaptiveHashProbeSource probe(
+            jc, MakeTestTileSource(std::vector<DataChunk>{}, "Unused"), {},
+            "SemiNaaProbe");
+        st = probe.Open(&ctx);
+        if (st.ok()) {
+          DataChunk out;
+          for (;;) {
+            auto more = TestNextChunk(probe, &ctx, &out, 32);
+            if (!more.HasValue()) {
+              st = more.GetStatus();
+              break;
+            }
+            if (!more.Value()) break;
+            out_rows += out.Size();
+          }
+        }
+      }
+
+      if (conflict) {
+        EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+        EXPECT_NE(st.GetMessage().find("Collation conflict"), std::string::npos)
+            << st.GetMessage();
+      } else {
+        EXPECT_EQ(st, Status::kSuccess);
+        EXPECT_EQ(out_rows, 0U);
+      }
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    }
+  }
+
+  // 2. R3-P1-7: OocDhjLookupSource::Open must not bypass throwing probe ops or
+  // nested kSingle sources on an empty build, while keeping R13 bypass for
+  // safe probe streams.
+  {
+    const Schema sc(
+        "d", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema joined_sc(
+        "j",
+        {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64),
+         Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+    const Expression denom =
+        BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kSubtract,
+                            ConstantValueExp(Value(int64_t{1})));
+    const Expression div_pred = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                            BinaryOperation::kDivide, denom),
+        BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+
+    // mode 0: throwing FilterOp (v == 1) -> surfaces error
+    // mode 1: potentially throwing FilterOp (v != 1) -> drains, emits 0 rows
+    // mode 2: nested kSingle OocAdaptiveHashProbeSource -> surfaces error
+    // mode 3: safe TileVectorSource, empty ops -> R13 short-circuit
+    for (const int mode : {0, 1, 2, 3}) {
+      SCOPED_TRACE(testing::Message() << "dhj_empty mode=" << mode);
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(16U << 20, 16U << 20));
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+      Status st = Status::kSuccess;
+      size_t out_rows = 0;
+      bool probe_opened = false;
+      bool short_circuit_after = false;
+      {
+        const Schema& psc = mode == 2 ? joined_sc : sc;
+        OocHashJoinSpec spec;
+        spec.kind = JoinKind::kInner;
+        spec.build_left = false;
+        spec.left_schema = psc;
+        spec.right_schema = sc;
+        spec.left_cols = {0};
+        spec.right_cols = {0};
+        auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+        OocHashBuildSink build(jc, "DhjEmptyBuild");
+        ASSERT_SUCCESS(build.Init(&ctx, 1));
+        ASSERT_SUCCESS(build.Combine(&ctx));
+        ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+        ASSERT_EQ(jc->build_total_rows, 0U);
+
+        std::shared_ptr<PipelineSource> psrc;
+        std::vector<std::shared_ptr<PipelineOperator>> ops;
+        if (mode == 2) {
+          OocHashJoinSpec single_spec;
+          single_spec.kind = JoinKind::kSingle;
+          single_spec.build_left = false;
+          single_spec.left_schema = single_spec.right_schema = sc;
+          single_spec.left_cols = single_spec.right_cols = {0};
+          auto single_jc =
+              std::make_shared<OocHashJoinContext>(std::move(single_spec));
+          OocHashBuildSink single_build(single_jc, "DhjInnerSingleBuild");
+          ASSERT_SUCCESS(single_build.Init(&ctx, 1));
+          DataChunk sb(sc, 2);
+          sb.Append(Row({Value(int64_t{1}), Value(int64_t{10})}));
+          sb.Append(Row({Value(int64_t{1}), Value(int64_t{20})}));
+          ASSERT_SUCCESS(TestConsumeChunk(single_build, &ctx, 0, sb));
+          ASSERT_SUCCESS(single_build.Combine(&ctx));
+          ASSERT_TRUE(single_build.Finalize(&ctx).HasValue());
+          DataChunk sp(sc, 1);
+          sp.Append(Row({Value(int64_t{1}), Value(int64_t{100})}));
+          psrc = std::make_shared<OocAdaptiveHashProbeSource>(
+              single_jc, MakeTestTileSource({std::move(sp)}, "SingleP"),
+              std::vector<std::shared_ptr<PipelineOperator>>{},
+              "DhjInnerSingle");
+        } else {
+          DataChunk pc(sc, 2);
+          pc.Append(Row({Value(int64_t{1}), Value(int64_t{2})}));
+          pc.Append(Row(
+              {Value(int64_t{2}), Value(mode == 0 ? int64_t{1} : int64_t{3})}));
+          psrc = MakeTestTileSource({std::move(pc)}, "DhjProbe");
+          if (mode == 0 || mode == 1) {
+            ops.push_back(std::make_shared<FilterOp>(div_pred, sc));
+          }
+        }
+
+        auto state = std::make_shared<OocDhjState>(
+            jc, std::nullopt, psc.ColumnCount(), sc.ColumnCount(), 0);
+        OocDhjLookupSource lookup(state, std::move(psrc), std::move(ops),
+                                  "DhjEmptyLookup");
+        st = lookup.Open(&ctx);
+        probe_opened = jc->probe_opened;
+        if (st.ok()) {
+          DataChunk out;
+          for (;;) {
+            auto more = TestNextChunk(lookup, &ctx, &out, 32);
+            if (!more.HasValue()) {
+              st = more.GetStatus();
+              break;
+            }
+            if (!more.Value()) break;
+            out_rows += out.Size();
+          }
+        }
+        short_circuit_after = state->short_circuit_empty;
+      }
+
+      if (mode == 0) {
+        EXPECT_FALSE(st.ok());
+        EXPECT_TRUE(probe_opened);
+        EXPECT_EQ(ctx.r13_empty_bypasses.load(), 0U);
+      } else if (mode == 1) {
+        EXPECT_EQ(st, Status::kSuccess);
+        EXPECT_EQ(out_rows, 0U);
+        EXPECT_TRUE(probe_opened);
+        EXPECT_TRUE(short_circuit_after);
+        EXPECT_EQ(ctx.r13_empty_bypasses.load(), 0U);
+      } else if (mode == 2) {
+        EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+        EXPECT_TRUE(probe_opened);
+        EXPECT_EQ(ctx.r13_empty_bypasses.load(), 0U);
+      } else {
+        EXPECT_EQ(st, Status::kSuccess);
+        EXPECT_EQ(out_rows, 0U);
+        EXPECT_FALSE(probe_opened);
+        EXPECT_TRUE(short_circuit_after);
+        EXPECT_EQ(ctx.r13_empty_bypasses.load(), 1U);
+      }
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -13033,7 +13033,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
                            w->build_has_null_key);
     if (semi_filter && !direct_domain) {
       ++w->semi_build_rows;
-      if (null_aware_anti && w->build_has_null_key) {
+      if (null_aware_anti && w->build_has_null_key &&
+          !JoinKeyMayHoldCollatedText(jc.spec)) {
         continue;
       }
       if (jc.semi_reduction_probe_keys == 0) {
@@ -23308,7 +23309,8 @@ Status OocDhjLookupSource::Open(PipelineContext* ctx) {
     return Status::kInvalidArgument;
   }
   AdoptConsumerGuard(ctx, jc.resident_guard, state_->resident_guard);
-  if (IsEmptyBuildShortCircuit(jc)) {
+  if (IsEmptyBuildShortCircuit(jc) &&
+      !HasPotentiallyThrowingProbeStream(jc, probe_source_.get(), probe_ops_)) {
     if (jc.spilled && ctx != nullptr) {
       DropBuckets(&ctx->spill_store, jc.build_buckets);
     }
@@ -23359,7 +23361,8 @@ Status OocDhjLookupSource::Open(PipelineContext* ctx) {
           spec.right_schema.GetColumn(bcols[0]).IsUnsigned() &&
       pschema.GetColumn(pcols[0]).IsBool() ==
           spec.right_schema.GetColumn(bcols[0]).IsBool();
-  if (state_->use_resident_tuple || state_->use_resident_int64) {
+  if (state_->use_resident_tuple || state_->use_resident_int64 ||
+      IsEmptyBuildShortCircuit(jc)) {
     jc.probe_opened = true;
   }
   flat_heads_jit_.reset();
@@ -23403,6 +23406,47 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
   }
   auto& jc = *state_->join_ctx;
   const size_t limit = std::min(max_rows, kDefaultVectorSize);
+  if (IsEmptyBuildShortCircuit(jc)) {
+    ScopeExit release_wire([&]() noexcept {
+      op_scratch_.Reset();
+      probe_arena_.ReleaseAll();
+    });
+    while (!probe_eof_) {
+      RETURN_IF_FAIL(PollCancel(ctx, 0, 0));
+      op_scratch_.Reset();
+      probe_arena_.Reset();
+      TileView probe_tile;
+      ASSIGN_OR_RETURN(
+          bool, got,
+          probe_source_->NextTile(ctx, probe_arena_, &probe_tile, limit));
+      if (!got) {
+        probe_eof_ = true;
+        probe_source_->MarkObservedComplete();
+        for (const auto& op : probe_ops_) {
+          if (op) op->MarkObservedComplete();
+        }
+        break;
+      }
+      probe_source_->RecordObservedRows(probe_tile.Size());
+      if (!probe_ops_.empty()) {
+        bool exhausted = false;
+        RETURN_IF_FAIL(ApplyOperatorChainTile(
+            ctx, probe_ops_, probe_arena_, &probe_tile, &op_scratch_,
+            &exhausted, /*materialize_selection=*/true, &probe_ops_kernel_));
+        if (exhausted) probe_eof_ = true;
+      }
+      if (!probe_tile.Empty()) {
+        RETURN_IF_FAIL(CheckSafeKeyGuardsOnProbeTile(ctx, jc, probe_tile));
+      }
+    }
+    if (jc.spilled && ctx != nullptr) {
+      DropBuckets(&ctx->spill_store, jc.build_buckets);
+    }
+    jc.ReleaseResidentMemory();
+    state_->resident_guard.reset();
+    state_->short_circuit_empty = true;
+    return false;
+  }
   while (true) {
     RETURN_IF_FAIL(PollCancel(ctx, 0, 0));
     probe_arena_.Reset();
