@@ -17478,11 +17478,11 @@ TEST(PipelineP3aTest, GraceHybridParallelFatalLaneSealsAndReleasesAllWorkers) {
     spec.left_schema = spec.right_schema = sc;
     spec.left_cols = spec.right_cols = {0};
     auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
-    jc->planned_budget_bytes = 256U << 10;
+    jc->planned_budget_bytes = 1U << 20;
 
     OocHashBuildSink build(jc, "HybridFatalBuild");
     ASSERT_SUCCESS(build.Init(&ctx, 1));
-    const std::string pad(160, 'b');
+    const std::string pad(512, 'b');
     for (size_t base = 0; base < kBuildRows; base += 128) {
       DataChunk chunk(sc, 128);
       for (size_t i = 0; i < 128 && base + i < kBuildRows; ++i) {
@@ -18055,11 +18055,11 @@ TEST(PipelineP3aTest, GraceHybridOpenParallelGuardsNullProbeSource) {
     spec.left_schema = spec.right_schema = sc;
     spec.left_cols = spec.right_cols = {0};
     auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
-    jc->planned_budget_bytes = 256U << 10;
+    jc->planned_budget_bytes = 1U << 20;
 
     OocHashBuildSink build(jc, "NullProbeBuild");
     ASSERT_SUCCESS(build.Init(&ctx, 1));
-    const std::string pad(160, 'n');
+    const std::string pad(512, 'n');
     for (size_t base = 0; base < kBuildRows; base += 128) {
       DataChunk chunk(sc, 128);
       for (size_t i = 0; i < 128 && base + i < kBuildRows; ++i) {
