@@ -1873,7 +1873,7 @@ StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
 
 size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
   const bool output = !stage.sink;
-  size_t limit = ctx->StageDopLimit(stage);
+  const size_t limit = ctx->StageDopLimit(stage);
   if (limit <= 1 || !stage.source ||
       (output ? !stage.source->SupportsParallelRoot() ||
                     !stage.source->SupportsParallelPull()
@@ -1891,10 +1891,13 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
   if (granted > 0 && !can_grow && ctx->grant.UsedBytes() >= granted) {
     return 1;
   }
-  // Cap `limit` by estimated row work and actual morsel count before running
-  // grant auto-grow so small or single-morsel stages do not inflate the grant
-  // for unused workers. Explicit requested_dop callers keep the legacy
-  // 1024/2048 floor so small-table unit tests remain parallel when requested.
+  // The stage row cap needs no memory: check it before growing the grant
+  // (which may evict kColumnar caches) so a small stage that clamps to one
+  // worker never grows, and larger ones only grow for workers they can use.
+  // Explicit requested_dop callers keep the legacy 1024/2048 floor so
+  // small-table unit tests remain parallel when requested. MaxParallelWorkers
+  // stays after growth because grace-probe and leaf sources size it from
+  // post-growth headroom.
   auto rows = stage.source->EstimatedRowCount();
   if (!rows && !output) rows = stage.source->TryExactUnfilteredRowCount(ctx);
   const size_t rows_per_worker =
@@ -1902,22 +1905,13 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
           ? AutoStageRowsPerWorker(stage.source.get(), stage.operators,
                                    stage.sink.get())
           : (output ? size_t{2048} : size_t{1024});
+  size_t row_cap = limit;
   if (rows && *rows > 0) {
     if (output && *rows < 2 * rows_per_worker) return 1;
     const uint64_t row_workers =
         *rows / rows_per_worker + (*rows % rows_per_worker != 0);
     if (row_workers <= 1) return 1;
-    limit = static_cast<size_t>(std::min<uint64_t>(limit, row_workers));
-  }
-  const std::optional<size_t> max_w = stage.source->MaxParallelWorkers(ctx);
-  if (max_w.has_value()) {
-    limit = std::min(limit, std::max<size_t>(1, *max_w));
-  }
-  if (limit <= 1) {
-    return 1;
-  }
-  if (rows && *rows == 0 && !output && !(max_w && *max_w > 1)) {
-    return 1;
+    row_cap = static_cast<size_t>(std::min<uint64_t>(row_cap, row_workers));
   }
   const size_t min_dop_bytes = std::max<size_t>(
       size_t{64} << 10, output ? 0 : stage.sink->MinWorkerBudgetBytes());
@@ -1935,9 +1929,9 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
       const size_t fixed = ctx->grant.FixedResidentBytes();
       const size_t base_used =
           wave_stages > 0 ? std::max(fixed, ctx->WaveStartUsedBytes()) : fixed;
-      // Ask for the full row/source-capped DOP first, then step down: a grant
-      // that cannot grow for every worker may still grow for fewer of them.
-      for (size_t target_dop = limit; target_dop > 1; target_dop /= 2) {
+      // Ask for the full row-capped DOP first, then step down: a grant that
+      // cannot grow for every worker may still grow for fewer of them.
+      for (size_t target_dop = row_cap; target_dop > 1; target_dop /= 2) {
         if (target_dop > max_sz / min_dop_bytes) continue;
         size_t target_budget = target_dop * min_dop_bytes;
         if (half_for_buffer) {
@@ -1967,7 +1961,21 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
   }
   if (half_for_buffer) budget /= 2;
   if (!budget && !ctx->grant.Unlimited()) return 1;
-  return QueryMemoryGrant::ComputeEffectiveDop(limit, budget, min_dop_bytes);
+  size_t dop =
+      QueryMemoryGrant::ComputeEffectiveDop(row_cap, budget, min_dop_bytes);
+  if (dop <= 1) {
+    return dop;
+  }
+  const std::optional<size_t> max_w = stage.source->MaxParallelWorkers(ctx);
+  if (max_w.has_value()) {
+    dop = std::min(dop, std::max<size_t>(1, *max_w));
+  }
+  if (dop <= 1) {
+    return dop;
+  }
+  // A zero estimate only caps sinks fed by single-worker sources.
+  if (rows && *rows == 0 && !output && !(max_w && *max_w > 1)) return 1;
+  return dop;
 }
 
 bool OperatorsAllowRuntimeFilterPushdown(const OpVec& ops) noexcept {
