@@ -1266,8 +1266,7 @@ class TinylambEngine(QueryEngine):
 
     def query(self, sql):
         if self._embedded_active and self.arrow is not None:
-            _, rows = self.arrow.sample(sql)
-            return rows
+            return self.arrow.sample(sql)[1]
         if self.conn is None:
             self.conn = self._open_conn()
         timeout = getattr(self.args, "timeout", None)

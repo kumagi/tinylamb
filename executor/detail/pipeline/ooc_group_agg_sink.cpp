@@ -14749,7 +14749,10 @@ void OocGroupAggSink::ReleaseGroupJoinState() noexcept {
 Status OocGroupAggSink::TryActivateGroupJoin(PipelineContext* /*ctx*/,
                                              bool always_spill) {
   group_join_checked_ = true;
-  if (group_join_ctx_ == nullptr || group_join_probe_src_ == nullptr) {
+  if (group_join_ctx_ == nullptr || group_join_probe_src_ == nullptr ||
+      std::ranges::any_of(aggregates_, [](const AggregateExpression* a) {
+        return a != nullptr && a->HasRowWeight();
+      })) {
     return Status::kSuccess;
   }
   const bool safe_side_channel =
@@ -17970,7 +17973,10 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
   *handled = false;
   if (!compact_active_ || compact_ == nullptr || compact_->ng != 0 ||
       !child_stages_ ||
-      (!child_stages_->has_affine && !child_stages_->has_cond)) {
+      (!child_stages_->has_affine && !child_stages_->has_cond) ||
+      std::ranges::any_of(aggregates_, [](const AggregateExpression* a) {
+        return a != nullptr && a->HasRowWeight();
+      })) {
     return Status::kSuccess;
   }
   const size_t n = input.Size();
@@ -25079,9 +25085,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     };
     const bool can_dense_one_pass =
         agg_batch_start == tile_start && (ng == 1 || ng == 2) &&
-        compact_->dense_active && !use_varchar_keys && !group_limit_stop &&
-        multiplicities.empty() && width > 0 && !any_active_dispatch &&
-        !key_all_null[0] && key_ptrs[0] != nullptr &&
+        compact_->dense_active && !use_varchar_keys && !any_weighted_col &&
+        !group_limit_stop && multiplicities.empty() && width > 0 &&
+        !any_active_dispatch && !key_all_null[0] && key_ptrs[0] != nullptr &&
         key_dbl_ptrs[0] == nullptr &&
         (!key_has_nulls[0] || key_null_bms[0].size() >= (phys_n + 63) / 64) &&
         (ng == 1 || (phys_n <= kDefaultVectorSize && !key_all_null[1] &&

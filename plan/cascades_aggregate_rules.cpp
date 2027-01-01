@@ -313,9 +313,11 @@ void JoinToSemiIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       Tagged(m, g, "eager_pre_agg:") ||
       Tagged(m, in_id, "idempotent_agg_semi:") ||
       Tagged(m, in_id, "eager_agg_join:") ||
+      Tagged(m, in_id, "eager_1s_join:") ||
       Tagged(m, in_id, "eager_agg_left_join:") ||
       Tagged(m, in_id, "eager_scale_proj:") ||
       Tagged(m, in_id, "eager_final_agg:") ||
+      Tagged(m, in_id, "eager_1s_final_agg:") ||
       rg::any_of(m.Get(in_id).expressions,
                  [](const LE& c) { return c.operation == Op::kSemiJoin; }) ||
       rg::any_of(expr.target_list, [](const NE& t) { return !t.expression; })) {
@@ -364,9 +366,11 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   if (expr.target_list.empty() || HasPred(expr) || in_id == g ||
       Tagged(m, g, "eager_pre_agg:") || Tagged(m, g, "lazy_agg:") ||
       Tagged(m, in_id, "eager_agg_join:") ||
+      Tagged(m, in_id, "eager_1s_join:") ||
       Tagged(m, in_id, "eager_agg_left_join:") ||
       Tagged(m, in_id, "eager_scale_proj:") ||
       Tagged(m, in_id, "eager_final_agg:") ||
+      Tagged(m, in_id, "eager_1s_final_agg:") ||
       Tagged(m, in_id, "idempotent_agg_semi:")) {
     return;
   }
@@ -970,7 +974,10 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         const Str fin_name =
             needs_out_coalesce ? fresh_name("$ea_fin_") : item.out_name;
         std::shared_ptr<AggregateExpression> fa;
-        if (agg_side[i] < 0) {
+        if (agg_side[i] < 0 ||
+            (item.type == AT::kCount &&
+             (!item.raw->Child() || (IsCol(item.raw->Child()) &&
+                                     ColOf(item.raw->Child()).name == "*")))) {
           fa = std::make_shared<AggregateExpression>(
               AT::kSum, ColumnValueExp(Col("", cnt_names[s])), false);
         } else if (agg_side[i] == s) {
