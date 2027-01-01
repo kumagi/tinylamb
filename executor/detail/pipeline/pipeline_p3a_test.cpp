@@ -8823,7 +8823,7 @@ TEST(PipelineP3aTest, HighIrReconcilesHybridJoinModeAndPreHavingGroupDomain) {
   ASSERT_TRUE(mem_prog.Instructions().back().Join());
   ASSERT_TRUE(hyb_prog.Instructions().back().Join());
   EXPECT_TRUE(mem_prog.Instructions().back().Join()->dynamic_filter);
-  EXPECT_FALSE(hyb_prog.Instructions().back().Join()->dynamic_filter);
+  EXPECT_TRUE(hyb_prog.Instructions().back().Join()->dynamic_filter);
 
   // HashAggregate with HAVING retains pre-HAVING EstimatedGroups() in
   // LambReduceSpec::group_domain rather than post-HAVING EmitRowCount().
