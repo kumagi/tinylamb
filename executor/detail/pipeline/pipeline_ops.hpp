@@ -29,6 +29,7 @@
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/phys_type.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
@@ -36,6 +37,7 @@
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
@@ -187,8 +189,12 @@ class TupleCollectionSource final : public PipelineSource {
   struct WindowColumns {
     struct Column {
       ValueType type{};
+      DecimalLayout decimal_layout{DecimalLayout::kNone};
+      uint8_t decimal_scale{kUnspecifiedDecimalScale};
       std::vector<int64_t> ints;
       std::vector<double> dbls;
+      std::vector<Decimal128Bits> decs128;
+      std::vector<Numeric128> nums;
       std::vector<uint64_t> nulls;
     };
     QueryMemoryGrant::LocalBatchCache charge;

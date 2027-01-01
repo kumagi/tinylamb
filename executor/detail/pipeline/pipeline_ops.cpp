@@ -2533,13 +2533,33 @@ StatusOr<TileColumnView> BuildWindowTileColumn(
     size_t expected_total_rows, size_t base, std::span<const uint32_t> rel_sel,
     bool all_rows, uint32_t out_rows, TileArena& arena) {
   const bool is_dbl = result.type == ValueType::kDouble;
+  const bool is_num = result.type == ValueType::kNumeric;
+  const bool is_dec64 =
+      is_num && result.decimal_layout == DecimalLayout::kDec64;
+  const bool is_dec128 =
+      is_num && result.decimal_layout == DecimalLayout::kDec128;
+  const bool is_boxed_num =
+      is_num && result.decimal_layout == DecimalLayout::kNone;
   const size_t expected_words = (expected_total_rows + 63U) / 64U;
   if (result.nulls.size() != expected_words ||
-      (is_dbl ? result.dbls.size() : result.ints.size()) !=
-          expected_total_rows) {
+      ((is_dec64 || is_dec128) &&
+       result.decimal_scale > Numeric128::kMaxNumericScale)) {
     return Status::kInvalidArgument;
   }
-  const PhysType pt{.kind = is_dbl ? PhysTypeKind::kF64 : PhysTypeKind::kI64};
+  const size_t actual_rows = is_dbl         ? result.dbls.size()
+                             : is_dec128    ? result.decs128.size()
+                             : is_boxed_num ? result.nums.size()
+                                            : result.ints.size();
+  if (actual_rows != expected_total_rows) {
+    return Status::kInvalidArgument;
+  }
+  const PhysType pt =
+      is_dbl ? PhysType{.kind = PhysTypeKind::kF64}
+             : (is_num ? PhysType::FromLogical(ValueType::kNumeric,
+                                               /*is_unsigned=*/false,
+                                               result.decimal_layout,
+                                               result.decimal_scale)
+                       : PhysType{.kind = PhysTypeKind::kI64});
   TileColumnWriter::Options opts;
   opts.zero_null_bitmap = true;
   ASSIGN_OR_RETURN(TileColumnWriter, writer,
@@ -2551,57 +2571,63 @@ StatusOr<TileColumnView> BuildWindowTileColumn(
   auto is_null_at = [src_nulls](size_t idx) noexcept {
     return ((src_nulls[idx >> 6U] >> (idx & 63U)) & 1ULL) != 0ULL;
   };
-  if (all_rows) {
-    if (is_dbl) {
-      std::memcpy(writer.Data(), result.dbls.data() + base,
-                  static_cast<size_t>(out_rows) * sizeof(double));
-    } else {
-      std::memcpy(writer.Data(), result.ints.data() + base,
-                  static_cast<size_t>(out_rows) * sizeof(int64_t));
+  if (is_boxed_num) {
+    auto* dst = writer.DataAs<Value>();
+    const Numeric128* src = result.nums.data() + base;
+    for (uint32_t i = 0; i < out_rows; ++i) {
+      const uint32_t r = all_rows ? i : rel_sel[i];
+      if (is_null_at(base + r)) {
+        tile_detail::SetNullBit(bm, i);
+        ++null_cnt;
+      } else {
+        dst[i] = Value::Numeric(src[r]);
+      }
     }
-    if ((base & 63U) == 0U && out_rows > 0U) {
-      const size_t w0 = base >> 6U;
-      const size_t nwords = (static_cast<size_t>(out_rows) + 63U) / 64U;
-      std::memcpy(bm, src_nulls + w0, nwords * sizeof(uint64_t));
-      const unsigned tail = out_rows & 63U;
-      if (tail != 0U) {
-        bm[nwords - 1U] &= (uint64_t{1} << tail) - 1ULL;
-      }
-      for (size_t wi = 0; wi < nwords; ++wi) {
-        null_cnt += static_cast<uint32_t>(std::popcount(bm[wi]));
+    return writer.Commit(out_rows, null_cnt);
+  }
+  auto copy_pod = [&]<typename T>(const T* col_data) {
+    if (out_rows == 0U) return;
+    if (all_rows) {
+      std::memcpy(writer.Data(), col_data + base,
+                  static_cast<size_t>(out_rows) * sizeof(T));
+      if ((base & 63U) == 0U) {
+        const size_t w0 = base >> 6U;
+        const size_t nwords = (static_cast<size_t>(out_rows) + 63U) / 64U;
+        std::memcpy(bm, src_nulls + w0, nwords * sizeof(uint64_t));
+        const unsigned tail = out_rows & 63U;
+        if (tail != 0U) {
+          bm[nwords - 1U] &= (uint64_t{1} << tail) - 1ULL;
+        }
+        for (size_t wi = 0; wi < nwords; ++wi) {
+          null_cnt += static_cast<uint32_t>(std::popcount(bm[wi]));
+        }
+      } else {
+        for (uint32_t i = 0; i < out_rows; ++i) {
+          if (is_null_at(base + i)) {
+            tile_detail::SetNullBit(bm, i);
+            ++null_cnt;
+          }
+        }
       }
     } else {
+      auto* dst = static_cast<T*>(writer.Data());
+      const T* src = col_data + base;
       for (uint32_t i = 0; i < out_rows; ++i) {
-        if (is_null_at(base + i)) {
+        const uint32_t r = rel_sel[i];
+        dst[i] = src[r];
+        if (is_null_at(base + r)) {
           tile_detail::SetNullBit(bm, i);
           ++null_cnt;
         }
       }
     }
+  };
+  if (is_dbl) {
+    copy_pod(result.dbls.data());
+  } else if (is_dec128) {
+    copy_pod(result.decs128.data());
   } else {
-    if (is_dbl) {
-      auto* dst = static_cast<double*>(writer.Data());
-      const double* src = result.dbls.data() + base;
-      for (uint32_t i = 0; i < out_rows; ++i) {
-        const uint32_t r = rel_sel[i];
-        dst[i] = src[r];
-        if (is_null_at(base + r)) {
-          tile_detail::SetNullBit(bm, i);
-          ++null_cnt;
-        }
-      }
-    } else {
-      auto* dst = static_cast<int64_t*>(writer.Data());
-      const int64_t* src = result.ints.data() + base;
-      for (uint32_t i = 0; i < out_rows; ++i) {
-        const uint32_t r = rel_sel[i];
-        dst[i] = src[r];
-        if (is_null_at(base + r)) {
-          tile_detail::SetNullBit(bm, i);
-          ++null_cnt;
-        }
-      }
-    }
+    copy_pod(result.ints.data());
   }
   return writer.Commit(out_rows, null_cnt);
 }

@@ -2792,6 +2792,77 @@ StatusOr<bool> ComputeTypedScalarPrefix(const vector<Row>& rows, size_t slot,
   return RunPrefixFrameLoop(ordered, peer_end, mode, adv, res, emit);
 }
 
+template <PrefixOp kOp, bool kUniform, typename EmitFn>
+StatusOr<bool> ComputeNumericPrefix(const vector<Row>& rows, size_t slot,
+                                    span<const size_t> ordered,
+                                    const vector<size_t>& peer_end,
+                                    PrefixFrameMode mode, EmitFn&& emit) {
+  constexpr bool kSumAvg = kOp == PrefixOp::kSum || kOp == PrefixOp::kAvg;
+  constexpr bool kIsMin = kOp == PrefixOp::kMin;
+  Numeric128 acc = Numeric128::Zero(0);
+  int64_t count = 0;
+  bool has_best = false;
+  size_t steps = 0;
+  Status err = Status::kSuccess;
+  auto adv = [&](size_t row_idx) {
+    if (!err.ok()) {
+      return true;
+    }
+    if ((steps++ & 4095U) == 0) {
+      if (const Status st = CheckTimeout(); !st.ok()) {
+        err = st;
+        return true;
+      }
+    }
+    const Value& v = rows[row_idx][slot];
+    if (v.IsNull()) {
+      return true;
+    }
+    if constexpr (!kUniform) {
+      if (v.type != VT::kNumeric) {
+        return false;
+      }
+    }
+    const Numeric128& nv = v.value.numeric_value;
+    if constexpr (kSumAvg) {
+      if (count == 0) {
+        acc = nv;
+      } else {
+        auto next = AddNumericFast(acc, nv);
+        if (!next.HasValue()) {
+          err = next.GetStatus();
+          return true;
+        }
+        acc = next.Value();
+      }
+      ++count;
+    } else if (!has_best || (kIsMin ? (CompareNumericFast(nv, acc) < 0)
+                                    : (CompareNumericFast(nv, acc) > 0))) {
+      has_best = true;
+      acc = nv;
+    }
+    return true;
+  };
+  auto res = [&]() -> StatusOr<Value> {
+    if (!err.ok()) {
+      return err;
+    }
+    if constexpr (!kSumAvg) {
+      return has_best ? Value::Numeric(acc) : Value();
+    } else if (count == 0) {
+      return Value();
+    } else if constexpr (kOp == PrefixOp::kSum) {
+      return Value::Numeric(acc);
+    } else {
+      ASSIGN_OR_RETURN(
+          Numeric128, avg,
+          Numeric128::Divide(acc, Numeric128::FromInt64(count, 0)));
+      return Value::Numeric(avg);
+    }
+  };
+  return RunPrefixFrameLoop(ordered, peer_end, mode, adv, res, emit);
+}
+
 template <typename EmitFn>
 StatusOr<bool> TryComputeColumnPrefixImpl(
     const WExpr& window, const vector<Row>& rows, size_t slot,
@@ -2819,7 +2890,8 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
   if (numeric && col_type == VT::kNull) {
     for (size_t k = 0; k < m; ++k) {
       if (const Value& v = rows[ordered[k]][slot]; !v.IsNull()) {
-        if (v.IsUnsigned() || (v.type != VT::kInt64 && v.type != VT::kDouble)) {
+        if (v.IsUnsigned() || (v.type != VT::kInt64 && v.type != VT::kDouble &&
+                               v.type != VT::kNumeric)) {
           return false;
         }
         col_type = v.type;
@@ -2859,6 +2931,27 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
     return col_type == VT::kDouble ? dispatch.template operator()<double>(uni)
                                    : dispatch.template operator()<int64_t>(uni);
   }
+  if (col_type == VT::kNumeric) {
+    const bool uni = uniform_cell_types && col.Type() != VT::kNull;
+    auto call = [&]<PrefixOp kOp>() {
+      return uni ? ComputeNumericPrefix<kOp, true>(rows, slot, ordered,
+                                                   peer_end, mode, emit)
+                 : ComputeNumericPrefix<kOp, false>(rows, slot, ordered,
+                                                    peer_end, mode, emit);
+    };
+    switch (op) {
+      case PrefixOp::kSum:
+        return call.template operator()<PrefixOp::kSum>();
+      case PrefixOp::kAvg:
+        return call.template operator()<PrefixOp::kAvg>();
+      case PrefixOp::kMin:
+        return call.template operator()<PrefixOp::kMin>();
+      case PrefixOp::kMax:
+        return call.template operator()<PrefixOp::kMax>();
+      default:
+        return false;
+    }
+  }
   if (numeric) {
     return false;
   }
@@ -2875,7 +2968,7 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
     if ((v.type != VT::kInt64 && v.type != VT::kDouble && v.type != VT::kDate &&
          v.type != VT::kVarChar && v.type != VT::kTime &&
          v.type != VT::kTimestamp && v.type != VT::kDatetime &&
-         v.type != VT::kInterval) ||
+         v.type != VT::kInterval && v.type != VT::kNumeric) ||
         (seen_type != VT::kNull && seen_type != v.type)) {
       return false;
     }
@@ -2883,6 +2976,14 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
     if (seen_type == VT::kDouble) {
       UpdateDoubleExtreme(is_min, has_best_dbl, best_dbl_nan, best_dbl,
                           v.value.double_value);
+    } else if (seen_type == VT::kNumeric) {
+      if (best.IsNull() ||
+          (is_min ? (CompareNumericFast(v.value.numeric_value,
+                                        best.value.numeric_value) < 0)
+                  : (CompareNumericFast(v.value.numeric_value,
+                                        best.value.numeric_value) > 0))) {
+        best = v;
+      }
     } else if (best.IsNull() ||
                (((seen_type == VT::kInt64 || seen_type == VT::kDate ||
                   seen_type == VT::kTime) &&
@@ -2959,6 +3060,9 @@ StatusOr<bool> TryComputeSlidingFrame(
     return literal ? *literal : rows[ordered[k]][*slot];
   };
   VT type = VT::kNull;
+  bool num_seen = false;
+  uint8_t num_scale = 0;
+  platform::UInt128 num_abs_sum = 0;
   if (!is_cnt_star) {
     for (size_t k = 0; k < m; ++k) {
       if ((k & 1023U) == 0) RETURN_IF_FAIL(CheckTimeout());
@@ -2966,10 +3070,30 @@ StatusOr<bool> TryComputeSlidingFrame(
       const auto& v = at(k);
       if (is_cnt || v.IsNull()) continue;
       if (v.IsUnsigned() ||
-          (v.type != VT::kInt64 &&
+          (v.type != VT::kInt64 && v.type != VT::kNumeric &&
            !(is_ext && (v.type == VT::kDate || v.type == VT::kTime))) ||
           (type != VT::kNull && v.type != type))
         return false;
+      if (v.type == VT::kNumeric) {
+        const Numeric128& nv = v.value.numeric_value;
+        if (!num_seen) {
+          num_scale = nv.Scale();
+          num_seen = true;
+        } else if (nv.Scale() != num_scale) {
+          return false;
+        }
+        if (is_sum || is_avg) {
+          // Requiring sum(|v|) < 10^38 guarantees no subrange, prefix, or
+          // sliding add/sub can overflow Numeric128 or diverge from
+          // left-to-right Numeric128::Add; near-10^38 partitions fail closed.
+          const platform::UInt128 mag =
+              NumericAbsUInt128(nv.RawHi(), nv.RawLo());
+          if (mag >= kWindowNumericMaxBound - num_abs_sum) {
+            return false;
+          }
+          num_abs_sum += mag;
+        }
+      }
       type = v.type;
     }
   }
@@ -2990,7 +3114,10 @@ StatusOr<bool> TryComputeSlidingFrame(
   auto one = [&](size_t i) -> Summary {
     const auto& v = at(i);
     if (v.IsNull()) return {};
-    return {is_cnt ? 0 : v.value.int_value, 1};
+    if (is_cnt) return {0, 1};
+    return {type == VT::kNumeric ? NumericToInt128(v.value.numeric_value)
+                                 : static_cast<I128>(v.value.int_value),
+            1};
   };
 
   // Immutable block leaves and a compact bottom-up tree. A worker seeds
@@ -3151,7 +3278,20 @@ StatusOr<bool> TryComputeSlidingFrame(
             result = Value(acc.count);
           else if (!acc.count)
             result = Value();
-          else if (is_sum) {
+          else if (type == VT::kNumeric) {
+            const Numeric128 num = NumericFromInt128(acc.value, num_scale);
+            if (is_avg) {
+              auto avg =
+                  Numeric128::Divide(num, Numeric128::FromInt64(acc.count, 0));
+              if (!avg.HasValue()) {
+                record_error(k, avg.GetStatus());
+                break;
+              }
+              result = Value::Numeric(avg.MoveValue());
+            } else {
+              result = Value::Numeric(num);
+            }
+          } else if (is_sum) {
             auto checked = FinalizeInt64Sum(acc.value);
             if (!checked.HasValue()) {
               record_error(k, checked.GetStatus());

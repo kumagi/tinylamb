@@ -57,6 +57,7 @@
 #include "expression/interval_expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/phys_type.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/tier_c0.hpp"
 #include "expression/unary_expression.hpp"
@@ -66,6 +67,7 @@
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
@@ -12046,6 +12048,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       if (input_schema_.GetColumn(col_idx).GetCollation() != 0) {
         return false;
       }
+    } else if (vt == ValueType::kNumeric) {
+      if (in_layout.DecimalLayoutAt(col_idx) != DecimalLayout::kDec64) {
+        return false;
+      }
     } else if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
                vt != ValueType::kTime && vt != ValueType::kTimestamp &&
                vt != ValueType::kDatetime && vt != ValueType::kInterval &&
@@ -12072,6 +12078,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     kMaxInt,
     kMinDouble,
     kMaxDouble,
+    kSumDec64,
+    kSumDec128,
+    kSumNumeric,
+    kAvgDec64,
+    kAvgDec128,
+    kAvgNumeric,
+    kMinDec64,
+    kMaxDec64,
+    kMinDec128,
+    kMaxDec128,
+    kMinNumeric,
+    kMaxNumeric,
   };
   enum class TupleFrameKind : uint8_t {
     kWholePartition,
@@ -12087,6 +12105,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     WindowFrameExclusion exclusion{WindowFrameExclusion::kNone};
     size_t arg_col{0};
     ValueType out_type{ValueType::kInt64};
+    DecimalLayout in_dec_layout{DecimalLayout::kNone};
+    uint8_t in_dec_scale{kUnspecifiedDecimalScale};
+    DecimalLayout out_dec_layout{DecimalLayout::kNone};
+    uint8_t out_dec_scale{kUnspecifiedDecimalScale};
     bool start_unbounded_prec{false};
     bool end_unbounded_foll{false};
     int64_t start_delta{0};
@@ -12095,6 +12117,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     bool default_null{true};
     int64_t default_int{0};
     double default_dbl{0.0};
+    Numeric128 default_num{Numeric128::Zero(0)};
   };
   auto parse_tuple_bound = [&](const WindowFrameBound& bound, bool is_start,
                                bool* unbounded, int64_t* delta) -> bool {
@@ -12194,10 +12217,23 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       if (in_layout.IsUnsignedAt(call.arg_col) ||
           (call.out_type != ValueType::kNull && avt != call.out_type) ||
           (avt != ValueType::kInt64 && avt != ValueType::kDate &&
-           avt != ValueType::kTime && avt != ValueType::kDouble)) {
+           avt != ValueType::kTime && avt != ValueType::kDouble &&
+           avt != ValueType::kNumeric)) {
         return false;
       }
       call.out_type = avt;
+      if (avt == ValueType::kNumeric) {
+        const DecimalLayout dl = in_layout.DecimalLayoutAt(call.arg_col);
+        const uint8_t sc = in_layout.DecimalScaleAt(call.arg_col);
+        if ((dl == DecimalLayout::kDec64 || dl == DecimalLayout::kDec128) &&
+            sc > Numeric128::kMaxNumericScale) {
+          return false;
+        }
+        call.in_dec_layout = dl;
+        call.in_dec_scale = sc;
+        call.out_dec_layout = dl;
+        call.out_dec_scale = sc;
+      }
       if (wf.args.size() >= 2) {
         if (ctx == nullptr || ctx->txn == nullptr || wf.args[1] == nullptr ||
             !IsStaticScalarExpr(wf.args[1])) {
@@ -12231,6 +12267,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           call.default_null = false;
           if (call.out_type == ValueType::kDouble) {
             call.default_dbl = dv.Value().value.double_value;
+          } else if (call.out_type == ValueType::kNumeric) {
+            const Numeric128 dn = dv.Value().value.numeric_value;
+            if (call.in_dec_layout == DecimalLayout::kDec64) {
+              if (dn.Scale() != call.in_dec_scale ||
+                  !FitsDecimal64(dn, &call.default_int)) {
+                return false;
+              }
+            } else if (call.in_dec_layout == DecimalLayout::kDec128) {
+              if (dn.Scale() != call.in_dec_scale ||
+                  !IsValidDecimal128Bits(Decimal128Bits::FromNumeric(dn))) {
+                return false;
+              }
+              call.default_num = dn;
+            } else {
+              call.default_num = dn;
+            }
           } else {
             call.default_int = dv.Value().value.int_value;
           }
@@ -12298,6 +12350,51 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         }
         if (fn == "COUNT") {
           call.kind = TupleWinKind::kCountCol;
+        } else if (avt == ValueType::kNumeric &&
+                   (call.out_type == ValueType::kNumeric ||
+                    call.out_type == ValueType::kNull)) {
+          const DecimalLayout dl = in_layout.DecimalLayoutAt(call.arg_col);
+          const uint8_t sc = in_layout.DecimalScaleAt(call.arg_col);
+          if ((dl == DecimalLayout::kDec64 || dl == DecimalLayout::kDec128) &&
+              sc > Numeric128::kMaxNumericScale) {
+            return false;
+          }
+          call.out_type = ValueType::kNumeric;
+          call.in_dec_layout = dl;
+          call.in_dec_scale = sc;
+          if (fn == "SUM" || fn == "AVG") {
+            const bool is_avg = fn == "AVG";
+            if (dl == DecimalLayout::kDec64) {
+              call.kind =
+                  is_avg ? TupleWinKind::kAvgDec64 : TupleWinKind::kSumDec64;
+              call.out_dec_layout = DecimalLayout::kDec128;
+              call.out_dec_scale = is_avg ? Numeric128::kMaxNumericScale : sc;
+            } else if (dl == DecimalLayout::kDec128) {
+              call.kind =
+                  is_avg ? TupleWinKind::kAvgDec128 : TupleWinKind::kSumDec128;
+              call.out_dec_layout = DecimalLayout::kDec128;
+              call.out_dec_scale = is_avg ? Numeric128::kMaxNumericScale : sc;
+            } else {
+              call.kind = is_avg ? TupleWinKind::kAvgNumeric
+                                 : TupleWinKind::kSumNumeric;
+              call.out_dec_layout = DecimalLayout::kNone;
+              call.out_dec_scale = kUnspecifiedDecimalScale;
+            }
+          } else {
+            const bool is_min = fn == "MIN";
+            call.out_dec_layout = dl;
+            call.out_dec_scale = sc;
+            if (dl == DecimalLayout::kDec64) {
+              call.kind =
+                  is_min ? TupleWinKind::kMinDec64 : TupleWinKind::kMaxDec64;
+            } else if (dl == DecimalLayout::kDec128) {
+              call.kind =
+                  is_min ? TupleWinKind::kMinDec128 : TupleWinKind::kMaxDec128;
+            } else {
+              call.kind = is_min ? TupleWinKind::kMinNumeric
+                                 : TupleWinKind::kMaxNumeric;
+            }
+          }
         } else if (fn == "SUM") {
           if (avt == ValueType::kInt64 && (call.out_type == ValueType::kInt64 ||
                                            call.out_type == ValueType::kNull)) {
@@ -12372,7 +12469,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   };
   std::vector<TupleGroup> tuple_groups;
   tuple_groups.reserve(groups_.size());
-  std::vector<ValueType> out_types(outputs_.size(), ValueType::kNull);
+  struct OutColSpec {
+    ValueType type{ValueType::kNull};
+    DecimalLayout dec_layout{DecimalLayout::kNone};
+    uint8_t dec_scale{kUnspecifiedDecimalScale};
+    [[nodiscard]] size_t ElemBytes() const noexcept {
+      if (type == ValueType::kNumeric) {
+        if (dec_layout == DecimalLayout::kDec128) return sizeof(Decimal128Bits);
+        if (dec_layout == DecimalLayout::kNone) return sizeof(Numeric128);
+      }
+      return sizeof(int64_t);
+    }
+  };
+  static_assert(sizeof(double) == sizeof(int64_t));
+  std::vector<OutColSpec> out_specs(outputs_.size());
   std::vector<bool> seen_output(outputs_.size(), false);
   size_t seen_count = 0;
 
@@ -12442,7 +12552,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       }
       seen_output[cs.output_idx] = true;
       ++seen_count;
-      out_types[cs.output_idx] = call.out_type;
+      out_specs[cs.output_idx] = OutColSpec{.type = call.out_type,
+                                            .dec_layout = call.out_dec_layout,
+                                            .dec_scale = call.out_dec_scale};
 
       size_t target = tuple_groups.size();
       for (size_t ti = base_tg; ti < tuple_groups.size(); ++ti) {
@@ -12695,19 +12807,29 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   const size_t mask_word_bytes = mask_words * sizeof(uint64_t);
   const size_t per_row =
       sizeof(const uint8_t*) + max_key_width + 2 * sizeof(uint32_t);
-  if (n > UINT32_MAX || n > SIZE_MAX / per_row || !ctx ||
-      n > (SIZE_MAX - sizeof(OutBuffer) - mask_word_bytes) / sizeof(int64_t))
+  if (n > UINT32_MAX || n > SIZE_MAX / per_row || !ctx)
     return std::shared_ptr<PipelineSource>{};
-  const size_t per_result =
-      sizeof(OutBuffer) + n * sizeof(int64_t) + mask_word_bytes;
-  if (outputs_.size() > SIZE_MAX / std::max(per_result, mask_word_bytes + 1U))
+  size_t result_bytes = 0;
+  for (const OutColSpec& spec : out_specs) {
+    const size_t elem_bytes = spec.ElemBytes();
+    if (sizeof(OutBuffer) > SIZE_MAX - mask_word_bytes ||
+        n > (SIZE_MAX - sizeof(OutBuffer) - mask_word_bytes) / elem_bytes) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    const size_t col_bytes =
+        sizeof(OutBuffer) + n * elem_bytes + mask_word_bytes;
+    if (col_bytes > SIZE_MAX - result_bytes) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    result_bytes += col_bytes;
+  }
+  if (max_group_calls > SIZE_MAX / std::max<size_t>(mask_word_bytes, 1U))
     return std::shared_ptr<PipelineSource>{};
   const size_t sorted_null_bytes = max_group_calls * mask_word_bytes;
   const size_t base_scratch_bytes = n * per_row;
   if (base_scratch_bytes > SIZE_MAX - sorted_null_bytes)
     return std::shared_ptr<PipelineSource>{};
   const size_t scratch_bytes = base_scratch_bytes + sorted_null_bytes;
-  const size_t result_bytes = outputs_.size() * per_result;
   if (scratch_bytes > SIZE_MAX - result_bytes)
     return std::shared_ptr<PipelineSource>{};
   QueryMemoryGrant::LocalBatchCache scratch(&ctx->grant, 0);
@@ -12743,9 +12865,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       [&]() {
         out_bufs.resize(outputs_.size());
         for (size_t oi = 0; oi < outputs_.size(); ++oi) {
-          out_bufs[oi].type = out_types[oi];
-          if (out_bufs[oi].type == ValueType::kDouble) {
+          out_bufs[oi].type = out_specs[oi].type;
+          out_bufs[oi].decimal_layout = out_specs[oi].dec_layout;
+          out_bufs[oi].decimal_scale = out_specs[oi].dec_scale;
+          if (out_specs[oi].type == ValueType::kDouble) {
             out_bufs[oi].dbls.resize(n, 0.0);
+          } else if (out_specs[oi].type == ValueType::kNumeric &&
+                     out_specs[oi].dec_layout == DecimalLayout::kDec128) {
+            out_bufs[oi].decs128.resize(n, Decimal128Bits{});
+          } else if (out_specs[oi].type == ValueType::kNumeric &&
+                     out_specs[oi].dec_layout == DecimalLayout::kNone) {
+            out_bufs[oi].nums.resize(n, Numeric128::Zero(0));
           } else {
             out_bufs[oi].ints.resize(n, 0);
           }
@@ -13463,13 +13593,68 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           raw_extra_per_worker > wide_headroom_per_worker
               ? raw_extra_per_worker - wide_headroom_per_worker
               : 0;
+      static_assert(static_cast<platform::UInt128>(UINT32_MAX) *
+                        static_cast<platform::UInt128>(kDecimal64MaxUnscaled) <
+                    relational_detail::kWindowNumericMaxBound);
       struct TupleCallAgg {
         int64_t cnt{0};
         platform::Int128 sum_i{0};
+        platform::UInt128 num_abs{0};
         ExactF64Sum sum_d;
         int64_t ext_i{0};
         double ext_d{0.0};
+        uint8_t num_scale{0};
         bool has_val{false};
+        bool num_overflow{false};
+      };
+      // Track sum(|v|) alongside the signed sum so any associative grouping
+      // (segment tree, two-stack queue, suffix scan, or parallel chunk merge)
+      // proves no intermediate step of left-to-right Numeric128::Add overflows.
+      auto add_numeric_sum = [](platform::Int128* dst_sum,
+                                platform::UInt128* dst_abs, uint8_t* dst_scale,
+                                bool* dst_has, bool* dst_overflow,
+                                platform::Int128 rhs_sum,
+                                platform::UInt128 rhs_abs, uint8_t rhs_scale,
+                                bool* bad_alloc_out) noexcept {
+        if (*dst_overflow) return;
+        if (rhs_abs >= relational_detail::kWindowNumericMaxBound) {
+          *dst_overflow = true;
+          return;
+        }
+        if (!*dst_has) {
+          *dst_sum = rhs_sum;
+          *dst_abs = rhs_abs;
+          *dst_scale = rhs_scale;
+          *dst_has = true;
+          return;
+        }
+        if (*dst_scale == rhs_scale) {
+          if (rhs_abs >= relational_detail::kWindowNumericMaxBound - *dst_abs) {
+            *dst_overflow = true;
+            return;
+          }
+          *dst_abs += rhs_abs;
+          *dst_sum += rhs_sum;
+          return;
+        }
+        try {
+          const auto sum_or = Numeric128::Add(
+              relational_detail::NumericFromInt128(*dst_sum, *dst_scale),
+              relational_detail::NumericFromInt128(rhs_sum, rhs_scale));
+          const auto abs_or = Numeric128::Add(
+              relational_detail::NumericFromNonNegUInt128(*dst_abs, *dst_scale),
+              relational_detail::NumericFromNonNegUInt128(rhs_abs, rhs_scale));
+          if (!sum_or.HasValue() || !abs_or.HasValue()) {
+            *dst_overflow = true;
+            return;
+          }
+          *dst_sum = relational_detail::NumericToInt128(sum_or.Value());
+          *dst_abs = relational_detail::NumericAbsUInt128(
+              abs_or.Value().RawHi(), abs_or.Value().RawLo());
+          *dst_scale = sum_or.Value().Scale();
+        } catch (const std::bad_alloc&) {
+          *bad_alloc_out = true;
+        }
       };
       auto step_agg = [&](const TupleWinCall& call, size_t col_off, size_t pos,
                           TupleCallAgg* acc,
@@ -13483,12 +13668,48 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             ++acc->cnt;
             return true;
           case TupleWinKind::kSumInt:
-          case TupleWinKind::kAvgInt: {
+          case TupleWinKind::kAvgInt:
+          case TupleWinKind::kSumDec64:
+          case TupleWinKind::kAvgDec64: {
             int64_t v = 0;
             std::memcpy(&v, rp + col_off, sizeof(int64_t));
             acc->sum_i += v;
             ++acc->cnt;
             acc->has_val = true;
+            return true;
+          }
+          case TupleWinKind::kSumDec128:
+          case TupleWinKind::kAvgDec128: {
+            Decimal128Bits raw_b{};
+            std::memcpy(&raw_b, rp + col_off, sizeof(raw_b));
+            const platform::UInt128 mag =
+                relational_detail::NumericAbsUInt128(raw_b.hi, raw_b.lo);
+            if (acc->num_overflow ||
+                mag >=
+                    relational_detail::kWindowNumericMaxBound - acc->num_abs) {
+              acc->num_overflow = true;
+              return false;
+            }
+            acc->num_abs += mag;
+            acc->sum_i += static_cast<platform::Int128>(
+                relational_detail::NumericRawBits(raw_b.hi, raw_b.lo));
+            ++acc->cnt;
+            acc->has_val = true;
+            return true;
+          }
+          case TupleWinKind::kSumNumeric:
+          case TupleWinKind::kAvgNumeric: {
+            Numeric128 nv;
+            std::memcpy(&nv, rp + col_off, sizeof(nv));
+            bool oom = false;
+            add_numeric_sum(
+                &acc->sum_i, &acc->num_abs, &acc->num_scale, &acc->has_val,
+                &acc->num_overflow, relational_detail::NumericToInt128(nv),
+                relational_detail::NumericAbsUInt128(nv.RawHi(), nv.RawLo()),
+                nv.Scale(), &oom);
+            if (oom) return Status::kMemoryLimitExceeded;
+            if (acc->num_overflow) return false;
+            ++acc->cnt;
             return true;
           }
           case TupleWinKind::kSumDouble:
@@ -13504,14 +13725,53 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             return true;
           }
           case TupleWinKind::kMinInt:
-          case TupleWinKind::kMaxInt: {
+          case TupleWinKind::kMaxInt:
+          case TupleWinKind::kMinDec64:
+          case TupleWinKind::kMaxDec64: {
             int64_t v = 0;
             std::memcpy(&v, rp + col_off, sizeof(int64_t));
+            const bool is_min_op = call.kind == TupleWinKind::kMinInt ||
+                                   call.kind == TupleWinKind::kMinDec64;
             if (!acc->has_val ||
-                (call.kind == TupleWinKind::kMinInt ? (v < acc->ext_i)
-                                                    : (v > acc->ext_i))) {
+                (is_min_op ? (v < acc->ext_i) : (v > acc->ext_i))) {
               acc->ext_i = v;
               acc->has_val = true;
+            }
+            return true;
+          }
+          case TupleWinKind::kMinDec128:
+          case TupleWinKind::kMaxDec128: {
+            Decimal128Bits raw_b{};
+            std::memcpy(&raw_b, rp + col_off, sizeof(raw_b));
+            const auto v = static_cast<platform::Int128>(
+                relational_detail::NumericRawBits(raw_b.hi, raw_b.lo));
+            if (!acc->has_val ||
+                (call.kind == TupleWinKind::kMinDec128 ? (v < acc->sum_i)
+                                                       : (v > acc->sum_i))) {
+              acc->sum_i = v;
+              acc->has_val = true;
+            }
+            return true;
+          }
+          case TupleWinKind::kMinNumeric:
+          case TupleWinKind::kMaxNumeric: {
+            Numeric128 nv;
+            std::memcpy(&nv, rp + col_off, sizeof(nv));
+            if (!acc->has_val) {
+              acc->sum_i = relational_detail::NumericToInt128(nv);
+              acc->num_scale = nv.Scale();
+              acc->has_val = true;
+            } else {
+              const Numeric128 cur = relational_detail::NumericFromInt128(
+                  acc->sum_i, acc->num_scale);
+              const int cmp = relational_detail::CompareNumericFast(nv, cur);
+              const bool better = call.kind == TupleWinKind::kMinNumeric
+                                      ? (prefer_new ? (cmp <= 0) : (cmp < 0))
+                                      : (prefer_new ? (cmp >= 0) : (cmp > 0));
+              if (better) {
+                acc->sum_i = relational_detail::NumericToInt128(nv);
+                acc->num_scale = nv.Scale();
+              }
             }
             return true;
           }
@@ -13535,18 +13795,52 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             return false;
         }
       };
-      auto merge_agg = [](TupleWinKind kind, TupleCallAgg* dst,
-                          const TupleCallAgg& src) -> Status {
+      auto merge_agg = [&](TupleWinKind kind, TupleCallAgg* dst,
+                           const TupleCallAgg& src) -> Status {
         switch (kind) {
           case TupleWinKind::kCountCol:
             dst->cnt += src.cnt;
             return Status::kSuccess;
           case TupleWinKind::kSumInt:
           case TupleWinKind::kAvgInt:
+          case TupleWinKind::kSumDec64:
+          case TupleWinKind::kAvgDec64:
             dst->sum_i += src.sum_i;
             dst->cnt += src.cnt;
             dst->has_val |= src.has_val;
             return Status::kSuccess;
+          case TupleWinKind::kSumDec128:
+          case TupleWinKind::kAvgDec128:
+            if (dst->num_overflow || src.num_overflow ||
+                src.num_abs >=
+                    relational_detail::kWindowNumericMaxBound - dst->num_abs) {
+              dst->num_overflow = true;
+              dst->has_val |= src.has_val;
+              return Status::kSuccess;
+            }
+            dst->num_abs += src.num_abs;
+            dst->sum_i += src.sum_i;
+            dst->cnt += src.cnt;
+            dst->has_val |= src.has_val;
+            return Status::kSuccess;
+          case TupleWinKind::kSumNumeric:
+          case TupleWinKind::kAvgNumeric: {
+            if (dst->num_overflow || src.num_overflow) {
+              dst->num_overflow = true;
+              dst->has_val |= src.has_val;
+              return Status::kSuccess;
+            }
+            if (!src.has_val) {
+              return Status::kSuccess;
+            }
+            bool oom = false;
+            add_numeric_sum(&dst->sum_i, &dst->num_abs, &dst->num_scale,
+                            &dst->has_val, &dst->num_overflow, src.sum_i,
+                            src.num_abs, src.num_scale, &oom);
+            if (oom) return Status::kMemoryLimitExceeded;
+            dst->cnt += src.cnt;
+            return Status::kSuccess;
+          }
           case TupleWinKind::kSumDouble:
           case TupleWinKind::kAvgDouble:
             try {
@@ -13559,12 +13853,46 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             return Status::kSuccess;
           case TupleWinKind::kMinInt:
           case TupleWinKind::kMaxInt:
+          case TupleWinKind::kMinDec64:
+          case TupleWinKind::kMaxDec64: {
+            const bool is_min_op = kind == TupleWinKind::kMinInt ||
+                                   kind == TupleWinKind::kMinDec64;
             if (src.has_val &&
-                (!dst->has_val ||
-                 (kind == TupleWinKind::kMinInt ? (src.ext_i < dst->ext_i)
-                                                : (src.ext_i > dst->ext_i)))) {
+                (!dst->has_val || (is_min_op ? (src.ext_i < dst->ext_i)
+                                             : (src.ext_i > dst->ext_i)))) {
               dst->ext_i = src.ext_i;
               dst->has_val = true;
+            }
+            return Status::kSuccess;
+          }
+          case TupleWinKind::kMinDec128:
+          case TupleWinKind::kMaxDec128:
+            if (src.has_val &&
+                (!dst->has_val || (kind == TupleWinKind::kMinDec128
+                                       ? (src.sum_i < dst->sum_i)
+                                       : (src.sum_i > dst->sum_i)))) {
+              dst->sum_i = src.sum_i;
+              dst->has_val = true;
+            }
+            return Status::kSuccess;
+          case TupleWinKind::kMinNumeric:
+          case TupleWinKind::kMaxNumeric:
+            if (src.has_val) {
+              if (!dst->has_val) {
+                dst->sum_i = src.sum_i;
+                dst->num_scale = src.num_scale;
+                dst->has_val = true;
+              } else {
+                const int cmp = relational_detail::CompareNumericFast(
+                    relational_detail::NumericFromInt128(src.sum_i,
+                                                         src.num_scale),
+                    relational_detail::NumericFromInt128(dst->sum_i,
+                                                         dst->num_scale));
+                if (kind == TupleWinKind::kMinNumeric ? (cmp < 0) : (cmp > 0)) {
+                  dst->sum_i = src.sum_i;
+                  dst->num_scale = src.num_scale;
+                }
+              }
             }
             return Status::kSuccess;
           case TupleWinKind::kMinDouble:
@@ -13579,6 +13907,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             return Status::kSuccess;
           default:
             return Status::kSuccess;
+        }
+      };
+      auto try_div_numeric = [](const Numeric128& num, int64_t denom,
+                                Numeric128* avg_out) noexcept -> bool {
+        try {
+          auto avg_or =
+              Numeric128::Divide(num, Numeric128::FromInt64(denom, 0));
+          if (!avg_or.HasValue()) return false;
+          *avg_out = avg_or.Value();
+          return true;
+        } catch (const std::bad_alloc&) {
+          return false;
         }
       };
       auto emit_agg = [&](size_t ci, const TupleWinCall& call, OutBuffer& ob,
@@ -13603,6 +13943,40 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               ob.ints[order[j]] = static_cast<int64_t>(acc.sum_i);
             }
             return true;
+          case TupleWinKind::kSumDec64:
+          case TupleWinKind::kSumDec128: {
+            if (acc.num_overflow) {
+              return false;
+            }
+            if (!acc.has_val) {
+              mark_null_range(ci, lo, hi);
+              return true;
+            }
+            const Decimal128Bits raw_b =
+                relational_detail::Decimal128BitsFromInt128(acc.sum_i);
+            if (!IsValidDecimal128Bits(raw_b)) {
+              return false;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              ob.decs128[order[j]] = raw_b;
+            }
+            return true;
+          }
+          case TupleWinKind::kSumNumeric: {
+            if (acc.num_overflow) {
+              return false;
+            }
+            if (!acc.has_val) {
+              mark_null_range(ci, lo, hi);
+              return true;
+            }
+            const Numeric128 nv =
+                relational_detail::NumericFromInt128(acc.sum_i, acc.num_scale);
+            for (size_t j = lo; j < hi; ++j) {
+              ob.nums[order[j]] = nv;
+            }
+            return true;
+          }
           case TupleWinKind::kSumDouble:
             if (!acc.has_val) {
               mark_null_range(ci, lo, hi);
@@ -13627,6 +14001,51 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             }
             return true;
           }
+          case TupleWinKind::kAvgDec64:
+          case TupleWinKind::kAvgDec128: {
+            if (acc.num_overflow) {
+              return false;
+            }
+            if (acc.cnt == 0) {
+              mark_null_range(ci, lo, hi);
+              return true;
+            }
+            const Decimal128Bits sum_b =
+                relational_detail::Decimal128BitsFromInt128(acc.sum_i);
+            if (!IsValidDecimal128Bits(sum_b)) {
+              return false;
+            }
+            Numeric128 avg_n;
+            if (!try_div_numeric(sum_b.ToNumeric(call.in_dec_scale), acc.cnt,
+                                 &avg_n) ||
+                avg_n.Scale() != call.out_dec_scale) {
+              return false;
+            }
+            const Decimal128Bits avg_b = Decimal128Bits::FromNumeric(avg_n);
+            for (size_t j = lo; j < hi; ++j) {
+              ob.decs128[order[j]] = avg_b;
+            }
+            return true;
+          }
+          case TupleWinKind::kAvgNumeric: {
+            if (acc.num_overflow) {
+              return false;
+            }
+            if (acc.cnt == 0) {
+              mark_null_range(ci, lo, hi);
+              return true;
+            }
+            Numeric128 avg_n;
+            if (!try_div_numeric(relational_detail::NumericFromInt128(
+                                     acc.sum_i, acc.num_scale),
+                                 acc.cnt, &avg_n)) {
+              return false;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              ob.nums[order[j]] = avg_n;
+            }
+            return true;
+          }
           case TupleWinKind::kAvgDouble:
             if (acc.cnt == 0) {
               mark_null_range(ci, lo, hi);
@@ -13642,6 +14061,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             return true;
           case TupleWinKind::kMinInt:
           case TupleWinKind::kMaxInt:
+          case TupleWinKind::kMinDec64:
+          case TupleWinKind::kMaxDec64:
             if (!acc.has_val) {
               mark_null_range(ci, lo, hi);
               return true;
@@ -13650,6 +14071,32 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               ob.ints[order[j]] = acc.ext_i;
             }
             return true;
+          case TupleWinKind::kMinDec128:
+          case TupleWinKind::kMaxDec128: {
+            if (!acc.has_val) {
+              mark_null_range(ci, lo, hi);
+              return true;
+            }
+            const Decimal128Bits raw_b =
+                relational_detail::Decimal128BitsFromInt128(acc.sum_i);
+            for (size_t j = lo; j < hi; ++j) {
+              ob.decs128[order[j]] = raw_b;
+            }
+            return true;
+          }
+          case TupleWinKind::kMinNumeric:
+          case TupleWinKind::kMaxNumeric: {
+            if (!acc.has_val) {
+              mark_null_range(ci, lo, hi);
+              return true;
+            }
+            const Numeric128 nv =
+                relational_detail::NumericFromInt128(acc.sum_i, acc.num_scale);
+            for (size_t j = lo; j < hi; ++j) {
+              ob.nums[order[j]] = nv;
+            }
+            return true;
+          }
           case TupleWinKind::kMinDouble:
           case TupleWinKind::kMaxDouble:
             if (!acc.has_val) {
@@ -13669,6 +14116,53 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                                 size_t part_end, size_t lo,
                                 size_t hi) -> Status {
         const bool is_lag = call.kind == TupleWinKind::kLag;
+        constexpr size_t kNavChunk = 4096;
+        std::array<uint64_t, kNavChunk / 64U> chunk_nulls;
+        if (call.out_type == ValueType::kNumeric &&
+            call.out_dec_layout != DecimalLayout::kDec64) {
+          auto emit_nav_wide = [&]<typename T>(T* dst, const T& def_val,
+                                               const T& zero_val) -> Status {
+            for (size_t c = lo; c < hi; c += kNavChunk) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              const size_t c_end = std::min(c + kNavChunk, hi);
+              const size_t len = c_end - c;
+              for (size_t wb = 0; wb < len; wb += 64U) {
+                const size_t wlen = std::min<size_t>(64U, len - wb);
+                uint64_t w = 0;
+                for (size_t b = 0; b < wlen; ++b) {
+                  const size_t i = c + wb + b;
+                  const bool in_def = is_lag
+                                          ? (i - base < call.nav_offset)
+                                          : (part_end - i <= call.nav_offset);
+                  bool nl = false;
+                  T val = zero_val;
+                  if (in_def) {
+                    nl = call.default_null;
+                    if (!nl) val = def_val;
+                  } else {
+                    const size_t si =
+                        is_lag ? (i - call.nav_offset) : (i + call.nav_offset);
+                    const uint8_t* rp = row_ptrs[order[si]];
+                    nl = ooc::TupleRowLayout::IsNullBit(rp, call.arg_col);
+                    if (!nl) std::memcpy(&val, rp + col_off, sizeof(T));
+                  }
+                  dst[order[i]] = val;
+                  if (nl) w |= (uint64_t{1} << b);
+                }
+                chunk_nulls[wb >> 6U] = w;
+              }
+              set_chunk_nulls(ci, c, len, chunk_nulls.data());
+            }
+            return Status::kSuccess;
+          };
+          if (call.out_dec_layout == DecimalLayout::kDec128) {
+            const Decimal128Bits def_b =
+                Decimal128Bits::FromNumeric(call.default_num);
+            return emit_nav_wide(ob.decs128.data(), def_b, Decimal128Bits{});
+          }
+          return emit_nav_wide(ob.nums.data(), call.default_num,
+                               Numeric128::Zero(0));
+        }
         const bool is_dbl = call.out_type == ValueType::kDouble;
         auto* out_bits = is_dbl ? reinterpret_cast<uint64_t*>(ob.dbls.data())
                                 : reinterpret_cast<uint64_t*>(ob.ints.data());
@@ -13677,8 +14171,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 ? uint64_t{0}
                 : (is_dbl ? std::bit_cast<uint64_t>(call.default_dbl)
                           : static_cast<uint64_t>(call.default_int));
-        constexpr size_t kNavChunk = 4096;
-        std::array<uint64_t, kNavChunk / 64U> chunk_nulls;
         for (size_t c = lo; c < hi; c += kNavChunk) {
           RETURN_IF_FAIL(ctx->CheckCancelled());
           const size_t c_end = std::min(c + kNavChunk, hi);
@@ -13760,6 +14252,24 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 c.exclusion == WindowFrameExclusion::kNone &&
                 c.frame != TupleFrameKind::kRowsBounded &&
                 c.frame != TupleFrameKind::kGroupsBounded);
+      };
+      auto is_jit_ext_kind = [](TupleWinKind kind) noexcept {
+        return kind == TupleWinKind::kMinInt || kind == TupleWinKind::kMaxInt ||
+               kind == TupleWinKind::kMinDec64 ||
+               kind == TupleWinKind::kMaxDec64 ||
+               kind == TupleWinKind::kMinDouble ||
+               kind == TupleWinKind::kMaxDouble;
+      };
+      auto to_jit_ext_kind = [](TupleWinKind kind) noexcept {
+        return (kind == TupleWinKind::kMinInt ||
+                kind == TupleWinKind::kMinDec64)
+                   ? WindowExtremumKind::kMinInt
+               : (kind == TupleWinKind::kMaxInt ||
+                  kind == TupleWinKind::kMaxDec64)
+                   ? WindowExtremumKind::kMaxInt
+               : kind == TupleWinKind::kMinDouble
+                   ? WindowExtremumKind::kMinDouble
+                   : WindowExtremumKind::kMaxDouble;
       };
       struct Range {
         uint64_t count{0};
@@ -13878,10 +14388,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             }
             const bool is_dbl_win = call.kind == TupleWinKind::kSumDouble ||
                                     call.kind == TupleWinKind::kAvgDouble;
-            const bool is_ext_win = call.kind == TupleWinKind::kMinInt ||
-                                    call.kind == TupleWinKind::kMaxInt ||
-                                    call.kind == TupleWinKind::kMinDouble ||
-                                    call.kind == TupleWinKind::kMaxDouble;
+            const bool is_ext_win = is_jit_ext_kind(call.kind);
             const bool whole_no_excl =
                 call.exclusion == WindowFrameExclusion::kNone &&
                 (call.frame == TupleFrameKind::kWholePartition ||
@@ -13895,14 +14402,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               auto* out_bits =
                   is_dbl_out ? reinterpret_cast<uint64_t*>(ob.dbls.data())
                              : reinterpret_cast<uint64_t*>(ob.ints.data());
-              const WindowExtremumKind ek =
-                  call.kind == TupleWinKind::kMinInt
-                      ? WindowExtremumKind::kMinInt
-                  : call.kind == TupleWinKind::kMaxInt
-                      ? WindowExtremumKind::kMaxInt
-                  : call.kind == TupleWinKind::kMinDouble
-                      ? WindowExtremumKind::kMinDouble
-                      : WindowExtremumKind::kMaxDouble;
+              const WindowExtremumKind ek = to_jit_ext_kind(call.kind);
               std::array<uint64_t, kSweepChunk / 64U> cnull_out;
               bool ok_j = true;
               bool oom_j = false;
@@ -14799,10 +15299,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 }
                 const bool is_dbl_win = call.kind == TupleWinKind::kSumDouble ||
                                         call.kind == TupleWinKind::kAvgDouble;
-                const bool is_ext_win = call.kind == TupleWinKind::kMinInt ||
-                                        call.kind == TupleWinKind::kMaxInt ||
-                                        call.kind == TupleWinKind::kMinDouble ||
-                                        call.kind == TupleWinKind::kMaxDouble;
+                const bool is_ext_win = is_jit_ext_kind(call.kind);
                 if (win_jit && (is_dbl_win || is_ext_win) &&
                     ensure_part_col(call.arg_col, col_off,
                                     /*need_vals=*/true)) {
@@ -14864,13 +15361,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                         clear_null_range(ci, p_start, p_end);
                       } else {
                         const WindowExtremumKind ek =
-                            call.kind == TupleWinKind::kMinInt
-                                ? WindowExtremumKind::kMinInt
-                            : call.kind == TupleWinKind::kMaxInt
-                                ? WindowExtremumKind::kMaxInt
-                            : call.kind == TupleWinKind::kMinDouble
-                                ? WindowExtremumKind::kMinDouble
-                                : WindowExtremumKind::kMaxDouble;
+                            to_jit_ext_kind(call.kind);
                         WindowDabaState est;
                         for (size_t r = 0; r < m; r += kChunk) {
                           RETURN_IF_FAIL(ctx->CheckCancelled());
@@ -15041,10 +15532,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             // calls.
             const bool is_dbl_win = call.kind == TupleWinKind::kSumDouble ||
                                     call.kind == TupleWinKind::kAvgDouble;
-            const bool is_ext_win = call.kind == TupleWinKind::kMinInt ||
-                                    call.kind == TupleWinKind::kMaxInt ||
-                                    call.kind == TupleWinKind::kMinDouble ||
-                                    call.kind == TupleWinKind::kMaxDouble;
+            const bool is_ext_win = is_jit_ext_kind(call.kind);
             const bool all_peers = !has_order_keys;
             const bool can_range_jit = all_peers || !peer_boundary.empty();
             if (win_jit && (is_dbl_win || is_ext_win) &&
@@ -15075,14 +15563,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               WindowDoubleState dst;
               dst.exact_sum = &exact_acc;
               WindowDabaState est;
-              const WindowExtremumKind ek =
-                  call.kind == TupleWinKind::kMinInt
-                      ? WindowExtremumKind::kMinInt
-                  : call.kind == TupleWinKind::kMaxInt
-                      ? WindowExtremumKind::kMaxInt
-                  : call.kind == TupleWinKind::kMinDouble
-                      ? WindowExtremumKind::kMinDouble
-                      : WindowExtremumKind::kMaxDouble;
+              const WindowExtremumKind ek = to_jit_ext_kind(call.kind);
               bool oom_j = false;
               auto run_chunk = [&](size_t r0, size_t r1, uint64_t* obp,
                                    uint64_t* onp) noexcept -> bool {
@@ -15341,6 +15822,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           running_groups += ch.peer_groups;
         }
         for (size_t wi = 0; wi < calls.size(); ++wi) {
+          if (total_summary[wi].num_overflow) {
+            return false;
+          }
           if (calls[wi].frame == TupleFrameKind::kWholePartition &&
               calls[wi].kind == TupleWinKind::kSumInt &&
               total_summary[wi].has_val &&

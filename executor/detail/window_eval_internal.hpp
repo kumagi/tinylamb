@@ -22,6 +22,7 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "expression/phys_type.hpp"
 #include "expression/window_function_expression.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
@@ -65,6 +66,82 @@ struct alignas(64) PaddedAtomicBool {
   return Numeric128::FromRaw(static_cast<int64_t>(total >> 64),
                              static_cast<uint64_t>(total), 0)
       .Rescale(Numeric128::kMaxPrecision, 0);
+}
+
+inline constexpr platform::UInt128 kWindowNumericMaxBound = []() constexpr {
+  platform::UInt128 v = 1;
+  for (uint8_t i = 0; i < Numeric128::kMaxPrecision; ++i) {
+    v *= 10;
+  }
+  return v;
+}();
+
+[[nodiscard]] constexpr platform::UInt128 NumericRawBits(int64_t hi,
+                                                         uint64_t lo) noexcept {
+  return (static_cast<platform::UInt128>(static_cast<uint64_t>(hi)) << 64U) |
+         static_cast<platform::UInt128>(lo);
+}
+
+static_assert(kWindowNumericMaxBound ==
+              NumericRawBits(0x4b3b4ca85a86c47aLL, 0x098a224000000000ULL));
+
+[[nodiscard]] constexpr platform::Int128 NumericToInt128(
+    const Numeric128& v) noexcept {
+  return static_cast<platform::Int128>(NumericRawBits(v.RawHi(), v.RawLo()));
+}
+
+[[nodiscard]] constexpr platform::UInt128 NumericAbsUInt128(
+    int64_t hi, uint64_t lo) noexcept {
+  const platform::UInt128 bits = NumericRawBits(hi, lo);
+  return hi < 0 ? (platform::UInt128{0} - bits) : bits;
+}
+
+[[nodiscard]] constexpr Numeric128 NumericFromInt128(platform::Int128 v,
+                                                     uint8_t scale) noexcept {
+  const auto bits = static_cast<platform::UInt128>(v);
+  return Numeric128::FromRaw(static_cast<int64_t>(bits >> 64U),
+                             static_cast<uint64_t>(bits), scale);
+}
+
+[[nodiscard]] constexpr Decimal128Bits Decimal128BitsFromInt128(
+    platform::Int128 v) noexcept {
+  const auto bits = static_cast<platform::UInt128>(v);
+  return {static_cast<uint64_t>(bits), static_cast<int64_t>(bits >> 64U)};
+}
+
+[[nodiscard]] constexpr Numeric128 NumericFromNonNegUInt128(
+    platform::UInt128 mag, uint8_t scale) noexcept {
+  return Numeric128::FromRaw(static_cast<int64_t>(mag >> 64U),
+                             static_cast<uint64_t>(mag), scale);
+}
+
+[[nodiscard]] inline int CompareNumericFast(const Numeric128& lhs,
+                                            const Numeric128& rhs) noexcept {
+  if (lhs.Scale() == rhs.Scale()) {
+    const platform::Int128 lv = NumericToInt128(lhs);
+    const platform::Int128 rv = NumericToInt128(rhs);
+    return lv < rv ? -1 : (lv > rv ? 1 : 0);
+  }
+  return Numeric128::Compare(lhs, rhs);
+}
+
+[[nodiscard]] inline StatusOr<Numeric128> AddNumericFast(
+    const Numeric128& lhs, const Numeric128& rhs) {
+  if (lhs.Scale() == rhs.Scale()) {
+    const platform::Int128 a = NumericToInt128(lhs);
+    const platform::Int128 b = NumericToInt128(rhs);
+    const auto sum_bits =
+        static_cast<platform::UInt128>(a) + static_cast<platform::UInt128>(b);
+    const auto sum = static_cast<platform::Int128>(sum_bits);
+    const bool signed_overflow = ((a ^ sum) & (b ^ sum)) < 0;
+    const auto hi = static_cast<int64_t>(sum_bits >> 64U);
+    const auto lo = static_cast<uint64_t>(sum_bits);
+    if (!signed_overflow &&
+        NumericAbsUInt128(hi, lo) < kWindowNumericMaxBound) {
+      return Numeric128::FromRaw(hi, lo, lhs.Scale());
+    }
+  }
+  return Numeric128::Add(lhs, rhs);
 }
 
 [[nodiscard]] inline uint64_t HashWindowValue(  // NOLINT(misc-no-recursion)

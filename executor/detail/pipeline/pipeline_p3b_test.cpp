@@ -72,6 +72,7 @@
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "type/collation.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -14312,6 +14313,882 @@ TEST(PipelineP3bTest, GraceOpenParallelClampsToSerialWhenGrantExhausted) {
   jc.reset();
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+}
+
+Column MakeNumericCol(
+    std::string_view name, uint8_t precision, uint8_t scale,
+    DeclaredNumericKind kind = DeclaredNumericKind::kNumeric) {
+  Column col(name, ValueType::kNumeric);
+  col.SetDeclaredNumericKind(kind);
+  if (precision > 0 || scale != Column::kUnspecifiedNumericScale) {
+    col.SetNumericParameters(precision, scale);
+  }
+  return col;
+}
+
+bool ExactNumericOrScalarEqual(const Value& a, const Value& b) {
+  if (a.IsNull() || b.IsNull()) {
+    return a.IsNull() && b.IsNull();
+  }
+  if (a.type != b.type) {
+    return false;
+  }
+  if (a.type == ValueType::kNumeric) {
+    const Numeric128 na = a.AsNumeric();
+    const Numeric128 nb = b.AsNumeric();
+    return na.RawHi() == nb.RawHi() && na.RawLo() == nb.RawLo() &&
+           na.Scale() == nb.Scale();
+  }
+  if (a.type == ValueType::kDouble) {
+    const double da = a.AsDouble();
+    const double db = b.AsDouble();
+    return (std::isnan(da) && std::isnan(db)) || da == db;
+  }
+  return a == b;
+}
+
+std::string DescribeValueExact(const Value& v) {
+  if (v.IsNull()) return "NULL";
+  if (v.type == ValueType::kNumeric) {
+    const Numeric128 n = v.AsNumeric();
+    return n.ToString() + "(scale=" + std::to_string(n.Scale()) + ")";
+  }
+  std::ostringstream os;
+  os << v;
+  return os.str();
+}
+
+Expression MakeNumericWindow(
+    std::string fn, std::vector<Expression> args,
+    std::vector<Expression> part_by, std::vector<WindowOrderTerm> order_by,
+    WindowFrameUnit unit = WindowFrameUnit::kDefault,
+    WindowFrameBound start = {.type = WindowFrameBoundType::kUnboundedPreceding,
+                              .offset = nullptr},
+    WindowFrameBound end = {.type = WindowFrameBoundType::kCurrentRow,
+                            .offset = nullptr},
+    bool has_frame = false,
+    WindowFrameExclusion exclusion = WindowFrameExclusion::kNone) {
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = std::move(fn);
+  call->args = std::move(args);
+  call->partition_by = std::move(part_by);
+  call->order_by = std::move(order_by);
+  call->frame_unit = unit;
+  call->frame_start = std::move(start);
+  call->frame_end = std::move(end);
+  call->has_frame = has_frame;
+  call->exclusion = exclusion;
+  return Expression(std::move(call));
+}
+
+TEST(PipelineP3bTest, NumericWindowTupleAndPrefixParity) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_num_win_" + RandomString()));
+  {
+    auto txn = db->BeginContext();
+    const Schema input(
+        "t", {Column("id", ValueType::kInt64), MakeNumericCol("pk_d64", 10, 2),
+              MakeNumericCol("ok_d64", 12, 2),
+              Column("ok_i", ValueType::kInt64), MakeNumericCol("d64", 18, 2),
+              MakeNumericCol("d64_s0", 10, 0), MakeNumericCol("d128", 38, 4),
+              Column("raw_num", ValueType::kNumeric)});
+
+    auto num_val = [](std::string_view s, uint8_t p, uint8_t sc) {
+      return Value::Numeric(Numeric128::Parse(s, p, sc).MoveValue());
+    };
+    const std::array<std::string_view, 8> mixed_raw = {
+        "1.00",    "1.0000", "-1.00", "0",
+        "0.00000", "2.50",   "1.00",  "0.123456789012"};
+    const std::array<uint8_t, 8> mixed_scales = {2, 4, 2, 0, 5, 2, 2, 12};
+
+    std::vector<Row> rows;
+    constexpr size_t kRows = 72;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      const auto id = static_cast<int64_t>(i);
+      const size_t part = i % 4;
+      const Value pk =
+          part == 0
+              ? Value()
+              : num_val(std::to_string(static_cast<int64_t>(part) * 10 - 15) +
+                            ".25",
+                        10, 2);
+      const int64_t peer = static_cast<int64_t>((i / 4) % 5);
+      const Value ok_d = (i % 19 == 0)
+                             ? Value()
+                             : num_val(std::to_string(peer - 2) + ".50", 12, 2);
+      const Value ok_i = (i % 19 == 0) ? Value() : Value(peer);
+      // Partition 3 is all-NULL for value columns to verify empty-value frames.
+      const bool is_null_v = (part == 3) || (i % 7 == 0);
+      const Value d64 =
+          is_null_v
+              ? Value()
+              : (part == 1 ? num_val("9000000000000000.00", 18, 2)
+                           : Value::Numeric(Decimal64ToNumeric(
+                                 ((id * 37) % 101 - 50) * 100 + (id % 99), 2)));
+      const Value d64_s0 =
+          is_null_v ? Value() : Value::Numeric(Decimal64ToNumeric(id - 30, 0));
+      const Value d128 = is_null_v
+                             ? Value()
+                             : num_val(std::to_string(((id * 13) % 17) - 8) +
+                                           "00000000000000000000.1234",
+                                       38, 4);
+      const size_t mi = i % mixed_raw.size();
+      const Value raw_n =
+          is_null_v ? Value() : num_val(mixed_raw[mi], 38, mixed_scales[mi]);
+      rows.emplace_back(
+          Row({Value(id), pk, ok_d, ok_i, d64, d64_s0, d128, raw_n}));
+    }
+
+    const WindowFrameBound unb_prec{
+        .type = WindowFrameBoundType::kUnboundedPreceding, .offset = nullptr};
+    const WindowFrameBound unb_foll{
+        .type = WindowFrameBoundType::kUnboundedFollowing, .offset = nullptr};
+    const WindowFrameBound cur_row{.type = WindowFrameBoundType::kCurrentRow,
+                                   .offset = nullptr};
+    auto off_prec = [](int64_t k) {
+      return WindowFrameBound{.type = WindowFrameBoundType::kOffsetPreceding,
+                              .offset = ConstantValueExp(Value(k))};
+    };
+    auto off_foll = [](int64_t k) {
+      return WindowFrameBound{.type = WindowFrameBoundType::kOffsetFollowing,
+                              .offset = ConstantValueExp(Value(k))};
+    };
+
+    const std::vector<Expression> part_d64{ColumnValueExp("pk_d64")};
+    const std::vector<WindowOrderTerm> ord_d64_asc{
+        {.expression = ColumnValueExp("ok_d64"),
+         .ascending = true,
+         .nulls_first = true}};
+    const std::vector<WindowOrderTerm> ord_d64_desc{
+        {.expression = ColumnValueExp("ok_d64"),
+         .ascending = false,
+         .nulls_first = false}};
+    const std::vector<WindowOrderTerm> ord_i_asc{
+        {.expression = ColumnValueExp("ok_i"),
+         .ascending = true,
+         .nulls_first = true}};
+
+    std::vector<NamedExpression> tuple_outs;
+    std::vector<Column> tuple_out_cols;
+    auto add_out = [&](std::string name, Expression expr, ValueType vt) {
+      tuple_out_cols.emplace_back(ColumnName("", name), vt);
+      tuple_outs.push_back(NamedExpression{std::move(name), std::move(expr)});
+    };
+
+    for (const char* col : {"d64", "d64_s0", "d128", "raw_num"}) {
+      const Expression c = ColumnValueExp(col);
+      const std::string p(col);
+      for (const char* fn : {"SUM", "AVG", "MIN", "MAX"}) {
+        const std::string f(fn);
+        add_out(f + "_" + p + "_whole", MakeNumericWindow(f, {c}, part_d64, {}),
+                ValueType::kNull);
+        add_out(
+            f + "_" + p + "_rows_pref",
+            MakeNumericWindow(f, {c}, part_d64, ord_d64_asc,
+                              WindowFrameUnit::kRows, unb_prec, cur_row, true),
+            ValueType::kNumeric);
+        add_out(
+            f + "_" + p + "_range_pref",
+            MakeNumericWindow(f, {c}, part_d64, ord_d64_desc,
+                              WindowFrameUnit::kRange, unb_prec, cur_row, true),
+            ValueType::kNull);
+        add_out(f + "_" + p + "_rows_slide",
+                MakeNumericWindow(f, {c}, part_d64, ord_i_asc,
+                                  WindowFrameUnit::kRows, off_prec(2),
+                                  off_foll(1), true),
+                ValueType::kNumeric);
+        add_out(f + "_" + p + "_rows_to_foll",
+                MakeNumericWindow(f, {c}, part_d64, ord_i_asc,
+                                  WindowFrameUnit::kRows, unb_prec, off_foll(2),
+                                  true),
+                ValueType::kNumeric);
+        add_out(f + "_" + p + "_rows_suffix",
+                MakeNumericWindow(f, {c}, part_d64, ord_i_asc,
+                                  WindowFrameUnit::kRows, off_prec(2), unb_foll,
+                                  true),
+                ValueType::kNumeric);
+        add_out(f + "_" + p + "_rows_empty",
+                MakeNumericWindow(f, {c}, part_d64, ord_i_asc,
+                                  WindowFrameUnit::kRows, off_foll(2),
+                                  off_foll(1), true),
+                ValueType::kNumeric);
+        add_out(f + "_" + p + "_groups",
+                MakeNumericWindow(f, {c}, part_d64, ord_i_asc,
+                                  WindowFrameUnit::kGroups, off_prec(1),
+                                  off_foll(1), true),
+                ValueType::kNumeric);
+        add_out(
+            f + "_" + p + "_excl_cur",
+            MakeNumericWindow(f, {c}, part_d64, ord_i_asc,
+                              WindowFrameUnit::kRows, off_prec(2), off_foll(2),
+                              true, WindowFrameExclusion::kCurrentRow),
+            ValueType::kNumeric);
+        add_out(f + "_" + p + "_excl_grp",
+                MakeNumericWindow(f, {c}, part_d64, ord_i_asc,
+                                  WindowFrameUnit::kRange, unb_prec, unb_foll,
+                                  true, WindowFrameExclusion::kGroup),
+                ValueType::kNumeric);
+        add_out(
+            f + "_" + p + "_excl_ties",
+            MakeNumericWindow(f, {c}, part_d64, ord_i_asc,
+                              WindowFrameUnit::kGroups, off_prec(1),
+                              off_foll(1), true, WindowFrameExclusion::kTies),
+            ValueType::kNumeric);
+      }
+      add_out("cnt_" + p + "_empty",
+              MakeNumericWindow("COUNT", {c}, part_d64, ord_i_asc,
+                                WindowFrameUnit::kRows, off_foll(2),
+                                off_foll(1), true),
+              ValueType::kInt64);
+      add_out("cnt_" + p + "_slide",
+              MakeNumericWindow("COUNT", {c}, part_d64, ord_i_asc,
+                                WindowFrameUnit::kRows, off_prec(1),
+                                off_foll(1), true),
+              ValueType::kInt64);
+    }
+    add_out("lag_d64",
+            MakeNumericWindow(
+                "LAG",
+                {ColumnValueExp("d64"), ConstantValueExp(Value(int64_t{2})),
+                 ConstantValueExp(num_val("-9.75", 18, 2))},
+                part_d64, ord_d64_asc),
+            ValueType::kNumeric);
+    add_out("lead_d64_null",
+            MakeNumericWindow("LEAD", {ColumnValueExp("d64")}, part_d64,
+                              ord_d64_asc),
+            ValueType::kNull);
+    add_out("lag_d128",
+            MakeNumericWindow(
+                "LAG",
+                {ColumnValueExp("d128"), ConstantValueExp(Value(int64_t{1})),
+                 ConstantValueExp(num_val("123.4567", 38, 4))},
+                part_d64, ord_d64_asc),
+            ValueType::kNumeric);
+    add_out("lead_raw",
+            MakeNumericWindow(
+                "LEAD",
+                {ColumnValueExp("raw_num"), ConstantValueExp(Value(int64_t{3})),
+                 ConstantValueExp(num_val("0.000", 38, 3))},
+                part_d64, ord_d64_asc),
+            ValueType::kNumeric);
+
+    std::vector<const WindowFunctionCallExpression*> ptrs;
+    ptrs.reserve(tuple_outs.size());
+    for (const auto& ne : tuple_outs) {
+      ptrs.push_back(&ne.expression->AsWindowFunctionCallExpression());
+    }
+    std::vector<Row> ref_rows = rows;
+    std::vector<std::vector<Value>> ref_no_coeval;
+    std::vector<std::vector<Value>> ref_coeval;
+    const relational_detail::CteMap empty_ctes;
+    ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+        txn, ptrs, ref_rows, input, nullptr, empty_ctes, &ref_no_coeval,
+        /*enable_coeval=*/false));
+    ref_rows = rows;
+    ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+        txn, ptrs, ref_rows, input, nullptr, empty_ctes, &ref_coeval,
+        /*enable_coeval=*/true));
+
+    // Confirm Dec64 SUM in partition 1 promoted past INT64_MAX into Dec128.
+    ASSERT_TRUE(ref_no_coeval[0][1].IsNumeric());
+    EXPECT_FALSE(FitsDecimal64(ref_no_coeval[0][1].AsNumeric()));
+    EXPECT_EQ(ref_no_coeval[0][1].AsNumeric().Scale(), 2U);
+
+    const size_t n_in = input.ColumnCount();
+    const Schema out_schema = input + Schema("w", tuple_out_cols);
+    auto run_sink = [&](size_t dop, bool always_spill, bool expect_tuple) {
+      SCOPED_TRACE(testing::Message()
+                   << "dop=" << dop << " spill=" << always_spill);
+      const TestKnobsGuard knobs(size_t{64} << 20, always_spill);
+      PipelineContext ctx(&txn, QueryMemoryGrant{}, dop);
+      OocWindowSink sink(input, out_schema, tuple_outs,
+                         /*preserve_input_order=*/true, true, size_t{64} << 20);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      DataChunk chunk(input);
+      for (const Row& r : rows) chunk.Append(r);
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      if (expect_tuple && !always_spill) {
+        EXPECT_NE(std::dynamic_pointer_cast<TupleCollectionSource>(src),
+                  nullptr);
+      }
+      ASSERT_SUCCESS(src->Open(&ctx));
+      std::vector<Row> actual;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(*src, &ctx, &chunk, 19));
+        if (!more) break;
+        for (size_t j = 0; j < chunk.Size(); ++j) {
+          actual.push_back(chunk.RowAt(j));
+        }
+      }
+      src.reset();
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      ASSERT_EQ(actual.size(), kRows);
+      for (size_t r = 0; r < kRows; ++r) {
+        for (size_t c = 0; c < tuple_outs.size(); ++c) {
+          ASSERT_TRUE(ExactNumericOrScalarEqual(actual[r][n_in + c],
+                                                ref_no_coeval[c][r]))
+              << tuple_outs[c].name << " row=" << r
+              << " got=" << DescribeValueExact(actual[r][n_in + c])
+              << " want=" << DescribeValueExact(ref_no_coeval[c][r]);
+          ASSERT_TRUE(
+              ExactNumericOrScalarEqual(ref_coeval[c][r], ref_no_coeval[c][r]))
+              << tuple_outs[c].name << " coeval row=" << r;
+        }
+      }
+    };
+
+    run_sink(/*dop=*/1, /*always_spill=*/false, /*expect_tuple=*/true);
+    run_sink(/*dop=*/4, /*always_spill=*/false, /*expect_tuple=*/true);
+    run_sink(/*dop=*/2, /*always_spill=*/true, /*expect_tuple=*/false);
+
+    // Mismatched-scale LAG default falls back cleanly without wrong scale.
+    const std::vector<NamedExpression> mismatch_outs{
+        {"lag_bad_scale",
+         MakeNumericWindow(
+             "LAG",
+             {ColumnValueExp("d64"), ConstantValueExp(Value(int64_t{1})),
+              ConstantValueExp(num_val("0", 10, 0))},
+             part_d64, ord_d64_asc)}};
+    const Schema mismatch_schema =
+        input + Schema("w", {Column("lag_bad_scale", ValueType::kNumeric)});
+    const WindowFunctionCallExpression* mp =
+        &mismatch_outs[0].expression->AsWindowFunctionCallExpression();
+    std::vector<std::vector<Value>> mismatch_ref;
+    ref_rows = rows;
+    ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+        txn, {mp}, ref_rows, input, nullptr, empty_ctes, &mismatch_ref, false));
+    PipelineContext ctx(&txn, QueryMemoryGrant{}, 1);
+    OocWindowSink msink(input, mismatch_schema, mismatch_outs, true, true,
+                        size_t{64} << 20);
+    ASSERT_SUCCESS(msink.Init(&ctx, 1));
+    DataChunk chunk(input);
+    for (const Row& r : rows) chunk.Append(r);
+    ASSERT_SUCCESS(TestConsumeChunk(msink, &ctx, 0, chunk));
+    ASSERT_SUCCESS(msink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, msrc,
+                          msink.Finalize(&ctx));
+    ASSERT_SUCCESS(msrc->Open(&ctx));
+    size_t seen = 0;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*msrc, &ctx, &chunk, 32));
+      if (!more) break;
+      for (size_t j = 0; j < chunk.Size(); ++j, ++seen) {
+        ASSERT_TRUE(ExactNumericOrScalarEqual(chunk.RowAt(j)[n_in],
+                                              mismatch_ref[0][seen]));
+      }
+    }
+    msrc.reset();
+    EXPECT_EQ(seen, kRows);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, NumericWindowSinglePartitionMatchesAggregateOverFrame) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_num_oracle_" + RandomString()));
+  {
+    auto txn = db->BeginContext();
+    const Schema input(
+        "t", {Column("k", ValueType::kInt64), MakeNumericCol("d64", 18, 2),
+              MakeNumericCol("d128", 38, 4),
+              Column("raw_num", ValueType::kNumeric)});
+    auto num_val = [](std::string_view s, uint8_t p, uint8_t sc) {
+      return Value::Numeric(Numeric128::Parse(s, p, sc).MoveValue());
+    };
+    const std::vector<Row> rows{
+        Row({Value(int64_t{1}), num_val("1.25", 18, 2),
+             num_val("10.0001", 38, 4), num_val("2.0", 38, 1)}),
+        Row({Value(int64_t{1}), Value(), Value(), Value()}),
+        Row({Value(int64_t{1}), num_val("-1.25", 18, 2),
+             num_val("10.0001", 38, 4), num_val("2.000", 38, 3)}),
+        Row({Value(int64_t{2}), num_val("0.00", 18, 2),
+             num_val("-5.5000", 38, 4), num_val("0.00", 38, 2)}),
+        Row({Value(int64_t{2}), num_val("3.50", 18, 2),
+             num_val("20.2500", 38, 4), num_val("0.123456789012", 38, 12)}),
+        Row({Value(int64_t{4}), Value(), Value(), Value()}),
+        Row({Value(int64_t{5}), num_val("-7.00", 18, 2),
+             num_val("-1.0001", 38, 4), num_val("-2.0", 38, 1)}),
+    };
+    const size_t m = rows.size();
+    const std::vector<size_t> peer_end = {2, 2, 2, 4, 4, 5, 6};
+    const std::vector<WindowOrderTerm> ord{{.expression = ColumnValueExp("k"),
+                                            .ascending = true,
+                                            .nulls_first = true}};
+    const WindowFrameBound unb_prec{
+        .type = WindowFrameBoundType::kUnboundedPreceding, .offset = nullptr};
+    const WindowFrameBound unb_foll{
+        .type = WindowFrameBoundType::kUnboundedFollowing, .offset = nullptr};
+    const WindowFrameBound cur_row{.type = WindowFrameBoundType::kCurrentRow,
+                                   .offset = nullptr};
+    auto off_p = [](int64_t k) {
+      return WindowFrameBound{.type = WindowFrameBoundType::kOffsetPreceding,
+                              .offset = ConstantValueExp(Value(k))};
+    };
+    auto off_f = [](int64_t k) {
+      return WindowFrameBound{.type = WindowFrameBoundType::kOffsetFollowing,
+                              .offset = ConstantValueExp(Value(k))};
+    };
+
+    for (const char* col : {"d64", "d128", "raw_num"}) {
+      for (const char* fn : {"SUM", "AVG", "MIN", "MAX"}) {
+        struct Case {
+          const char* name;
+          Expression expr;
+          std::function<std::pair<size_t, size_t>(size_t)> bounds;
+        };
+        const std::vector<Case> cases{
+            {"whole",
+             MakeNumericWindow(fn, {ColumnValueExp(col)}, {}, ord,
+                               WindowFrameUnit::kRows, unb_prec, unb_foll,
+                               true),
+             [&](size_t) { return std::pair{size_t{0}, m - 1}; }},
+            {"rows_pref",
+             MakeNumericWindow(fn, {ColumnValueExp(col)}, {}, ord,
+                               WindowFrameUnit::kRows, unb_prec, cur_row, true),
+             [](size_t r) { return std::pair{size_t{0}, r}; }},
+            {"range_pref",
+             MakeNumericWindow(fn, {ColumnValueExp(col)}, {}, ord,
+                               WindowFrameUnit::kRange, unb_prec, cur_row,
+                               true),
+             [&](size_t r) { return std::pair{size_t{0}, peer_end[r]}; }},
+            {"rows_slide",
+             MakeNumericWindow(fn, {ColumnValueExp(col)}, {}, ord,
+                               WindowFrameUnit::kRows, off_p(1), off_f(2),
+                               true),
+             [&](size_t r) {
+               return std::pair{r > 0 ? r - 1 : size_t{0},
+                                std::min(m - 1, r + 2)};
+             }},
+            {"rows_suffix_excl_ties",
+             MakeNumericWindow(fn, {ColumnValueExp(col)}, {}, ord,
+                               WindowFrameUnit::kRows, off_p(2), unb_foll, true,
+                               WindowFrameExclusion::kTies),
+             [&](size_t r) {
+               return std::pair{r > 2 ? r - 2 : size_t{0}, m - 1};
+             }},
+            {"range_offset",
+             MakeNumericWindow(fn, {ColumnValueExp(col)}, {}, ord,
+                               WindowFrameUnit::kRange, off_p(1), off_f(1),
+                               true),
+             [&](size_t r) {
+               const int64_t kv = rows[r][0].AsInt64();
+               size_t lo = 0;
+               while (lo < m && rows[lo][0].AsInt64() < kv - 1) ++lo;
+               size_t hi = m - 1;
+               while (hi > 0 && rows[hi][0].AsInt64() > kv + 1) --hi;
+               return std::pair{lo, hi};
+             }},
+        };
+        for (const Case& c : cases) {
+          SCOPED_TRACE(testing::Message() << col << " " << fn << " " << c.name);
+          const auto& wf = c.expr->AsWindowFunctionCallExpression();
+          std::vector<Row> copy = rows;
+          std::vector<Value> eval_out;
+          const relational_detail::CteMap empty_ctes;
+          ASSERT_SUCCESS(relational_detail::ComputeOneWindow(
+              txn, wf, copy, input, nullptr, empty_ctes, &eval_out));
+
+          const Schema out_s =
+              input + Schema("w", {Column("r", ValueType::kNumeric)});
+          PipelineContext ctx(&txn, QueryMemoryGrant{}, 1);
+          OocWindowSink sink(input, out_s, {{"r", c.expr}}, true, true,
+                             size_t{64} << 20);
+          ASSERT_SUCCESS(sink.Init(&ctx, 1));
+          DataChunk chunk(input);
+          for (const Row& row : rows) chunk.Append(row);
+          ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+          ASSERT_SUCCESS(sink.Combine(&ctx));
+          ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                                sink.Finalize(&ctx));
+          ASSERT_SUCCESS(src->Open(&ctx));
+          ASSIGN_OR_ASSERT_FAIL(bool, got_batch,
+                                TestNextChunk(*src, &ctx, &chunk, 64));
+          ASSERT_TRUE(got_batch);
+          ASSERT_EQ(chunk.Size(), m);
+          for (size_t r = 0; r < m; ++r) {
+            const auto [lo, hi] = c.bounds(r);
+            ASSIGN_OR_ASSERT_FAIL(
+                Value, oracle,
+                relational_detail::ComputeWindowSingleRowFrame(
+                    txn, wf, rows, input, lo, hi, r));
+            ASSERT_TRUE(ExactNumericOrScalarEqual(eval_out[r], oracle))
+                << "eval row=" << r
+                << " got=" << DescribeValueExact(eval_out[r])
+                << " want=" << DescribeValueExact(oracle);
+            ASSERT_TRUE(ExactNumericOrScalarEqual(
+                chunk.RowAt(r)[input.ColumnCount()], oracle))
+                << "sink row=" << r << " got="
+                << DescribeValueExact(chunk.RowAt(r)[input.ColumnCount()])
+                << " want=" << DescribeValueExact(oracle);
+          }
+          src.reset();
+          EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+        }
+      }
+    }
+  }
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, NumericWindowLargeSinglePartitionAndSlidingTree) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_num_large_" + RandomString()));
+  {
+    auto txn = db->BeginContext();
+    const Schema input(
+        "t", {Column("k", ValueType::kInt64), MakeNumericCol("d64", 18, 2),
+              MakeNumericCol("d128", 38, 4)});
+    constexpr size_t kRows = 4200;
+    std::vector<Row> rows;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      const auto id = static_cast<int64_t>(i);
+      const bool nl = (i % 17 == 0);
+      const Value d64 =
+          nl ? Value()
+             : Value::Numeric(Decimal64ToNumeric((id % 23 - 11) * 100 + 25, 2));
+      const Value d128 =
+          nl ? Value()
+             : Value::Numeric(Decimal64ToNumeric((id % 19 - 9) * 10000 + 5, 4));
+      rows.emplace_back(Row({Value(id / 3), d64, d128}));
+    }
+
+    const std::vector<WindowOrderTerm> ord{{.expression = ColumnValueExp("k"),
+                                            .ascending = true,
+                                            .nulls_first = true}};
+    const WindowFrameBound unb_prec{
+        .type = WindowFrameBoundType::kUnboundedPreceding, .offset = nullptr};
+    const WindowFrameBound unb_foll{
+        .type = WindowFrameBoundType::kUnboundedFollowing, .offset = nullptr};
+    const WindowFrameBound cur_row{.type = WindowFrameBoundType::kCurrentRow,
+                                   .offset = nullptr};
+    const WindowFrameBound p3{.type = WindowFrameBoundType::kOffsetPreceding,
+                              .offset = ConstantValueExp(Value(int64_t{3}))};
+    const WindowFrameBound f2{.type = WindowFrameBoundType::kOffsetFollowing,
+                              .offset = ConstantValueExp(Value(int64_t{2}))};
+
+    const std::vector<NamedExpression> outs{
+        {"s64",
+         MakeNumericWindow("SUM", {ColumnValueExp("d64")}, {}, ord,
+                           WindowFrameUnit::kRows, unb_prec, cur_row, true)},
+        {"a64",
+         MakeNumericWindow("AVG", {ColumnValueExp("d64")}, {}, ord,
+                           WindowFrameUnit::kRange, unb_prec, cur_row, true)},
+        {"m64", MakeNumericWindow("MAX", {ColumnValueExp("d64")}, {}, {})},
+        {"s128_sl", MakeNumericWindow("SUM", {ColumnValueExp("d128")}, {}, ord,
+                                      WindowFrameUnit::kRows, p3, f2, true)},
+        {"min128_ex",
+         MakeNumericWindow("MIN", {ColumnValueExp("d128")}, {}, ord,
+                           WindowFrameUnit::kRows, p3, f2, true,
+                           WindowFrameExclusion::kCurrentRow)},
+        {"a128_w",
+         MakeNumericWindow("AVG", {ColumnValueExp("d128")}, {}, ord,
+                           WindowFrameUnit::kRows, unb_prec, unb_foll, true)},
+        {"lag128", MakeNumericWindow("LAG", {ColumnValueExp("d128")}, {}, ord)},
+    };
+    const Schema out_schema =
+        input + Schema("w", {Column("s64", ValueType::kNumeric),
+                             Column("a64", ValueType::kNumeric),
+                             Column("m64", ValueType::kNumeric),
+                             Column("s128_sl", ValueType::kNumeric),
+                             Column("min128_ex", ValueType::kNumeric),
+                             Column("a128_w", ValueType::kNumeric),
+                             Column("lag128", ValueType::kNumeric)});
+
+    std::vector<const WindowFunctionCallExpression*> ptrs;
+    for (const auto& ne : outs) {
+      ptrs.push_back(&ne.expression->AsWindowFunctionCallExpression());
+    }
+    ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+    mb.ResetForTest(128ULL << 20, 128ULL << 20, 16ULL << 20, false);
+    const ScopeExit reset_mb([&]() {
+      mb.ResetTestKnobs();
+      mb.ResetForTest(0);
+    });
+    QueryMemoryCoordinator coord(&mb);
+    std::vector<std::vector<Value>> ref_cols;
+    {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            coord.AcquireGrant(64ULL << 20, 16ULL << 20));
+      OocQueryScope scope(nullptr, &grant);
+      std::vector<Row> ref_rows = rows;
+      const relational_detail::CteMap empty_ctes;
+      ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+          txn, ptrs, ref_rows, input, nullptr, empty_ctes, &ref_cols, false));
+      EXPECT_EQ(grant.UsedBytes(), 0U);
+    }
+
+    for (size_t dop : {size_t{1}, size_t{4}}) {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                            coord.AcquireGrant(64ULL << 20, 16ULL << 20));
+      PipelineContext ctx(&txn, std::move(g), dop);
+      OocWindowSink sink(input, out_schema, outs, true, true, size_t{64} << 20);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      DataChunk chunk(input);
+      for (size_t i = 0; i < kRows; ++i) {
+        chunk.Append(rows[i]);
+        if (chunk.Size() == kDefaultVectorSize || i + 1 == kRows) {
+          ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+          chunk.Reset(input, kDefaultVectorSize);
+        }
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      EXPECT_NE(std::dynamic_pointer_cast<TupleCollectionSource>(src), nullptr);
+      ASSERT_SUCCESS(src->Open(&ctx));
+      size_t idx = 0;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(*src, &ctx, &chunk, 257));
+        if (!more) break;
+        for (size_t j = 0; j < chunk.Size(); ++j, ++idx) {
+          const Row r = chunk.RowAt(j);
+          for (size_t c = 0; c < outs.size(); ++c) {
+            ASSERT_TRUE(ExactNumericOrScalarEqual(r[input.ColumnCount() + c],
+                                                  ref_cols[c][idx]))
+                << "dop=" << dop << " col=" << outs[c].name << " row=" << idx;
+          }
+        }
+      }
+      src.reset();
+      EXPECT_EQ(idx, kRows);
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    }
+  }
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, NumericWindowOverflowAndFallbackParity) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_num_ovf_" + RandomString()));
+  {
+    auto txn = db->BeginContext();
+    auto num_val = [](std::string_view s, uint8_t p, uint8_t sc) {
+      return Value::Numeric(Numeric128::Parse(s, p, sc).MoveValue());
+    };
+    const std::string pos_6e37 = "6" + std::string(37, '0');
+    const std::string neg_6e37 = "-" + pos_6e37;
+    const std::string max_38 = std::string(38, '9');
+    const std::string min_38 = "-" + max_38;
+
+    const Schema d128_schema(
+        "t", {Column("k", ValueType::kInt64), MakeNumericCol("v", 38, 0)});
+    const Schema d128_s2_schema(
+        "t", {Column("k", ValueType::kInt64), MakeNumericCol("v", 38, 2)});
+    const Schema raw_schema("t", {Column("k", ValueType::kInt64),
+                                  Column("v", ValueType::kNumeric)});
+    const std::vector<WindowOrderTerm> ord{{.expression = ColumnValueExp("k"),
+                                            .ascending = true,
+                                            .nulls_first = true}};
+    const WindowFrameBound unb_prec{
+        .type = WindowFrameBoundType::kUnboundedPreceding, .offset = nullptr};
+    const WindowFrameBound unb_foll{
+        .type = WindowFrameBoundType::kUnboundedFollowing, .offset = nullptr};
+    const WindowFrameBound cur_row{.type = WindowFrameBoundType::kCurrentRow,
+                                   .offset = nullptr};
+    const WindowFrameBound f2{.type = WindowFrameBoundType::kOffsetFollowing,
+                              .offset = ConstantValueExp(Value(int64_t{2}))};
+
+    auto run_eval = [&](const Schema& s, const std::vector<Row>& rows,
+                        const Expression& expr, size_t dop,
+                        bool expect_tuple_on_ok,
+                        std::vector<Value>* out_vals) -> Status {
+      const Schema os = s + Schema("w", {Column("r", ValueType::kNumeric)});
+      PipelineContext ctx(&txn, QueryMemoryGrant{}, dop);
+      const Status status = [&]() -> Status {
+        OocWindowSink sink(s, os, {{"r", expr}}, true, true, size_t{64} << 20);
+        RETURN_IF_FAIL(sink.Init(&ctx, 1));
+        DataChunk chunk(s);
+        for (const Row& r : rows) chunk.Append(r);
+        RETURN_IF_FAIL(TestConsumeChunk(sink, &ctx, 0, chunk));
+        RETURN_IF_FAIL(sink.Combine(&ctx));
+        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                         sink.Finalize(&ctx));
+        if (expect_tuple_on_ok) {
+          EXPECT_NE(std::dynamic_pointer_cast<TupleCollectionSource>(src),
+                    nullptr);
+        }
+        RETURN_IF_FAIL(src->Open(&ctx));
+        out_vals->clear();
+        for (;;) {
+          ASSIGN_OR_RETURN(bool, got_more,
+                           TestNextChunk(*src, &ctx, &chunk, 64));
+          if (!got_more) break;
+          for (size_t j = 0; j < chunk.Size(); ++j) {
+            out_vals->push_back(chunk.RowAt(j)[s.ColumnCount()]);
+          }
+        }
+        return Status::kSuccess;
+      }();
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      return status;
+    };
+
+    const std::vector<Row> inter_ovf{
+        Row({Value(int64_t{1}), num_val(pos_6e37, 38, 0)}),
+        Row({Value(int64_t{1}), num_val(pos_6e37, 38, 0)}),
+        Row({Value(int64_t{1}), num_val(neg_6e37, 38, 0)}),
+    };
+    const std::vector<Row> safe_cancel{
+        Row({Value(int64_t{1}), num_val(neg_6e37, 38, 0)}),
+        Row({Value(int64_t{2}), num_val(pos_6e37, 38, 0)}),
+        Row({Value(int64_t{3}), num_val(pos_6e37, 38, 0)}),
+        Row({Value(int64_t{4}), num_val(neg_6e37, 38, 0)}),
+    };
+    const std::vector<Row> avg_rescale_ovf{
+        Row({Value(int64_t{1}),
+             num_val("9" + std::string(35, '0') + ".00", 38, 2)}),
+    };
+    const std::vector<Row> mixed_scale_ovf{
+        Row({Value(int64_t{1}), num_val("1" + std::string(37, '0'), 38, 0)}),
+        Row({Value(int64_t{2}), num_val("0.1", 38, 1)}),
+    };
+    const std::vector<Row> extrema_big{
+        Row({Value(int64_t{1}), num_val(max_38, 38, 0)}),
+        Row({Value(int64_t{2}), num_val(min_38, 38, 0)}),
+        Row({Value(int64_t{3}), num_val(max_38, 38, 0)}),
+    };
+
+    std::vector<Value> got;
+    for (const Expression& expr : {
+             MakeNumericWindow("SUM", {ColumnValueExp("v")}, {}, {}),
+             MakeNumericWindow("AVG", {ColumnValueExp("v")}, {}, {}),
+             MakeNumericWindow("SUM", {ColumnValueExp("v")}, {}, ord,
+                               WindowFrameUnit::kRange, unb_prec, cur_row,
+                               true),
+             MakeNumericWindow("SUM", {ColumnValueExp("v")}, {}, ord,
+                               WindowFrameUnit::kRows, cur_row, f2, true),
+         }) {
+      EXPECT_EQ(
+          run_eval(d128_schema, inter_ovf, expr, 1, false, &got).GetCode(),
+          StatusCode::kInvalidArgument);
+      EXPECT_EQ(
+          run_eval(d128_schema, inter_ovf, expr, 4, false, &got).GetCode(),
+          StatusCode::kInvalidArgument);
+    }
+
+    const Expression sum_rows_pref =
+        MakeNumericWindow("SUM", {ColumnValueExp("v")}, {}, ord,
+                          WindowFrameUnit::kRows, unb_prec, cur_row, true);
+    ASSERT_SUCCESS(
+        run_eval(d128_schema, safe_cancel, sum_rows_pref, 2, false, &got));
+    ASSERT_EQ(got.size(), 4U);
+    EXPECT_TRUE(ExactNumericOrScalarEqual(got[0], num_val(neg_6e37, 38, 0)));
+    EXPECT_TRUE(ExactNumericOrScalarEqual(got[1], num_val("0", 38, 0)));
+    EXPECT_TRUE(ExactNumericOrScalarEqual(got[2], num_val(pos_6e37, 38, 0)));
+    EXPECT_TRUE(ExactNumericOrScalarEqual(got[3], num_val("0", 38, 0)));
+
+    EXPECT_EQ(run_eval(d128_s2_schema, avg_rescale_ovf,
+                       MakeNumericWindow("AVG", {ColumnValueExp("v")}, {}, ord,
+                                         WindowFrameUnit::kRows, unb_prec,
+                                         cur_row, true),
+                       1, false, &got)
+                  .GetCode(),
+              StatusCode::kInvalidArgument);
+    EXPECT_EQ(
+        run_eval(raw_schema, mixed_scale_ovf, sum_rows_pref, 1, false, &got)
+            .GetCode(),
+        StatusCode::kInvalidArgument);
+
+    const Expression max_whole =
+        MakeNumericWindow("MAX", {ColumnValueExp("v")}, {}, ord,
+                          WindowFrameUnit::kRows, unb_prec, unb_foll, true);
+    ASSERT_SUCCESS(
+        run_eval(d128_schema, extrema_big, max_whole, 2, true, &got));
+    ASSERT_EQ(got.size(), 3U);
+    EXPECT_TRUE(ExactNumericOrScalarEqual(got[0], num_val(max_38, 38, 0)));
+
+    // Tight-grant denial on Dec128 output falls back without leaking bytes.
+    {
+      ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+      mb.ResetForTest(64ULL << 20, 64ULL << 20, 2ULL << 20, false);
+      const ScopeExit reset_mb([&]() {
+        mb.ResetTestKnobs();
+        mb.ResetForTest(0);
+      });
+      QueryMemoryCoordinator coord(&mb);
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            coord.AcquireGrant(1ULL << 20, 512ULL << 10));
+      PipelineContext ctx(&txn, std::move(grant), 2);
+      QueryMemoryGrant::LocalBatchCache blocker(&ctx.grant, 0);
+      {
+        const Schema os =
+            d128_schema + Schema("w", {Column("r", ValueType::kNumeric)});
+        OocWindowSink sink(d128_schema, os, {{"r", sum_rows_pref}}, true, true,
+                           size_t{1} << 20);
+        ASSERT_SUCCESS(sink.Init(&ctx, 1));
+        DataChunk chunk(d128_schema);
+        for (int64_t i = 0; i < 64; ++i) {
+          chunk.Append(Row({Value(i), num_val("1", 38, 0)}));
+        }
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+        ASSERT_SUCCESS(sink.Combine(&ctx));
+        ASSERT_TRUE(
+            blocker.Reserve(ctx.grant.GrantedBytes() - ctx.grant.UsedBytes()));
+        auto fin = sink.Finalize(&ctx);
+        if (fin.HasValue()) {
+          EXPECT_EQ(
+              std::dynamic_pointer_cast<TupleCollectionSource>(fin.Value()),
+              nullptr);
+          fin.Value().reset();
+        } else {
+          EXPECT_EQ(fin.GetStatus().GetCode(),
+                    StatusCode::kMemoryLimitExceeded);
+        }
+      }
+      blocker.ReleaseAll();
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    }
+
+    // kNull-declared schema column with kNumeric and mixed kNumeric+kDouble.
+    const Schema null_schema(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kNull)});
+    std::vector<Row> mixed_rows{
+        Row({Value(int64_t{1}), num_val("1.50", 10, 2)}),
+        Row({Value(int64_t{2}), Value(2.25)}),
+    };
+    std::vector<Value> mixed_out;
+    const relational_detail::CteMap empty_ctes;
+    ASSERT_SUCCESS(relational_detail::ComputeOneWindow(
+        txn, sum_rows_pref->AsWindowFunctionCallExpression(), mixed_rows,
+        null_schema, nullptr, empty_ctes, &mixed_out));
+    ASSERT_EQ(mixed_out.size(), 2U);
+    EXPECT_TRUE(
+        ExactNumericOrScalarEqual(mixed_out[0], num_val("1.50", 10, 2)));
+    EXPECT_TRUE(ExactNumericOrScalarEqual(mixed_out[1], Value(3.75)));
+
+    // ORDER BY Dec128 falls back out of tuple sort and runs O(m) prefix.
+    const Schema ord128_schema(
+        "t", {MakeNumericCol("ok", 38, 2), MakeNumericCol("v", 18, 2)});
+    const std::vector<Row> ord128_rows{
+        Row({num_val("20000000000000000000.00", 38, 2),
+             num_val("5.00", 18, 2)}),
+        Row({num_val("10000000000000000000.00", 38, 2),
+             num_val("2.00", 18, 2)}),
+        Row({num_val("20000000000000000000.00", 38, 2),
+             num_val("3.00", 18, 2)}),
+    };
+    const Expression ord128_sum =
+        MakeNumericWindow("SUM", {ColumnValueExp("v")}, {},
+                          {{.expression = ColumnValueExp("ok"),
+                            .ascending = true,
+                            .nulls_first = true}},
+                          WindowFrameUnit::kRange, unb_prec, cur_row, true);
+    ASSERT_SUCCESS(
+        run_eval(ord128_schema, ord128_rows, ord128_sum, 1, false, &got));
+    ASSERT_EQ(got.size(), 3U);
+    EXPECT_TRUE(ExactNumericOrScalarEqual(got[0], num_val("10.00", 38, 2)));
+    EXPECT_TRUE(ExactNumericOrScalarEqual(got[1], num_val("2.00", 38, 2)));
+    EXPECT_TRUE(ExactNumericOrScalarEqual(got[2], num_val("10.00", 38, 2)));
+  }
+  db->DeleteAll();
 }
 
 }  // namespace
