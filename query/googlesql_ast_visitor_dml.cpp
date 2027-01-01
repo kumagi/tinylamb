@@ -9,6 +9,7 @@
 #include "common/constants.hpp"
 #include "common/set_operation.hpp"
 #include "common/value_type.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -38,6 +39,13 @@
 #include "type/vector.hpp"
 
 namespace tinylamb::ast_visitor_detail {
+
+struct LatticeTypeEnv;
+bool TryBuildGroupingSetLattice(
+    SelectStatement& stmt, const std::vector<Expression>& keys,
+    const std::vector<std::vector<size_t>>& index_sets,
+    const LatticeTypeEnv& type_env);
+
 namespace {
 
 using Node = GoogleSqlAstNode;
@@ -182,15 +190,15 @@ Status RewriteGroupingSetBranchStmt(SelectStatement& branch,
   const bool windowed = window_inputs != nullptr;
   NamedVec out;
   out.reserve(src_list.size() + (windowed ? window_inputs->size() : 0));
-  for (const NamedExpression& item : src_list) {
-    const string out_name = windowed ? BranchCol(out.size()) : item.name;
+  for (size_t j = 0; j < src_list.size(); ++j) {
+    const NamedExpression& item = src_list[j];
+    const string out_name = windowed ? BranchCol(j) : item.name;
     if (!item.expression) {
       out.push_back(windowed ? NamedExpression(out_name, item.expression)
                              : item);
       continue;
     }
     if (windowed && HasWindowCall(item.expression)) {
-      out.emplace_back(out_name, ConstantValueExp(Value()));
       continue;
     }
     const string text = item.expression->ToString();
@@ -218,6 +226,9 @@ Status RewriteGroupingSetBranchStmt(SelectStatement& branch,
       ASSIGN_OR_RETURN(Expression, rw,
                        RewriteGroupingSetBranch((*window_inputs)[i], ctx));
       out.emplace_back(HiddenCol(i), std::move(rw));
+    }
+    if (out.empty()) {
+      out.emplace_back(BranchCol(0), ConstantValueExp(Value(int64_t{0})));
     }
   }
   branch.SetSelectList(std::move(out));
@@ -287,15 +298,44 @@ void LiftGroupingInput(const SelectPtr& stmt, size_t count) {
   }
 }
 
+bool HasAliasedGroupingKey(const NamedVec& select_list, const ExprVec& keys) {
+  for (const NamedExpression& item : select_list) {
+    if (!item.expression || item.name.empty()) {
+      continue;
+    }
+    const string lname = Lower(item.name);
+    for (const Expression& k : keys) {
+      if (k && k->Type() == TypeTag::kColumnValue &&
+          k->AsColumnValue().GetColumnName().schema.empty() &&
+          Lower(k->AsColumnValue().GetColumnName().name) == lname &&
+          item.expression->ToString() != k->ToString()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
-    const SelectPtr& stmt, const std::vector<ExprVec>& sets) {
+    const SelectPtr& stmt, const std::vector<ExprVec>& sets,
+    const LatticeTypeEnv* type_env = nullptr,
+    const ExprVec* lattice_keys = nullptr,
+    const std::vector<std::vector<size_t>>* lattice_index_sets = nullptr,
+    bool require_lattice = false) {
   const string alias = "$grouping_sets_window";
+  const NamedVec orig_select = stmt->SelectList();
   std::vector<const WindowFunctionCallExpression*> window_calls;
-  for (const NamedExpression& item : stmt->SelectList()) {
+  for (const NamedExpression& item : orig_select) {
     CollectWindowCalls(item.expression, &window_calls);
   }
+  const bool has_windows = !window_calls.empty();
+  const auto is_valid_ordinal = [&](const SelectStatement::OrderByTerm& term) {
+    return term.ordinal_resolved && term.resolved_ordinal >= 1 &&
+           term.resolved_ordinal <= orig_select.size() &&
+           orig_select[term.resolved_ordinal - 1].expression != nullptr;
+  };
   for (const auto& term : stmt->OrderBy()) {
-    if (HasWindowCall(term.expression)) {
+    if (!is_valid_ordinal(term) && HasWindowCall(term.expression)) {
       return AstStatus(
           "window functions in ORDER BY with GROUPING SETS / ROLLUP / CUBE "
           "are not supported; reference the select-list alias instead");
@@ -336,26 +376,32 @@ StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
     }
   }
 
-  const auto& base_list = stmt->SelectList();
-  std::unordered_map<string, size_t> by_name, by_text;
-  StrSet window_names;
-  for (size_t j = 0; j < base_list.size(); ++j) {
-    const NamedExpression& item = base_list[j];
-    if (!item.name.empty()) {
-      by_name.emplace(Lower(item.name), j);
-    } else if (item.expression &&
-               item.expression->Type() == TypeTag::kColumnValue &&
-               item.expression->AsColumnValue()
-                   .GetColumnName()
-                   .schema.empty()) {
-      by_name.emplace(
-          Lower(item.expression->AsColumnValue().GetColumnName().name), j);
+  std::unordered_map<string, size_t> name_counts;
+  for (const NamedExpression& item : orig_select) {
+    if (const string out_name = ProjectionOutputName(item); !out_name.empty()) {
+      ++name_counts[Lower(out_name)];
     }
-    if (item.expression) {
-      by_text.emplace(item.expression->ToString(), j);
-      if (!item.name.empty() && HasWindowCall(item.expression)) {
+  }
+  std::unordered_map<string, size_t> by_name, by_text, by_lower_col;
+  StrSet window_names;
+  for (size_t j = 0; j < orig_select.size(); ++j) {
+    const NamedExpression& item = orig_select[j];
+    if (item.expression && HasWindowCall(item.expression)) {
+      if (!item.name.empty() && name_counts[Lower(item.name)] == 1) {
         window_names.insert(Lower(item.name));
       }
+      continue;
+    }
+    if (const string out_name = ProjectionOutputName(item);
+        !out_name.empty() && name_counts[Lower(out_name)] == 1) {
+      by_name.emplace(Lower(out_name), j);
+    }
+    if (item.expression) {
+      const string txt = item.expression->ToString();
+      if (item.expression->Type() == TypeTag::kColumnValue) {
+        by_lower_col.emplace(Lower(txt), j);
+      }
+      by_text.emplace(txt, j);
     }
   }
   const std::function<StatusOr<Expression>(const Expression&)> rebind =
@@ -370,6 +416,9 @@ StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
             it != by_name.end()) {
           return ColumnValueExp(ColumnName(alias, BranchCol(it->second)));
         }
+      } else if (const auto it = by_lower_col.find(Lower(e->ToString()));
+                 it != by_lower_col.end()) {
+        return ColumnValueExp(ColumnName(alias, BranchCol(it->second)));
       }
       return e;
     }
@@ -379,15 +428,31 @@ StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
   std::vector<SelectStatement::OrderByTerm> wrapper_terms;
   wrapper_terms.reserve(stmt->OrderBy().size());
   for (SelectStatement::OrderByTerm term : stmt->OrderBy()) {
-    const Expression& te = term.expression;
+    const Expression te = term.expression;
+    if (is_valid_ordinal(term)) {
+      const size_t idx = term.resolved_ordinal - 1;
+      const Expression& target = orig_select[idx].expression;
+      if (HasWindowCall(target)) {
+        ASSIGN_OR_RETURN(Expression, rw,
+                         RewireWindowInputs(target, alias, hidden));
+        term.expression = ReapplyCollation(std::move(rw), te);
+      } else {
+        term.expression = ReapplyCollation(
+            ColumnValueExp(ColumnName(alias, BranchCol(idx))), te);
+      }
+      wrapper_terms.push_back(std::move(term));
+      continue;
+    }
     const bool bare_win =
         te && te->Type() == TypeTag::kColumnValue &&
         te->AsColumnValue().GetColumnName().schema.empty() &&
         window_names.contains(Lower(te->AsColumnValue().GetColumnName().name));
-    if ((te && te->Type() == TypeTag::kConstantValue) || bare_win) {
+    if (!te || te->Type() == TypeTag::kConstantValue || bare_win) {
       wrapper_terms.push_back(std::move(term));
       continue;
     }
+    term.ordinal_resolved = false;
+    term.resolved_ordinal = 0;
     if (ContainsGroupingCall(te)) {
       RETURN_IF_FAIL(add_input(te));
       term.expression =
@@ -400,29 +465,76 @@ StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
       } else if (OnlyReferencesWrapperColumns(rb, alias)) {
         term.expression = std::move(rb);
       } else {
-        RETURN_IF_FAIL(add_input(rb));
+        // Use the un-rebound expression `te` so partially substituted wrapper
+        // references never leak into the inner grouping query.
+        RETURN_IF_FAIL(add_input(te));
         term.expression =
-            ColumnValueExp(ColumnName(alias, hidden.at(rb->ToString())));
+            ColumnValueExp(ColumnName(alias, hidden.at(te->ToString())));
       }
     }
     wrapper_terms.push_back(std::move(term));
   }
 
-  const GroupingSetKeyTexts key_texts(sets);
-  // Snapshot before mutating *stmt.
-  LiftGroupingInput(stmt, sets.size());
-  const SelectStatement
-      base =  // NOLINT(performance-unnecessary-copy-initialization)
-      *stmt;
-  RETURN_IF_FAIL(
-      ExpandGroupingSetBranches(*stmt, base, sets, key_texts, &window_inputs));
+  const std::optional<size_t> limit =
+      stmt->HasLimit() ? std::optional<size_t>(stmt->Limit()) : std::nullopt;
+  const size_t offset = stmt->Offset();
+  const bool with_ties = stmt->WithTies();
+
+  bool used_lattice = false;
+  if (type_env != nullptr && lattice_keys != nullptr &&
+      lattice_index_sets != nullptr && lattice_index_sets->size() >= 2 &&
+      !HasAliasedGroupingKey(orig_select, *lattice_keys)) {
+    SelectStatement candidate = *stmt;
+    NamedVec inner_select;
+    inner_select.reserve(orig_select.size() + window_inputs.size());
+    for (size_t j = 0; j < orig_select.size(); ++j) {
+      const NamedExpression& item = orig_select[j];
+      if (item.expression && HasWindowCall(item.expression)) {
+        continue;
+      }
+      inner_select.emplace_back(BranchCol(j), item.expression);
+    }
+    for (size_t i = 0; i < window_inputs.size(); ++i) {
+      inner_select.emplace_back(HiddenCol(i), window_inputs[i]);
+    }
+    if (inner_select.empty()) {
+      inner_select.emplace_back(BranchCol(0),
+                                ConstantValueExp(Value(int64_t{0})));
+    }
+    candidate.SetSelectList(std::move(inner_select));
+    candidate.SetOrderBy({});
+    candidate.SetLimit(std::nullopt);
+    candidate.SetOffset(0);
+    candidate.SetWithTies(false);
+    if (TryBuildGroupingSetLattice(candidate, *lattice_keys,
+                                   *lattice_index_sets, *type_env)) {
+      *stmt = std::move(candidate);
+      used_lattice = true;
+    }
+  }
+  if (!used_lattice) {
+    if (require_lattice) {
+      return SelectPtr{};
+    }
+    const GroupingSetKeyTexts key_texts(sets);
+    // Snapshot before mutating *stmt.
+    LiftGroupingInput(stmt, sets.size());
+    const SelectStatement
+        base =  // NOLINT(performance-unnecessary-copy-initialization)
+        *stmt;
+    RETURN_IF_FAIL(ExpandGroupingSetBranches(*stmt, base, sets, key_texts,
+                                             &window_inputs));
+  }
 
   NamedVec wrapper_list;
-  wrapper_list.reserve(base.SelectList().size());
-  for (size_t j = 0; j < base.SelectList().size(); ++j) {
-    const NamedExpression& item = base.SelectList()[j];
+  wrapper_list.reserve(orig_select.size());
+  for (size_t j = 0; j < orig_select.size(); ++j) {
+    const NamedExpression& item = orig_select[j];
     string name = ProjectionOutputName(item);
     if (!HasWindowCall(item.expression)) {
+      if (name.empty() && item.expression && !has_windows) {
+        name = item.expression->ToString();
+      }
       wrapper_list.emplace_back(
           std::move(name), ColumnValueExp(ColumnName(alias, BranchCol(j))));
     } else {
@@ -440,10 +552,9 @@ StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
   wrapper->SetSources({std::move(src)});
   wrapper->SetSelectList(std::move(wrapper_list));
   wrapper->SetOrderBy(std::move(wrapper_terms));
-  wrapper->SetLimit(stmt->HasLimit() ? std::optional<size_t>(stmt->Limit())
-                                     : std::nullopt);
-  wrapper->SetOffset(stmt->Offset());
-  wrapper->SetWithTies(stmt->WithTies());
+  wrapper->SetLimit(limit);
+  wrapper->SetOffset(offset);
+  wrapper->SetWithTies(with_ties);
   stmt->SetLimit(std::nullopt);
   stmt->SetOffset(0);
   stmt->SetWithTies(false);
@@ -1356,6 +1467,7 @@ struct LatticeTypeEnv {
   TransactionContext* ctx{nullptr};
   const std::unordered_map<string, Plan>* inherited_ctes{nullptr};
   const std::unordered_map<string, size_t>* shadowed_ctes{nullptr};
+  bool in_correlated_scope{false};
 };
 
 struct ResolvedLatticeSource {
@@ -1718,16 +1830,29 @@ bool TryBuildGroupingSetLattice(
     const LatticeTypeEnv& type_env) {
   if (index_sets.size() < 2 || keys.empty() || keys.size() > 63 ||
       stmt.Distinct() || stmt.HasDistinctOn() || stmt.Qualify() ||
-      stmt.WithTies() || relational_detail::HasWindowFunctions(stmt) ||
-      stmt.Sources().empty()) {
+      relational_detail::HasWindowFunctions(stmt) || stmt.Sources().empty()) {
     return false;
   }
-  auto has_bad_expr = [](auto&& self, const Expression& e) -> bool {
+  const bool has_recursive_with = std::ranges::any_of(
+      stmt.WithQueryOrder(),
+      [&](const string& wn) { return stmt.IsRecursiveWith(wn); });
+  const bool allow_filter_subquery =
+      !type_env.in_correlated_scope && !has_recursive_with;
+  auto has_bad_expr = [](auto&& self, const Expression& e,
+                         bool allow_subquery) -> bool {
     if (!e) {
       return false;
     }
     if (e->Type() == TypeTag::kQueryExp) {
-      return true;
+      if (!allow_subquery) {
+        return true;
+      }
+      const auto& qe = e->AsQueryExpression();
+      if (!qe.Query() ||
+          relational_detail::StatementContainsVolatileFunction(*qe.Query())) {
+        return true;
+      }
+      return self(self, qe.Test(), /*allow_subquery=*/true);
     }
     if (e->Type() == TypeTag::kFunctionCallExp) {
       if (!IsGroupingCall(e) &&
@@ -1738,18 +1863,19 @@ bool TryBuildGroupingSetLattice(
     } else if (e->Type() == TypeTag::kLambdaExp) {
       return ContainsVolatileCall(e);
     }
-    return std::ranges::any_of(ExpressionChildren(e),
-                               [&](const auto& c) { return self(self, c); });
+    return std::ranges::any_of(ExpressionChildren(e), [&](const auto& c) {
+      return self(self, c, allow_subquery);
+    });
   };
   for (const auto& src : stmt.Sources()) {
     if (src.unnest || src.is_lateral || src.sample || src.vector_search ||
         src.from_nested_join || !src.using_columns.empty() ||
-        has_bad_expr(has_bad_expr, src.join_condition)) {
+        has_bad_expr(has_bad_expr, src.join_condition, allow_filter_subquery)) {
       return false;
     }
   }
-  if (has_bad_expr(has_bad_expr, stmt.WhereClause()) ||
-      has_bad_expr(has_bad_expr, stmt.Having())) {
+  if (has_bad_expr(has_bad_expr, stmt.WhereClause(), allow_filter_subquery) ||
+      has_bad_expr(has_bad_expr, stmt.Having(), /*allow_subquery=*/false)) {
     return false;
   }
 
@@ -1757,7 +1883,8 @@ bool TryBuildGroupingSetLattice(
   std::unordered_set<SV> all_key_texts;
   std::vector<string> key_texts(keys.size());
   for (size_t i = 0; i < keys.size(); ++i) {
-    if (!keys[i] || has_bad_expr(has_bad_expr, keys[i])) {
+    if (!keys[i] || has_bad_expr(has_bad_expr, keys[i],
+                                 /*allow_subquery=*/false)) {
       return false;
     }
     key_texts[i] = keys[i]->ToString();
@@ -1768,10 +1895,13 @@ bool TryBuildGroupingSetLattice(
   for (const string& kt : key_texts) {
     all_key_texts.insert(kt);
   }
+  if (HasAliasedGroupingKey(stmt.SelectList(), keys)) {
+    return false;
+  }
   StrSet select_aliases;
   for (const auto& item : stmt.SelectList()) {
     if (!item.expression || item.star_modifiers != nullptr ||
-        has_bad_expr(has_bad_expr, item.expression)) {
+        has_bad_expr(has_bad_expr, item.expression, /*allow_subquery=*/false)) {
       return false;
     }
     if (item.expression->Type() == TypeTag::kColumnValue &&
@@ -1779,16 +1909,7 @@ bool TryBuildGroupingSetLattice(
       return false;
     }
     if (!item.name.empty()) {
-      const string lname = Lower(item.name);
-      select_aliases.insert(lname);
-      for (const Expression& k : keys) {
-        if (k->Type() == TypeTag::kColumnValue &&
-            k->AsColumnValue().GetColumnName().schema.empty() &&
-            Lower(k->AsColumnValue().GetColumnName().name) == lname &&
-            item.expression->ToString() != k->ToString()) {
-          return false;
-        }
-      }
+      select_aliases.insert(Lower(item.name));
     }
   }
 
@@ -1904,17 +2025,26 @@ bool TryBuildGroupingSetLattice(
   if (stmt.Having() && !collect_ok(collect_ok, stmt.Having(), true)) {
     return false;
   }
-  StrSet output_names;
-  for (const auto& item : stmt.SelectList()) {
-    if (!item.name.empty()) {
-      output_names.insert(Lower(item.name));
-    } else if (item.expression &&
-               item.expression->Type() == TypeTag::kColumnValue) {
-      output_names.insert(
-          Lower(item.expression->AsColumnValue().GetColumnName().name));
+  const NamedVec& sel_list = stmt.SelectList();
+  std::unordered_map<string, size_t> output_name_counts;
+  std::unordered_map<string, size_t> output_idx_by_text;
+  std::unordered_map<string, size_t> output_idx_by_lower_col;
+  for (size_t i = 0; i < sel_list.size(); ++i) {
+    const NamedExpression& item = sel_list[i];
+    if (const string out_name = ProjectionOutputName(item); !out_name.empty()) {
+      ++output_name_counts[Lower(out_name)];
+    }
+    if (item.expression) {
+      const string txt = item.expression->ToString();
+      if (item.expression->Type() == TypeTag::kColumnValue) {
+        output_idx_by_lower_col.emplace(Lower(txt), i);
+      }
+      output_idx_by_text.emplace(txt, i);
     }
   }
-  for (const auto& term : stmt.OrderBy()) {
+  std::vector<SelectStatement::OrderByTerm> rewritten_order = stmt.OrderBy();
+  bool order_rewritten = false;
+  for (auto& term : rewritten_order) {
     if (!term.expression) {
       return false;
     }
@@ -1926,12 +2056,40 @@ bool TryBuildGroupingSetLattice(
             ValueType::kInt64) {
       continue;
     }
-    if (term.expression->Type() != TypeTag::kColumnValue ||
-        !term.expression->AsColumnValue().GetColumnName().schema.empty() ||
-        !output_names.contains(
+    if (term.expression->Type() == TypeTag::kColumnValue &&
+        term.expression->AsColumnValue().GetColumnName().schema.empty() &&
+        output_name_counts.contains(
             Lower(term.expression->AsColumnValue().GetColumnName().name))) {
-      return false;
+      continue;
     }
+    // Rewrite an uncollated table-qualified column (`p.col`) or exact projected
+    // expression (`SUM(p.x)`, `GROUPING(a)`) to its unique unqualified output
+    // name so the UNION ALL lattice needs no wrapper. Remaining expressions
+    // (compound, unprojected, collated, or duplicate output names) return false
+    // so ExpandStoredGroupingSetsOne wraps them via
+    // ExpandGroupingSetsWithWindowsImpl.
+    if (CollationOfExpression(term.expression) == Collation::kNone) {
+      const string txt = term.expression->ToString();
+      std::optional<size_t> match_idx;
+      if (const auto it = output_idx_by_text.find(txt);
+          it != output_idx_by_text.end()) {
+        match_idx = it->second;
+      } else if (term.expression->Type() == TypeTag::kColumnValue) {
+        if (const auto cit = output_idx_by_lower_col.find(Lower(txt));
+            cit != output_idx_by_lower_col.end()) {
+          match_idx = cit->second;
+        }
+      }
+      if (match_idx.has_value()) {
+        const string out_name = ProjectionOutputName(sel_list[*match_idx]);
+        if (!out_name.empty() && output_name_counts[Lower(out_name)] == 1) {
+          term.expression = ColumnValueExp(ColumnName("", out_name));
+          order_rewritten = true;
+          continue;
+        }
+      }
+    }
+    return false;
   }
 
   // Distinct sets sorted by descending popcount so parents always precede
@@ -1999,6 +2157,8 @@ bool TryBuildGroupingSetLattice(
             type_env.shadowed_ctes->contains(candidate)) ||
            (type_env.inherited_ctes != nullptr &&
             type_env.inherited_ctes->contains(candidate)) ||
+           (type_env.ctx != nullptr &&
+            type_env.ctx->GetTable(candidate).HasValue()) ||
            std::ranges::any_of(stmt.Sources(), [&](const auto& s) {
              return Lower(s.table) == candidate || Lower(s.alias) == candidate;
            })) {
@@ -2271,6 +2431,9 @@ bool TryBuildGroupingSetLattice(
       stmt.AddSetOperation(SetOperationKind::kUnionAll, std::move(br));
     }
   }
+  if (order_rewritten) {
+    stmt.SetOrderBy(std::move(rewritten_order));
+  }
   return true;
 }
 
@@ -2351,7 +2514,12 @@ Status ExpandStoredGroupingSetsOne(  // NOLINT(misc-no-recursion)
   const ExprVec keys = stmt->GroupingSetKeys();
   const auto index_sets = stmt->GroupingSets();
   stmt->ClearGroupingSets();
-  if (TryBuildGroupingSetLattice(*stmt, keys, index_sets, type_env)) {
+  const bool has_window = relational_detail::HasWindowFunctions(*stmt);
+  const bool grouping_order = std::ranges::any_of(
+      stmt->OrderBy(),
+      [](const auto& t) { return ContainsGroupingCall(t.expression); });
+  if (!has_window &&
+      TryBuildGroupingSetLattice(*stmt, keys, index_sets, type_env)) {
     return Status::kSuccess;
   }
   std::vector<ExprVec> sets;
@@ -2366,6 +2534,18 @@ Status ExpandStoredGroupingSetsOne(  // NOLINT(misc-no-recursion)
       s.push_back(keys[idx]);
     }
     sets.push_back(std::move(s));
+  }
+  const bool needs_wrapper = has_window || grouping_order;
+  if (needs_wrapper || (!stmt->OrderBy().empty() && index_sets.size() >= 2)) {
+    auto inner = std::make_shared<SelectStatement>(*stmt);
+    ASSIGN_OR_RETURN(SelectPtr, wrapped,
+                     ExpandGroupingSetsWithWindowsImpl(
+                         inner, sets, &type_env, &keys, &index_sets,
+                         /*require_lattice=*/!needs_wrapper));
+    if (wrapped != nullptr) {
+      *stmt = std::move(*wrapped);
+      return Status::kSuccess;
+    }
   }
   const GroupingSetKeyTexts key_texts(sets);
   auto self_ptr = std::make_shared<SelectStatement>(*stmt);
@@ -2396,11 +2576,13 @@ StatusOr<SelectPtr> ExpandGroupingSets(SelectPtr stmt,
   const bool grouping_order = std::ranges::any_of(
       stmt->OrderBy(),
       [](const auto& t) { return ContainsGroupingCall(t.expression); });
-  if (relational_detail::HasWindowFunctions(*stmt) || grouping_order) {
-    return ExpandGroupingSetsWithWindowsImpl(stmt, sets);
-  }
+  const bool needs_wrapper =
+      relational_detail::HasWindowFunctions(*stmt) || grouping_order;
   const GroupingSetKeyTexts key_texts(sets);
   if (sets.size() == 1) {
+    if (needs_wrapper) {
+      return ExpandGroupingSetsWithWindowsImpl(stmt, sets);
+    }
     RETURN_IF_FAIL(RewriteGroupingSetBranchStmt(
         *stmt, stmt->SelectList(), sets, key_texts, sets.front(), nullptr));
     return stmt;
@@ -2425,6 +2607,9 @@ StatusOr<SelectPtr> ExpandGroupingSets(SelectPtr stmt,
     }
     stmt->SetGroupingSets(std::move(keys), std::move(index_sets));
     return stmt;
+  }
+  if (needs_wrapper) {
+    return ExpandGroupingSetsWithWindowsImpl(stmt, sets);
   }
   if (auto input = GroupingJoinInput(*stmt, sets)) {
     stmt->SetSources({SelectSource("", "", std::move(input))});
@@ -3466,7 +3651,7 @@ Status ExpandStoredGroupingSets(
     }
     if (e->Type() == TypeTag::kQueryExp) {
       if (const auto& q = e->AsQueryExpression().Query()) {
-        RETURN_IF_FAIL(visit_stmt(visit_stmt, q.get()));
+        RETURN_IF_FAIL(visit_stmt(visit_stmt, q.get(), true));
       }
       if (const auto& test = e->AsQueryExpression().Test()) {
         RETURN_IF_FAIL(self(self, visit_stmt, test));
@@ -3478,7 +3663,8 @@ Status ExpandStoredGroupingSets(
     }
     return Status::kSuccess;
   };
-  auto visit_stmt = [&](auto&& self, SelectStatement* stmt) -> Status {
+  auto visit_stmt = [&](auto&& self, SelectStatement* stmt,
+                        bool in_correlated_scope) -> Status {
     if (stmt == nullptr || !visited.insert(stmt).second) {
       return Status::kSuccess;
     }
@@ -3492,10 +3678,11 @@ Status ExpandStoredGroupingSets(
       }
     }
     for (const auto& [_, cte] : stmt->WithQueries()) {
-      RETURN_IF_FAIL(self(self, cte.get()));
+      RETURN_IF_FAIL(self(self, cte.get(), in_correlated_scope));
     }
     for (const SelectSource& src : stmt->Sources()) {
-      RETURN_IF_FAIL(self(self, src.query.get()));
+      RETURN_IF_FAIL(
+          self(self, src.query.get(), in_correlated_scope || src.is_lateral));
       RETURN_IF_FAIL(visit_expr(visit_expr, self, src.join_condition));
       RETURN_IF_FAIL(visit_expr(visit_expr, self, src.unnest));
     }
@@ -3509,17 +3696,19 @@ Status ExpandStoredGroupingSets(
       RETURN_IF_FAIL(visit_expr(visit_expr, self, ord.expression));
     }
     for (const auto& br : stmt->UnionAll()) {
-      RETURN_IF_FAIL(self(self, br.get()));
+      RETURN_IF_FAIL(self(self, br.get(), in_correlated_scope));
     }
     if (const auto& st = stmt->GetSetOperationTree()) {
-      RETURN_IF_FAIL(self(self, st->first.get()));
+      RETURN_IF_FAIL(self(self, st->first.get(), in_correlated_scope));
       for (const auto& br : st->branches) {
-        RETURN_IF_FAIL(self(self, br.get()));
+        RETURN_IF_FAIL(self(self, br.get(), in_correlated_scope));
       }
     }
-    return ast_visitor_detail::ExpandStoredGroupingSetsOne(stmt, type_env);
+    ast_visitor_detail::LatticeTypeEnv scoped_env = type_env;
+    scoped_env.in_correlated_scope = in_correlated_scope;
+    return ast_visitor_detail::ExpandStoredGroupingSetsOne(stmt, scoped_env);
   };
-  return visit_stmt(visit_stmt, root);
+  return visit_stmt(visit_stmt, root, false);
 }
 
 }  // namespace tinylamb

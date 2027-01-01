@@ -1668,4 +1668,274 @@ TEST_F(SqlGroupingSetsTest,
       false);
 }
 
+TEST_F(SqlGroupingSetsTest,
+       RollupWithWindowsAndQualifiedOrderByUsesLatticeSingleScan) {
+  Run("CREATE TABLE opt20_f (a INT64, b STRING, v INT64, dk INT64)");
+  Run("INSERT INTO opt20_f VALUES "
+      "(1, 'x', 10, 1), (1, 'x', 20, 2), (1, 'y', 5, 1), "
+      "(2, 'x', 30, 1), (NULL, 'x', 40, 2), (1, NULL, 7, 1)");
+  Run("CREATE TABLE opt20_d (dk INT64, tag STRING)");
+  Run("INSERT INTO opt20_d VALUES (1, 'd1'), (2, 'd2')");
+
+  const auto explain_str = [&](const std::string& sql) {
+    std::string out;
+    for (const Row& row : Run("EXPLAIN " + sql)) {
+      out += row[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+  const auto count_substr = [](std::string_view hay, std::string_view needle) {
+    size_t n = 0;
+    for (size_t pos = hay.find(needle); pos != std::string_view::npos;
+         pos = hay.find(needle, pos + needle.size())) {
+      ++n;
+    }
+    return n;
+  };
+  const auto assert_rows_eq = [](const std::vector<Row>& got,
+                                 const std::vector<Row>& want,
+                                 const std::string& label) {
+    ASSERT_EQ(got.size(), want.size()) << label;
+    for (size_t i = 0; i < want.size(); ++i) {
+      ASSERT_EQ(got[i].Count(), want[i].Count()) << label << " row=" << i;
+      for (size_t c = 0; c < want[i].Count(); ++c) {
+        if (want[i][c].IsNull()) {
+          EXPECT_TRUE(got[i][c].IsNull())
+              << label << " row=" << i << " col=" << c;
+        } else {
+          EXPECT_EQ(got[i][c], want[i][c])
+              << label << " row=" << i << " col=" << c;
+        }
+      }
+    }
+  };
+
+  // TPC-DS Q36/Q86 shape: ROLLUP + RANK() OVER (PARTITION BY GROUPING(...),
+  // CASE WHEN GROUPING(...) = 0 THEN a END ORDER BY SUM(v) DESC).
+  const std::string win_sql =
+      "SELECT p.a, p.b, SUM(p.v) AS sv, "
+      "GROUPING(p.a) + GROUPING(p.b) AS loch, "
+      "RANK() OVER ("
+      "  PARTITION BY GROUPING(p.a) + GROUPING(p.b), "
+      "               CASE WHEN GROUPING(p.b) = 0 THEN p.a END "
+      "  ORDER BY SUM(p.v) DESC) AS rk "
+      "FROM opt20_f p JOIN opt20_d d ON p.dk = d.dk "
+      "GROUP BY ROLLUP(p.a, p.b) "
+      "ORDER BY loch DESC, CASE WHEN loch = 0 THEN p.a END NULLS LAST, rk, "
+      "p.a NULLS LAST, p.b NULLS LAST";
+  const std::string win_ref =
+      "SELECT a, b, sv, loch, "
+      "RANK() OVER ("
+      "  PARTITION BY loch, CASE WHEN gb = 0 THEN a END "
+      "  ORDER BY sv DESC) AS rk "
+      "FROM ("
+      "  SELECT p.a, p.b, SUM(p.v) AS sv, 0 AS loch, 0 AS gb "
+      "  FROM opt20_f p JOIN opt20_d d ON p.dk = d.dk GROUP BY p.a, p.b "
+      "  UNION ALL "
+      "  SELECT p.a, NULL AS b, SUM(p.v) AS sv, 1 AS loch, 1 AS gb "
+      "  FROM opt20_f p JOIN opt20_d d ON p.dk = d.dk GROUP BY p.a "
+      "  UNION ALL "
+      "  SELECT NULL AS a, NULL AS b, SUM(p.v) AS sv, 2 AS loch, 1 AS gb "
+      "  FROM opt20_f p JOIN opt20_d d ON p.dk = d.dk"
+      ") u "
+      "ORDER BY loch DESC, CASE WHEN loch = 0 THEN a END NULLS LAST, rk, "
+      "a NULLS LAST, b NULLS LAST";
+  const std::string win_plan = explain_str(win_sql);
+  EXPECT_NE(win_plan.find("__tinylamb_gset_lat_0"), std::string::npos)
+      << win_plan;
+  EXPECT_EQ(count_substr(win_plan, "op=scan "), 2U) << win_plan;
+  EXPECT_EQ(count_substr(win_plan, "op=join "), 1U) << win_plan;
+  assert_rows_eq(Run(win_sql), Run(win_ref), "win_sql");
+
+  // Window frame over grouped output with SUM(SUM(v)) OVER (...).
+  const std::string frame_sql =
+      "SELECT a, GROUPING(a) AS ga, SUM(v) AS sv, "
+      "SUM(SUM(v)) OVER (PARTITION BY GROUPING(a) ORDER BY a NULLS LAST "
+      "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running "
+      "FROM opt20_f GROUP BY ROLLUP(a) ORDER BY ga, a NULLS LAST";
+  EXPECT_NE(explain_str(frame_sql).find("__tinylamb_gset_lat_0"),
+            std::string::npos);
+  const auto frame_rows = Run(frame_sql);
+  ASSERT_EQ(frame_rows.size(), 4U);
+  EXPECT_EQ(frame_rows[0][3], Value(int64_t{42}));
+  EXPECT_EQ(frame_rows[1][3], Value(int64_t{72}));
+  EXPECT_EQ(frame_rows[2][3], Value(int64_t{112}));
+  EXPECT_EQ(frame_rows[3][3], Value(int64_t{112}));
+
+  // Window-only SELECT list without window inputs emits a typed dummy column.
+  const std::string win_only_sql =
+      "SELECT COUNT(*) OVER () AS total_groups FROM opt20_f GROUP BY ROLLUP(a)";
+  EXPECT_NE(explain_str(win_only_sql).find("__tinylamb_gset_lat_0"),
+            std::string::npos);
+  const auto win_only_rows = Run(win_only_sql);
+  ASSERT_EQ(win_only_rows.size(), 4U);
+  for (const Row& r : win_only_rows) {
+    EXPECT_EQ(r[0], Value(int64_t{4}));
+  }
+
+  // TPC-DS Q70 shape: non-volatile IN subquery in WHERE uses lattice once
+  // instead of cloning the subquery and fact scan per ROLLUP level.
+  const std::string q70_sql =
+      "SELECT p.a, p.b, SUM(p.v) AS sv, "
+      "GROUPING(p.a) + GROUPING(p.b) AS loch, "
+      "RANK() OVER (PARTITION BY GROUPING(p.a) + GROUPING(p.b) "
+      "ORDER BY SUM(p.v) DESC) AS rk "
+      "FROM opt20_f p "
+      "WHERE p.dk IN (SELECT dk FROM opt20_d WHERE tag = 'd1') "
+      "GROUP BY ROLLUP(p.a, p.b) "
+      "ORDER BY loch DESC, rk, p.a NULLS LAST, p.b NULLS LAST";
+  const std::string q70_plan = explain_str(q70_sql);
+  EXPECT_NE(q70_plan.find("__tinylamb_gset_lat_0"), std::string::npos)
+      << q70_plan;
+  EXPECT_EQ(count_substr(q70_plan, "op=scan "), 2U) << q70_plan;
+  const auto q70_rows = Run(q70_sql);
+  ASSERT_EQ(q70_rows.size(), 7U);
+  EXPECT_EQ(q70_rows[0][2], Value(int64_t{52}));
+  EXPECT_EQ(q70_rows[0][4], Value(int64_t{1}));
+
+  // Table-qualified ORDER BY p.col (direct rewrite, no wrapper) and CUBE.
+  const std::string qual_sql =
+      "SELECT p.a, p.b, SUM(p.v) AS sv FROM opt20_f p "
+      "GROUP BY ROLLUP(p.a, p.b) ORDER BY p.a NULLS LAST, p.b NULLS LAST";
+  const std::string unqual_ref =
+      "SELECT a, b, SUM(v) AS sv FROM opt20_f "
+      "GROUP BY ROLLUP(a, b) ORDER BY a NULLS LAST, b NULLS LAST";
+  const std::string qual_plan = explain_str(qual_sql);
+  EXPECT_NE(qual_plan.find("__tinylamb_gset_lat_0"), std::string::npos)
+      << qual_plan;
+  EXPECT_EQ(count_substr(qual_plan, "op=scan "), 1U) << qual_plan;
+  assert_rows_eq(Run(qual_sql), Run(unqual_ref), "qual_sql");
+
+  // Qualified ORDER BY with alias renaming preserves qualifier vs alias.
+  const std::string alias_qual_sql =
+      "SELECT p.a AS sv, SUM(p.v) AS a FROM opt20_f p "
+      "GROUP BY ROLLUP(p.a) ORDER BY p.a NULLS LAST";
+  EXPECT_NE(explain_str(alias_qual_sql).find("__tinylamb_gset_lat_0"),
+            std::string::npos);
+  const auto alias_qual_rows = Run(alias_qual_sql);
+  ASSERT_EQ(alias_qual_rows.size(), 4U);
+  EXPECT_EQ(alias_qual_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(alias_qual_rows[0][1], Value(int64_t{42}));
+  EXPECT_EQ(alias_qual_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(alias_qual_rows[1][1], Value(int64_t{30}));
+
+  // Compound ORDER BY mixing bare column and aggregate, unprojected aggregate,
+  // and hidden GROUPING() all use the lattice and keep visible width intact.
+  const std::string expr_ord_sql =
+      "SELECT a, SUM(v) AS sv FROM opt20_f GROUP BY ROLLUP(a) "
+      "ORDER BY GROUPING(a) ASC, COALESCE(a, 0) + SUM(v) DESC";
+  EXPECT_NE(explain_str(expr_ord_sql).find("__tinylamb_gset_lat_0"),
+            std::string::npos);
+  const auto expr_ord_rows = Run(expr_ord_sql);
+  ASSERT_EQ(expr_ord_rows.size(), 4U);
+  for (const Row& r : expr_ord_rows) {
+    ASSERT_EQ(r.Count(), 2U);
+  }
+  EXPECT_EQ(expr_ord_rows[0][0], Value(int64_t{1}));
+  EXPECT_TRUE(expr_ord_rows[3][0].IsNull());
+  EXPECT_EQ(expr_ord_rows[3][1], Value(int64_t{112}));
+
+  // Compound ORDER BY without GROUPING() (exercises wrapper rebind fallback to
+  // the un-rebound inner expression when mixing a bare column and aggregate).
+  const std::string mixed_ord_sql =
+      "SELECT a, SUM(v) AS sv FROM opt20_f GROUP BY ROLLUP(a) "
+      "ORDER BY COALESCE(a, 0) + SUM(v) DESC";
+  EXPECT_NE(explain_str(mixed_ord_sql).find("__tinylamb_gset_lat_0"),
+            std::string::npos);
+  const auto mixed_ord_rows = Run(mixed_ord_sql);
+  ASSERT_EQ(mixed_ord_rows.size(), 4U);
+  EXPECT_TRUE(mixed_ord_rows[0][0].IsNull());
+  EXPECT_EQ(mixed_ord_rows[0][1], Value(int64_t{112}));
+  EXPECT_EQ(mixed_ord_rows[1][0], Value(int64_t{1}));
+  EXPECT_EQ(mixed_ord_rows[2][1], Value(int64_t{40}));
+  EXPECT_EQ(mixed_ord_rows[3][0], Value(int64_t{2}));
+
+  // Duplicate output names disambiguated by qualified ORDER BY.
+  const std::string dup_name_sql =
+      "SELECT p.a, q.a, COUNT(*) AS c FROM opt20_f p JOIN opt20_f q "
+      "ON p.dk = q.dk WHERE p.a IS NOT NULL AND q.a IS NOT NULL "
+      "GROUP BY ROLLUP(p.a, q.a) ORDER BY p.a NULLS LAST, q.a NULLS LAST";
+  const std::string dup_name_plan = explain_str(dup_name_sql);
+  EXPECT_NE(dup_name_plan.find("__tinylamb_gset_lat_0"), std::string::npos)
+      << dup_name_plan;
+  EXPECT_EQ(count_substr(dup_name_plan, "op=scan "), 2U) << dup_name_plan;
+  ASSERT_EQ(Run(dup_name_sql).size(), 7U);
+
+  // WITH TIES with ROLLUP uses the lattice and preserves tied rows.
+  const std::string ties_sql =
+      "SELECT a, COUNT(*) AS c FROM opt20_f GROUP BY ROLLUP(a) "
+      "ORDER BY c ASC FETCH FIRST 1 ROWS WITH TIES";
+  EXPECT_NE(explain_str(ties_sql).find("__tinylamb_gset_lat_0"),
+            std::string::npos);
+  const auto ties_rows = Run(ties_sql);
+  ASSERT_EQ(ties_rows.size(), 2U);
+  EXPECT_EQ(ties_rows[0][1], Value(int64_t{1}));
+  EXPECT_EQ(ties_rows[1][1], Value(int64_t{1}));
+
+  // Ordinal ORDER BY targeting a window column over ROLLUP.
+  const std::string ord_win_sql =
+      "SELECT a, SUM(v) AS sv, RANK() OVER (ORDER BY SUM(v) DESC) AS rk "
+      "FROM opt20_f GROUP BY ROLLUP(a) ORDER BY 3, 1 NULLS LAST";
+  EXPECT_NE(explain_str(ord_win_sql).find("__tinylamb_gset_lat_0"),
+            std::string::npos);
+  const auto ord_win_rows = Run(ord_win_sql);
+  ASSERT_EQ(ord_win_rows.size(), 4U);
+  EXPECT_EQ(ord_win_rows[0][1], Value(int64_t{112}));
+  EXPECT_EQ(ord_win_rows[0][2], Value(int64_t{1}));
+  EXPECT_EQ(ord_win_rows[1][0], Value(int64_t{1}));
+  EXPECT_EQ(ord_win_rows[1][2], Value(int64_t{2}));
+
+  // Template cache replay with changing literals over windowed ROLLUP.
+  const auto tpl1 =
+      Run("SELECT a, SUM(v) AS sv, RANK() OVER (ORDER BY SUM(v) DESC) AS rk "
+          "FROM opt20_f WHERE v >= 10 GROUP BY ROLLUP(a) ORDER BY rk, a NULLS "
+          "LAST");
+  const auto tpl2 =
+      Run("SELECT a, SUM(v) AS sv, RANK() OVER (ORDER BY SUM(v) DESC) AS rk "
+          "FROM opt20_f WHERE v >= 30 GROUP BY ROLLUP(a) ORDER BY rk, a NULLS "
+          "LAST");
+  ASSERT_EQ(tpl1.size(), 4U);
+  EXPECT_EQ(tpl1[0][1], Value(int64_t{100}));
+  ASSERT_EQ(tpl2.size(), 3U);
+  EXPECT_EQ(tpl2[0][1], Value(int64_t{70}));
+
+  // Deferred overflow with HAVING GROUPING(...) and window over ROLLUP.
+  Run("CREATE TABLE opt20_ovf (k INT64, v INT64)");
+  Run("INSERT INTO opt20_ovf VALUES "
+      "(1, 9223372036854775807), (2, 1), (3, 5)");
+  const auto ovf_rows = Run(
+      "SELECT k, SUM(v) AS sv, RANK() OVER (ORDER BY SUM(v) ASC) AS rk "
+      "FROM opt20_ovf GROUP BY ROLLUP(k) HAVING GROUPING(k) = 0 ORDER BY k");
+  ASSERT_EQ(ovf_rows.size(), 3U);
+  EXPECT_EQ(ovf_rows[0][2], Value(int64_t{3}));
+  EXPECT_EQ(ovf_rows[1][2], Value(int64_t{1}));
+  EXPECT_EQ(ovf_rows[2][2], Value(int64_t{2}));
+
+  // Volatile WHERE subquery or ORDER BY must fail closed off the lattice.
+  EXPECT_EQ(explain_str("SELECT a, COUNT(*) AS c FROM opt20_f "
+                        "WHERE v > (SELECT CAST(RAND() * 0 AS INT64)) "
+                        "GROUP BY ROLLUP(a) ORDER BY a NULLS LAST")
+                .find("__tinylamb_gset_lat_"),
+            std::string::npos);
+  EXPECT_EQ(explain_str("SELECT a, COUNT(*) AS c FROM opt20_f "
+                        "GROUP BY ROLLUP(a) ORDER BY RAND()")
+                .find("__tinylamb_gset_lat_"),
+            std::string::npos);
+
+  // Alias-key ROLLUP with window keeps alias semantics via fallback.
+  const auto alias_key_win = Run(
+      "SELECT a AS k, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r "
+      "FROM opt20_f GROUP BY ROLLUP(k) ORDER BY k NULLS LAST");
+  ASSERT_EQ(alias_key_win.size(), 4U);
+  EXPECT_EQ(alias_key_win[0][0], Value(int64_t{1}));
+  EXPECT_EQ(alias_key_win[0][1], Value(int64_t{4}));
+  EXPECT_EQ(alias_key_win[0][2], Value(int64_t{2}));
+
+  // Direct window function in ORDER BY remains rejected.
+  EXPECT_THROW(Run("SELECT a, COUNT(*) AS c FROM opt20_f GROUP BY ROLLUP(a) "
+                   "ORDER BY ROW_NUMBER() OVER ()"),
+               std::runtime_error);
+}
+
 }  // namespace tinylamb
