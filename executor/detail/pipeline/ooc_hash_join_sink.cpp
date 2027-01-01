@@ -748,27 +748,67 @@ bool IsEmptyBuildShortCircuit(const JoinCtx& jc) noexcept {
   return jc.finalized && jc.build_total_rows == 0 &&
          !KeepProbeUnmatched(jc.spec);
 }
+bool JoinKeyMayHoldCollatedText(const Spec& spec) noexcept {
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  const Schema& bschema = BuildSchema(spec);
+  const Schema& pschema = ProbeSchema(spec);
+  auto col_may_hold_text = [](const Schema& sc, slot_t slot) noexcept {
+    if (slot >= sc.ColumnCount()) {
+      return true;
+    }
+    const ValueType vt = sc.GetColumn(slot).Type();
+    return vt == ValueType::kVarChar || vt == ValueType::kStruct ||
+           vt == ValueType::kArray || vt == ValueType::kNull;
+  };
+  for (const slot_t c : bcols) {
+    if (col_may_hold_text(bschema, c)) {
+      return true;
+    }
+  }
+  for (const slot_t c : pcols) {
+    if (col_may_hold_text(pschema, c)) {
+      return true;
+    }
+  }
+  return false;
+}
 bool IsNullAntiEmpty(const JoinCtx& jc) noexcept {
   return jc.spec.kind == JoinKind::kNullAwareAnti && !jc.spec.build_left &&
          !jc.any_null_safe && !jc.spec.residual_predicate &&
-         jc.build_has_null_key;
+         jc.build_has_null_key && !JoinKeyMayHoldCollatedText(jc.spec);
 }
 // R13: do not suppress observable Strict-mode probe-side filter/projection
 // errors (e.g. division by zero) when short-circuiting an empty build or
 // NULL-bearing NOT IN build.
+bool IsSafeToSkipEval(const Expression& expr, const Schema& schema) noexcept {
+  if (!expr) {
+    return true;
+  }
+  try {
+    for (const ColumnName& col : expr->TouchedColumns()) {
+      if (schema.Offset(col) < 0) {
+        return false;
+      }
+    }
+    return SafeToReduceEvaluationCountWithSchema(expr, schema);
+  } catch (...) {
+    return false;
+  }
+}
 bool HasPotentiallyThrowingProbeOp(
     const std::vector<std::shared_ptr<PipelineOperator>>& ops) noexcept {
   for (const auto& op : ops) {
     if (op == nullptr) continue;
     if (const auto* f = dynamic_cast<const FilterOp*>(op.get())) {
-      if (f->Predicate() && !SafeToReduceEvaluationCountWithSchema(
-                                f->Predicate(), f->InputSchema())) {
+      if (f->Predicate() &&
+          !IsSafeToSkipEval(f->Predicate(), f->InputSchema())) {
         return true;
       }
     } else if (const auto* p = dynamic_cast<const ProjectOp*>(op.get())) {
       for (const auto& ne : p->Expressions()) {
-        if (ne.expression && !SafeToReduceEvaluationCountWithSchema(
-                                 ne.expression, p->InputSchema())) {
+        if (ne.expression &&
+            !IsSafeToSkipEval(ne.expression, p->InputSchema())) {
           return true;
         }
       }
@@ -783,6 +823,9 @@ bool HasPotentiallyThrowingProbeSource(const PipelineSource* src) noexcept {
   const PipelineSource* cur = src;
   for (size_t depth = 0; cur != nullptr && depth < 16; ++depth) {
     if (const auto* def = dynamic_cast<const DeferredPipelineSource*>(cur)) {
+      if (def->OnDemand()) {
+        return true;
+      }
       cur = def->Bound().get();
       if (cur == nullptr) {
         return true;
@@ -795,37 +838,22 @@ bool HasPotentiallyThrowingProbeSource(const PipelineSource* src) noexcept {
         if (conjs.empty()) {
           return true;
         }
-        const Schema& filter_schema = scan->TablePtr() != nullptr
-                                          ? scan->TablePtr()->GetSchema()
-                                          : scan->OutputSchema();
+        const Schema& out_schema = scan->OutputSchema();
+        const Schema* eval_schema =
+            out_schema.ColumnCount() > 0
+                ? &out_schema
+                : (scan->TablePtr() != nullptr ? &scan->TablePtr()->GetSchema()
+                                               : nullptr);
+        if (eval_schema == nullptr || eval_schema->ColumnCount() == 0) {
+          return true;
+        }
         for (const Expression& conj : conjs) {
-          if (!conj ||
-              !SafeToReduceEvaluationCountWithSchema(conj, filter_schema)) {
+          if (!conj || !IsSafeToSkipEval(conj, *eval_schema)) {
             return true;
           }
         }
       }
       return false;
-    }
-    if (const auto* hj = dynamic_cast<const OocAdaptiveHashProbeSource*>(cur)) {
-      if (HasPotentiallyThrowingProbeOp(hj->ProbeOps())) {
-        return true;
-      }
-      const OocHashJoinContext* hj_ctx = hj->State();
-      if (hj_ctx == nullptr) {
-        return true;
-      }
-      if (!hj_ctx->spec.safe_key_guards.empty() &&
-          hj_ctx->build_total_rows > 0) {
-        return true;
-      }
-      if (hj_ctx->spec.residual_predicate &&
-          !SafeToReduceEvaluationCountWithSchema(
-              hj_ctx->spec.residual_predicate, hj_ctx->spec.residual_schema)) {
-        return true;
-      }
-      cur = hj->ProbeInput();
-      continue;
     }
     if (dynamic_cast<const EmptyPipelineSource*>(cur) != nullptr ||
         dynamic_cast<const TileVectorSource*>(cur) != nullptr ||

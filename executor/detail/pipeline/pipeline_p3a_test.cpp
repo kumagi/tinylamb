@@ -18201,7 +18201,7 @@ TEST(PipelineP3aTest,
         } else {
           EXPECT_EQ(st, Status::kSuccess);
           EXPECT_EQ(rows, 0U);
-          if (mode == 0) {
+          if (mode == 0 || varchar_key) {
             EXPECT_TRUE(probe_opened);
           } else {
             EXPECT_FALSE(probe_opened);
@@ -18274,6 +18274,272 @@ TEST(PipelineP3aTest,
         EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
         EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
       }
+    }
+  }
+}
+
+TEST(PipelineP3aTest,
+     NestedSingleJoinNullAntiCollationConflictAndAliasedScanFilterBypass) {
+  auto run_probe = [](OocAdaptiveHashProbeSource& probe, PipelineContext& ctx,
+                      size_t workers, size_t* out_rows) -> Status {
+    *out_rows = 0;
+    if (workers > 1 && probe.SupportsParallelPull()) {
+      RETURN_IF_FAIL(probe.OpenParallel(&ctx, workers));
+      std::mutex mu;
+      Status first_err = Status::kSuccess;
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+        DataChunk out;
+        for (;;) {
+          auto more = TestNextChunkParallel(probe, &ctx, w, &out, 32);
+          if (!more.HasValue()) {
+            std::scoped_lock lk(mu);
+            if (first_err.ok()) first_err = more.GetStatus();
+            break;
+          }
+          if (!more.Value()) break;
+          std::scoped_lock lk(mu);
+          *out_rows += out.Size();
+        }
+        probe.ReleaseParallelWorker(w);
+      }));
+      return first_err;
+    }
+    RETURN_IF_FAIL(probe.Open(&ctx));
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_RETURN(bool, more, TestNextChunk(probe, &ctx, &out, 32));
+      if (!more) break;
+      *out_rows += out.Size();
+    }
+    return Status::kSuccess;
+  };
+
+  // 1. R2-P1-2: Nested OocAdaptiveHashProbeSource (kSingle with duplicate
+  // build keys) must not be bypassed by an outer empty-build or NULL-bearing
+  // kNullAwareAnti join.
+  {
+    const Schema sc(
+        "s", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema joined_sc(
+        "j",
+        {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64),
+         Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+    for (const bool outer_null_anti : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "nested_single outer_null_anti=" << outer_null_anti);
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(16U << 20, 16U << 20));
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+      size_t rows = 0;
+      Status st = Status::kSuccess;
+      bool outer_opened = false;
+      {
+        OocHashJoinSpec inner_spec;
+        inner_spec.kind = JoinKind::kSingle;
+        inner_spec.build_left = false;
+        inner_spec.left_schema = inner_spec.right_schema = sc;
+        inner_spec.left_cols = inner_spec.right_cols = {0};
+        auto inner_jc =
+            std::make_shared<OocHashJoinContext>(std::move(inner_spec));
+        OocHashBuildSink inner_build(inner_jc, "InnerSingleBuild");
+        ASSERT_SUCCESS(inner_build.Init(&ctx, 1));
+        DataChunk inner_b(sc, 2);
+        inner_b.Append(Row({Value(int64_t{1}), Value(int64_t{10})}));
+        inner_b.Append(Row({Value(int64_t{1}), Value(int64_t{20})}));
+        ASSERT_SUCCESS(TestConsumeChunk(inner_build, &ctx, 0, inner_b));
+        ASSERT_SUCCESS(inner_build.Combine(&ctx));
+        ASSERT_TRUE(inner_build.Finalize(&ctx).HasValue());
+
+        DataChunk inner_p(sc, 1);
+        inner_p.Append(Row({Value(int64_t{1}), Value(int64_t{100})}));
+        auto inner_probe = std::make_shared<OocAdaptiveHashProbeSource>(
+            inner_jc, MakeTestTileSource({std::move(inner_p)}, "InnerProbe"),
+            std::vector<std::shared_ptr<PipelineOperator>>{}, "InnerSingle");
+
+        OocHashJoinSpec outer_spec;
+        outer_spec.kind =
+            outer_null_anti ? JoinKind::kNullAwareAnti : JoinKind::kInner;
+        outer_spec.build_left = false;
+        outer_spec.left_schema = joined_sc;
+        outer_spec.right_schema = sc;
+        outer_spec.left_cols = {0};
+        outer_spec.right_cols = {0};
+        auto outer_jc =
+            std::make_shared<OocHashJoinContext>(std::move(outer_spec));
+        OocHashBuildSink outer_build(outer_jc, "OuterBuild");
+        ASSERT_SUCCESS(outer_build.Init(&ctx, 1));
+        if (outer_null_anti) {
+          DataChunk outer_b(sc, 2);
+          outer_b.Append(Row({Value(), Value(int64_t{0})}));
+          outer_b.Append(Row({Value(int64_t{9}), Value(int64_t{9})}));
+          ASSERT_SUCCESS(TestConsumeChunk(outer_build, &ctx, 0, outer_b));
+        }
+        ASSERT_SUCCESS(outer_build.Combine(&ctx));
+        ASSERT_TRUE(outer_build.Finalize(&ctx).HasValue());
+
+        OocAdaptiveHashProbeSource outer_probe(outer_jc, inner_probe, {},
+                                               "OuterJoin");
+        st = run_probe(outer_probe, ctx, 1, &rows);
+        outer_opened = outer_jc->probe_opened;
+      }
+
+      EXPECT_TRUE(outer_opened);
+      EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    }
+  }
+
+  // 2. R2-P1-3: NULL-bearing kNullAwareAnti on VARCHAR keys must preserve
+  // runtime "Collation conflict" (binary vs und:ci, both orientations,
+  // resident & spilled, serial & parallel) while emitting 0 rows on
+  // non-conflicting NULL-bearing joins.
+  {
+    const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    const auto bin = static_cast<uint8_t>(Collation::kBinary);
+    const Schema sc("c", {Column("k", ValueType::kVarChar),
+                          Column("v", ValueType::kInt64)});
+
+    for (const bool spill : {false, true}) {
+      for (const size_t workers : {size_t{1}, size_t{4}}) {
+        for (const int variant : {0, 1, 2}) {
+          // variant 0: build binary + NULL vs probe und:ci (conflict)
+          // variant 1: build und:ci + NULL vs probe binary (conflict, par-safe)
+          // variant 2: build untagged + NULL vs probe und:ci (valid, 0 rows)
+          SCOPED_TRACE(testing::Message()
+                       << "naa_collation spill=" << spill
+                       << " workers=" << workers << " variant=" << variant);
+          ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                                QueryMemoryCoordinator::Global().AcquireGrant(
+                                    16U << 20, 16U << 20));
+          PipelineContext ctx(nullptr, std::move(grant), workers);
+          size_t rows = 0;
+          Status st = Status::kSuccess;
+          {
+            OocHashJoinSpec spec;
+            spec.kind = JoinKind::kNullAwareAnti;
+            spec.build_left = false;
+            spec.left_schema = spec.right_schema = sc;
+            spec.left_cols = spec.right_cols = {0};
+            auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+            OocHashBuildSink build(jc, "NaaCollBuild");
+            ASSERT_SUCCESS(build.Init(&ctx, 1));
+            DataChunk bchunk(sc, 4);
+            Value bkey = variant == 0   ? Value("foo").WithCollation(bin)
+                         : variant == 1 ? Value("FOO").WithCollation(ci)
+                                        : Value("foo");
+            bchunk.Append(Row({std::move(bkey), Value(int64_t{1})}));
+            bchunk.Append(Row({Value(), Value(int64_t{2})}));
+            ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bchunk));
+            if (spill) {
+              ASSERT_SUCCESS(build.OnSpillRequested(&ctx));
+            }
+            ASSERT_SUCCESS(build.Combine(&ctx));
+            ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+            ASSERT_EQ(jc->spilled, spill);
+            ASSERT_TRUE(jc->build_has_null_key);
+
+            std::vector<DataChunk> pchunks;
+            for (int64_t t = 0; t < 4; ++t) {
+              DataChunk pc(sc, 2);
+              Value pkey = (t == 2)
+                               ? (variant == 1 ? Value("foo").WithCollation(bin)
+                                               : Value("FOO").WithCollation(ci))
+                               : Value("bar_" + std::to_string(t));
+              pc.Append(Row({std::move(pkey), Value(t)}));
+              pc.Append(Row({Value("other_" + std::to_string(t)), Value(t)}));
+              pchunks.push_back(std::move(pc));
+            }
+            OocAdaptiveHashProbeSource probe(
+                jc, MakeTestTileSource(std::move(pchunks), "NaaCollProbe"), {},
+                "NaaCollJoin");
+            st = run_probe(probe, ctx, workers, &rows);
+          }
+
+          if (variant == 2) {
+            EXPECT_EQ(st, Status::kSuccess);
+            EXPECT_EQ(rows, 0U);
+          } else {
+            EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+            EXPECT_NE(st.GetMessage().find("Collation conflict"),
+                      std::string::npos)
+                << st.GetMessage();
+          }
+          EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+          EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+        }
+      }
+    }
+  }
+
+  // 3. R2-P2-1: Aliased ParallelTableScanSource safe RowFilter resolves
+  // against OutputSchema() (short-circuits), while unresolved columns fail
+  // closed (no bypass).
+  {
+    const Schema base_sc("base_t", {Column("k", ValueType::kInt64),
+                                    Column("d", ValueType::kInt64)});
+    const Schema alias_sc("p_alias", {Column("k", ValueType::kInt64),
+                                      Column("d", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create("r2_p2_1_alias_" + RandomString()));
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    auto writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, base_sc));
+    for (int64_t i = 0; i < 8; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(writer.txn_, Row({Value(i), Value(i + 1)})).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+    auto reader = db->BeginReadOnlyContext();
+
+    for (const bool valid_alias : {true, false}) {
+      SCOPED_TRACE(testing::Message() << "valid_alias=" << valid_alias);
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(16U << 20, 16U << 20));
+      PipelineContext ctx(&reader, std::move(grant), 1);
+      size_t rows = 0;
+      bool probe_opened = false;
+      {
+        OocHashJoinSpec spec;
+        spec.kind = JoinKind::kInner;
+        spec.build_left = false;
+        spec.left_schema = alias_sc;
+        spec.right_schema = base_sc;
+        spec.left_cols = spec.right_cols = {0};
+        auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+        OocHashBuildSink build(jc, "AliasBypassBuild");
+        ASSERT_SUCCESS(build.Init(&ctx, 1));
+        ASSERT_SUCCESS(build.Combine(&ctx));
+        ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+        auto scan = std::make_shared<ParallelTableScanSource>(&table, alias_sc);
+        const ColumnName col_ref = valid_alias ? ColumnName("p_alias", "d")
+                                               : ColumnName("wrong_alias", "d");
+        const Expression pred = BinaryExpressionExp(
+            ColumnValueExp(col_ref), BinaryOperation::kGreaterThan,
+            ConstantValueExp(Value(int64_t{0})));
+        std::vector<Expression> clauses{pred};
+        auto filter = relational_detail::CompileScanFilter(
+            clauses, alias_sc, nullptr, /*compile_residual=*/false);
+        scan->SetRowFilter(std::move(clauses), std::move(filter), {});
+
+        OocAdaptiveHashProbeSource probe(jc, scan, {}, "AliasBypassJoin");
+        const Status st = run_probe(probe, ctx, 1, &rows);
+        probe_opened = jc->probe_opened;
+        if (valid_alias) {
+          EXPECT_EQ(st, Status::kSuccess);
+          EXPECT_EQ(rows, 0U);
+          EXPECT_FALSE(probe_opened);
+          EXPECT_GE(ctx.r13_empty_bypasses.load(), 1U);
+        } else {
+          EXPECT_TRUE(probe_opened);
+          EXPECT_EQ(ctx.r13_empty_bypasses.load(), 0U);
+        }
+      }
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
     }
   }
 }
