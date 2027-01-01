@@ -39901,6 +39901,37 @@ TEST(PipelineP3bTest, FreeJoinFallbackPinOomCombineSpillPrePassAndCancel) {
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
     EXPECT_EQ(src.OpenParallel(&ctx, kWorkers).GetCode(),
               StatusCode::kInvalidArgument);
+
+    // Uncanceled 20,000-row / 4-worker parallel trie build exercises Phase 3
+    // write_pos and Phase 4 heads/entries cancel-polling loops at runtime.
+    auto state_ok = std::make_shared<OocFreeJoinState>(spec);
+    for (size_t a = 0; a < 3; ++a) {
+      OocFreeJoinAtomSink sink(state_ok, a);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunks[a]));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+    OocFreeJoinSource src_ok(state_ok, "FreeJoinPhase4Par");
+    ASSERT_SUCCESS(src_ok.OpenParallel(&ctx, kWorkers));
+    std::atomic<uint64_t> total_rows{0};
+    ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) -> Status {
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got,
+                         src_ok.NextTileParallel(&ctx, wid, arena, &tile, 512));
+        if (!got) break;
+        total_rows.fetch_add(tile.Size(), std::memory_order_relaxed);
+      }
+      return Status::kSuccess;
+    }));
+
+    EXPECT_FALSE(state_ok->used_fallback.load());
+    EXPECT_EQ(total_rows.load(), static_cast<uint64_t>(kRows));
+    EXPECT_TRUE(state_ok->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   }
 }
 

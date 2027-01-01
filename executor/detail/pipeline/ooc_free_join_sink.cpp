@@ -2621,7 +2621,6 @@ Status OocFreeJoinSource::Open(PipelineContext* ctx) {
 
 Status OocFreeJoinSource::OpenParallel(PipelineContext* ctx,
                                        size_t worker_count) {
-  RETURN_IF_FAIL(PollFjCancel(ctx, 0));
   if (ctx == nullptr || !state_) return Status::kInvalidArgument;
   std::lock_guard<std::mutex> lk(state_->mu);
   if (open_failed_) {
@@ -2644,6 +2643,9 @@ Status OocFreeJoinSource::OpenParallel(PipelineContext* ctx,
     ReleaseShared();
     return st;
   };
+  if (const Status cst = PollFjCancel(ctx, 0); !cst.ok()) {
+    return fail_open(cst);
+  }
   const Status vst = ValidateFreeJoinSpec(state_->spec);
   if (!vst.ok()) return fail_open(vst);
   if (output_atom_col_.size() != state_->spec.output_map.size()) {
