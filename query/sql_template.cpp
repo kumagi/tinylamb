@@ -11,12 +11,15 @@
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <ranges>
 #include <utility>
 
 #include "common/literal_like_pattern.hpp"
 #include "common/string_util.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
@@ -77,13 +80,85 @@ bool KeywordAt(SV sql, size_t pos, SV kw) {
                     [](char k, char s) { return AsciiToUpper(s) == k; });
 }
 
-// SqlTemplate has no schema/collation context, so reject patterns with a
-// trailing unescaped '\' (always throws in LIKE/NOT LIKE) or an unescaped '_'
-// (throws under und:ci collation, including runtime-tagged values). Such
-// queries fall back to exact/fresh planning without cached LIKE pushdown.
-bool IsSafeLikeTemplatePattern(SV pattern) noexcept {
-  return !HasTrailingUnescapedBackslash(pattern) &&
-         !HasUnescapedLikeUnderscore(pattern);
+// Sorted subset of unconditionally reserved GoogleSQL keywords (cannot be used
+// as unquoted column names, table names, or aliases outside `.field`).
+constexpr auto kReservedKeywords = std::to_array<SV>({
+    "ALL",
+    "AND",
+    "ANY",
+    "ARRAY",
+    "AS",
+    "ASC",
+    "ASSERT_ROWS_MODIFIED",
+    "BETWEEN",
+    "BY",
+    "CASE",
+    "CAST",
+    "COLLATE",
+    "CREATE",
+    "CROSS",
+    "DEFAULT",
+    "DESC",
+    "DISTINCT",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXCEPT",
+    "EXISTS",
+    "EXTRACT",
+    "FALSE",
+    "FETCH",
+    "FOR",
+    "FROM",
+    "FULL",
+    "GROUP",
+    "HAVING",
+    "IN",
+    "INNER",
+    "INTERSECT",
+    "INTERVAL",
+    "INTO",
+    "IS",
+    "JOIN",
+    "LATERAL",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MERGE",
+    "NATURAL",
+    "NOT",
+    "NULL",
+    "NULLS",
+    "ON",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "QUALIFY",
+    "RECURSIVE",
+    "RIGHT",
+    "ROWS",
+    "SELECT",
+    "SET",
+    "SOME",
+    "STRUCT",
+    "TABLESAMPLE",
+    "THEN",
+    "TRUE",
+    "UNBOUNDED",
+    "UNION",
+    "UNNEST",
+    "USING",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+});
+static_assert(std::ranges::is_sorted(kReservedKeywords));
+
+bool IsReservedSqlKeyword(SV up) noexcept {
+  return !up.empty() && std::ranges::binary_search(kReservedKeywords, up);
 }
 
 // Rebinds template constants strictly in SQL text order so parameter positions
@@ -155,23 +230,33 @@ struct Binder {
   StatusOr<Expr> BindExprImpl(const Expr& expr) {
     switch (expr->Type()) {
       case TT::kConstantValue: {
-        const Value cur = expr->AsConstantValue().GetValue();
-        if (cur.type == VT::kDatetime || cur.type == VT::kTime)
-          return InvArg("civil time literals require parsing");
-        if (cur.IsNull() || (!IsBindableLiteral(cur) && !cur.IsBytes() &&
-                             cur.type != VT::kTimestamp)) {
+        const auto& cv = expr->AsConstantValue();
+        if (cv.IsBoolLiteral()) {
+          return expr;
+        }
+        const Value cur = cv.GetValue();
+        if (cur.IsNull() ||
+            (!IsBindableLiteral(cur) && !cur.IsBytes() &&
+             cur.type != VT::kTimestamp && cur.type != VT::kDatetime &&
+             cur.type != VT::kTime && cur.type != VT::kNumeric)) {
           return expr;
         }
         if (index >= params.size()) {
           return Underflow();
         }
         Value param = params[index++];
-        // Keep DATE and TIMESTAMP typed without exceptions across StatusOr.
-        if (cur.type == VT::kDate && param.type == VT::kVarChar) {
-          ASSIGN_OR_RETURN(Value, d, Value::TryDate(param.value.varchar_value));
-          param = std::move(d);
-        }
-        if (cur.type == VT::kTimestamp) {
+        // Keep temporal and numeric domains exact without exceptions across
+        // StatusOr.
+        if (cur.type == VT::kDate) {
+          if (param.type == VT::kVarChar) {
+            ASSIGN_OR_RETURN(Value, d,
+                             Value::TryDate(param.value.varchar_value));
+            param = std::move(d);
+          } else if (param.type != VT::kDate) {
+            return InvArg(
+                "SQL template literal type mismatch: expected DATE literal");
+          }
+        } else if (cur.type == VT::kTimestamp) {
           if (param.type == VT::kVarChar) {
             const auto ts = ParseTimestampText(param.value.varchar_value);
             if (!ts.has_value()) {
@@ -183,35 +268,63 @@ struct Binder {
                 "SQL template literal type mismatch: expected timestamp "
                 "literal");
           }
-        }
-        if (cur.type == VT::kVarChar && param.type == VT::kDate) {
-          return InvArg(
-              "SQL template literal type mismatch: date literal bound into a "
-              "string slot");
-        }
-        if (cur.type == VT::kVarChar &&
-            (param.type == VT::kTimestamp || param.type == VT::kDatetime ||
-             param.type == VT::kTime || param.type == VT::kInterval)) {
-          return InvArg(
-              "SQL template literal type mismatch: temporal literal bound into "
-              "a string slot");
-        }
-        if (cur.IsBytes() != param.IsBytes()) {
+        } else if (cur.type == VT::kDatetime) {
+          if (param.type != VT::kDatetime) {
+            return InvArg(
+                "SQL template literal type mismatch: expected DATETIME "
+                "literal");
+          }
+        } else if (cur.type == VT::kTime) {
+          if (param.type != VT::kTime) {
+            return InvArg(
+                "SQL template literal type mismatch: expected TIME literal");
+          }
+        } else if (cur.type == VT::kNumeric) {
+          if (param.type != VT::kNumeric) {
+            return InvArg(
+                "SQL template literal type mismatch: expected NUMERIC literal");
+          }
+          if (param.value.numeric_value.Scale() !=
+              cur.value.numeric_value.Scale()) {
+            return InvArg(
+                "SQL template literal scale mismatch for NUMERIC slot");
+          }
+        } else if (cur.IsBytes() != param.IsBytes()) {
           return InvArg("SQL template literal type mismatch: bytes/non-bytes");
+        } else if (cur.type != param.type) {
+          return InvArg("SQL template literal type mismatch");
+        } else if (cur.type == VT::kInt64 &&
+                   (cur.IsUnsigned() != param.IsUnsigned() ||
+                    cur.Collation() != param.Collation())) {
+          return InvArg("SQL template integer metadata mismatch");
         }
-        return make_shared<ConstantValue>(std::move(param));
+        return make_shared<ConstantValue>(std::move(param), cv.FromColumn());
       }
       case TT::kColumnValue:
         return ColumnValueExp(expr->AsColumnValue().GetColumnName());
       case TT::kBinaryExp: {
+        const auto& bin = expr->AsBinaryExpression();
+        const BO op = bin.Op();
+        const bool is_like = op == BO::kLike || op == BO::kNotLike;
+        optional<bool> orig_has_underscore;
+        if (is_like && bin.Right() &&
+            bin.Right()->Type() == TT::kConstantValue) {
+          const Value& orig_pat = bin.Right()->AsConstantValue().GetValue();
+          if (!orig_pat.IsNull() && orig_pat.type == VT::kVarChar) {
+            orig_has_underscore =
+                HasUnescapedLikeUnderscore(orig_pat.value.varchar_value);
+          }
+        }
         auto children = ExpressionChildren(expr);
         RETURN_IF_FAIL(Bind(children));
-        const BO op = expr->AsBinaryExpression().Op();
-        if ((op == BO::kLike || op == BO::kNotLike) && children.size() == 2 &&
-            children[1] && children[1]->Type() == TT::kConstantValue) {
+        if (is_like && children.size() == 2 && children[1] &&
+            children[1]->Type() == TT::kConstantValue) {
           const Value& pat = children[1]->AsConstantValue().GetValue();
           if (!pat.IsNull() && pat.type == VT::kVarChar &&
-              !IsSafeLikeTemplatePattern(pat.value.varchar_value)) {
+              (HasTrailingUnescapedBackslash(pat.value.varchar_value) ||
+               !orig_has_underscore.has_value() ||
+               HasUnescapedLikeUnderscore(pat.value.varchar_value) !=
+                   *orig_has_underscore)) {
             return InvArg("SQL template LIKE pattern requires parsing");
           }
         }
@@ -228,6 +341,14 @@ struct Binder {
         return WithExpressionChildren(expr, std::move(children));
       }
       case TT::kAggregateExp: {
+        const auto& agg = expr->AsAggregateExpression();
+        const bool bind_inner_limit =
+            agg.InnerLimit().has_value() && *agg.InnerLimit() > 0;
+        if (bind_inner_limit && agg.HasInnerGroupBy()) {
+          return InvArg(
+              "SQL template aggregate with LIMIT and GROUP BY requires "
+              "parsing");
+        }
         Status err = kOk;
         bool ok = true;
         Expr out = RebuildAggregateAttributes(
@@ -238,7 +359,15 @@ struct Binder {
               return inner;
             },
             &ok);
-        return ok ? StatusOr<Expr>(std::move(out)) : err;
+        if (!ok) {
+          return err;
+        }
+        if (bind_inner_limit) {
+          size_t lim = 0;
+          RETURN_IF_FAIL(BindPositiveBound("LIMIT", &lim));
+          dynamic_cast<AggregateExpression&>(*out).SetInnerLimit(lim);
+        }
+        return out;
       }
       case TT::kFunctionCallExp: {
         const auto& call = expr->AsFunctionCallExpression();
@@ -290,6 +419,20 @@ struct Binder {
               Str(clause) + " ordinal mismatch in SQL template"};
     }
     out = items[ord - 1].expression;
+    return kOk;
+  }
+
+  Status BindPositiveBound(const char* clause, size_t* out) {
+    if (index >= params.size()) {
+      return Underflow();
+    }
+    const Value& p = params[index++];
+    if (p.type != VT::kInt64 || p.IsUnsigned() || p.Collation() != 0 ||
+        p.value.int_value <= 0 || !std::in_range<size_t>(p.value.int_value)) {
+      return InvArg(Str("SQL template ") + clause +
+                    " bound must be a positive integer");
+    }
+    *out = static_cast<size_t>(p.value.int_value);
     return kOk;
   }
 
@@ -412,9 +555,12 @@ struct Binder {
       // ahead of later branches (while reusing already-bound `flat` branches).
       Binder head{.params = params, .index = head_begin};
       auto first = head.BindSelect(*st->first);
-      const bool has_first_order = !st->first->OrderBy().empty();
+      const bool has_first_tail =
+          !st->first->OrderBy().empty() ||
+          (st->first->HasLimit() && st->first->Limit() > 0) ||
+          st->first->Offset() > 0;
       if (!first.HasValue() ||
-          (has_first_order ? head.index < head_end : head.index != head_end)) {
+          (has_first_tail ? head.index < head_end : head.index != head_end)) {
         return InvArg("SQL template cannot re-bind the set operation tree");
       }
       bound_tree_first = first.MoveValue();
@@ -449,6 +595,16 @@ struct Binder {
     }
     result->SetSelectList(std::move(items));
     result->SetOrderBy(std::move(order));
+    if (select.HasLimit() && select.Limit() > 0) {
+      size_t lim = 0;
+      RETURN_IF_FAIL(BindPositiveBound("LIMIT", &lim));
+      result->SetLimit(lim);
+    }
+    if (select.Offset() > 0) {
+      size_t off = 0;
+      RETURN_IF_FAIL(BindPositiveBound("OFFSET", &off));
+      result->SetOffset(off);
+    }
     return result;
   }
 };
@@ -561,6 +717,14 @@ struct SqlScanner {
   size_t i{0};
   size_t last_non_trivia_end{0};
   bool at_stmt_start{true};
+  bool saw_offset{false};
+  bool saw_param_limit{false};
+  // Tracks `SELECT [ALL|DISTINCT] [AS]` so typed proto value tables
+  // (`SELECT AS pkg.Msg ...`, whose AST visitor emits synthetic StrConst type
+  // and field-name args) stay out of the template cache while `SELECT AS VALUE`
+  // remains eligible: 0 = outside, 1 = after SELECT [ALL|DISTINCT], 2 = after
+  // SELECT [ALL|DISTINCT] AS.
+  uint8_t select_as_stage{0};
   // Tracks `(CAST|SAFE_CAST) '('+ ['+'|'-']* (number|$param) ')'* AS` so
   // direct numeric-literal casts to DECIMAL/NUMERIC (which the AST visitor
   // stores as StrConst to keep exact decimal text and unary sign) stay out of
@@ -596,10 +760,107 @@ struct SqlScanner {
       ++i;
     }
   }
+  void EmitSepSpace() {
+    if (!out.fingerprint.empty() && out.fingerprint.back() != ' ') {
+      out.fingerprint.push_back(' ');
+    }
+  }
   void EmitSpaces() {
     const size_t start = i;
     AdvanceWhile(IsSpace);
-    Emit(sql.substr(start, i - start));
+    if (i > start) {
+      EmitRaw(sql.substr(start, i - start));
+      EmitSepSpace();
+    }
+  }
+  bool TryConsumeComment() {
+    if (i + 1 >= sql.size()) {
+      return false;
+    }
+    const char ch = sql[i], next = sql[i + 1];
+    if (ch == '-' && next == '-') {
+      const size_t pos = sql.find('\n', i + 2);
+      const size_t stop = pos == kNpos ? sql.size() : pos;
+      const SV body = sql.substr(i + 2, stop - (i + 2));
+      const size_t cr = body.find('\r');
+      const bool bare_cr =
+          cr != kNpos && !(pos != kNpos && cr + 1 == body.size());
+      if (bare_cr || body.find('\0') != kNpos) {
+        out.templatable = false;
+        Emit(sql.substr(i, stop - i));
+      } else {
+        EmitRaw(sql.substr(i, stop - i));
+        EmitSepSpace();
+      }
+      i = stop;
+      return true;
+    }
+    if (ch == '/' && next == '*') {
+      const size_t pos = sql.find("*/", i + 2);
+      if (pos == kNpos) {
+        out.templatable = false;
+        Emit(sql.substr(i));
+        i = sql.size();
+        return true;
+      }
+      const SV body = sql.substr(i + 2, pos - (i + 2));
+      if (body.find("/*") != kNpos || body.find('\0') != kNpos) {
+        out.templatable = false;
+        Emit(sql.substr(i, pos + 2 - i));
+      } else if (!body.empty() && body.front() == '+') {
+        Emit(sql.substr(i, pos + 2 - i));
+      } else {
+        EmitRaw(sql.substr(i, pos + 2 - i));
+        EmitSepSpace();
+      }
+      i = pos + 2;
+      return true;
+    }
+    return false;
+  }
+  void EmitTrivia() {
+    while (i < sql.size()) {
+      if (IsSpace(sql[i])) {
+        EmitSpaces();
+      } else if (!TryConsumeComment()) {
+        break;
+      }
+    }
+  }
+  [[nodiscard]] size_t PeekNextNonTrivia(size_t pos) const noexcept {
+    while (pos < sql.size()) {
+      if (IsSpace(sql[pos])) {
+        ++pos;
+      } else if (pos + 1 < sql.size() && sql[pos] == '-' &&
+                 sql[pos + 1] == '-') {
+        const size_t nl = sql.find('\n', pos + 2);
+        pos = nl == kNpos ? sql.size() : nl + 1;
+      } else if (pos + 1 < sql.size() && sql[pos] == '/' &&
+                 sql[pos + 1] == '*') {
+        const size_t end = sql.find("*/", pos + 2);
+        if (end == kNpos) {
+          return sql.size();
+        }
+        pos = end + 2;
+      } else {
+        break;
+      }
+    }
+    return pos;
+  }
+  [[nodiscard]] bool StartsWithBindableStringAt(size_t pos) const noexcept {
+    if (pos >= sql.size()) {
+      return false;
+    }
+    if (sql[pos] == '\'') {
+      return true;
+    }
+    if (sql[pos] == '"') {
+      const size_t run =
+          std::min(sql.find_first_not_of('"', pos), sql.size()) - pos;
+      return run == 3 || run >= 6;
+    }
+    return false;
   }
   void AdvanceQuoted(char quote, bool backslash_escapes) {
     ++i;
@@ -621,7 +882,8 @@ struct SqlScanner {
     out.fingerprint.append(fp);
   }
   [[nodiscard]] bool EndsWithKeyword(size_t end, SV kw) const {
-    return kw.size() <= end && KeywordAt(sql, end - kw.size(), kw);
+    return kw.size() <= end && KeywordAt(sql, end - kw.size(), kw) &&
+           (end == kw.size() || sql[end - kw.size() - 1] != '.');
   }
   [[nodiscard]] bool EndsWithAnyKeyword(size_t end,
                                         std::initializer_list<SV> kws) const {
@@ -661,7 +923,7 @@ struct SqlScanner {
                             {"DATETIME", "TIME", "NUMERIC", "DECIMAL",
                              "BIGNUMERIC", "BIGDECIMAL"});
     if (can_bind) {
-      if (val.type == VT::kInt64) {
+      if (val.type == VT::kInt64 && !val.IsUnsigned() && val.Collation() == 0) {
         parse_lit = val.value.int_value < 0 ? "0" : parse_lit;
         fp_lit = "0";
         bind_default = Value(int64_t{0});
@@ -687,6 +949,18 @@ struct SqlScanner {
       } else if (val.type == VT::kTimestamp) {
         fp_lit = "TIMESTAMP '?'";
         bind_default = val;
+      } else if (val.type == VT::kDatetime) {
+        if (const auto rt = ParseDatetimeText(val.AsString());
+            rt.has_value() && *rt == val.AsDatetime()) {
+          fp_lit = "DATETIME '?'";
+          bind_default = val;
+        }
+      } else if (val.type == VT::kTime) {
+        if (const auto rt = ParseTimeText(val.AsString());
+            rt.has_value() && *rt == val.AsTimeNanos()) {
+          fp_lit = "TIME '?'";
+          bind_default = val;
+        }
       }
     }
     if (bind_default) {
@@ -705,6 +979,7 @@ struct SqlScanner {
     }
     i = last_non_trivia_end = end;
     dec_cast_stage = (dec_cast_stage == 2 || dec_cast_stage == 3) ? 4 : 0;
+    select_as_stage = 0;
     FinishDirectLikeRhs();
     return true;
   }
@@ -757,7 +1032,7 @@ struct SqlScanner {
   }
 
   Status ConsumeStructuralArg(bool allow_sign_dot, bool allow_quoted_interval) {
-    EmitSpaces();
+    EmitTrivia();
     ASSIGN_OR_RETURN(bool, handled, TryConsumeDollarParam(false));
     if (handled) {
       return kOk;
@@ -770,7 +1045,115 @@ struct SqlScanner {
     if (allow_quoted_interval && i < sql.size() && sql[i] == '\'') {
       AdvanceQuoted('\'', true);
     }
-    Emit(sql.substr(start, i - start));
+    if (i > start) {
+      Emit(sql.substr(start, i - start));
+      last_non_trivia_end = i;
+    }
+    return kOk;
+  }
+
+  Status ConsumeLimitOffsetArg(bool is_fetch, bool is_offset) {
+    EmitTrivia();
+    ASSIGN_OR_RETURN(bool, handled, TryConsumeDollarParam(false));
+    if (handled) {
+      if (is_offset) {
+        saw_offset = true;
+      }
+      return kOk;
+    }
+    if (i >= sql.size()) {
+      if (is_fetch) {
+        out.templatable = false;
+      }
+      return kOk;
+    }
+    const char c = sql[i];
+    if (IsDigit(c)) {
+      if (is_offset) {
+        saw_offset = true;
+      }
+      const size_t start = i;
+      AdvanceWhile(IsDigit);
+      const bool pure_int =
+          i == sql.size() || (!IsIdentChar(sql[i]) && sql[i] != '.');
+      if (!pure_int) {
+        AdvanceWhile([](char x) {
+          return IsIdentChar(x) || x == '.' || x == '+' || x == '-';
+        });
+        out.templatable = false;
+        Emit(sql.substr(start, i - start));
+        last_non_trivia_end = i;
+        return kOk;
+      }
+      const SV tok = sql.substr(start, i - start);
+      const size_t next_nt = PeekNextNonTrivia(i);
+      const bool followed_by_op =
+          next_nt < sql.size() &&
+          SV("+-*/%&|^<>~!=[(:`#").find(sql[next_nt]) != kNpos;
+      const bool followed_by_percent =
+          is_fetch && KeywordAt(sql, next_nt, "PERCENT");
+      EmitRaw(tok);
+      int64_t val = 0;
+      if (followed_by_op || followed_by_percent || !TryParseInt(tok, &val)) {
+        out.templatable = false;
+        out.fingerprint.append(tok);
+      } else if (val == 0) {
+        // Keep 0 verbatim so LIMIT 0 / OFFSET 0 stay distinct from positive
+        // parameterized bounds (SelectStatement carries no has_offset_ flag).
+        out.fingerprint.append(tok);
+      } else {
+        if (!is_offset && !is_fetch) {
+          saw_param_limit = true;
+        }
+        AppendInline(Value(val), "?");
+      }
+      last_non_trivia_end = i;
+      return kOk;
+    }
+    if (c == '+' || c == '-' || c == '(' || c == '.' || c == '#' || c == '~' ||
+        c == '\'' || c == '"' || c == '`') {
+      if (is_offset) {
+        saw_offset = true;
+      }
+      out.templatable = false;
+      if (c == '+' || c == '-' || c == '.') {
+        const size_t start = i;
+        AdvanceWhile([](char x) {
+          return IsDigit(x) || x == '.' || x == '+' || x == '-';
+        });
+        Emit(sql.substr(start, i - start));
+        last_non_trivia_end = i;
+      }
+      return kOk;
+    }
+    if (is_fetch) {
+      // Omitted count (e.g. `FETCH FIRST ROW ONLY`) lowers to LIMIT 1 without
+      // a literal token in SQL text.
+      out.templatable = false;
+      return kOk;
+    }
+    if (!is_offset) {
+      if ((IsAlpha(c) || c == '_') && !KeywordAt(sql, i, "ALL")) {
+        out.templatable = false;
+      }
+      return kOk;
+    }
+    if (IsAlpha(c) || c == '_') {
+      if (KeywordAt(sql, i, "ROWS") || KeywordAt(sql, i, "ROW") ||
+          KeywordAt(sql, i, "CAST") || KeywordAt(sql, i, "SAFE_CAST") ||
+          KeywordAt(sql, i, "CASE")) {
+        out.templatable = false;
+      } else {
+        size_t p = i;
+        while (p < sql.size() && IsIdentChar(sql[p])) {
+          ++p;
+        }
+        p = PeekNextNonTrivia(p);
+        if (p < sql.size() && sql[p] == '(') {
+          out.templatable = false;
+        }
+      }
+    }
     return kOk;
   }
 
@@ -820,36 +1203,72 @@ struct SqlScanner {
       }
     }
     optional<TimestampValue> parsed_ts;
+    optional<TimestampValue> parsed_dt;
+    optional<int64_t> parsed_time;
+    optional<Numeric128> parsed_num;
     if (decode_ok) {
       const size_t kw_end = (is_raw || is_bytes) ? 0 : last_non_trivia_end;
-      out.templatable =
-          out.templatable && !EndsWithAnyKeyword(kw_end, {"DATETIME", "TIME"});
       if (EndsWithKeyword(kw_end, "TIMESTAMP")) {
         parsed_ts = ParseTimestampText(literal);
         if (!parsed_ts.has_value()) {
           out.templatable = false;
         }
+      } else if (EndsWithKeyword(kw_end, "DATETIME")) {
+        parsed_dt = ParseDatetimeText(literal);
+        if (!parsed_dt.has_value()) {
+          out.templatable = false;
+        }
+      } else if (EndsWithKeyword(kw_end, "TIME")) {
+        parsed_time = ParseTimeText(literal);
+        if (!parsed_time.has_value()) {
+          out.templatable = false;
+        }
+      } else if (EndsWithAnyKeyword(kw_end, {"NUMERIC", "DECIMAL"})) {
+        if (auto num = Numeric128::Parse(literal, Numeric128::kDefaultPrecision,
+                                         Numeric128::kDefaultScale);
+            num.HasValue()) {
+          parsed_num = num.MoveValue();
+        } else {
+          out.templatable = false;
+        }
       }
       last_non_trivia_end = i;
     }
+    const bool is_typed_literal =
+        parsed_ts.has_value() || parsed_dt.has_value() ||
+        parsed_time.has_value() || parsed_num.has_value();
+    SV fp = "'?'";
     if (like_stage != 0) {
-      if (!decode_ok || is_bytes || parsed_ts.has_value() ||
-          !IsSafeLikeTemplatePattern(literal)) {
+      if (!decode_ok || is_bytes || is_typed_literal ||
+          HasTrailingUnescapedBackslash(literal)) {
         out.templatable = false;
+      } else if (HasUnescapedLikeUnderscore(literal)) {
+        // Isolate unescaped '_' patterns from safe '%'/'literal' LIKE slots so
+        // they cannot reuse a pushed-down plan that throws under `und:ci`.
+        fp = "'?_'";
       }
       // Keep like_stage == 1 across adjacent string literals (GoogleSQL
       // concatenates e.g. `LIKE 'a' 'bad\\'`); any following keyword,
       // operator, or delimiter resets it.
     }
-    Value inline_val = parsed_ts.has_value() ? Value::Timestamp(*parsed_ts)
-                       : (decode_ok && is_bytes)
-                           ? Value::Bytes(std::move(literal))
-                           : Value(std::move(literal));
-    AppendInline(std::move(inline_val), "'?'");
+    Value inline_val =
+        parsed_ts.has_value()     ? Value::Timestamp(*parsed_ts)
+        : parsed_dt.has_value()   ? Value::Datetime(*parsed_dt)
+        : parsed_time.has_value() ? Value::TimeFromNanos(*parsed_time)
+        : parsed_num.has_value()  ? Value::Numeric(*parsed_num)
+        : (decode_ok && is_bytes) ? Value::Bytes(std::move(literal))
+                                  : Value(std::move(literal));
+    AppendInline(std::move(inline_val), fp);
     dec_cast_stage = 0;
+    select_as_stage = 0;
   }
 
   Status ScanWord(bool was_stmt_start) {
+    const size_t prev_end = last_non_trivia_end;
+    const bool after_dot = prev_end > 0 && sql[prev_end - 1] == '.';
+    const bool after_lbracket = prev_end > 0 && sql[prev_end - 1] == '[';
+    const bool after_with = EndsWithKeyword(prev_end, "WITH");
+    const bool after_as = EndsWithKeyword(prev_end, "AS");
     const size_t start = i;
     const bool start_ok = start == 0 || !IsIdentChar(sql[start - 1]);
     while (i < sql.size() && IsIdentChar(sql[i]) &&
@@ -859,15 +1278,26 @@ struct SqlScanner {
     const SV raw = sql.substr(start, i - start);
     std::array<char, 24> up_buf{};
     SV up;
-    if (start_ok && (i == sql.size() || !IsIdentChar(sql[i])) &&
+    if (!after_dot && start_ok && (i == sql.size() || !IsIdentChar(sql[i])) &&
         raw.size() <= up_buf.size()) {
       for (size_t k = 0; k < raw.size(); ++k) {
         up_buf[k] = AsciiToUpper(raw[k]);
       }
       up = {up_buf.data(), raw.size()};
     }
+    if (select_as_stage == 2 && up != "VALUE") {
+      out.templatable = false;
+    }
+    if (up == "SELECT") {
+      select_as_stage = 1;
+    } else if (select_as_stage == 1 && (up == "ALL" || up == "DISTINCT")) {
+      select_as_stage = 1;
+    } else if (select_as_stage == 1 && up == "AS") {
+      select_as_stage = 2;
+    } else {
+      select_as_stage = 0;
+    }
     const bool after_lit_as = (dec_cast_stage == 5);
-    const bool after_as = EndsWithKeyword(last_non_trivia_end, "AS");
     if (up == "CAST" || up == "SAFE_CAST") {
       dec_cast_stage = 1;
     } else if (up == "AS") {
@@ -878,6 +1308,11 @@ struct SqlScanner {
     const bool is_str_prefix =
         (up == "R" || up == "B" || up == "RB" || up == "BR") &&
         i < sql.size() && (sql[i] == '\'' || sql[i] == '"');
+    if (is_str_prefix &&
+        EndsWithAnyKeyword(prev_end, {"DATETIME", "TIME", "TIMESTAMP",
+                                      "NUMERIC", "DECIMAL"})) {
+      out.templatable = false;
+    }
     if (like_stage != 2) {
       if (up == "LIKE" || up == "ILIKE") {
         like_stage = 1;
@@ -887,29 +1322,84 @@ struct SqlScanner {
         like_stage = 0;
       }
     }
-    Emit(up == "ASSERT_ROWS_MODIFIED" ? up : raw);
+    const bool is_decimal_kw = up == "NUMERIC" || up == "DECIMAL";
+    const bool is_typed_lit_kw = is_decimal_kw || up == "DATE" ||
+                                 up == "TIMESTAMP" || up == "DATETIME" ||
+                                 up == "TIME";
+    const bool is_filter_after_limit = saw_param_limit && up == "FILTER";
+    const size_t next_nt = (is_typed_lit_kw || is_filter_after_limit ||
+                            (up == "OFFSET" && !after_lbracket && !after_with))
+                               ? PeekNextNonTrivia(i)
+                               : kNpos;
+    if (is_filter_after_limit &&
+        ((prev_end > 0 && sql[prev_end - 1] == ')') ||
+         (next_nt < sql.size() &&
+          (sql[next_nt] == '(' || sql[next_nt] == '#')))) {
+      // ISO `FILTER (WHERE ...)` is rewritten ahead of aggregate-local LIMIT
+      // in GoogleSQL frontend normalization, reordering literals vs SQL text.
+      out.templatable = false;
+    }
+    const bool followed_by_str =
+        is_typed_lit_kw && StartsWithBindableStringAt(next_nt);
+    const bool is_offset_clause = up == "OFFSET" && !after_lbracket &&
+                                  !after_with && next_nt < sql.size() &&
+                                  IsDigit(sql[next_nt]);
+    const bool is_stmt_lead_kw =
+        was_stmt_start && (up == "INSERT" || up == "UPDATE" || up == "DELETE" ||
+                           up == "DROP" || up == "TRUNCATE" || up == "ALTER");
+    const bool should_upper =
+        !up.empty() &&
+        ((IsReservedSqlKeyword(up) && !after_as) || is_stmt_lead_kw ||
+         followed_by_str || (is_decimal_kw && after_as) || is_offset_clause ||
+         up == "ASSERT_ROWS_MODIFIED");
+    out.fingerprint.append(should_upper ? up : raw);
+    EmitRaw(raw);
+    last_non_trivia_end = i;
     if (up == "FETCH") {
-      EmitSpaces();
+      EmitTrivia();
       const size_t n = KeywordAt(sql, i, "FIRST")  ? 5
                        : KeywordAt(sql, i, "NEXT") ? 4
                                                    : 0;
-      Emit(sql.substr(i, n));
-      i += n;
-      RETURN_IF_FAIL(ConsumeStructuralArg(true, false));
-    } else if (up == "LIMIT" || up == "OFFSET" || up == "INTERVAL" ||
-               up == "ASSERT_ROWS_MODIFIED") {
-      RETURN_IF_FAIL(
-          ConsumeStructuralArg(up != "ASSERT_ROWS_MODIFIED", up == "INTERVAL"));
-    } else if (up == "NUMERIC" || up == "DECIMAL") {
-      if (after_lit_as || !after_as || !TryConsumeDecimalTypeParams()) {
+      if (n == 5) {
+        out.fingerprint.append("FIRST");
+        EmitRaw(sql.substr(i, 5));
+        i += 5;
+        last_non_trivia_end = i;
+      } else if (n == 4) {
+        out.fingerprint.append("NEXT");
+        EmitRaw(sql.substr(i, 4));
+        i += 4;
+        last_non_trivia_end = i;
+      }
+      if (saw_offset) {
         out.templatable = false;
       }
-    } else if (up == "TRUE" || up == "FALSE" || up == "BIGNUMERIC" ||
-               up == "BIGDECIMAL" ||
+      RETURN_IF_FAIL(ConsumeLimitOffsetArg(/*is_fetch=*/true,
+                                           /*is_offset=*/false));
+    } else if (up == "LIMIT") {
+      RETURN_IF_FAIL(ConsumeLimitOffsetArg(/*is_fetch=*/false,
+                                           /*is_offset=*/false));
+    } else if (up == "OFFSET" && !after_lbracket && !after_with) {
+      RETURN_IF_FAIL(ConsumeLimitOffsetArg(/*is_fetch=*/false,
+                                           /*is_offset=*/true));
+    } else if (up == "INTERVAL" || up == "ASSERT_ROWS_MODIFIED") {
+      RETURN_IF_FAIL(
+          ConsumeStructuralArg(up != "ASSERT_ROWS_MODIFIED", up == "INTERVAL"));
+    } else if (is_decimal_kw) {
+      if (after_as) {
+        if (after_lit_as || !TryConsumeDecimalTypeParams()) {
+          out.templatable = false;
+        } else {
+          last_non_trivia_end = i;
+        }
+      } else if (!followed_by_str) {
+        out.templatable = false;
+      }
+    } else if (up == "BIGNUMERIC" || up == "BIGDECIMAL" ||
+               (up == "NEW" && !after_as) ||
                (was_stmt_start && (up == "CREATE" || up == "DROP"))) {
       out.templatable = false;
     }
-    last_non_trivia_end = i;
     return kOk;
   }
 
@@ -925,6 +1415,7 @@ struct SqlScanner {
         Emit(sql.substr(i, h - i));
         i = last_non_trivia_end = h;
         dec_cast_stage = 0;
+        select_as_stage = 0;
         FinishDirectLikeRhs();
         return;
       }
@@ -954,6 +1445,7 @@ struct SqlScanner {
     }
     last_non_trivia_end = i;
     dec_cast_stage = (dec_cast_stage == 2 || dec_cast_stage == 3) ? 4 : 0;
+    select_as_stage = 0;
     FinishDirectLikeRhs();
   }
 
@@ -970,19 +1462,16 @@ struct SqlScanner {
         EmitSpaces();
         continue;
       }
-      if ((ch == '-' && next == '-') || (ch == '/' && next == '*')) {
-        const size_t pos =
-            ch == '-' ? sql.find('\n', i + 2) : sql.find("*/", i + 2);
-        const size_t stop =
-            pos == kNpos ? sql.size() : pos + (ch == '-' ? 0 : 2);
-        Emit(sql.substr(i, stop - i));
-        i = stop;
+      if (TryConsumeComment()) {
         continue;
       }
-      if (ch == '#' && like_stage != 0) {
+      if (ch == '#' && (like_stage != 0 || select_as_stage != 0)) {
         // GoogleSQL `# ... \n` line comments are not stripped above; fail
-        // closed whenever `#` appears inside a LIKE/ILIKE RHS so it cannot
-        // terminate like_stage or hide a `)` that closes a parenthesized RHS.
+        // closed whenever `#` appears inside a LIKE/ILIKE RHS or SELECT AS
+        // prefix so it cannot hide or prematurely terminate tracked tokens.
+        out.templatable = false;
+      }
+      if (ch == '@' && next == '{' && select_as_stage != 0) {
         out.templatable = false;
       }
       const bool was_stmt_start = std::exchange(at_stmt_start, false);
@@ -996,9 +1485,16 @@ struct SqlScanner {
         continue;
       }
       if (ch == '"' || ch == '`') {
-        if (ch == '"' && like_stage != 0) {
+        if (select_as_stage == 2) {
+          out.templatable = false;
+        }
+        if (ch == '"' &&
+            (like_stage != 0 ||
+             EndsWithAnyKeyword(last_non_trivia_end,
+                                {"DATETIME", "TIME", "NUMERIC", "DECIMAL"}))) {
           // GoogleSQL double-quoted strings concatenate with adjacent single-
-          // quoted strings (e.g. `LIKE "" 'bad\\'`); fail closed inside LIKE.
+          // quoted strings (e.g. `LIKE "" 'bad\\'`) and can carry typed
+          // literal payloads; fail closed instead of leaving them unbound.
           out.templatable = false;
         }
         const size_t start = i;
@@ -1006,6 +1502,7 @@ struct SqlScanner {
         Emit(sql.substr(start, i - start));
         last_non_trivia_end = i;
         dec_cast_stage = 0;
+        select_as_stage = 0;
         FinishDirectLikeRhs();
         continue;
       }
@@ -1018,13 +1515,18 @@ struct SqlScanner {
               close == kNpos ? sql.size() : close + delim.size();
           EmitRaw(sql.substr(i, next_i - i));
           Str dq(sql.substr(d_end, std::min(close, sql.size()) - d_end));
-          if (like_stage != 0 &&
-              (close == kNpos || !IsSafeLikeTemplatePattern(dq))) {
-            out.templatable = false;
+          SV fp = "'?'";
+          if (like_stage != 0) {
+            if (close == kNpos || HasTrailingUnescapedBackslash(dq)) {
+              out.templatable = false;
+            } else if (HasUnescapedLikeUnderscore(dq)) {
+              fp = "'?_'";
+            }
           }
-          AppendInline(Value(std::move(dq)), "'?'");
+          AppendInline(Value(std::move(dq)), fp);
           i = last_non_trivia_end = next_i;
           dec_cast_stage = 0;
+          select_as_stage = 0;
           continue;
         }
         ASSIGN_OR_RETURN(bool, handled, TryConsumeDollarParam(true));
@@ -1041,6 +1543,12 @@ struct SqlScanner {
         ScanNumber();
         continue;
       }
+      if (ch == '|' && next == '>') {
+        // Pipe operators wrap earlier clauses (e.g. `|> LIMIT 5 |> SELECT ...`)
+        // into derived tables, reversing literal order relative to SQL text.
+        out.templatable = false;
+      }
+      select_as_stage = 0;
       at_stmt_start = (ch == ';');
       if (ch == '(') {
         dec_cast_stage = (dec_cast_stage == 1 || dec_cast_stage == 2) ? 2
@@ -1056,6 +1564,8 @@ struct SqlScanner {
       if (ch == ';') {
         like_stage = 0;
         like_paren_depth = 0;
+        saw_offset = false;
+        saw_param_limit = false;
       } else if (ch == '(') {
         if (like_stage == 1) {
           like_stage = 2;
@@ -1079,6 +1589,9 @@ struct SqlScanner {
       }
       Emit(sql.substr(i++, 1));
       last_non_trivia_end = i;
+    }
+    while (!out.fingerprint.empty() && out.fingerprint.back() == ' ') {
+      out.fingerprint.pop_back();
     }
     out.templatable = out.templatable && !out.base_parameters.empty();
     return std::move(out);

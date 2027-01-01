@@ -21,11 +21,14 @@
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
@@ -87,9 +90,10 @@ TEST(SqlTemplateTest, LeavesLimitAndStringsTyped) {
   const SqlTemplate extracted = ExtractSqlTemplate(
       "SELECT c_id FROM customer WHERE c_last = 'Last#4' ORDER BY c_first "
       "LIMIT 1;");
-  EXPECT_NE(extracted.fingerprint.find("LIMIT 1"), std::string::npos);
-  ASSERT_EQ(extracted.parameters.size(), 1);
+  EXPECT_NE(extracted.fingerprint.find("LIMIT ?"), std::string::npos);
+  ASSERT_EQ(extracted.parameters.size(), 2U);
   EXPECT_EQ(extracted.parameters[0], Value(std::string("Last#4")));
+  EXPECT_EQ(extracted.parameters[1], Value(int64_t{1}));
 }
 
 TEST(SqlTemplateTest, KeywordDetectionRemainsCaseInsensitive) {
@@ -97,12 +101,14 @@ TEST(SqlTemplateTest, KeywordDetectionRemainsCaseInsensitive) {
       ExtractSqlTemplate("SELECT a FROM t LIMIT 1 OFFSET 2 INTERVAL 3 DAY;");
   const SqlTemplate lower =
       ExtractSqlTemplate("select a from t limit 1 offset 2 interval 3 day;");
-  EXPECT_TRUE(upper.parameters.empty());
-  EXPECT_TRUE(lower.parameters.empty());
+  ASSERT_EQ(upper.parameters.size(), 2U);
+  EXPECT_EQ(upper.parameters[0], Value(int64_t{1}));
+  EXPECT_EQ(upper.parameters[1], Value(int64_t{2}));
+  EXPECT_EQ(lower.parameters, upper.parameters);
   EXPECT_EQ(upper.fingerprint,
-            "SELECT a FROM t LIMIT 1 OFFSET 2 INTERVAL 3 DAY;");
+            "SELECT a FROM t LIMIT ? OFFSET ? INTERVAL 3 DAY;");
   EXPECT_EQ(lower.fingerprint,
-            "select a from t limit 1 offset 2 interval 3 day;");
+            "SELECT a FROM t LIMIT ? OFFSET ? INTERVAL 3 day;");
 
   const SqlTemplate identifier = ExtractSqlTemplate("SELECT limited FROM t;");
   EXPECT_NE(identifier.fingerprint.find("limited"), std::string::npos);
@@ -192,7 +198,8 @@ TEST(SqlTemplateTest, BindSelectPreservesLimitAndAttributes) {
     ASSERT_TRUE(original);
     ASSERT_TRUE(dynamic_cast<const SelectStatement&>(*original).WithTies());
 
-    auto bound_or = BindStatementLiterals(*original, {Value(int64_t{5})});
+    auto bound_or = BindStatementLiterals(
+        *original, {Value(int64_t{5}), Value(int64_t{2})});
 
     ASSERT_TRUE(bound_or.HasValue());
     auto bound = bound_or.MoveValue();
@@ -430,11 +437,11 @@ TEST(SqlTemplateTest, ExtractsEscapedQuotesInsideStringLiterals) {
 }
 
 TEST(SqlTemplateTest, PreservesLineCommentsInFingerprint) {
-  // "--" comments are copied verbatim into the fingerprint so that two
-  // queries differing only by a trailing comment stay distinct.
+  // "--" comments are stripped to a single separator space in the fingerprint
+  // so trace comments do not fragment the template cache.
   const SqlTemplate extracted =
       ExtractSqlTemplate("SELECT 1 -- trailing note\n;");
-  EXPECT_EQ(extracted.fingerprint, "SELECT 0 -- trailing note\n;");
+  EXPECT_EQ(extracted.fingerprint, "SELECT 0 ;");
   ASSERT_EQ(extracted.parameters.size(), 1U);
   EXPECT_EQ(extracted.parameters[0], Value(1));
 }
@@ -442,7 +449,7 @@ TEST(SqlTemplateTest, PreservesLineCommentsInFingerprint) {
 TEST(SqlTemplateTest, PreservesBlockCommentsInFingerprint) {
   const SqlTemplate extracted =
       ExtractSqlTemplate("SELECT 1 /* block note */;");
-  EXPECT_EQ(extracted.fingerprint, "SELECT 0 /* block note */;");
+  EXPECT_EQ(extracted.fingerprint, "SELECT 0 ;");
   ASSERT_EQ(extracted.parameters.size(), 1U);
   EXPECT_EQ(extracted.parameters[0], Value(1));
 }
@@ -721,14 +728,13 @@ TEST(SqlTemplateTest, FingerprintHandlesDollarQuotedStrings) {
 
 TEST(SqlTemplateTest, FingerprintIgnoresQuotesInsideComments) {
   // Quote characters inside -- or /* */ comments must not open string
-  // literals; comments stay verbatim in the fingerprint.
+  // literals; closed comments are stripped to separator spaces.
   const SqlTemplate extracted =
       ExtractSqlTemplate("SELECT 1 /* don't */ FROM t WHERE a = 2 -- won't\n;");
   ASSERT_EQ(extracted.parameters.size(), 2U);
   EXPECT_EQ(extracted.parameters[0], Value(1));
   EXPECT_EQ(extracted.parameters[1], Value(2));
-  EXPECT_EQ(extracted.fingerprint,
-            "SELECT 0 /* don't */ FROM t WHERE a = 0 -- won't\n;");
+  EXPECT_EQ(extracted.fingerprint, "SELECT 0 FROM t WHERE a = 0 ;");
 }
 
 TEST(SqlTemplateTest, FingerprintSeparatesIdentifierFromLiteralShapes) {
@@ -1210,13 +1216,17 @@ TEST(SqlTemplateTest, RebindPreservesCompositeIntervalRawAmount) {
 TEST(SqlTemplateTest, BooleanFetchAndBytesTemplateConsistency) {
   const SqlTemplate bool_fetch =
       ExtractSqlTemplate("SELECT TRUE AS b FROM t FETCH FIRST 5 ROWS ONLY;");
-  EXPECT_FALSE(bool_fetch.templatable);
-  EXPECT_TRUE(bool_fetch.parameters.empty());
+  EXPECT_TRUE(bool_fetch.templatable);
+  EXPECT_EQ(bool_fetch.fingerprint,
+            "SELECT TRUE AS b FROM t FETCH FIRST ? ROWS ONLY;");
+  ASSERT_EQ(bool_fetch.parameters.size(), 1U);
+  EXPECT_EQ(bool_fetch.parameters[0], Value(int64_t{5}));
 
   const SqlTemplate fetch_only = ExtractSqlTemplate(
       "SELECT a FROM t WHERE a > 1 FETCH FIRST 5 ROWS ONLY;");
-  ASSERT_EQ(fetch_only.parameters.size(), 1U);
+  ASSERT_EQ(fetch_only.parameters.size(), 2U);
   EXPECT_EQ(fetch_only.parameters[0], Value(int64_t{1}));
+  EXPECT_EQ(fetch_only.parameters[1], Value(int64_t{5}));
 
   const SqlTemplate bytes_tpl = ExtractSqlTemplate("SELECT b'x' FROM t;");
   ASSERT_TRUE(bytes_tpl.templatable);
@@ -1241,14 +1251,22 @@ TEST(SqlTemplateTest, BooleanFetchAndBytesTemplateConsistency) {
 TEST(SqlTemplateTest, DateTimeAndTimeLiteralsDeclineTemplating) {
   const SqlTemplate dt =
       ExtractSqlTemplate("SELECT DATETIME '2026-01-01 23:59:60';");
-  EXPECT_FALSE(dt.templatable);
+  ASSERT_TRUE(dt.templatable);
+  EXPECT_EQ(dt.fingerprint, "SELECT DATETIME '?';");
+  ASSERT_EQ(dt.parameters.size(), 1U);
+  EXPECT_EQ(dt.parameters[0].type, ValueType::kDatetime);
 
   const SqlTemplate tm = ExtractSqlTemplate("SELECT TIME '01:02:03';");
-  EXPECT_FALSE(tm.templatable);
+  ASSERT_TRUE(tm.templatable);
+  EXPECT_EQ(tm.fingerprint, "SELECT TIME '?';");
+  ASSERT_EQ(tm.parameters.size(), 1U);
+  EXPECT_EQ(tm.parameters[0].type, ValueType::kTime);
 
   const SqlTemplate dt_comment =
       ExtractSqlTemplate("SELECT DATETIME /*c*/ '2026-01-01 23:59:60';");
-  EXPECT_FALSE(dt_comment.templatable);
+  ASSERT_TRUE(dt_comment.templatable);
+  EXPECT_EQ(dt_comment.fingerprint, dt.fingerprint);
+  EXPECT_EQ(dt_comment.parameters, dt.parameters);
 }
 
 TEST(SqlTemplateTest, TimestampCommentAndTypedArrayNormalizeOnBind) {
@@ -1363,8 +1381,8 @@ TEST(SqlTemplateTest, SetOperationOuterAndFirstBranchOrderByBindInTextOrder) {
     ASSERT_NE(original, nullptr);
 
     auto rebound = BindStatementLiterals(
-        *original, {Value(int64_t{11}), Value(int64_t{22}), Value(int64_t{33}),
-                    Value(int64_t{44})});
+        *original, {Value(int64_t{11}), Value(int64_t{22}), Value(int64_t{5}),
+                    Value(int64_t{33}), Value(int64_t{44})});
 
     ASSERT_TRUE(rebound.HasValue()) << rebound.GetStatus();
     const auto& sel = dynamic_cast<const SelectStatement&>(*rebound.Value());
@@ -1403,11 +1421,17 @@ TEST(SqlTemplateTest, NativeTemporalLiteralFormattingAndBinding) {
   ASSERT_TRUE(ts_exp.HasValue()) << ts_exp.GetStatus();
   EXPECT_TRUE(ts_exp.Value().templatable);
   EXPECT_EQ(ts_exp.Value().fingerprint, "SELECT TIMESTAMP '?';");
-  for (const Value& non_tpl : {dt, tm, iv}) {
-    const auto res = ExpandDollarParameters("SELECT $1;", {non_tpl});
-    ASSERT_TRUE(res.HasValue()) << res.GetStatus();
-    EXPECT_FALSE(res.Value().templatable);
-  }
+  const auto dt_exp = ExpandDollarParameters("SELECT $1;", {dt});
+  ASSERT_TRUE(dt_exp.HasValue()) << dt_exp.GetStatus();
+  EXPECT_TRUE(dt_exp.Value().templatable);
+  EXPECT_EQ(dt_exp.Value().fingerprint, "SELECT DATETIME '?';");
+  const auto tm_exp = ExpandDollarParameters("SELECT $1;", {tm});
+  ASSERT_TRUE(tm_exp.HasValue()) << tm_exp.GetStatus();
+  EXPECT_TRUE(tm_exp.Value().templatable);
+  EXPECT_EQ(tm_exp.Value().fingerprint, "SELECT TIME '?';");
+  const auto iv_exp = ExpandDollarParameters("SELECT $1;", {iv});
+  ASSERT_TRUE(iv_exp.HasValue()) << iv_exp.GetStatus();
+  EXPECT_FALSE(iv_exp.Value().templatable);
   if (GoogleSqlFrontend::Available()) {
     auto parsed = ParseSql(expanded.Value().expanded_sql);
     ASSERT_NE(parsed, nullptr);
@@ -1421,8 +1445,8 @@ TEST(SqlTemplateTest, NativeTemporalLiteralFormattingAndBinding) {
   }
 
   // BindStatementLiterals on native kTimestamp accepts kTimestamp or valid
-  // kVarChar (normalizing to UTC) and rejects invalid/mismatched types; native
-  // kDatetime/kTime decline template rebinding; string slots reject temporal.
+  // kVarChar (normalizing to UTC); native kDatetime/kTime accept only matching
+  // native temporal values; string slots reject temporal values.
   SelectStatement ts_stmt({NamedExpression("t", ConstantValueExp(ts))}, {},
                           Expression{});
   const Value ts2 = Value::TryTimestamp(3600, 0).Value();
@@ -1449,8 +1473,13 @@ TEST(SqlTemplateTest, NativeTemporalLiteralFormattingAndBinding) {
                           Expression{});
   SelectStatement tm_stmt({NamedExpression("m", ConstantValueExp(tm))}, {},
                           Expression{});
-  EXPECT_FALSE(BindStatementLiterals(dt_stmt, {dt}).HasValue());
-  EXPECT_FALSE(BindStatementLiterals(tm_stmt, {tm}).HasValue());
+  EXPECT_TRUE(BindStatementLiterals(dt_stmt, {dt}).HasValue());
+  EXPECT_TRUE(BindStatementLiterals(tm_stmt, {tm}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(dt_stmt, {ts}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(tm_stmt, {dt}).HasValue());
+  EXPECT_FALSE(
+      BindStatementLiterals(dt_stmt, {Value("2026-01-01")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(tm_stmt, {Value("01:02:03")}).HasValue());
 
   SelectStatement str_stmt(
       {NamedExpression("s", ConstantValueExp(Value("hi")))}, {}, Expression{});
@@ -1496,12 +1525,10 @@ TEST(SqlTemplateTest, DecimalAndNumericCastTypeParamsStayStructural) {
   EXPECT_TRUE(expr_dec.templatable);
   EXPECT_EQ(expr_dec.parameters, (std::vector<Value>{Value(1), Value(2)}));
 
-  // Typed literals, BIGNUMERIC/BIGDECIMAL, malformed type params, and direct
-  // numeric-literal casts (which the AST visitor keeps as StrConst to retain
-  // exact decimal text and unary sign) must remain non-templatable.
+  // BIGNUMERIC/BIGDECIMAL, malformed type params, and direct numeric-literal
+  // casts (which the AST visitor keeps as StrConst to retain exact decimal text
+  // and unary sign) must remain non-templatable.
   for (std::string_view sql : {
-           "SELECT NUMERIC '1.23';",
-           "SELECT DECIMAL '1.23' FROM t WHERE a = 1;",
            "SELECT BIGNUMERIC '1.23';",
            "SELECT BIGDECIMAL '1.23';",
            "SELECT CAST(x AS BIGNUMERIC(15, 4)) FROM t WHERE a = 1;",
@@ -1658,8 +1685,6 @@ TEST(SqlTemplateTest, RejectsUnsafeLikePatternsAndDollarSlots) {
            "SELECT * FROM t WHERE s LIKE ALL ('a%', 'b\\\\');",
            "SELECT * FROM t WHERE s LIKE r'a\\';",
            "SELECT * FROM t WHERE s LIKE $$a\\$$;",
-           "SELECT * FROM t WHERE s LIKE 'a_b';",
-           "SELECT * FROM t WHERE s LIKE 'a\\\\\\\\_b';",
            "SELECT * FROM t WHERE s LIKE b'a%';",
            "SELECT * FROM t WHERE s LIKE '%ok%' AND s2 LIKE 'bad\\\\';",
            "SELECT * FROM t WHERE s LIKE # c\n '%tomato%';",
@@ -1866,6 +1891,626 @@ TEST(SqlTemplateTest, RejectsUnsafeLikePatternsAndDollarSlots) {
   }
 
   cleanup();
+}
+
+TEST(SqlTemplateTest, Opt27BoolLiteralsStayStructuralAndDistinctFromInt64) {
+  const SqlTemplate t1 =
+      ExtractSqlTemplate("SELECT a FROM t WHERE a = 1 AND TRUE;");
+  const SqlTemplate t2 =
+      ExtractSqlTemplate("select a from t where a = 9 and true;");
+  const SqlTemplate f1 =
+      ExtractSqlTemplate("SELECT a FROM t WHERE a = 1 AND FALSE;");
+  const SqlTemplate i1 =
+      ExtractSqlTemplate("SELECT a FROM t WHERE a = 1 AND 1;");
+  const SqlTemplate bare_bool = ExtractSqlTemplate("SELECT TRUE AS b FROM t;");
+  const SqlTemplate dot_true =
+      ExtractSqlTemplate("SELECT t.true, t.from, t.limit FROM t WHERE a = 1;");
+
+  EXPECT_TRUE(t1.templatable);
+  EXPECT_EQ(t1.fingerprint, t2.fingerprint);
+  EXPECT_EQ(t1.fingerprint, "SELECT a FROM t WHERE a = 0 AND TRUE;");
+  EXPECT_EQ(t1.parameters, (std::vector<Value>{Value(int64_t{1})}));
+  EXPECT_EQ(t2.parameters, (std::vector<Value>{Value(int64_t{9})}));
+  EXPECT_NE(t1.fingerprint, f1.fingerprint);
+  EXPECT_NE(t1.fingerprint, i1.fingerprint);
+  EXPECT_FALSE(bare_bool.templatable);
+  EXPECT_TRUE(bare_bool.parameters.empty());
+  EXPECT_TRUE(dot_true.templatable);
+  EXPECT_EQ(dot_true.fingerprint,
+            "SELECT t.true, t.from, t.limit FROM t WHERE a = 0;");
+
+  const Expression bool_const = std::make_shared<ConstantValue>(
+      Value(true), /*from_column=*/false, /*is_bool_literal=*/true);
+  const Expression int_const = ConstantValueExp(Value(int64_t{1}));
+  const Expression folded_bool = FoldedConstantExp(bool_const, Value(true));
+  const Expression folded_int = FoldedConstantExp(int_const, Value(int64_t{1}));
+  size_t cursor = 0;
+  bool ok = true;
+  const std::vector<Value> expected{};
+  const Expression unslotted =
+      SlotizeLiterals(bool_const, &cursor, &ok, &expected);
+
+  EXPECT_FALSE(SameQuerySubtrees(bool_const, int_const));
+  EXPECT_TRUE(SameQuerySubtrees(bool_const, folded_bool));
+  EXPECT_TRUE(folded_bool->AsConstantValue().IsBoolLiteral());
+  EXPECT_FALSE(folded_int->AsConstantValue().IsBoolLiteral());
+  EXPECT_NE(ScalarExpressionCacheKey({bool_const}, Schema{}),
+            ScalarExpressionCacheKey({int_const}, Schema{}));
+  EXPECT_TRUE(ok);
+  EXPECT_EQ(cursor, 0U);
+  EXPECT_EQ(dynamic_cast<const ParameterSlot*>(unslotted.get()), nullptr);
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  for (std::string_view sql : {
+           "SELECT a FROM t WHERE a = 1 AND TRUE;",
+           "SELECT a FROM t WHERE a = 1 AND x IS TRUE;",
+           "SELECT a FROM t WHERE a = 1 AND x IS NOT FALSE;",
+           "SELECT CAST(TRUE AS STRING) FROM t WHERE a = 1;",
+           "SELECT TO_JSON(TRUE) FROM t WHERE a = 1;",
+       }) {
+    auto parsed = ParseSql(sql);
+    ASSERT_NE(parsed, nullptr) << sql;
+    auto bound = BindStatementLiterals(*parsed, {Value(int64_t{42})});
+    ASSERT_TRUE(bound.HasValue()) << sql << ": " << bound.GetStatus();
+    const auto& sel = dynamic_cast<const SelectStatement&>(*bound.Value());
+    EXPECT_NE(sel.WhereClause()->ToString().find("42"), std::string::npos)
+        << sql;
+  }
+
+  auto db_or = Database::Create("sql_template_opt27_bool-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  const std::string tbl = "t_bool_" + RandomString();
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  auto run_rows = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    if (!res.HasValue()) {
+      return {};
+    }
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess) << sql << ": " << q.GetStatus();
+    return rows;
+  };
+  (void)run_rows("CREATE TABLE " + tbl + " (a INT64, v INT64);");
+  (void)run_rows("INSERT INTO " + tbl + " VALUES (1, 10), (2, 20);");
+  ASSERT_SUCCESS(ctx.PreCommit());
+  ctx = db->BeginReadOnlyContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  const uint64_t fills0 = PlanCacheStats().template_fills.load();
+  EXPECT_EQ(run_rows("SELECT v FROM " + tbl + " WHERE a = 1 AND TRUE;"),
+            (std::vector<Row>{Row({Value(int64_t{10})})}));
+  EXPECT_GT(PlanCacheStats().template_fills.load(), fills0);
+  EXPECT_EQ(run_rows("SELECT v FROM " + tbl + " WHERE a = 2 AND TRUE;"),
+            (std::vector<Row>{Row({Value(int64_t{20})})}));
+  EXPECT_TRUE(
+      run_rows("SELECT v FROM " + tbl + " WHERE a = 2 AND FALSE;").empty());
+  for (int id : {1, 2}) {
+    const auto json_rows = run_rows("SELECT TO_JSON(TRUE) FROM " + tbl +
+                                    " WHERE a = " + std::to_string(id) + ";");
+    ASSERT_EQ(json_rows.size(), 1U);
+    ASSERT_EQ(json_rows[0][0].type, ValueType::kVarChar);
+    EXPECT_TRUE(json_rows[0][0].IsJson());
+    EXPECT_EQ(json_rows[0][0].AsStringView(), "true");
+    const auto cast_rows = run_rows("SELECT CAST(TRUE AS STRING) FROM " + tbl +
+                                    " WHERE a = " + std::to_string(id) + ";");
+    ASSERT_EQ(cast_rows.size(), 1U);
+    ASSERT_EQ(cast_rows[0][0].type, ValueType::kVarChar);
+    EXPECT_EQ(cast_rows[0][0].AsStringView(), "true");
+  }
+  db->DeleteAll();
+}
+
+TEST(SqlTemplateTest, Opt27NumericDatetimeTimeAndTypeGuards) {
+  const SqlTemplate n1 =
+      ExtractSqlTemplate("SELECT k FROM t WHERE k = NUMERIC '1.23';");
+  const SqlTemplate n2 =
+      ExtractSqlTemplate("SELECT k FROM t WHERE k = numeric /* c */ '-4.5';");
+  const SqlTemplate d1 =
+      ExtractSqlTemplate("SELECT k FROM t WHERE k = DECIMAL '1.23';");
+  const SqlTemplate cast_num = ExtractSqlTemplate(
+      "SELECT CAST(NUMERIC '1.23' AS DECIMAL(10, 2)) FROM t WHERE a = 1;");
+  const SqlTemplate dt_col =
+      ExtractSqlTemplate("SELECT datetime, time FROM t WHERE a = 1;");
+  const SqlTemplate dt_lit =
+      ExtractSqlTemplate("SELECT datetime '2026-03-04' FROM t WHERE a = 1;");
+  const SqlTemplate tm_lit =
+      ExtractSqlTemplate("SELECT time '09:10:11' FROM t WHERE a = 1;");
+
+  ASSERT_TRUE(n1.templatable);
+  ASSERT_TRUE(n2.templatable);
+  EXPECT_EQ(n1.fingerprint, n2.fingerprint);
+  EXPECT_EQ(n1.fingerprint, "SELECT k FROM t WHERE k = NUMERIC '?';");
+  EXPECT_NE(n1.fingerprint, d1.fingerprint);
+  ASSERT_EQ(n1.parameters.size(), 1U);
+  EXPECT_EQ(n1.parameters[0].type, ValueType::kNumeric);
+  EXPECT_EQ(n1.parameters[0].AsNumeric(), Numeric128::Parse("1.23").Value());
+  EXPECT_EQ(n2.parameters[0].AsNumeric(), Numeric128::Parse("-4.5").Value());
+  EXPECT_TRUE(d1.templatable);
+  EXPECT_TRUE(cast_num.templatable);
+  ASSERT_EQ(cast_num.parameters.size(), 2U);
+  EXPECT_EQ(cast_num.parameters[0].type, ValueType::kNumeric);
+  EXPECT_EQ(cast_num.parameters[1], Value(int64_t{1}));
+  EXPECT_EQ(dt_col.fingerprint, "SELECT datetime, time FROM t WHERE a = 0;");
+  EXPECT_TRUE(dt_lit.templatable);
+  EXPECT_EQ(dt_lit.fingerprint, "SELECT DATETIME '?' FROM t WHERE a = 0;");
+  EXPECT_TRUE(tm_lit.templatable);
+  EXPECT_EQ(tm_lit.fingerprint, "SELECT TIME '?' FROM t WHERE a = 0;");
+
+  for (std::string_view bad : {
+           "SELECT NUMERIC 'not-a-num';",
+           "SELECT NUMERIC '';",
+           "SELECT NUMERIC '99999999999999999999999999999999999';",
+           "SELECT NUMERIC r'1.23';",
+           "SELECT NUMERIC \"1.23\";",
+           "SELECT DATETIME 'bogus';",
+           "SELECT DATETIME r'2026-01-01';",
+           "SELECT DATETIME \"2026-01-01\";",
+           "SELECT TIME '23:59:60';",
+           "SELECT TIME '24:00:00';",
+           "SELECT TIME r'01:02:03';",
+           "SELECT TIME \"01:02:03\";",
+       }) {
+    EXPECT_FALSE(ExtractSqlTemplate(bad).templatable) << bad;
+  }
+
+  const Value num_s9 = Value::Numeric(Numeric128::Parse("1.23", 38, 9).Value());
+  const Value num_s2 = Value::Numeric(Numeric128::Parse("1.23", 38, 2).Value());
+  const auto dollar_num = ExpandDollarParameters("SELECT $1;", {num_s9});
+  ASSERT_TRUE(dollar_num.HasValue());
+  EXPECT_FALSE(dollar_num.Value().templatable);
+
+  SelectStatement num_stmt({NamedExpression("n", ConstantValueExp(num_s9))}, {},
+                           Expression{});
+  EXPECT_TRUE(BindStatementLiterals(num_stmt, {num_s9}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(num_stmt, {num_s2}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(num_stmt, {Value(int64_t{1})}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(num_stmt, {Value("1.23")}).HasValue());
+
+  SelectStatement int_stmt(
+      {NamedExpression("i", ConstantValueExp(Value(int64_t{1})))}, {},
+      Expression{});
+  EXPECT_FALSE(BindStatementLiterals(int_stmt, {Value(1.0)}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(int_stmt, {Value("1")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(int_stmt, {num_s9}).HasValue());
+  EXPECT_FALSE(
+      BindStatementLiterals(int_stmt, {Value(int64_t{1}).WithUnsigned()})
+          .HasValue());
+  const auto dollar_u64 =
+      ExpandDollarParameters("SELECT $1;", {Value(int64_t{1}).WithUnsigned()});
+  ASSERT_TRUE(dollar_u64.HasValue());
+  EXPECT_FALSE(dollar_u64.Value().templatable);
+}
+
+TEST(SqlTemplateTest, Opt27LimitOffsetFetchAndPlanCacheIsolation) {
+  const SqlTemplate l1 =
+      ExtractSqlTemplate("SELECT a FROM t WHERE a = 1 LIMIT 5 OFFSET 10;");
+  const SqlTemplate l2 = ExtractSqlTemplate(
+      "SELECT a FROM t WHERE a = 2 LIMIT /*c*/ 50 OFFSET 2;");
+  const SqlTemplate l0 =
+      ExtractSqlTemplate("SELECT a FROM t WHERE a = 1 LIMIT 0;");
+  const SqlTemplate o0 =
+      ExtractSqlTemplate("SELECT a FROM t WHERE a = 1 LIMIT 5 OFFSET 0;");
+  const SqlTemplate lall =
+      ExtractSqlTemplate("SELECT a FROM t WHERE a = 1 LIMIT ALL;");
+  const SqlTemplate sub =
+      ExtractSqlTemplate("SELECT arr[OFFSET(0)] FROM t WHERE a = 1;");
+  const SqlTemplate unnest =
+      ExtractSqlTemplate("SELECT x FROM UNNEST([1]) WITH OFFSET pos;");
+  const SqlTemplate off_col =
+      ExtractSqlTemplate("SELECT offset FROM t WHERE a = 1;");
+  const SqlTemplate pipe = ExtractSqlTemplate("FROM t |> LIMIT 5 |> SELECT a;");
+
+  EXPECT_TRUE(l1.templatable);
+  EXPECT_EQ(l1.fingerprint, l2.fingerprint);
+  EXPECT_EQ(l1.fingerprint, "SELECT a FROM t WHERE a = 0 LIMIT ? OFFSET ?;");
+  EXPECT_EQ(l1.parameters, (std::vector<Value>{Value(1), Value(5), Value(10)}));
+  EXPECT_NE(l0.fingerprint, l1.fingerprint);
+  EXPECT_EQ(l0.fingerprint, "SELECT a FROM t WHERE a = 0 LIMIT 0;");
+  EXPECT_EQ(l0.parameters, (std::vector<Value>{Value(1)}));
+  EXPECT_EQ(o0.fingerprint, "SELECT a FROM t WHERE a = 0 LIMIT ? OFFSET 0;");
+  EXPECT_EQ(o0.parameters, (std::vector<Value>{Value(1), Value(5)}));
+  EXPECT_TRUE(lall.templatable);
+  EXPECT_EQ(lall.parameters, (std::vector<Value>{Value(1)}));
+  EXPECT_TRUE(sub.templatable);
+  EXPECT_EQ(sub.parameters, (std::vector<Value>{Value(0), Value(1)}));
+  EXPECT_TRUE(unnest.templatable);
+  EXPECT_EQ(unnest.parameters, (std::vector<Value>{Value(1)}));
+  EXPECT_TRUE(off_col.templatable);
+  EXPECT_EQ(off_col.fingerprint, "SELECT offset FROM t WHERE a = 0;");
+  EXPECT_FALSE(pipe.templatable);
+  EXPECT_FALSE(
+      ExtractSqlTemplate("FROM t |> LIMIT 5 |> SELECT a + 1;").templatable);
+  EXPECT_FALSE(ExtractSqlTemplate("FROM t |> LIMIT 5 OFFSET 2 |> SELECT a + 1;")
+                   .templatable);
+
+  for (std::string_view bad : {
+           "SELECT a FROM t LIMIT -1;",
+           "SELECT a FROM t LIMIT +5;",
+           "SELECT a FROM t LIMIT (5);",
+           "SELECT a FROM t LIMIT 1.5;",
+           "SELECT a FROM t LIMIT 1e2;",
+           "SELECT a FROM t LIMIT 0x10;",
+           "SELECT a FROM t LIMIT 9223372036854775808;",
+           "SELECT a FROM t LIMIT 1 + 2;",
+           "SELECT a FROM t LIMIT 0 + 1;",
+           "SELECT a FROM t LIMIT CAST('5' AS INT64);",
+           "SELECT a FROM t LIMIT 5 OFFSET -2;",
+           "SELECT a FROM t LIMIT 5 OFFSET (2);",
+           "SELECT a FROM t LIMIT 5 OFFSET 1 + 1;",
+           "SELECT a FROM t FETCH FIRST ROW ONLY;",
+           "SELECT a FROM t FETCH FIRST 2 PERCENT ROWS ONLY;",
+           "SELECT a FROM t OFFSET 2 ROWS FETCH NEXT 5 ROWS ONLY;",
+           "SELECT a FROM t LIMIT 5 # c\n + 1;",
+       }) {
+    EXPECT_FALSE(ExtractSqlTemplate(bad).templatable) << bad;
+  }
+
+  SelectStatement lim_stmt({NamedExpression("a", ColumnValueExp("a"))}, {"t"},
+                           Expression{}, {}, /*limit=*/5, /*offset=*/2);
+  lim_stmt.SetLimit(5);
+  EXPECT_TRUE(
+      BindStatementLiterals(lim_stmt, {Value(int64_t{9}), Value(int64_t{4})})
+          .HasValue());
+  EXPECT_FALSE(
+      BindStatementLiterals(lim_stmt, {Value(int64_t{0}), Value(int64_t{4})})
+          .HasValue());
+  EXPECT_FALSE(
+      BindStatementLiterals(lim_stmt, {Value(int64_t{-1}), Value(int64_t{4})})
+          .HasValue());
+  EXPECT_FALSE(
+      BindStatementLiterals(lim_stmt, {Value(int64_t{5}), Value(int64_t{0})})
+          .HasValue());
+  EXPECT_FALSE(
+      BindStatementLiterals(
+          lim_stmt, {Value(int64_t{5}).WithUnsigned(), Value(int64_t{2})})
+          .HasValue());
+  EXPECT_FALSE(BindStatementLiterals(lim_stmt, {Value("5"), Value(int64_t{2})})
+                   .HasValue());
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  auto agg_stmt = ParseSql("SELECT ARRAY_AGG(x LIMIT 3) FROM t;");
+  ASSERT_NE(agg_stmt, nullptr);
+  auto agg_bound = BindStatementLiterals(*agg_stmt, {Value(int64_t{7})});
+  ASSERT_TRUE(agg_bound.HasValue()) << agg_bound.GetStatus();
+  const auto& agg_sel =
+      dynamic_cast<const SelectStatement&>(*agg_bound.Value());
+  EXPECT_EQ(
+      agg_sel.SelectList()[0].expression->AsAggregateExpression().InnerLimit(),
+      std::optional<size_t>(7U));
+
+  auto db_or = Database::Create("sql_template_opt27_lim-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  const std::string tbl = "t_lim_" + RandomString();
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  auto run_rows = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    if (!res.HasValue()) {
+      return {};
+    }
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess) << sql << ": " << q.GetStatus();
+    return rows;
+  };
+  (void)run_rows("CREATE TABLE " + tbl + " (a INT64);");
+  (void)run_rows("INSERT INTO " + tbl + " VALUES (1), (2), (3), (4), (5);");
+  ASSERT_SUCCESS(ctx.PreCommit());
+  ctx = db->BeginReadOnlyContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  EXPECT_EQ(run_rows("SELECT a FROM " + tbl + " ORDER BY a LIMIT 1;"),
+            (std::vector<Row>{Row({Value(int64_t{1})})}));
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  const uint64_t thits_before = PlanCacheStats().template_hits.load();
+  const uint64_t mm_before = PlanCacheStats().parameter_mismatches.load();
+  EXPECT_EQ(
+      run_rows("SELECT a FROM " + tbl + " ORDER BY a LIMIT 3;"),
+      (std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                        Row({Value(int64_t{3})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before);
+  EXPECT_GT(PlanCacheStats().template_hits.load(), thits_before);
+  EXPECT_GT(PlanCacheStats().parameter_mismatches.load(), mm_before);
+
+  EXPECT_EQ(
+      run_rows("SELECT a FROM " + tbl + " ORDER BY a LIMIT 2 OFFSET 1;"),
+      (std::vector<Row>{Row({Value(int64_t{2})}), Row({Value(int64_t{3})})}));
+  const uint64_t off_replays = PlanCacheStats().replays.load();
+  const uint64_t off_thits = PlanCacheStats().template_hits.load();
+  EXPECT_EQ(
+      run_rows("SELECT a FROM " + tbl + " ORDER BY a LIMIT 2 OFFSET 2;"),
+      (std::vector<Row>{Row({Value(int64_t{3})}), Row({Value(int64_t{4})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), off_replays);
+  EXPECT_GT(PlanCacheStats().template_hits.load(), off_thits);
+  EXPECT_EQ(
+      run_rows("SELECT a FROM " + tbl + " ORDER BY a LIMIT 2 OFFSET 0;"),
+      (std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})})}));
+  EXPECT_TRUE(
+      run_rows("SELECT a FROM " + tbl + " ORDER BY a LIMIT 0;").empty());
+  db->DeleteAll();
+}
+
+TEST(SqlTemplateTest, Opt27LikeUnderscoreIsolationAndCommentsWhitespace) {
+  const SqlTemplate u1 =
+      ExtractSqlTemplate("SELECT * FROM t WHERE s LIKE 'a_b';");
+  const SqlTemplate u2 =
+      ExtractSqlTemplate("SELECT * FROM t WHERE s LIKE 'c_d';");
+  const SqlTemplate u_bs =
+      ExtractSqlTemplate("SELECT * FROM t WHERE s LIKE 'a\\\\\\\\_b';");
+  const SqlTemplate u_dq =
+      ExtractSqlTemplate("SELECT * FROM t WHERE s LIKE $$a_b$$;");
+  const SqlTemplate u_esc =
+      ExtractSqlTemplate("SELECT * FROM t WHERE s LIKE 'a\\\\_b';");
+  const SqlTemplate pct =
+      ExtractSqlTemplate("SELECT * FROM t WHERE s LIKE 'a%';");
+
+  EXPECT_TRUE(u1.templatable);
+  EXPECT_TRUE(u_bs.templatable);
+  EXPECT_TRUE(u_dq.templatable);
+  EXPECT_EQ(u1.fingerprint, "SELECT * FROM t WHERE s LIKE '?_';");
+  EXPECT_EQ(u1.fingerprint, u2.fingerprint);
+  EXPECT_EQ(u1.fingerprint, u_bs.fingerprint);
+  EXPECT_EQ(u1.fingerprint, u_dq.fingerprint);
+  EXPECT_NE(u1.fingerprint, pct.fingerprint);
+  EXPECT_NE(u1.fingerprint, u_esc.fingerprint);
+  EXPECT_FALSE(
+      ExtractSqlTemplate("SELECT * FROM t WHERE s LIKE 'a_\\\\';").templatable);
+
+  const SqlTemplate c1 =
+      ExtractSqlTemplate("SELECT /* id=1 */ a FROM t WHERE a = 1");
+  const SqlTemplate c2 =
+      ExtractSqlTemplate("  select   a\t\nfrom\r\n/* id=2 */ t where a = 2  ");
+  const SqlTemplate c3 =
+      ExtractSqlTemplate("SELECT a FROM t WHERE a = 3 -- tail\r\n");
+  const SqlTemplate ins_c = ExtractSqlTemplate("INSERT/*c*/INTO t VALUES (1);");
+  const SqlTemplate ins_s = ExtractSqlTemplate("INSERT INTO t VALUES (2);");
+  const SqlTemplate hint =
+      ExtractSqlTemplate("SELECT /*+ hint */ a FROM t WHERE a = 1;");
+
+  EXPECT_TRUE(c1.templatable);
+  EXPECT_EQ(c1.fingerprint, "SELECT a FROM t WHERE a = 0");
+  EXPECT_EQ(c1.fingerprint, c2.fingerprint);
+  EXPECT_EQ(c1.fingerprint, c3.fingerprint);
+  EXPECT_EQ(ins_c.fingerprint, ins_s.fingerprint);
+  EXPECT_TRUE(hint.templatable);
+  EXPECT_NE(hint.fingerprint.find("/*+ hint */"), std::string::npos);
+  EXPECT_FALSE(ExtractSqlTemplate("SELECT 1 /* unclosed").templatable);
+  EXPECT_FALSE(
+      ExtractSqlTemplate("SELECT 1 /* outer /* inner */ */").templatable);
+  EXPECT_FALSE(ExtractSqlTemplate("SELECT 1 -- bad\rline\n").templatable);
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  auto u_stmt = ParseSql("SELECT * FROM t WHERE s LIKE 'a_b';");
+  ASSERT_NE(u_stmt, nullptr);
+  EXPECT_TRUE(BindStatementLiterals(*u_stmt, {Value("c_d")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(*u_stmt, {Value("c%")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(*u_stmt, {Value("c_\\")}).HasValue());
+}
+
+TEST(SqlTemplateTest, Opt27PipeAggFilterAndStructProtoGuards) {
+  for (std::string_view bad : {
+           "SELECT ARRAY_AGG(x LIMIT 3) FILTER (WHERE y = 1) FROM t;",
+           "SELECT ARRAY_AGG(x LIMIT 3) /*c*/ filter /*c*/ (WHERE y = 1) "
+           "FROM t;",
+           "SELECT ARRAY_AGG(x LIMIT 3) # c\n FILTER (WHERE y = 1) FROM t;",
+           "SELECT ARRAY_AGG(x LIMIT 3) # c1\n FILTER # c2\n (WHERE y = 1) "
+           "FROM t;",
+           "SELECT NEW pkg.Msg(TRUE AS b, 1 AS x);",
+           "SELECT AS pkg.Msg TRUE, 1;",
+           "SELECT ALL AS pkg.Msg TRUE, 1;",
+           "SELECT DISTINCT /*c*/ AS /*c*/ pkg.Msg TRUE, 1;",
+           "SELECT AS `pkg.Msg` TRUE, 1;",
+           "SELECT AS `VALUE` 1;",
+           "SELECT @{a=1} AS pkg.Msg TRUE, 1;",
+           "SELECT AS # c\n pkg.Msg TRUE, 1;",
+       }) {
+    EXPECT_FALSE(ExtractSqlTemplate(bad).templatable) << bad;
+  }
+
+  const SqlTemplate agg_where =
+      ExtractSqlTemplate("SELECT ARRAY_AGG(x WHERE y = 1 LIMIT 3) FROM t;");
+  EXPECT_TRUE(agg_where.templatable);
+  EXPECT_EQ(agg_where.parameters,
+            (std::vector<Value>{Value(int64_t{1}), Value(int64_t{3})}));
+  for (std::string_view ok : {
+           "SELECT AS VALUE 1;",
+           "SELECT t.new FROM t WHERE a = 1;",
+           "SELECT 1 AS new FROM t WHERE a = 2;",
+           "SELECT DISTINCT ON (a) a AS x FROM t WHERE a = 1;",
+       }) {
+    EXPECT_TRUE(ExtractSqlTemplate(ok).templatable) << ok;
+  }
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  auto aw_stmt = ParseSql("SELECT ARRAY_AGG(x WHERE y = 1 LIMIT 3) FROM t;");
+  ASSERT_NE(aw_stmt, nullptr);
+  auto aw_bound =
+      BindStatementLiterals(*aw_stmt, {Value(int64_t{9}), Value(int64_t{7})});
+  ASSERT_TRUE(aw_bound.HasValue()) << aw_bound.GetStatus();
+  const auto& aw_agg = dynamic_cast<const SelectStatement&>(*aw_bound.Value())
+                           .SelectList()[0]
+                           .expression->AsAggregateExpression();
+  EXPECT_EQ(aw_agg.InnerLimit(), std::optional<size_t>(7U));
+  EXPECT_NE(aw_agg.WhereFilter()->ToString().find("9"), std::string::npos);
+
+  auto shift_stmt =
+      ParseSql("SELECT (CAST(TRUE AS INT64), a), (1, NULL) FROM t;");
+  ASSERT_NE(shift_stmt, nullptr);
+  EXPECT_FALSE(
+      BindStatementLiterals(*shift_stmt, {Value(int64_t{99})}).HasValue());
+
+  auto str_stmt =
+      ParseSql("SELECT (CAST(TRUE AS STRING), a) FROM t WHERE s = 'x';");
+  ASSERT_NE(str_stmt, nullptr);
+  EXPECT_TRUE(BindStatementLiterals(*str_stmt, {Value("y")}).HasValue());
+
+  auto db_or = Database::Create("sql_template_opt27_p1-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  const std::string tbl = "t_p1_" + RandomString();
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  auto run_rows = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    if (!res.HasValue()) {
+      return {};
+    }
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess) << sql << ": " << q.GetStatus();
+    return rows;
+  };
+  auto run_param = [&](std::string_view sql,
+                       const std::vector<Value>& params) -> std::vector<Row> {
+    auto res = engine.ExecuteParameterized(ctx, sql, params);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    if (!res.HasValue()) {
+      return {};
+    }
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess) << sql << ": " << q.GetStatus();
+    return rows;
+  };
+  (void)run_rows("CREATE TABLE " + tbl + " (a INT64, y INT64, s STRING);");
+  (void)run_rows("INSERT INTO " + tbl +
+                 " VALUES (10, 1, 'a'), (20, 1, 'a'), (30, 2, 'b');");
+  ASSERT_SUCCESS(ctx.PreCommit());
+  ctx = db->BeginReadOnlyContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  EXPECT_EQ(
+      run_rows("FROM " + tbl + " |> ORDER BY a |> LIMIT 1 |> SELECT a + 2;"),
+      (std::vector<Row>{Row({Value(int64_t{12})})}));
+  EXPECT_EQ(
+      run_rows("FROM " + tbl + " |> ORDER BY a |> LIMIT 3 |> SELECT a + 10;"),
+      (std::vector<Row>{Row({Value(int64_t{20})}), Row({Value(int64_t{30})}),
+                        Row({Value(int64_t{40})})}));
+
+  const std::string aw_sql =
+      "SELECT ARRAY_AGG(a WHERE y = $1 ORDER BY a LIMIT 3) FROM " + tbl + ";";
+  const std::string af_sql =
+      "SELECT ARRAY_AGG(a ORDER BY a LIMIT 3) FILTER (WHERE y = $1) FROM " +
+      tbl + ";";
+  for (const std::string& sql : {aw_sql, af_sql}) {
+    const auto r1 = run_param(sql, {Value(int64_t{1})});
+    const auto r2 = run_param(sql, {Value(int64_t{2})});
+    const auto r3 = run_param(sql, {Value(int64_t{-5})});
+    ASSERT_EQ(r1.size(), 1U) << sql;
+    ASSERT_EQ(r2.size(), 1U) << sql;
+    ASSERT_EQ(r3.size(), 1U) << sql;
+    EXPECT_EQ(r1[0][0].AsString(), "ARRAY<INT64>[10, 20]") << sql;
+    EXPECT_EQ(r2[0][0].AsString(), "ARRAY<INT64>[30]") << sql;
+    EXPECT_TRUE(r3[0][0].IsNull()) << sql;
+  }
+
+  for (std::string_view expr : {
+           "CAST(TRUE AS STRING)",
+           "CAST(TRUE AS INT64)",
+           "(TRUE)",
+           "NOT TRUE",
+           "TRUE AND FALSE",
+       }) {
+    const std::string by_s =
+        "SELECT (" + std::string(expr) + ", a) FROM " + tbl + " WHERE s = $1;";
+    EXPECT_EQ(run_param(by_s, {Value("a")}).size(), 2U) << by_s;
+    EXPECT_EQ(run_param(by_s, {Value("b")}).size(), 1U) << by_s;
+    const std::string by_y =
+        "SELECT (" + std::string(expr) + ", a) FROM " + tbl + " WHERE y = $1;";
+    EXPECT_TRUE(run_param(by_y, {Value(int64_t{-1})}).empty()) << by_y;
+  }
+
+  const auto s1 = run_rows("SELECT (CAST(TRUE AS INT64), a), (1, NULL) FROM " +
+                           tbl + " WHERE s = 'b';");
+  const auto s2 = run_rows("SELECT (CAST(TRUE AS INT64), a), (99, NULL) FROM " +
+                           tbl + " WHERE s = 'b';");
+  ASSERT_EQ(s1.size(), 1U);
+  ASSERT_EQ(s2.size(), 1U);
+  EXPECT_EQ(s2[0][0], s1[0][0]);
+  EXPECT_NE(s2[0][1], s1[0][1]);
+
+  const auto m1 = run_rows("SELECT (1 + CAST(TRUE AS INT64), a) FROM " + tbl +
+                           " WHERE s = 'b';");
+  const auto m2 = run_rows("SELECT (5 + CAST(TRUE AS INT64), a) FROM " + tbl +
+                           " WHERE s = 'b';");
+  const auto ref2 = run_rows("SELECT (2, a) FROM " + tbl + " WHERE s = 'b';");
+  const auto ref6 = run_rows("SELECT (6, a) FROM " + tbl + " WHERE s = 'b';");
+  ASSERT_EQ(m1.size(), 1U);
+  ASSERT_EQ(m2.size(), 1U);
+  ASSERT_EQ(ref2.size(), 1U);
+  ASSERT_EQ(ref6.size(), 1U);
+  EXPECT_EQ(m1[0][0], ref2[0][0]);
+  EXPECT_EQ(m2[0][0], ref6[0][0]);
+
+  const auto ts1 = run_rows(
+      "SELECT STRUCT<x INT64, y INT64>(1 + CAST(TRUE AS INT64), a) FROM " +
+      tbl + " WHERE s = 'b';");
+  const auto ts2 = run_rows(
+      "SELECT STRUCT<x INT64, y INT64>(5 + CAST(TRUE AS INT64), a) FROM " +
+      tbl + " WHERE s = 'b';");
+  const auto tsref2 = run_rows("SELECT STRUCT<x INT64, y INT64>(2, a) FROM " +
+                               tbl + " WHERE s = 'b';");
+  const auto tsref6 = run_rows("SELECT STRUCT<x INT64, y INT64>(6, a) FROM " +
+                               tbl + " WHERE s = 'b';");
+  ASSERT_EQ(ts1.size(), 1U);
+  ASSERT_EQ(ts2.size(), 1U);
+  ASSERT_EQ(tsref2.size(), 1U);
+  ASSERT_EQ(tsref6.size(), 1U);
+  EXPECT_EQ(ts1[0][0], tsref2[0][0]);
+  EXPECT_EQ(ts2[0][0], tsref6[0][0]);
+
+  const std::string tb_sql =
+      "SELECT STRUCT<b BOOL, y INT64>(CAST(TRUE AS INT64) = 1, a) FROM " + tbl +
+      " WHERE y = $1;";
+  const auto tb_neg = run_param(tb_sql, {Value(int64_t{-1})});
+  const auto tb_r1 = run_param(tb_sql, {Value(int64_t{1})});
+  const auto tb_r2 = run_param(tb_sql, {Value(int64_t{2})});
+  const auto tb_ref = run_rows("SELECT STRUCT<b BOOL, y INT64>(TRUE, a) FROM " +
+                               tbl + " WHERE y = 2;");
+  EXPECT_TRUE(tb_neg.empty());
+  EXPECT_EQ(tb_r1.size(), 2U);
+  ASSERT_EQ(tb_r2.size(), 1U);
+  ASSERT_EQ(tb_ref.size(), 1U);
+  EXPECT_EQ(tb_r2[0][0], tb_ref[0][0]);
+
+  const auto n1 =
+      run_rows("SELECT (-NUMERIC '1.5', a) FROM " + tbl + " WHERE s = 'b';");
+  const auto n2 =
+      run_rows("SELECT (-NUMERIC '2.5', a) FROM " + tbl + " WHERE s = 'b';");
+  const auto nref1 =
+      run_rows("SELECT (NUMERIC '-1.5', a) FROM " + tbl + " WHERE s = 'b';");
+  const auto nref2 =
+      run_rows("SELECT (NUMERIC '-2.5', a) FROM " + tbl + " WHERE s = 'b';");
+  ASSERT_EQ(n1.size(), 1U);
+  ASSERT_EQ(n2.size(), 1U);
+  ASSERT_EQ(nref1.size(), 1U);
+  ASSERT_EQ(nref2.size(), 1U);
+  EXPECT_EQ(n1[0][0], nref1[0][0]);
+  EXPECT_EQ(n2[0][0], nref2[0][0]);
+
+  db->DeleteAll();
 }
 
 }  // namespace

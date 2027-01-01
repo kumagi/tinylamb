@@ -1268,8 +1268,9 @@ TEST_F(SqlEngineExtraTest, StructProtoTemplateGateIsWordAndQuoteAware) {
               "SELECT a FROM protocols WHERE a = 2;", true);
   replay_pair("SELECT a FROM gate_t WHERE a = 1 AND 'STRUCT' <> 'X';",
               "SELECT a FROM gate_t WHERE a = 2 AND 'STRUCT' <> 'X';", true);
-  replay_pair("SELECT a FROM gate_t WHERE a = 1; -- STRUCT note",
-              "SELECT a FROM gate_t WHERE a = 2; -- STRUCT note", true);
+  replay_pair("SELECT a AS note_a FROM gate_t WHERE a = 1; -- STRUCT note",
+              "SELECT a AS note_a FROM gate_t WHERE a = 2; -- STRUCT note",
+              true);
   replay_pair(
       "SELECT a FROM gate_t WHERE a = 1 AND "
       "CAST(NULL AS STRUCT<x INT64>) IS NULL;",
@@ -6697,7 +6698,7 @@ TEST_F(SqlEngineExtraTest, NonTemplatableQueryWithLiteralsDoesNotFillCache) {
     ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
   }
 
-  const std::string sql = "SELECT v FROM nt_t WHERE id = 1 AND TRUE";
+  const std::string sql = "SELECT v FROM nt_t WHERE id = 1 AND 0x10 = 16";
   const SqlTemplate tpl = ExtractSqlTemplate(sql);
   ASSERT_FALSE(tpl.templatable);
   ASSERT_FALSE(tpl.parameters.empty());

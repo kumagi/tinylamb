@@ -413,7 +413,8 @@ inline bool SameQuerySubtrees(  // NOLINT(misc-no-recursion)
       const Value& rv = rc.GetValue();
       return lv.type == rv.type && lv.IsUnsigned() == rv.IsUnsigned() &&
              lv.IsJson() == rv.IsJson() && lv.Collation() == rv.Collation() &&
-             lc.FromColumn() == rc.FromColumn();
+             lc.FromColumn() == rc.FromColumn() &&
+             lc.IsBoolLiteral() == rc.IsBoolLiteral();
     }
     case TypeTag::kColumnValue:
     case TypeTag::kIntervalExp:
@@ -547,7 +548,9 @@ inline Expression SlotizeLiterals(  // NOLINT(misc-no-recursion)
       const Value current = existing != nullptr
                                 ? existing->GetValue()
                                 : expression->AsConstantValue().GetValue();
-      if (existing == nullptr && !IsBindableLiteral(current)) {
+      if (existing == nullptr &&
+          (expression->AsConstantValue().IsBoolLiteral() ||
+           !IsBindableLiteral(current))) {
         return expression;
       }
       if (expected != nullptr && (*slot_cursor >= expected->size() ||

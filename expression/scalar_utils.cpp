@@ -396,7 +396,8 @@ bool EncodeCompileTree(  // NOLINT(misc-no-recursion)
         }
       }
       *encoder << value << value.Collation()
-               << expression->AsConstantValue().FromColumn();
+               << expression->AsConstantValue().FromColumn()
+               << expression->AsConstantValue().IsBoolLiteral();
       return true;
     }
     case TT::kBinaryExp: {

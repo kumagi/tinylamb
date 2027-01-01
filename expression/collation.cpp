@@ -437,7 +437,11 @@ Expression BoundColumnExp(Value value) {
 Expression FoldedConstantExp(const Expression& source, Value value) {
   const bool from_column =
       !HasExplicitCollation(source.get()) && ReadsBoundColumn(source, 0);
-  return std::make_shared<ConstantValue>(std::move(value), from_column);
+  const bool is_bool_literal = source &&
+                               source->Type() == TypeTag::kConstantValue &&
+                               source->AsConstantValue().IsBoolLiteral();
+  return std::make_shared<ConstantValue>(std::move(value), from_column,
+                                         is_bool_literal);
 }
 
 Collation ImplicitSchemaCollation(const ExpressionBase* expression,

@@ -15,8 +15,14 @@ class ConstantValue : public ExpressionBase {
  public:
   // `from_column` marks the value of an outer column bound into a correlated
   // subquery (BoundColumnExp): its collation is the column's, not a COLLATE().
-  explicit ConstantValue(Value v, bool from_column = false)
-      : val_(std::move(v)), from_column_(from_column) {}
+  // `is_bool_literal` marks constants lowered from SQL `TRUE`/`FALSE` tokens,
+  // which stay structural in `SqlTemplate` fingerprints rather than consuming
+  // parameter slots.
+  explicit ConstantValue(Value v, bool from_column = false,
+                         bool is_bool_literal = false)
+      : val_(std::move(v)),
+        from_column_(from_column),
+        is_bool_literal_(is_bool_literal) {}
   [[nodiscard]] TypeTag NodeKind() const override {
     return TypeTag::kConstantValue;
   }
@@ -35,6 +41,7 @@ class ConstantValue : public ExpressionBase {
   }
   [[nodiscard]] const Value& GetValue() const { return val_; }
   [[nodiscard]] bool FromColumn() const noexcept { return from_column_; }
+  [[nodiscard]] bool IsBoolLiteral() const noexcept { return is_bool_literal_; }
   [[nodiscard]] tinylamb::Type ResultType(
       const Schema& /*unused*/) const override {
     return TypeForValue(val_.type);
@@ -96,6 +103,7 @@ class ConstantValue : public ExpressionBase {
  private:
   Value val_;
   bool from_column_{false};
+  bool is_bool_literal_{false};
 };
 
 }  // namespace tinylamb

@@ -2108,17 +2108,17 @@ TEST_F(QueryTest, SqlEngineTemplateCacheEvictsFullShard) {
   const uint64_t evictions_before =
       PlanCacheStats().template_evictions.load(std::memory_order_relaxed);
   // Every fingerprint must resolve against the real table, otherwise the
-  // template fill never happens.  Keep the SQL shape identical, vary only a
-  // comment so each statement has its own literal-free fingerprint, and
-  // pre-hash into shard 0 so overflowing its 64-entry cap takes 65 prepares
-  // instead of ~1025 across all 16 shards.
+  // template fill never happens.  Vary the SELECT alias so each statement has
+  // its own literal-free fingerprint (comments are stripped), and pre-hash
+  // into shard 0 so overflowing its 64-entry cap takes 65 prepares instead of
+  // ~1025 across all 16 shards.
   for (size_t candidate = 0, prepared_in_shard = 0;
        candidate < 4096 && prepared_in_shard < 128 &&
        PlanCacheStats().template_evictions.load(std::memory_order_relaxed) ==
            evictions_before;
        ++candidate) {
     const std::string sql =
-        "INSERT INTO tpl_t /* " + std::to_string(candidate) + " */ VALUES (1);";
+        "INSERT INTO tpl_t (a) SELECT 1 AS c" + std::to_string(candidate) + ";";
     if (std::hash<std::string_view>{}(ExtractSqlTemplate(sql).fingerprint) %
             16U !=
         0U) {

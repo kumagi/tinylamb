@@ -140,7 +140,9 @@ string StripBackticksAndCollapseSpaces(SV text) {
 }
 
 Expr BoolLiteralStringExpr(SV detail) {
-  return StrConst(UpperCopy(detail) == "TRUE" ? "true" : "false");
+  return std::make_shared<ConstantValue>(
+      Value(string(UpperCopy(detail) == "TRUE" ? "true" : "false")),
+      /*from_column=*/false, /*is_bool_literal=*/true);
 }
 
 bool HasExplicitLateral(const Node& table_subquery, const Node& query) {

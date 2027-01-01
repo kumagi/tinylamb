@@ -30,6 +30,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/json_doc.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/sql_udf.hpp"
@@ -515,10 +516,12 @@ Expr WrapIfBooleanForJson(Expr e, const AstNode& n) {
     return e;
   }
   if (e && e->Type() == TypeTag::kConstantValue) {
-    const Value& v = e->AsConstantValue().GetValue();
+    const auto& c = e->AsConstantValue();
+    const Value& v = c.GetValue();
     return v.type == ValueType::kInt64
-               ? ConstantValueExp(
-                     Value(int64_t{v.value.int_value != 0}).WithCollation(4))
+               ? std::make_shared<ConstantValue>(
+                     Value(int64_t{v.value.int_value != 0}).WithCollation(4),
+                     c.FromColumn(), c.IsBoolLiteral())
                : e;
   }
   return FunctionCallExp("__bool_tag__", {std::move(e)});
@@ -2108,13 +2111,71 @@ ExprOr VisitCastExpression(const AstNode& node) {
     }
   }
   if (is_str && src.kind == "BooleanLiteral") {
-    return StrConst(UpperCopy(src.detail) == "TRUE" ? "true" : "false");
+    return std::make_shared<ConstantValue>(
+        Value(string(UpperCopy(src.detail) == "TRUE" ? "true" : "false")),
+        /*from_column=*/false, /*is_bool_literal=*/true);
   }
   if (ut == "JSON") {
     child = WrapIfBooleanForJson(std::move(child), src);
   }
   // Enum casts stay at runtime so template-cache replays do not leak values.
   return CastExpressionExp(std::move(child), std::move(type_name), safe);
+}
+
+bool HasBindableTemplateLiteral(  // NOLINT(misc-no-recursion)
+    const Expr& e) {
+  if (!e) {
+    return false;
+  }
+  switch (e->Type()) {
+    case TypeTag::kConstantValue: {
+      const auto& cv = e->AsConstantValue();
+      if (cv.IsBoolLiteral()) {
+        return false;
+      }
+      const Value& v = cv.GetValue();
+      return !v.IsNull() &&
+             (IsBindableLiteral(v) || v.IsBytes() ||
+              v.type == ValueType::kTimestamp ||
+              v.type == ValueType::kDatetime || v.type == ValueType::kTime ||
+              v.type == ValueType::kNumeric);
+    }
+    case TypeTag::kColumnValue:
+    case TypeTag::kIntervalExp:
+      return false;
+    case TypeTag::kFunctionCallExp: {
+      const auto& call = e->AsFunctionCallExpression();
+      const size_t w = StructJsonFieldWidth(call);
+      const auto& args = call.Args();
+      for (size_t k = 0; k < args.size(); ++k) {
+        if (!IsStructuralCallArg(call.FuncName(), k, w) &&
+            HasBindableTemplateLiteral(args[k])) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case TypeTag::kAggregateExp: {
+      const auto& agg = e->AsAggregateExpression();
+      if (agg.InnerLimit().has_value() && *agg.InnerLimit() > 0) {
+        return true;
+      }
+      [[fallthrough]];
+    }
+    case TypeTag::kBinaryExp:
+    case TypeTag::kUnaryExp:
+    case TypeTag::kCastExp:
+    case TypeTag::kArrayExp:
+    case TypeTag::kInExp:
+    case TypeTag::kCaseExp:
+    case TypeTag::kLambdaExp:
+    case TypeTag::kWindowFunctionExp:
+      return parameter_slot_detail::AnyDirectChild(
+          e, HasBindableTemplateLiteral, /*on_unknown=*/true);
+    case TypeTag::kQueryExp:
+    default:
+      return true;
+  }
 }
 
 ExprOr VisitStructConstructor(const AstNode& node) {
@@ -2126,6 +2187,7 @@ ExprOr VisitStructConstructor(const AstNode& node) {
     string name;
     Value folded;
     Expr deferred;
+    bool is_bool_literal{false};
   };
   std::vector<FieldSpec> fields;
   fields.reserve(node.children.size());
@@ -2159,6 +2221,7 @@ ExprOr VisitStructConstructor(const AstNode& node) {
                  .deferred = {}};
     if (arg->kind == "BooleanLiteral") {
       fs.folded = Value(int64_t{IsTrueLit(arg->detail)}).WithCollation(4);
+      fs.is_bool_literal = true;
     } else if (arg->kind != "NullLiteral") {
       ASSIGN_OR_RETURN(Expr, ve, VisitExpression(*arg));
       if (ve) {
@@ -2171,6 +2234,19 @@ ExprOr VisitStructConstructor(const AstNode& node) {
           if (IsBooleanForJsonAstNode(*arg) &&
               fs.folded.type == ValueType::kInt64) {
             fs.folded.SetCollation(4);
+          }
+          const bool has_bindable = HasBindableTemplateLiteral(ve);
+          fs.is_bool_literal = !has_bindable;
+          const bool needs_nested_schema =
+              idx < schema.size() &&
+              ((!schema[idx].subfields.empty() && fs.folded.IsStruct()) ||
+               (!schema[idx].elem_subfields.empty() && fs.folded.IsArray()));
+          if (has_bindable && ve->Type() != TypeTag::kConstantValue &&
+              !needs_nested_schema) {
+            // Preserve the unfolded AST when another field is deferred so
+            // template replay does not overwrite a constant-folded expression
+            // (e.g. `1 + CAST(TRUE AS INT64)` or `-NUMERIC '1.5'`).
+            fs.deferred = WrapIfBooleanForJson(std::move(ve), *arg);
           }
         } else {
           fs.deferred = WrapIfBooleanForJson(std::move(ve), *arg);
@@ -2185,8 +2261,10 @@ ExprOr VisitStructConstructor(const AstNode& node) {
     args.reserve(fields.size() * 3);
     for (auto& f : fields) {
       args.push_back(StrConst(std::move(f.name)));
-      args.push_back(f.deferred ? std::move(f.deferred)
-                                : ConstantValueExp(f.folded));
+      args.push_back(
+          f.deferred ? std::move(f.deferred)
+                     : std::make_shared<ConstantValue>(
+                           f.folded, /*from_column=*/false, f.is_bool_literal));
       args.push_back(IntConst(1));
     }
     return ApplySchemaToExpr(
@@ -3085,7 +3163,9 @@ StatusOr<Expression> VisitExpression(const GoogleSqlAstNode& node) {
     return FunctionCallExp("__column_default", {});
   }
   if (k == "BooleanLiteral") {
-    return ConstantValueExp(Value(UpperCopy(node.detail) == "TRUE"));
+    return std::make_shared<ConstantValue>(
+        Value(UpperCopy(node.detail) == "TRUE"), /*from_column=*/false,
+        /*is_bool_literal=*/true);
   }
   if (k == "IntLiteral") {
     // ParseIntLiteral rejects signs, so v < 0 iff magnitude > INT64_MAX.

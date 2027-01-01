@@ -2400,7 +2400,7 @@ TEST(GoogleSqlAstTest, SqlTemplateKeywordScanIsAsciiCaseInsensitive) {
 
   ASSERT_EQ(c_tpl.parameters.size(), 1U);
   EXPECT_EQ(c_tpl.parameters[0], Value(int64_t{1}));
-  EXPECT_EQ(c_tpl.fingerprint, "SELECT interval 5 DAY + 0");
+  EXPECT_EQ(c_tpl.fingerprint, "SELECT INTERVAL 5 DAY + 0");
 
   if (const ScopedTestLocale turkish("tr_TR.UTF-8"); turkish.Active()) {
     const SqlTemplate tr_tpl = ExtractSqlTemplate("SELECT interval 5 DAY + 1");
