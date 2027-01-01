@@ -8220,3 +8220,20 @@ cmake --build build -j8 --target tinylamb_tpch_benchmark
   - **`scripts/*_test.py`**: `229/229 OK` (`25.632s`).
   - **`ctest --test-dir build --output-on-failure -LE scale -j24`**: **`9,505/9,506 passed (100%, 1 skipped #5238, 0 failed, 469.19s)`**.
   - **`sql_ooc_fuzz` (`101, 202, 303, 404` x 15s)**: `4/4 OK`, `ignored_findings=0`, `spill_bytes=390,007,001`.
+
+## `27bcb0fc` Batch 2 Round 3: Waves 1–3 Audit Convergence Gate (`opt/koguma`, `801422dcc` -> `86f011390`)
+
+- **Scope & Lineage** (`10` linear commits above `801422dcc`, `110` above `bc686204b`, `merges=0`, `0` conflicts, `0` test failures, `8/8` lints; resolves all `14` Round 2 findings — `P0: 1, P1: 11, P2: 2` — plus bonus `COLLATE` container fallthrough, 4 extra `Plan::IsOrderedBy` shapes in `AnalyzeOrder`, unnamed/null `STRUCT` & `kLambdaExp` handling in `ExpandStoredGroupingSets`):
+  - **Round 3 commits**: `f782343a2` + `86f011390` (`R2-P0-1 / OPT-39`), `e38840853` (`R2-P1-1 / EXEC-18`), `b19ec19cd` (`R2-P1-2/3, R2-P2-1 / EXEC-04`), `91ebe6566`/`a06af1be0`/`00677951f`/`de4fe7be0` (`R2-P1-4..6, R2-P2-2 / EXEC-01`), `68741c823` (`R2-P1-7 / OPT-27`), `4c25c85e8` (`R2-P1-8..11 / OPT-20`).
+- **Results (`86f011390`, `c27_b2r3_ab/run.log`, `0` row diffs, 8T `taskset -c 16-23`, baseline = `p2r8` `91e2fd07e`, host loadavg `17.42->11.60`)**:
+  - **TPC-H SF=10 16G (22/22, w=2, r=3)**: `5,360.01->4,813.07ms` (**`0.898x` vs `p2r8`**, geo `1.007x`, med `1.010x`, p90 `1.263x`, wins `10/22`; `1.014x` vs `b2r2`; **`0.369x` vs `77ef8b408`**), RSS `6.84->8.02GiB`.
+  - **TPC-H SF=10 4G (6/6, w=0, r=1)**: `5,545.82->5,496.03ms` (**`0.991x` vs `p2r8`**, geo `0.992x`, med `0.968x`, p90 `1.437x`, wins `4/6`; `1.005x` vs `b2r2`; **`0.114x` vs `77ef8b408`**), RSS `3.51->3.49GiB`.
+  - **TPC-DS SF=10 16G (94/94, w=2, r=2)**: `31,916.76->30,039.14ms` (**`0.941x` vs `p2r8`**, geo `0.978x`, med `1.023x`, p90 `1.215x`, wins `41/94`; **`0.980x` vs `b2r2`**; **`0.712x` vs `77ef8b408`**), RSS `10.82->12.07GiB`.
+  - **TPC-DS SF=10 4G (7/7, w=0, r=1)**: `45,442.39->32,969.21ms` (**`0.726x` vs `p2r8`**, geo `0.827x`, med `0.899x`, p90 `1.099x`, wins `5/7`, **`0` regs `>10%`**; `1.104x` vs `b2r2` under `load=11.6`; **`0.255x` vs `77ef8b408`**), RSS `3.74->3.79GiB` (`fs_out=4,463,752->2,699,280`, `-39.5%`).
+  - **SF=1 -> SF=10 Scaling (`86f011390`, 16G 8T)**: TPC-H `488.84->4,813.07ms` (**`9.85x`**, geo `8.72x`, med `9.84x`, `>10x=10`; `p2r8=12.21x`, `b2r2=9.92x`); TPC-DS `4,351.52->30,039.14ms` (**`6.90x`**, geo `5.75x`, med `5.99x`, `>10x=14`; `p2r8=7.44x`, `b2r2=7.10x`).
+- **Final Verification (at `86f011390`, `c27_b2r3_gate`)**:
+  - Binaries: `tinylamb=adf0cd1aca19`, `tinylamb_import=79db750a19e4`, `tinylamb_tpcds_compare=7515921932fd` (`/dev/shm/tinylamb-b7-c27b2/`), `sql_ooc_fuzz=fd92d0d3f7e2`.
+  - **`8/8` lints** exit `0` (`layering=13/13`, `ooc=9/5`, `perf=20/11`, `budget=1/17`, `docs_links=0/323`, `tlaplus=17/98/98`, `lean_refs=60/0`, `wiring=0/21/1267 G5`).
+  - **`scripts/*_test.py`**: `229/229 OK` (`25.671s`).
+  - **`ctest --test-dir build --output-on-failure -LE scale -j24`**: **`9,514/9,515 passed (100%, 1 skipped #5241, 0 failed, 494.89s)`**.
+  - **`sql_ooc_fuzz` (`101, 202, 303, 404` x 15s)**: `4/4 OK`, `ignored_findings=0`, `spill_bytes=391,643,837`.
