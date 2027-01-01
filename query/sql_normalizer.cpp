@@ -812,8 +812,11 @@ bool FlattenGroupedDerivedJoinCore(Stmt* outer, Txn& ctx) {
       return false;
     }
     // Conversely the merged outer WHERE then runs on rows the inner WHERE
-    // rejects: AST 3VL still evaluates x in `NULL AND x`, so it must be total.
-    if (inner->WhereClause() && unsafe(m.where)) {
+    // rejects (AST 3VL still evaluates x in `NULL AND x`), and `AndExpr` wraps
+    // both in `kAnd`, which requires BOOL operands even when a standalone
+    // WHERE accepts non-BOOL truthiness (e.g. `INT64 flag = 2`).
+    if (inner->WhereClause() &&
+        unsafe(BinExp(inner->WhereClause(), BO::kAnd, m.where))) {
       return false;
     }
   }
@@ -1208,6 +1211,8 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
       }
     }
   }
+  const size_t on_idx =
+      index > 0 ? index : (sources.size() > 1 ? size_t{1} : index);
   if (*rb_where) {
     // Beside an outer WHERE (tolerant AND), inside an outer-join ON (skipped
     // when no pair matches) or above a sibling join (skipped when the join
@@ -1302,16 +1307,18 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
         })) {
       return false;
     }
-    // Likewise an outer WHERE merged beside the inner WHERE runs on rows the
-    // inner WHERE rejects (AST 3VL evaluates x in `NULL AND x`). Inside an
-    // outer-join ON the inner WHERE leaves the rows reaching WHERE unchanged.
-    if (!where_to_on && m.where &&
-        !SafeToReduceEvaluationCountWithSchema(m.where, jsc)) {
+    // Merging `*rb_where` into an outer-join ON or outer WHERE via `AndExpr`
+    // both lets an outer WHERE run on rows `*rb_where` rejects (AST 3VL
+    // evaluates x in `NULL AND x`) and wraps both operands in `kAnd`, which
+    // requires BOOL operands even when a standalone predicate uses truthiness.
+    // Inside an outer-join ON `*rb_where` leaves the rows reaching WHERE
+    // unchanged, so only `sources[on_idx].join_condition` is checked there.
+    const Expr& mate = where_to_on ? sources[on_idx].join_condition : m.where;
+    if (mate && !SafeToReduceEvaluationCountWithSchema(
+                    BinExp(*rb_where, BO::kAnd, mate), jsc)) {
       return false;
     }
   }
-  const size_t on_idx =
-      index > 0 ? index : (sources.size() > 1 ? size_t{1} : index);
   if (where_to_on) {
     // Inner WHERE first, so the ON never runs on rows it rejects.
     sources[on_idx].join_condition =
@@ -2793,6 +2800,23 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
     return false;
   };
 
+  auto build_sources_schema = [&](const vector<Src>& srcs) -> optional<Schema> {
+    vector<Column> cols;
+    for (const auto& is : srcs) {
+      auto t = ctx.GetTable(is.table);
+      if (!t.HasValue() || !t.Value()) {
+        return nullopt;
+      }
+      const Str qual = SourceEffectiveName(is);
+      const auto& tsc = t.Value()->GetSchema();
+      for (slot_t c = 0; c < tsc.ColumnCount(); ++c) {
+        cols.push_back(
+            tsc.GetColumn(c).Projected(CN(qual, tsc.GetColumn(c).Name().name)));
+      }
+    }
+    return Schema("", std::move(cols));
+  };
+
   auto try_push_union_branch_restrictions =
       [&](Stmt& body, const vector<CteRefSite>& sites,
           const std::unordered_map<Str, Str>* outer_to_inner = nullptr,
@@ -2860,21 +2884,14 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
     // evaluating one of them could raise or observe a volatile call.
     vector<BranchTypeLookup> branch_types;
     branch_types.reserve(branches.size());
+    vector<Schema> branch_schemas;
+    branch_schemas.reserve(branches.size());
     for (const Stmt* br : branches) {
-      vector<Column> bcols;
-      for (const auto& is : br->Sources()) {
-        auto t = ctx.GetTable(is.table);
-        if (!t.HasValue() || !t.Value()) {
-          return false;
-        }
-        const Str qual = SourceEffectiveName(is);
-        const auto& tsc = t.Value()->GetSchema();
-        for (slot_t c = 0; c < tsc.ColumnCount(); ++c) {
-          bcols.push_back(tsc.GetColumn(c).Projected(
-              CN(qual, tsc.GetColumn(c).Name().name)));
-        }
+      auto bsc_or = build_sources_schema(br->Sources());
+      if (!bsc_or) {
+        return false;
       }
-      const Schema bsc("", std::move(bcols));
+      Schema bsc = std::move(*bsc_or);
       BranchTypeLookup lookup =
           [&ctx, br](const CN& c) -> optional<BranchScalarType> {
         Str q, tname;
@@ -2896,6 +2913,7 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
         return false;
       }
       branch_types.push_back(std::move(lookup));
+      branch_schemas.push_back(std::move(bsc));
     }
     // The set operation unifies every column row by row (CommonSetValueType /
     // CoerceValuesToTypes): STRING parses into DATE/TIMESTAMP/DATETIME/TIME/
@@ -3194,10 +3212,13 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       if (!branch_ok || !disj) {
         continue;
       }
-      if (is_safe_and_selective(disj, branch_tables[bi], branches.size(),
+      const Expr existing = branches[bi]->WhereClause();
+      if ((!existing ||
+           SafeToReduceEvaluationCountWithSchema(
+               BinExp(existing, BO::kAnd, disj), branch_schemas[bi])) &&
+          is_safe_and_selective(disj, branch_tables[bi], branches.size(),
                                 branches[bi])) {
-        branches[bi]->SetWhereClause(
-            AndExpr(branches[bi]->WhereClause(), disj));
+        branches[bi]->SetWhereClause(AndExpr(existing, disj));
         if (!use_tree && bi == 0 && tree != nullptr && tree->first != nullptr) {
           tree->first->SetWhereClause(branches[bi]->WhereClause());
         }
@@ -3269,7 +3290,16 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
         Expr r = CombineConjuncts(local);
         disj = disj ? BinExp(disj, BO::kOr, r) : r;
       }
-      if (pred_ok && disj &&
+      const auto can_and_target = [&](const Stmt* t) {
+        const Expr existing = t->WhereClause();
+        if (!existing) {
+          return true;
+        }
+        auto tsc = build_sources_schema(t->Sources());
+        return tsc.has_value() && SafeToReduceEvaluationCountWithSchema(
+                                      BinExp(existing, BO::kAnd, disj), *tsc);
+      };
+      if (pred_ok && disj && rg::all_of(targets, can_and_target) &&
           is_safe_and_selective(disj, target_tables, targets.size(),
                                 targets.size() == 1 ? targets[0] : nullptr)) {
         for (auto* t : targets) {

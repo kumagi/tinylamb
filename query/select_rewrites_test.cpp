@@ -3998,5 +3998,166 @@ TEST_F(SelectRewritesTest, FlattenDerivedJoinSourceTypesDerivedSiblingOutputs) {
   EXPECT_NE(agg_on->Sources()[0].query, nullptr);
 }
 
+TEST_F(SelectRewritesTest, NormalizerRequiresBoolOperandsWhenCombiningWithAnd) {
+  auto exec = [&](const std::string& sql) {
+    auto res = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(res.HasValue()) << engine_->LastError() << " for " << sql;
+    if (!res.HasValue()) {
+      return std::vector<Row>{};
+    }
+    auto qr = res.MoveValue();
+    auto rows = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  for (const char* stmt : {
+           "CREATE TABLE nb_t (id INT64, flag INT64);",
+           "INSERT INTO nb_t VALUES (1, 2), (2, 0), (3, 2), (4, 2), (5, 2);",
+           "ANALYZE nb_t;",
+           "CREATE TABLE nb_b (id INT64, flag BOOL);",
+           "INSERT INTO nb_b VALUES (1, TRUE), (2, FALSE), (3, TRUE), "
+           "(4, TRUE), (5, TRUE);",
+           "ANALYZE nb_b;",
+           "CREATE TABLE nb_u1 (k INT64, flag INT64);",
+           "INSERT INTO nb_u1 VALUES (1, 2), (3, 0);",
+           "CREATE TABLE nb_u2 (k INT64, flag INT64);",
+           "INSERT INTO nb_u2 VALUES (2, 2);",
+           "CREATE TABLE nb_ub1 (k INT64, flag BOOL);",
+           "INSERT INTO nb_ub1 VALUES (1, TRUE);",
+           "CREATE TABLE nb_ub2 (k INT64, flag BOOL);",
+           "INSERT INTO nb_ub2 VALUES (2, TRUE);",
+       }) {
+    (void)exec(stmt);
+  }
+  const std::string grouped_sql =
+      "SELECT q.id FROM (SELECT id, flag FROM nb_t WHERE flag) q "
+      "WHERE q.id = 1";
+  const std::string star_sql =
+      "SELECT * FROM (SELECT id, flag FROM nb_t WHERE flag) q WHERE q.id = 1";
+  const std::string outer_flag_sql =
+      "SELECT q.id FROM (SELECT id, flag FROM nb_t WHERE id = 1) q "
+      "WHERE q.flag";
+  const std::string left_join_sql =
+      "SELECT a.id, d.id FROM nb_t a LEFT JOIN "
+      "(SELECT id, flag FROM nb_t WHERE flag) d ON a.id = d.id ORDER BY a.id";
+  const std::string union_sql =
+      "WITH u AS (SELECT k, flag FROM nb_u1 WHERE flag UNION ALL "
+      "SELECT k, flag FROM nb_u2 WHERE flag) "
+      "SELECT a.k, b.k FROM u a, u b WHERE a.k = 1 AND b.k = 2";
+  const std::string union_eq_sql =
+      "WITH u AS (SELECT k, flag FROM nb_u1 WHERE flag UNION ALL "
+      "SELECT k, flag FROM nb_u2 WHERE flag) "
+      "SELECT a.k FROM u a, u b WHERE a.k = b.k AND a.k = 1 AND b.k = 2";
+  auto grouped_stmt = ParseSelect(grouped_sql);
+  auto star_stmt = ParseSelect(star_sql);
+  auto outer_flag_stmt = ParseSelect(outer_flag_sql);
+  auto left_join_stmt = ParseSelect(left_join_sql);
+  auto on_flag_stmt = ParseSelect(
+      "SELECT a.id FROM nb_t a LEFT JOIN "
+      "(SELECT id, flag FROM nb_t WHERE id = 1) d ON a.flag");
+  auto inner_join_stmt = ParseSelect(
+      "SELECT a.id FROM nb_t a JOIN "
+      "(SELECT id, flag FROM nb_t WHERE flag) d ON a.id = d.id WHERE a.id = 1");
+  auto union_stmt = ParseSelect(union_sql);
+  auto union_eq_stmt = ParseSelect(union_eq_sql);
+  auto direct_cte_stmt = ParseSelect(
+      "WITH c AS (SELECT id, flag FROM nb_t WHERE flag) "
+      "SELECT a.id, a.flag, b.id, b.flag FROM c a, c b "
+      "WHERE a.id = 1 AND b.id = 2");
+  auto null_where_stmt = ParseSelect(
+      "SELECT q.id FROM (SELECT id, flag FROM nb_t WHERE NULL) q "
+      "WHERE q.id = 1");
+  auto bool_grouped_stmt = ParseSelect(
+      "SELECT q.id FROM (SELECT id, flag FROM nb_b WHERE flag) q "
+      "WHERE q.id = 1");
+  auto bool_left_stmt = ParseSelect(
+      "SELECT a.id FROM nb_b a LEFT JOIN "
+      "(SELECT id, flag FROM nb_b WHERE flag) d ON a.id = d.id");
+  auto bool_union_stmt = ParseSelect(
+      "WITH u AS (SELECT k, flag FROM nb_ub1 WHERE flag UNION ALL "
+      "SELECT k, flag FROM nb_ub2 WHERE flag) "
+      "SELECT a.k, b.k FROM u a, u b WHERE a.k = 1 AND b.k = 2");
+  auto bool_direct_stmt = ParseSelect(
+      "WITH c AS (SELECT id, flag FROM nb_b WHERE flag) "
+      "SELECT a.id, a.flag, b.id, b.flag FROM c a, c b "
+      "WHERE a.id = 1 AND b.id = 2");
+  ASSERT_NE(grouped_stmt, nullptr);
+  ASSERT_NE(star_stmt, nullptr);
+  ASSERT_NE(outer_flag_stmt, nullptr);
+  ASSERT_NE(left_join_stmt, nullptr);
+  ASSERT_NE(on_flag_stmt, nullptr);
+  ASSERT_NE(inner_join_stmt, nullptr);
+  ASSERT_NE(union_stmt, nullptr);
+  ASSERT_NE(union_eq_stmt, nullptr);
+  ASSERT_NE(direct_cte_stmt, nullptr);
+  ASSERT_NE(null_where_stmt, nullptr);
+  ASSERT_NE(bool_grouped_stmt, nullptr);
+  ASSERT_NE(bool_left_stmt, nullptr);
+  ASSERT_NE(bool_union_stmt, nullptr);
+  ASSERT_NE(bool_direct_stmt, nullptr);
+
+  size_t direct_restricted = 0;
+  size_t bool_direct_restricted = 0;
+  const bool grouped_flat = FlattenDerivedSources(grouped_stmt.get(), *ctx_);
+  const bool star_flat = FlattenDerivedSources(star_stmt.get(), *ctx_);
+  const bool outer_flag_flat =
+      FlattenDerivedSources(outer_flag_stmt.get(), *ctx_);
+  const bool left_flat = FlattenDerivedSources(left_join_stmt.get(), *ctx_);
+  const bool on_flag_flat = FlattenDerivedSources(on_flag_stmt.get(), *ctx_);
+  const bool inner_flat = FlattenDerivedSources(inner_join_stmt.get(), *ctx_);
+  const size_t union_pushed =
+      PushSharedCteRestrictions(union_stmt.get(), *ctx_);
+  const size_t union_eq_pushed =
+      PushSharedCteRestrictions(union_eq_stmt.get(), *ctx_);
+  (void)PushSharedCteRestrictions(direct_cte_stmt.get(), *ctx_,
+                                  &direct_restricted);
+  const bool null_flat = FlattenDerivedSources(null_where_stmt.get(), *ctx_);
+  const bool bool_grouped_flat =
+      FlattenDerivedSources(bool_grouped_stmt.get(), *ctx_);
+  const bool bool_left_flat =
+      FlattenDerivedSources(bool_left_stmt.get(), *ctx_);
+  const size_t bool_union_pushed =
+      PushSharedCteRestrictions(bool_union_stmt.get(), *ctx_);
+  (void)PushSharedCteRestrictions(bool_direct_stmt.get(), *ctx_,
+                                  &bool_direct_restricted);
+  const std::vector<Row> grouped_rows = exec(grouped_sql);
+  const std::vector<Row> star_rows = exec(star_sql);
+  const std::vector<Row> outer_flag_rows = exec(outer_flag_sql);
+  const std::vector<Row> left_rows = exec(left_join_sql);
+  const std::vector<Row> union_rows = exec(union_sql);
+  const std::vector<Row> union_eq_rows = exec(union_eq_sql);
+
+  EXPECT_FALSE(grouped_flat);
+  EXPECT_NE(grouped_stmt->Sources()[0].query, nullptr);
+  EXPECT_FALSE(star_flat);
+  EXPECT_FALSE(outer_flag_flat);
+  EXPECT_FALSE(left_flat);
+  EXPECT_NE(left_join_stmt->Sources()[1].query, nullptr);
+  EXPECT_FALSE(on_flag_flat);
+  EXPECT_FALSE(inner_flat);
+  EXPECT_EQ(union_pushed, 0U);
+  EXPECT_EQ(union_eq_pushed, 0U);
+  EXPECT_EQ(direct_restricted, 0U);
+  EXPECT_TRUE(null_flat);
+  EXPECT_TRUE(bool_grouped_flat);
+  EXPECT_TRUE(bool_left_flat);
+  EXPECT_EQ(bool_union_pushed, 1U);
+  EXPECT_EQ(bool_direct_restricted, 1U);
+  EXPECT_EQ(grouped_rows, (std::vector<Row>{Row({Value(int64_t{1})})}));
+  EXPECT_EQ(star_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{2})})}));
+  EXPECT_EQ(outer_flag_rows, (std::vector<Row>{Row({Value(int64_t{1})})}));
+  ASSERT_EQ(left_rows.size(), 5U);
+  EXPECT_EQ(left_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(left_rows[0][1], Value(int64_t{1}));
+  EXPECT_EQ(left_rows[1][0], Value(int64_t{2}));
+  EXPECT_TRUE(left_rows[1][1].IsNull());
+  EXPECT_EQ(left_rows[2][0], Value(int64_t{3}));
+  EXPECT_EQ(left_rows[2][1], Value(int64_t{3}));
+  EXPECT_EQ(union_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{2})})}));
+  EXPECT_TRUE(union_eq_rows.empty());
+}
+
 }  // namespace
 }  // namespace tinylamb
