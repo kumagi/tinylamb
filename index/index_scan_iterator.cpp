@@ -581,9 +581,11 @@ void IndexScanIterator::ResolveRow() const {
   } else if (txn_.HasTransactionManager() &&
              (index_read_lock_.HoldsLock() ||
               (external_index_read_lock_ != nullptr &&
-               external_index_read_lock_->HoldsLock()))) {
-    // A nested/same-thread IndexReadGuard holds this shard (L3), so pausing
-    // only our handle cannot drop L3 before latching a heap page (L2).
+               external_index_read_lock_->HoldsLock()) ||
+              TransactionManager::ThreadHoldsIndexReadGuard())) {
+    // A nested/same-thread IndexReadGuard holds L3 (on this or another shard),
+    // so pausing only our handle (or holding none, e.g. resolve_head=true)
+    // cannot drop L3 before latching a heap page (L2).
     Fail(Status::kConflicts);
     return;
   }

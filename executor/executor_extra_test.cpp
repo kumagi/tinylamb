@@ -3474,4 +3474,56 @@ TEST(ExecutorExtraTest, IndexScanSparseProjectionReturnsFalseWhenIteratorNull) {
   db->DeleteAll();
 }
 
+TEST(ExecutorExtraTest, ResolveRowAndRowIdLateMatRejectOuterIndexReadGuard) {
+  const std::string name = "l3_l2_outer_guard_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const Schema sc(
+      "t", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  RowPosition inserted_pos;
+  {
+    TransactionContext w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, sc).HasValue());
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "t", IndexSchema("pk", {0}, {}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(w, "t"));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, pos,
+        tbl.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{42})})));
+    inserted_pos = pos;
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl, ro.GetTable("t"));
+  const Index& pk = tbl->GetIndex(0);
+  auto outer_guard = ro.txn_.AcquireIndexReadGuard(pk.Root());
+  ASSERT_TRUE(outer_guard.IsSoleOwner());
+
+  IndexScanIterator iter(*tbl, pk, ro.txn_, std::vector<Value>{Value(1)},
+                         std::vector<Value>{Value(1)}, /*ascending=*/true,
+                         /*resolve_head=*/true);
+  ASSERT_TRUE(iter.IsValid());
+  const Row& resolved = *iter;
+  EXPECT_FALSE(resolved.IsValid());
+  EXPECT_EQ(iter.GetStatus(), Status::kConflicts);
+
+  const Schema left_sc("ids", {Column("page", ValueType::kInt64),
+                               Column("slot", ValueType::kInt64)});
+  const std::vector<Row> left_rows = {
+      Row({Value(static_cast<int64_t>(inserted_pos.page_id)),
+           Value(static_cast<int64_t>(inserted_pos.slot))})};
+  LateMaterializationJoin lmj(
+      ro.txn_, std::make_shared<ConstantExecutor>(left_rows), *tbl,
+      left_sc + sc,
+      LateMaterializationRowIdBinding{.page_column = 0, .slot_column = 1},
+      {0, 1});
+  DataChunk out;
+  EXPECT_EQ(lmj.NextBatch(&out, 4), 0U);
+  EXPECT_EQ(lmj.GetStatus(), Status::kConflicts);
+
+  outer_guard = TransactionManager::IndexReadGuard{};
+  ASSERT_SUCCESS(ro.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

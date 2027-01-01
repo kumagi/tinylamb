@@ -425,6 +425,9 @@ StatusOr<Row> LateMaterializationJoin::MaterializePayload(
         paused_guard = true;
         index_read_guard_ = TransactionManager::IndexReadGuard{};
       }
+    } else if (txn_.HasTransactionManager() &&
+               TransactionManager::ThreadHoldsIndexReadGuard()) {
+      return Status::kConflicts;
     }
     const ScopeExit reacquire([&] {
       if (!paused_guard || right_index_ == nullptr) {
