@@ -2439,12 +2439,12 @@ TEST_F(AggregateShapeTest,
                             const std::string& rrel, const Plan& left,
                             const Plan& right, const std::string& lcol,
                             const std::string& rcol) -> Plan {
-    cascades::Memo memo;
-    const cascades::GroupId gl = memo.Build(lrels);
-    const cascades::GroupId gr = memo.Build({rrel});
     std::vector<std::string> all_rels = lrels;
     all_rels.push_back(rrel);
+    cascades::Memo memo;
     const cascades::GroupId gj = memo.Build(all_rels);
+    const cascades::GroupId gl = memo.EnsureGroup(lrels);
+    const cascades::GroupId gr = memo.EnsureGroup({rrel});
     const LogicalExpression le{
         .operation = LogicalOperator::kJoin,
         .children = {gl, gr},
