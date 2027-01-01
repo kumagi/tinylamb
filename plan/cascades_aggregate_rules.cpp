@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <initializer_list>
 #include <iterator>
@@ -66,6 +67,51 @@ bool SafeScalar(const Memo& m, const Expr& e) {
 bool PlainSingle(const Memo& m, GId gid) {
   const auto& grp = m.Get(gid);
   return grp.relations.size() == 1 && !grp.filter && !grp.sample_barrier;
+}
+bool IsConstTrue(const Expr& e) { return IsConst(e) && ValOf(e).Truthy(); }
+bool GroupHasLocalFilter(const Memo& m, GId gid) {
+  const Group& grp = m.Get(m.FindGroup(gid));
+  if (grp.sample_barrier ||
+      (grp.filter != nullptr && !IsConstTrue(grp.filter))) {
+    return true;
+  }
+  return rg::any_of(grp.expressions, [](const LE& e) {
+    return e.operation == Op::kSelection && HasPred(e) &&
+           !IsConstTrue(*e.predicate);
+  });
+}
+// Returns `max_ndv(keys) / base_rows` (a strict lower bound on joint-key
+// selectivity) for a single unfiltered relation when the memo carries measured
+// row-count and column-NDV stats. Returns nullopt when stats are absent or a
+// local filter could skew the surviving key cardinality downward, leaving the
+// decision to the physical cost model.
+std::optional<double> SingleRelMaxKeyNdvRatio(const Memo& m, GId gid,
+                                              const StrVec& rels,
+                                              const std::vector<Col>& keys) {
+  if (rels.size() != 1 || keys.empty() || GroupHasLocalFilter(m, gid)) {
+    return std::nullopt;
+  }
+  const Str& rel = rels.front();
+  const std::optional<double> cur_rows = m.TryRelationRows(rel);
+  if (!cur_rows.has_value() || !std::isfinite(*cur_rows)) {
+    return std::nullopt;
+  }
+  const double base_rows = m.UnfilteredRelationRows(rel);
+  if (!(base_rows > 0.0) || !std::isfinite(base_rows) ||
+      *cur_rows < 0.9 * base_rows) {
+    return std::nullopt;
+  }
+  double max_ndv = 0.0;
+  for (const Col& c : keys) {
+    if (const std::optional<double> ndv = m.TryColumnNdv(c.schema, c.name);
+        ndv.has_value() && std::isfinite(*ndv) && *ndv > max_ndv) {
+      max_ndv = *ndv;
+    }
+  }
+  if (!(max_ndv > 0.0)) {
+    return std::nullopt;
+  }
+  return std::clamp(max_ndv / base_rows, 0.0, 1.0);
 }
 GId DeriveSideJoin(const Bld& b, const StrVec& rels, SV pfx, int s, GId a,
                    GId c, const OptExpr& p, GIds forbid) {
@@ -557,6 +603,12 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         })) {
       return;
     }
+    // Skip non-reducing single-relation pre-aggregation when measured base NDV
+    // already proves the highest-NDV key covers >= 50% of rows (< 2x shrink).
+    if (const auto ratio = SingleRelMaxKeyNdvRatio(m, sid, sv, pkeys);
+        ratio.has_value() && *ratio >= 0.5) {
+      return;
+    }
     const GId nng = nn.empty() ? kInvalidGroup
                                : b.DeriveSel(sv, "eager_nn_filter:", sid,
                                              Canon(nn), {sid}, true);
@@ -714,6 +766,18 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       });
     }
     if (covers_ck[0] && covers_ck[1]) {
+      return;
+    }
+    // Two-sided Yan-Larson scaling targets M:N duplicate-key fan-out; skip when
+    // either unfiltered side is already nearly unique (<= 1.25x average
+    // multiplicity, even without a declared PK constraint) or when neither side
+    // achieves at least 2x reduction.
+    const auto ratio0 = SingleRelMaxKeyNdvRatio(m, sids[0], lv, pkeys[0]);
+    const auto ratio1 = SingleRelMaxKeyNdvRatio(m, sids[1], rv, pkeys[1]);
+    if ((ratio0.has_value() && *ratio0 >= 0.8) ||
+        (ratio1.has_value() && *ratio1 >= 0.8) ||
+        (ratio0.has_value() && ratio1.has_value() && *ratio0 >= 0.5 &&
+         *ratio1 >= 0.5)) {
       return;
     }
     // Single-sided `try_side` already emits the strictly cheaper unscaled plan

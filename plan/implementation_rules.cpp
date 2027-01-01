@@ -12690,6 +12690,237 @@ HashAggJoinFusionInfo ClassifyHashAggJoinFusion(
   return info;
 }
 
+constexpr double kAggL1CacheBytes = 32.0 * 1024.0;
+constexpr double kAggL2CacheBytes = 128.0 * 1024.0;
+constexpr double kEagerPreAggStageOverhead = 32.0;
+
+// Estimates per-group hash-table entry width (bytes) from deduplicated
+// grouping keys and aggregate accumulator states rather than the full child
+// input schema, so unused wide columns in `csc` do not inflate cache-miss or
+// wave-materialization costs.
+double EstimateAggEntryBytes(const Exprs& gkeys, const NEs& targets,
+                             const Schema& csc, const RC& ctx) {
+  std::vector<Column> cols;
+  cols.reserve(gkeys.size() + targets.size());
+  SlotSet seen_key_slots;
+  size_t synth_idx = 0;
+  for (const Expr& k : gkeys) {
+    if (IsCol(k)) {
+      if (const int off = csc.Offset(AsCol(k)); off >= 0) {
+        if (seen_key_slots.insert(ToSlot(off)).second) {
+          cols.push_back(csc.GetColumn(ToSz(off)));
+        }
+        continue;
+      }
+    }
+    cols.emplace_back("$gk_" + std::to_string(synth_idx++), VT::kInt64);
+  }
+  const auto add_agg = [&](auto&& self, const Expr& e) -> void {
+    if (!e) {
+      return;
+    }
+    if (e->Type() == TT::kAggregateExp) {
+      const auto& ag = e->AsAggregateExpression();
+      const AggregationType at = ag.GetType();
+      if (ag.GetPartialMode() != PartialAggMode::kNone ||
+          at == AggregationType::kSum || at == AggregationType::kAvg) {
+        cols.emplace_back("$agg_" + std::to_string(synth_idx++), VT::kNumeric);
+      } else if (at == AggregationType::kCount) {
+        cols.emplace_back("$agg_" + std::to_string(synth_idx++), VT::kInt64);
+      } else if (at == AggregationType::kArrayAgg) {
+        cols.emplace_back("$agg_" + std::to_string(synth_idx++), VT::kArray);
+      } else if (at == AggregationType::kStringAgg) {
+        cols.emplace_back("$agg_" + std::to_string(synth_idx++), VT::kVarChar);
+      } else if (ag.Child() && IsCol(ag.Child())) {
+        if (const int off = csc.Offset(AsCol(ag.Child())); off >= 0) {
+          cols.push_back(csc.GetColumn(ToSz(off)));
+          return;
+        }
+        cols.emplace_back("$agg_" + std::to_string(synth_idx++), VT::kNumeric);
+      } else {
+        cols.emplace_back("$agg_" + std::to_string(synth_idx++), VT::kNumeric);
+      }
+      return;
+    }
+    for (const Expr& ch : ExpressionChildren(e)) {
+      self(self, ch);
+    }
+  };
+  for (const NE& t : targets) {
+    if (t.expression && HasAgg(t.expression)) {
+      add_agg(add_agg, t.expression);
+    }
+  }
+  const Schema entry_sc(csc.Name(), std::move(cols));
+  return std::max<double>(ToD(kAggregateEstimatedRowBytes),
+                          ToD(c::EffectiveEstimatedRowBytes(
+                              ctx, entry_sc, kAggregateEstimatedRowBytes)));
+}
+
+bool AllScalarGroupKeyCols(const Exprs& gkeys, const Schema& csc) {
+  if (gkeys.empty() || gkeys.size() > 16) {
+    return false;
+  }
+  for (const Expr& k : gkeys) {
+    if (!IsCol(k)) {
+      return false;
+    }
+    const int off = csc.Offset(AsCol(k));
+    if (off < 0) {
+      return false;
+    }
+    const VT vt = csc.GetColumn(ToSz(off)).Type();
+    if (vt == VT::kArray || vt == VT::kStruct) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Counts consecutive in-memory inner equi-join hops along the probe spine that
+// `OocGroupAggSink::TryConsumeStarProbeLeaf` can fuse into one stage.
+size_t CountStarJoinHops(const Plan& plan) {
+  constexpr size_t kMaxHops = 8;  // JitInt64Kernels::kMaxFusedStarSteps.
+  size_t hops = 0;
+  const PlanBase* cur = plan.get();
+  while (cur != nullptr && hops < kMaxHops) {
+    if (cur->NodeKind() == PlanKind::kRelationRename) {
+      const auto* rn = static_cast<const RelationRenamePlan*>(cur);
+      if (rn->IsSharedCte()) {
+        break;
+      }
+      cur = rn->GetSource().get();
+      continue;
+    }
+    if (cur->NodeKind() != PlanKind::kProduct) {
+      break;
+    }
+    const auto* pp = static_cast<const ProductPlan*>(cur);
+    if (pp->Kind() != JK::kInner || pp->RightIndex() != nullptr ||
+        pp->LeftKeys().empty() || pp->PrefersBatchNestedLoop() ||
+        pp->PrefersSemiReduction() ||
+        pp->GetHashJoinMode() == HashJoinMode::kHybrid ||
+        pp->ResidualNote() != nullptr ||
+        rg::any_of(pp->KeyNullSafe(), std::identity{}) ||
+        pp->Left() == nullptr || pp->Right() == nullptr) {
+      break;
+    }
+    const bool bl = pp->BuildLeft();
+    const Plan& build = bl ? pp->Left() : pp->Right();
+    const Plan& probe = bl ? pp->Right() : pp->Left();
+    const double brows = ToD(build->EmitRowCount());
+    const double prows = ToD(probe->EmitRowCount());
+    if (!(brows >= 1.0) || !(brows < prows)) {
+      break;
+    }
+    ++hops;
+    cur = probe.get();
+  }
+  return hops;
+}
+
+// Estimates the cross-stage materialization (`L1bWaveBoundaryMaterialize` in
+// `executor/high_ir.cpp` when no active dynamic filter feeds the pre-aggregate)
+// and L1d->L2 working-set expansion imposed when `EagerAggOverJoin` pushes a
+// partial aggregate below a join on `(group_keys ∪ join_keys)`.
+double EstimateEagerFinalAggOverhead(const Plan& in, double final_groups,
+                                     double group_bytes, const RC& ctx) {
+  const PlanBase* cur = in.get();
+  while (cur != nullptr) {
+    if (cur->NodeKind() == PlanKind::kRelationRename) {
+      const auto* rn = static_cast<const RelationRenamePlan*>(cur);
+      if (rn->IsSharedCte()) {
+        return 0.0;
+      }
+      cur = rn->GetSource().get();
+    } else if (cur->NodeKind() == PlanKind::kProjection) {
+      cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+    } else {
+      break;
+    }
+  }
+  if (cur == nullptr || cur->NodeKind() != PlanKind::kProduct) {
+    return 0.0;
+  }
+  const auto* pp = static_cast<const ProductPlan*>(cur);
+  if ((pp->Kind() != JK::kInner && pp->Kind() != JK::kLeftOuter) ||
+      pp->Left() == nullptr || pp->Right() == nullptr) {
+    return 0.0;
+  }
+  const bool effective_df = pp->PrefersDynamicFilter() &&
+                            pp->GetHashJoinMode() != HashJoinMode::kHybrid;
+  const bool build_left = pp->BuildLeft();
+  const double fin_bytes = std::max(1.0, final_groups) * group_bytes;
+  const double fin_l1 =
+      std::max(0.0, std::log2(std::max(1.0, fin_bytes / kAggL1CacheBytes)));
+  std::array<const AggregationPlan*, 2> side_aggs{nullptr, nullptr};
+  for (int side = 0; side < 2; ++side) {
+    const PlanBase* sp = side == 0 ? pp->Left().get() : pp->Right().get();
+    for (size_t depth = 0; sp != nullptr && depth < 16; ++depth) {
+      if (sp->NodeKind() == PlanKind::kRelationRename) {
+        const auto* rn = static_cast<const RelationRenamePlan*>(sp);
+        sp = rn->IsSharedCte() ? nullptr : rn->GetSource().get();
+      } else if (sp->NodeKind() == PlanKind::kProjection) {
+        sp = static_cast<const ProjectionPlan*>(sp)->GetSource().get();
+      } else if (sp->NodeKind() == PlanKind::kSelection) {
+        sp = static_cast<const SelectionPlan*>(sp)->Src().get();
+      } else {
+        break;
+      }
+    }
+    if (sp != nullptr && sp->NodeKind() == PlanKind::kAggregation) {
+      side_aggs[ToSz(side)] = static_cast<const AggregationPlan*>(sp);
+    }
+  }
+  // Matches `executor/high_ir.cpp`: L1a handles sealed-vs-sealed flipping
+  // without an extra L1b wave materialization when both sides are compact
+  // breakers and no dynamic filter is active.
+  const bool skip_l1b_for_l1a = pp->AllowBuildSideFlip() && !effective_df &&
+                                side_aggs[0] != nullptr &&
+                                side_aggs[1] != nullptr;
+  double overhead = 0.0;
+  for (int side = 0; side < 2; ++side) {
+    const AggregationPlan* ap = side_aggs[ToSz(side)];
+    if (ap == nullptr || ap->Child() == nullptr) {
+      continue;
+    }
+    const double pre_in = ToD(ap->Child()->EmitRowCount());
+    const double pre_groups =
+        pre_in > 0.0 ? std::min(pre_in, ToD(ap->EmitRowCount())) : 0.0;
+    if (!(pre_groups > 0.0) || !std::isfinite(pre_groups) ||
+        !std::isfinite(pre_in)) {
+      continue;
+    }
+    Exprs pre_gkeys;
+    pre_gkeys.reserve(ap->GroupKeys().size());
+    for (const NE& gk : ap->GroupKeys()) {
+      pre_gkeys.push_back(gk.expression);
+    }
+    const double pre_rb = EstimateAggEntryBytes(pre_gkeys, ap->Aggregates(),
+                                                ap->Child()->GetSchema(), ctx);
+    const size_t pre_dop = EffectivePlannerDop(ctx, pre_in, pre_in >= 1024.0);
+    const double pre_dfac =
+        pre_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(pre_dop, 0.85));
+    const bool is_left = (side == 0);
+    const bool receives_df = effective_df &&
+                             (pp->DynamicFilterBuildsLeft() != is_left) &&
+                             (build_left != is_left);
+    if (!skip_l1b_for_l1a && !receives_df) {
+      const double wscale = cost_model::WidthScale(pre_rb);
+      overhead += pre_groups * 2.0 * cost_model::kDefaultWeights.seq_row_scan *
+                  wscale * pre_dfac;
+    }
+    const double pre_l1 = std::max(
+        0.0,
+        std::log2(std::max(1.0, (pre_groups * pre_rb) / kAggL1CacheBytes)));
+    const double extra_l1 = std::clamp(pre_l1 - fin_l1, 0.0, 2.0);
+    if (extra_l1 > 0.0) {
+      overhead += pre_in * (0.15 * extra_l1) * pre_dfac;
+    }
+  }
+  return (std::isfinite(overhead) && overhead > 0.0) ? overhead : 0.0;
+}
+
 Alts ImplAggregation(const RuleArgs& a) {
   if (a.req.require_row_position) {
     return {};
@@ -12850,10 +13081,50 @@ Alts ImplAggregation(const RuleArgs& a) {
   const size_t agg_dop = EffectivePlannerDop(a.ctx, rows, rows >= 1024.0);
   const double agg_dfac =
       agg_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(agg_dop, 0.85));
+  const GroupId agg_child_gid = ResolveChildGroup(a.m, ch, a.le, 0);
+  const bool is_eager_pre_agg =
+      a.g < a.m.GroupCount() &&
+      a.m.Get(a.m.FindGroup(a.g)).tag.starts_with("eager_pre_agg:");
+  const bool is_eager_final_agg = agg_child_gid < a.m.GroupCount() && [&] {
+    const std::string& ctag = a.m.Get(a.m.FindGroup(agg_child_gid)).tag;
+    return ctag.starts_with("eager_agg_join:") ||
+           ctag.starts_with("eager_agg_left_join:") ||
+           ctag.starts_with("eager_scale_proj:");
+  }();
+  const double bounded_groups =
+      (!gkeys.empty() && std::isfinite(rows) && rows > 0.0 &&
+       std::isfinite(orows) && orows > 0.0)
+          ? std::min(rows, orows)
+          : 0.0;
+  const double group_bytes = EstimateAggEntryBytes(gkeys, targets, csc, a.ctx);
+  const double table_bytes = bounded_groups * group_bytes;
+  const bool measured_stats = ch.plan->GetStats().IsMeasured();
+  double cache_miss_per_row = 0.0;
+  double merge_cpu = 0.0;
+  if (measured_stats && bounded_groups > 0.0 && std::isfinite(table_bytes)) {
+    if (table_bytes > kAggL2CacheBytes) {
+      cache_miss_per_row =
+          0.18 * std::min(std::log2(table_bytes / kAggL2CacheBytes), 12.0);
+    }
+    if (agg_dop > 1) {
+      const double per_worker_groups =
+          std::min(bounded_groups, rows / ToD(agg_dop));
+      const double merge_entries = per_worker_groups * ToD(agg_dop - 1);
+      const double raw_merge =
+          merge_entries * 0.5 * (1.0 + cache_miss_per_row) * agg_dfac;
+      if (std::isfinite(raw_merge) && raw_merge > 0.0) {
+        merge_cpu = raw_merge;
+      }
+    }
+  }
+  const double raw_mem_bw = rows * cache_miss_per_row * agg_dfac;
+  const double agg_mem_bw =
+      (std::isfinite(raw_mem_bw) && raw_mem_bw > 0.0) ? raw_mem_bw : 0.0;
   double agg_spill =
       SpillStreamCost(std::max(orows, distinct_state_rows), pl.memory);
   double agg_cpu =
-      (((rows * row_unit) + state_codec + partial_decode) * agg_dfac) + carg;
+      (((rows * row_unit) + state_codec + partial_decode) * agg_dfac) + carg +
+      merge_cpu;
   // GroupJoinFuse & SurrogateDim (`executor/pipeline_lowering.cpp`): when
   // HashAggregate sits directly over an in-memory HashJoin and every group key
   // resolves to a non-nested build-side column with matching collation, the
@@ -12863,9 +13134,9 @@ Alts ImplAggregation(const RuleArgs& a) {
   bool used_group_join_or_sd = false;
   if (!gkeys.empty() && !has_distinct_agg && !has_noncompact_agg &&
       !has_noncompact_partial_mode) {
-    const HashAggJoinFusionInfo fi = ClassifyHashAggJoinFusion(
-        in, gkeys, csc, &a.m, ResolveChildGroup(a.m, ch, a.le, 0), rows,
-        /*require_in_memory_mode=*/true);
+    const HashAggJoinFusionInfo fi =
+        ClassifyHashAggJoinFusion(in, gkeys, csc, &a.m, agg_child_gid, rows,
+                                  /*require_in_memory_mode=*/true);
     if (fi.group_join_fuse) {
       used_group_join_or_sd = true;
       agg_cpu *= fi.multi_or_var ? 0.55 : 0.65;
@@ -12879,6 +13150,14 @@ Alts ImplAggregation(const RuleArgs& a) {
       const double cand_cpu = (agg_cpu * sd_factor) + dict_build;
       if (cand_cpu < agg_cpu) {
         agg_cpu = cand_cpu;
+      }
+    } else if (measured_stats && !is_eager_pre_agg && !is_eager_final_agg &&
+               partial_state_aggs == 0 && partial_consume_aggs == 0 &&
+               bounded_groups > 0.0 && table_bytes <= kAggL2CacheBytes &&
+               AllScalarGroupKeyCols(gkeys, csc)) {
+      if (const size_t star_hops = CountStarJoinHops(in); star_hops >= 2) {
+        used_group_join_or_sd = true;
+        agg_cpu *= (star_hops == 2 ? 0.85 : 0.78);
       }
     }
   }
@@ -12916,16 +13195,34 @@ Alts ImplAggregation(const RuleArgs& a) {
       }
     }
   }
-  const double hcost = agg_cpu + agg_spill;
+  if (is_eager_pre_agg && bounded_groups > 0.0) {
+    const double pre_cost =
+        kEagerPreAggStageOverhead +
+        (bounded_groups * cost_model::kDefaultWeights.hash_build_row *
+         cost_model::WidthScale(group_bytes) * agg_dfac);
+    if (std::isfinite(pre_cost) && pre_cost > 0.0) {
+      agg_cpu += pre_cost;
+    }
+  }
+  const double eager_final_cost =
+      is_eager_final_agg
+          ? EstimateEagerFinalAggOverhead(
+                in, gkeys.empty() ? 1.0 : std::max(1.0, bounded_groups),
+                group_bytes, a.ctx)
+          : 0.0;
+  agg_cpu += eager_final_cost;
+  const double hcost = agg_cpu + agg_mem_bw + agg_spill;
   auto hash_plan = make_shared<HashAggregatePlan>(in, pl);
   const double emit_rows =
       pl.having != nullptr ? ToD(hash_plan->EmitRowCount()) : orows;
   Alt halt = MkAlt(std::move(hash_plan), hcost, emit_rows);
-  halt.cost_breakdown = {
-      .startup = hcost, .total = hcost, .cpu = agg_cpu, .spill_io = agg_spill};
+  halt.cost_breakdown = {.startup = hcost,
+                         .total = hcost,
+                         .cpu = agg_cpu,
+                         .mem_bw = agg_mem_bw,
+                         .spill_io = agg_spill};
   Alts alts{std::move(halt)};
   bool stream_dfsa_proven = false;
-  const GroupId agg_child_gid = ResolveChildGroup(a.m, ch, a.le, 0);
   if (gkeys.empty() ||
       (ChildDeliversGroupKeyOrder(a.m, agg_child_gid, ch, gkeys,
                                   &stream_dfsa_proven, &a.ctx) &&
@@ -12939,7 +13236,7 @@ Alts ImplAggregation(const RuleArgs& a) {
     const double scpu =
         (((rows * 0.8 * row_unit) + state_codec + partial_decode) *
          stream_dfac) +
-        carg;
+        carg + eager_final_cost;
     const double scost = scpu + stream_spill;
     Alt salt =
         MkAlt(make_shared<StreamAggregatePlan>(in, pl, stream_dfsa_proven),

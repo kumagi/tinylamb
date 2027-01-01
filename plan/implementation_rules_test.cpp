@@ -16179,5 +16179,384 @@ TEST_F(ImplementationRulesTest,
   EXPECT_TRUE(has_stream(run_agg(by, "cnt", subq_having)));
 }
 
+TEST_F(ImplementationRulesTest,
+       HashAggregatePricesWorkingSetCacheMissesAndParallelMerge) {
+  const std::string suffix = RandomString();
+  const Schema sc(
+      "ha_opt30_" + suffix,
+      {Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  Table tbl(sc, 1);
+  auto eval = [&](size_t ndv, size_t dop, const std::string& tag) {
+    TableStatistics st(sc);
+    st.Assign(300000,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 300000, 0, ndv, {},
+                                         {}, {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 300000, 0, 300000,
+                                         {}, {}, {}, {}, 0.0)},
+              /*layout_generation=*/1, /*is_measured=*/true);
+    const Plan leaf = std::make_shared<FullScanPlan>(tbl, st);
+    Memo memo;
+    const GroupId gl = memo.Build({std::string(sc.Name())});
+    const GroupId ga = memo.EnsureDerivedGroup({std::string(sc.Name())}, tag);
+    const Expression gk = ColumnValueExp(ColumnName(sc.Name(), "k"));
+    const LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gl},
+        .target_list = {NamedExpression("k", gk),
+                        NamedExpression("s", AggregateExpressionExp(
+                                                 AggregationType::kSum,
+                                                 ColumnValueExp(ColumnName(
+                                                     sc.Name(), "v"))))},
+        .grouping_sets = {gk}};
+    RuleContext rctx;
+    rctx.effective_dop = dop;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts =
+        FindRule("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{
+                       .plan = leaf, .estimated_rows = 300000.0, .group = gl}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts.front();
+  };
+
+  const PlanAlternative low_1t = eval(1000, 1, "agg");
+  const PlanAlternative high_1t = eval(100000, 1, "agg");
+  const PlanAlternative tiny_8t = eval(10, 8, "agg");
+  const PlanAlternative low_8t = eval(1000, 8, "agg");
+  const PlanAlternative pre_1t = eval(1000, 1, "eager_pre_agg:k");
+
+  // Unused wide columns in the input schema must not inflate hash-table entry
+  // width (`group_bytes`) or trip L2 cache-miss penalties on narrow keys.
+  const Schema wsc(
+      "ha_opt30_w_" + suffix,
+      {Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("tag", ValueType::kVarChar),
+       Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("pad", ValueType::kArray), Column("note", ValueType::kVarChar)});
+  Table wtbl(wsc, 1);
+  auto eval_wide = [&](const char* key_col, size_t ndv) {
+    TableStatistics st(wsc);
+    st.Assign(300000,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 300000, 0, ndv, {},
+                                         {}, {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kVarChar, 300000, 0, ndv,
+                                         {}, {}, {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 300000, 0, 300000,
+                                         {}, {}, {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kArray, 300000, 0, 10, {},
+                                         {}, {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kVarChar, 300000, 0, 300000,
+                                         {}, {}, {}, {}, 0.0)},
+              /*layout_generation=*/1, /*is_measured=*/true);
+    const Plan leaf = std::make_shared<FullScanPlan>(wtbl, st);
+    Memo memo;
+    const GroupId gl = memo.Build({std::string(wsc.Name())});
+    const GroupId ga =
+        memo.EnsureDerivedGroup({std::string(wsc.Name())}, "agg");
+    const Expression gk = ColumnValueExp(ColumnName(wsc.Name(), key_col));
+    const LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gl},
+        .target_list = {NamedExpression("k", gk),
+                        NamedExpression("s", AggregateExpressionExp(
+                                                 AggregationType::kSum,
+                                                 ColumnValueExp(ColumnName(
+                                                     wsc.Name(), "v"))))},
+        .grouping_sets = {gk}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts =
+        FindRule("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{
+                       .plan = leaf, .estimated_rows = 300000.0, .group = gl}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts.front();
+  };
+  const PlanAlternative wide_k_low = eval_wide("k", 1000);
+  const PlanAlternative wide_tag_low = eval_wide("tag", 1000);
+  const PlanAlternative wide_k_high = eval_wide("k", 100000);
+
+  EXPECT_DOUBLE_EQ(low_1t.cost_breakdown.spill_io, 0.0);
+  EXPECT_DOUBLE_EQ(high_1t.cost_breakdown.spill_io, 0.0);
+  EXPECT_DOUBLE_EQ(low_1t.cost_breakdown.mem_bw, 0.0);
+  EXPECT_GT(high_1t.cost_breakdown.mem_bw, 0.0);
+  EXPECT_GT(high_1t.local_cost, low_1t.local_cost);
+  EXPECT_DOUBLE_EQ(wide_k_low.cost_breakdown.mem_bw, 0.0);
+  EXPECT_DOUBLE_EQ(wide_k_low.local_cost, low_1t.local_cost);
+  EXPECT_DOUBLE_EQ(wide_tag_low.cost_breakdown.mem_bw, 0.0);
+  EXPECT_DOUBLE_EQ(wide_tag_low.local_cost, low_1t.local_cost);
+  EXPECT_DOUBLE_EQ(wide_k_high.cost_breakdown.mem_bw,
+                   high_1t.cost_breakdown.mem_bw);
+  EXPECT_DOUBLE_EQ(tiny_8t.cost_breakdown.mem_bw, 0.0);
+  EXPECT_DOUBLE_EQ(low_8t.cost_breakdown.mem_bw, 0.0);
+  EXPECT_GT(low_8t.cost_breakdown.cpu, tiny_8t.cost_breakdown.cpu);
+  EXPECT_GT(pre_1t.local_cost, low_1t.local_cost);
+  EXPECT_TRUE(high_1t.cost_breakdown.IsFinite());
+}
+
+TEST_F(ImplementationRulesTest,
+       EagerAggCostRejectsGroupExplosionAndPreservesStarFusion) {
+  auto make_stats = [](const Schema& sc, size_t rows,
+                       const std::vector<size_t>& ndvs) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows, 0,
+                                               ndvs[i], {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols), /*layout_generation=*/1,
+              /*is_measured=*/true);
+    return std::make_shared<TableStatistics>(std::move(ts));
+  };
+  auto has_partial_and_final = [](const Plan& plan) {
+    if (!plan) {
+      return false;
+    }
+    std::ostringstream oss;
+    plan->Dump(oss, 0);
+    const std::string text = oss.str();
+    return text.find("PARTIAL") != std::string::npos &&
+           text.find("FINAL") != std::string::npos;
+  };
+  auto optimize_two_way = [&](size_t fact_rows, size_t yr_ndv, size_t dim_rows,
+                              const ColumnName& gkey, size_t dop) -> Plan {
+    const std::string sfx = RandomString();
+    TransactionContext tx = db_->BeginContext();
+    const Schema fsc(
+        "eo_f_" + sfx,
+        {Column("yr", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("dim_id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("val", ValueType::kDouble, Constraint(Constraint::kNotNull))});
+    const Schema dsc(
+        "eo_d_" + sfx,
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("cat", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+    auto ft = db_->CreateTable(tx, fsc);
+    auto dt = db_->CreateTable(tx, dsc);
+    EXPECT_SUCCESS(ft.GetStatus());
+    EXPECT_SUCCESS(dt.GetStatus());
+    EXPECT_SUCCESS(tx.PreCommit());
+    Memo memo;
+    const GroupId gj = memo.Build(
+        {"f", "d"}, {{MakeEq("f", "dim_id", "d", "id"), {"f", "d"}}});
+    memo.SetTableSchemas({{"f", fsc}, {"d", dsc}});
+    memo.SetTableUniqueKeys({{"d", {{"d.id"}}}});
+    const GroupId root = memo.EnsureDerivedGroup({"f", "d"}, "agg");
+    memo.AddExpression(
+        root, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gj},
+                  .target_list = {
+                      NamedExpression("g", ColumnValueExp(gkey)),
+                      NamedExpression(
+                          "s", AggregateExpressionExp(
+                                   AggregationType::kSum,
+                                   ColumnValueExp(ColumnName("f", "val"))))},
+                  .grouping_sets = {ColumnValueExp(gkey)}});
+    RuleContext rctx;
+    rctx.tables = {{"f", std::make_shared<Table>(ft.Value())},
+                   {"d", std::make_shared<Table>(dt.Value())}};
+    rctx.statistics = {
+        {"f", make_stats(fsc, fact_rows, {yr_ndv, dim_rows, fact_rows})},
+        {"d", make_stats(dsc, dim_rows,
+                         {dim_rows, std::min<size_t>(dim_rows, 10)})}};
+    rctx.effective_dop = dop;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    cascades::SearchEngine search(std::move(memo),
+                                  cascades::RuleSet::Default());
+    auto best = search.Optimize(root, PhysicalProperties{},
+                                DefaultImplementationRules(), rctx);
+    EXPECT_TRUE(best.has_value());
+    return best.has_value() ? best->plan : nullptr;
+  };
+  auto optimize_three_way_star = [&]() -> Plan {
+    const std::string sfx = RandomString();
+    TransactionContext tx = db_->BeginContext();
+    const Schema fsc(
+        "es_f_" + sfx,
+        {Column("yr", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("d1_id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("d2_id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("val", ValueType::kDouble, Constraint(Constraint::kNotNull))});
+    const Schema d1sc(
+        "es_d1_" + sfx,
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("cat", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+    const Schema d2sc(
+        "es_d2_" + sfx,
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("reg", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+    auto ft = db_->CreateTable(tx, fsc);
+    auto d1t = db_->CreateTable(tx, d1sc);
+    auto d2t = db_->CreateTable(tx, d2sc);
+    EXPECT_SUCCESS(ft.GetStatus());
+    EXPECT_SUCCESS(d1t.GetStatus());
+    EXPECT_SUCCESS(d2t.GetStatus());
+    EXPECT_SUCCESS(tx.PreCommit());
+    Memo memo;
+    const GroupId gj = memo.Build(
+        {"f", "d1", "d2"}, {{MakeEq("f", "d1_id", "d1", "id"), {"f", "d1"}},
+                            {MakeEq("f", "d2_id", "d2", "id"), {"f", "d2"}}});
+    memo.SetTableSchemas({{"f", fsc}, {"d1", d1sc}, {"d2", d2sc}});
+    memo.SetTableUniqueKeys({{"d1", {{"d1.id"}}}, {"d2", {{"d2.id"}}}});
+    const GroupId root = memo.EnsureDerivedGroup({"f", "d1", "d2"}, "agg");
+    const std::vector<Expression> gkeys{ColumnValueExp(ColumnName("d1", "cat")),
+                                        ColumnValueExp(ColumnName("d2", "reg")),
+                                        ColumnValueExp(ColumnName("f", "yr"))};
+    memo.AddExpression(
+        root, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gj},
+                  .target_list = {
+                      NamedExpression("cat", gkeys[0]),
+                      NamedExpression("reg", gkeys[1]),
+                      NamedExpression("yr", gkeys[2]),
+                      NamedExpression(
+                          "s", AggregateExpressionExp(
+                                   AggregationType::kSum,
+                                   ColumnValueExp(ColumnName("f", "val"))))},
+                  .grouping_sets = gkeys});
+    RuleContext rctx;
+    rctx.tables = {{"f", std::make_shared<Table>(ft.Value())},
+                   {"d1", std::make_shared<Table>(d1t.Value())},
+                   {"d2", std::make_shared<Table>(d2t.Value())}};
+    rctx.statistics = {
+        {"f", make_stats(fsc, 1000000, {6, 20000, 20000, 1000000})},
+        {"d1", make_stats(d1sc, 20000, {20000, 5})},
+        {"d2", make_stats(d2sc, 20000, {20000, 4})}};
+    rctx.effective_dop = 4;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    cascades::SearchEngine search(std::move(memo),
+                                  cascades::RuleSet::Default());
+    auto best = search.Optimize(root, PhysicalProperties{},
+                                DefaultImplementationRules(), rctx);
+    EXPECT_TRUE(best.has_value());
+    return best.has_value() ? best->plan : nullptr;
+  };
+
+  // Grouping by f.yr (10 groups) over a 50k-row dimension would explode
+  // pre-agg groups to NDV(f.yr, f.dim_id) (~158k); reject eager agg.
+  const Plan exploded =
+      optimize_two_way(1000000, 10, 50000, ColumnName("f", "yr"), 4);
+  // Multi-hop star join (120 final groups) must not split a 20k dimension
+  // above pre-agg.
+  const Plan star = optimize_three_way_star();
+  // High-reduction (1000x) and non-expanding (P == G == 10k, 50x) joins keep
+  // eager aggregation.
+  const Plan valid_1000x =
+      optimize_two_way(1000000, 10, 1000, ColumnName("d", "cat"), 4);
+  const Plan valid_same_g =
+      optimize_two_way(500000, 10, 10000, ColumnName("d", "id"), 4);
+
+  ASSERT_NE(exploded, nullptr);
+  ASSERT_NE(star, nullptr);
+  ASSERT_NE(valid_1000x, nullptr);
+  ASSERT_NE(valid_same_g, nullptr);
+  EXPECT_FALSE(has_partial_and_final(exploded));
+  EXPECT_FALSE(has_partial_and_final(star));
+  EXPECT_TRUE(has_partial_and_final(valid_1000x));
+  EXPECT_TRUE(has_partial_and_final(valid_same_g));
+}
+
+TEST_F(ImplementationRulesTest,
+       EagerAggOverJoinPrunesNonReducingAndNearUniqueMemoSides) {
+  auto explores_eager_single = [](double fact_ndv, bool with_filter) {
+    Memo memo;
+    const GroupId gj = memo.Build(
+        {"f", "d"}, {{MakeEq("f", "dim_id", "d", "id"), {"f", "d"}}});
+    memo.SetTableSchemas(
+        {{"f", Schema("f", {Column("dim_id", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})},
+         {"d", Schema("d", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("cat", ValueType::kInt64)})}});
+    if (with_filter) {
+      memo.Get(memo.EnsureGroup({"f"})).filter = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("f", "v")), BinaryOperation::kGreaterThan,
+          ConstantValueExp(Value(int64_t{0})));
+    }
+    memo.SetRelationRows({{"f", 1000.0}, {"d", fact_ndv}});
+    memo.SetUnfilteredRelationRows({{"f", 1000.0}, {"d", fact_ndv}});
+    memo.SetColumnNdvs({{"f.dim_id", fact_ndv}, {"d.id", fact_ndv}});
+    const GroupId root = memo.EnsureDerivedGroup({"f", "d"}, "agg");
+    memo.AddExpression(
+        root,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gj},
+            .target_list = {
+                NamedExpression("cat", ColumnValueExp(ColumnName("d", "cat"))),
+                NamedExpression("s",
+                                AggregateExpressionExp(
+                                    AggregationType::kSum,
+                                    ColumnValueExp(ColumnName("f", "v"))))},
+            .grouping_sets = {ColumnValueExp(ColumnName("d", "cat"))}});
+    cascades::SearchEngine search(std::move(memo),
+                                  cascades::RuleSet::Default());
+    search.ExploreForTest(root);
+    return std::ranges::any_of(search.GetMemo().Get(root).expressions,
+                               [&](const LogicalExpression& e) {
+                                 return e.children.size() == 1 &&
+                                        search.GetMemo()
+                                            .Get(e.children[0])
+                                            .tag.starts_with("eager_agg_join:");
+                               });
+  };
+  auto explores_eager_two_sided = [](double rx, double nx, double ry,
+                                     double ny) {
+    Memo memo;
+    const GroupId gj =
+        memo.Build({"x", "y"}, {{MakeEq("x", "k", "y", "k"), {"x", "y"}}});
+    memo.SetTableSchemas(
+        {{"x", Schema("x", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})},
+         {"y", Schema("y", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})}});
+    memo.SetRelationRows({{"x", rx}, {"y", ry}});
+    memo.SetUnfilteredRelationRows({{"x", rx}, {"y", ry}});
+    memo.SetColumnNdvs({{"x.k", nx}, {"y.k", ny}});
+    const GroupId root = memo.EnsureDerivedGroup({"x", "y"}, "agg");
+    memo.AddExpression(
+        root,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gj},
+            .target_list = {
+                NamedExpression("c", AggregateExpressionExp(
+                                         AggregationType::kCount, nullptr)),
+                NamedExpression("s",
+                                AggregateExpressionExp(
+                                    AggregationType::kSum,
+                                    ColumnValueExp(ColumnName("x", "v"))))}});
+    cascades::SearchEngine search(std::move(memo),
+                                  cascades::RuleSet::Default());
+    search.ExploreForTest(root);
+    return std::ranges::any_of(
+        search.GetMemo().Get(root).expressions,
+        [&](const LogicalExpression& e) {
+          return e.children.size() == 1 &&
+                 (search.GetMemo()
+                      .Get(e.children[0])
+                      .tag.starts_with("eager_agg_join:") ||
+                  search.GetMemo()
+                      .Get(e.children[0])
+                      .tag.starts_with("eager_final_agg:"));
+        });
+  };
+
+  EXPECT_FALSE(explores_eager_single(600.0, /*with_filter=*/false));
+  EXPECT_TRUE(explores_eager_single(200.0, /*with_filter=*/false));
+  EXPECT_TRUE(explores_eager_single(600.0, /*with_filter=*/true));
+  EXPECT_FALSE(explores_eager_two_sided(4608.0, 96.0, 96.0, 96.0));
+  EXPECT_TRUE(explores_eager_two_sided(200.0, 5.0, 200.0, 4.0));
+}
+
 }  // namespace
 }  // namespace tinylamb
