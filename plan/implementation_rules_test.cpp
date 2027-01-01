@@ -34,6 +34,7 @@
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
@@ -17580,6 +17581,226 @@ TEST_F(ImplementationRulesTest,
   EXPECT_EQ(join_keys("hash_join", plain_vals_ab, scan_c, ac_bc), 1U);
   EXPECT_EQ(join_keys("hash_join", plain_union_ab, scan_c, ac_bc), 1U);
   EXPECT_EQ(join_keys("hash_join", base_ci_ab, scan_ci_c, ac_bc), 1U);
+  rtx.Abort();
+}
+
+TEST_F(ImplementationRulesTest,
+       ArrayConcatAndCollateContainersPreserveRuntimeCollationGuard) {
+  const auto arr_exp = [](std::vector<Expression> elems) {
+    return ArrayExpressionExp(std::move(elems), "STRING");
+  };
+  const auto offset0 = [](Expression arr) {
+    return FunctionCallExp(
+        "array_element_offset",
+        {std::move(arr), ConstantValueExp(Value(int64_t{0}))});
+  };
+  const Expression lit_b = ConstantValueExp(Value("b"));
+  const Expression arr_b = arr_exp({lit_b});
+  const Expression ci_a =
+      ApplyCollationSpec(ConstantValueExp(Value("a")), "und:ci");
+  const Expression bin_a =
+      ApplyCollationSpec(ConstantValueExp(Value("a")), "binary");
+  const Expression concat_arr_ci =
+      offset0(FunctionCallExp("concat", {arr_exp({ci_a}), arr_b}));
+  const Expression concat_arr_bin =
+      offset0(FunctionCallExp("concat", {arr_exp({bin_a}), arr_b}));
+  const Expression pipe_col_arr = offset0(FunctionCallExp(
+      "concat", {ColumnValueExp(ColumnName("t", "arr")), arr_b}));
+  const Expression collate_arr_bin =
+      offset0(ApplyCollationSpec(arr_exp({ci_a}), "binary"));
+  const Expression concat_plain =
+      FunctionCallExp("concat", {ColumnValueExp(ColumnName("t", "s")), lit_b});
+  const Expression lower_ci = FunctionCallExp("lower", {ci_a});
+  const Expression reverse_ci = FunctionCallExp("reverse", {ci_a});
+  const Expression collate_plain_bin =
+      ApplyCollationSpec(ColumnValueExp(ColumnName("t", "s")), "binary");
+  const auto arr_col_carries = [](const ColumnName& col) {
+    return col.name == "arr";
+  };
+
+  EXPECT_TRUE(ExpressionMayProduceCollation(
+      concat_arr_ci, Collation::kCaseInsensitive, arr_col_carries));
+  EXPECT_FALSE(ExpressionMayProduceCollation(concat_arr_ci, Collation::kBinary,
+                                             arr_col_carries));
+  EXPECT_TRUE(ExpressionMayProduceCollation(concat_arr_bin, Collation::kBinary,
+                                            arr_col_carries));
+  EXPECT_FALSE(ExpressionMayProduceCollation(
+      concat_arr_bin, Collation::kCaseInsensitive, arr_col_carries));
+  EXPECT_TRUE(ExpressionMayProduceCollation(
+      pipe_col_arr, Collation::kCaseInsensitive, arr_col_carries));
+  EXPECT_TRUE(ExpressionMayProduceCollation(pipe_col_arr, Collation::kBinary,
+                                            arr_col_carries));
+  EXPECT_TRUE(ExpressionMayProduceCollation(
+      collate_arr_bin, Collation::kCaseInsensitive, arr_col_carries));
+  EXPECT_TRUE(ExpressionMayProduceCollation(collate_arr_bin, Collation::kBinary,
+                                            arr_col_carries));
+  EXPECT_FALSE(ExpressionMayProduceCollation(
+      concat_plain, Collation::kCaseInsensitive, arr_col_carries));
+  EXPECT_FALSE(ExpressionMayProduceCollation(concat_plain, Collation::kBinary,
+                                             arr_col_carries));
+  EXPECT_FALSE(ExpressionMayProduceCollation(
+      lower_ci, Collation::kCaseInsensitive, arr_col_carries));
+  EXPECT_FALSE(ExpressionMayProduceCollation(
+      reverse_ci, Collation::kCaseInsensitive, arr_col_carries));
+  EXPECT_FALSE(ExpressionMayProduceCollation(
+      collate_plain_bin, Collation::kCaseInsensitive, arr_col_carries));
+  EXPECT_TRUE(ExpressionMayProduceCollation(
+      collate_plain_bin, Collation::kBinary, arr_col_carries));
+
+  const std::string sfx = RandomString();
+  const std::string t_src = "ac_t_" + sfx;
+  const std::string t_b = "ac_b_" + sfx;
+  const std::string t_c = "ac_c_" + sfx;
+  const std::string t_r = "ac_r_" + sfx;
+  const std::string t_bin = "ac_bin_" + sfx;
+  Column bin_s("s", ValueType::kVarChar);
+  bin_s.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  {
+    TransactionContext wtx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx, Schema(t_src, {Column("s", ValueType::kVarChar),
+                                             Column("arr", ValueType::kArray)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx, Schema(t_b, {Column("s", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx, Schema(t_c, {Column("s", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx, Schema(t_r, {Column("s", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db_->CreateIndex(
+        wtx, t_r, IndexSchema("idx_ac_rs", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->CreateTable(wtx, Schema(t_bin, {bin_s})).GetStatus());
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  TransactionContext rtx = db_->BeginContext();
+  auto make_scan = [&](const std::string& tbl_name, const std::string& alias) {
+    auto tbl = rtx.GetTable(tbl_name);
+    EXPECT_SUCCESS(tbl.GetStatus());
+    auto stats = rtx.GetStats(tbl_name);
+    EXPECT_SUCCESS(stats.GetStatus());
+    const Plan raw =
+        std::make_shared<FullScanPlan>(*tbl.Value(), *stats.Value());
+    return Plan(std::make_shared<RelationRenamePlan>(raw, alias, tbl_name));
+  };
+  auto join_keys = [](std::string_view rule_name, const Plan& lp,
+                      const Plan& rp, Expression pred) -> size_t {
+    Memo memo;
+    const GroupId root = memo.Build({"l", "r"});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.predicate = std::move(pred);
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = lp, .estimated_rows = 100.0, .group = gl},
+        BestPlan{.plan = rp, .estimated_rows = 100.0, .group = gr}};
+    const auto alts = FindRule(rule_name).Apply(
+        memo, root, le, ch, PhysicalProperties{}, RuleContext::Empty());
+    if (alts.empty()) {
+      return 0;
+    }
+    if (const auto* prod = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
+        prod != nullptr) {
+      return prod->LeftKeys().size();
+    }
+    if (const auto* mj = dynamic_cast<const MergeJoinPlan*>(alts[0].plan.get());
+        mj != nullptr) {
+      return mj->LeftKeys().size();
+    }
+    return 0;
+  };
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rtbl, rtx.GetTable(t_r));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, rstats,
+                        rtx.GetStats(t_r));
+  RuleContext idx_rctx;
+  idx_rctx.tables = {{t_r, rtbl}};
+  idx_rctx.statistics = {{t_r, rstats}};
+  Memo idx_memo;
+  const GroupId idx_root = idx_memo.Build({"l", t_r});
+  const LogicalExpression idx_le{.operation = LogicalOperator::kSemiJoin,
+                                 .children = {0, 1},
+                                 .predicate = MakeEq("l", "s", t_r, "s")};
+  const auto uses_index_lookup = [&](const Plan& source) {
+    const Plan left = std::make_shared<RelationRenamePlan>(source, "l", "");
+    const Plan right = std::make_shared<FullScanPlan>(*rtbl, *rstats);
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = left, .cost = 10.0, .estimated_rows = 5.0},
+        BestPlan{.plan = right, .cost = 10.0, .estimated_rows = 50.0}};
+    const auto alts = FindRule("index_join")
+                          .Apply(idx_memo, idx_root, idx_le, ch,
+                                 PhysicalProperties{}, idx_rctx);
+    return std::ranges::any_of(alts, [](const PlanAlternative& alt) {
+      const auto* join = dynamic_cast<const ProductPlan*>(alt.plan.get());
+      return join != nullptr && join->RightIndex() != nullptr;
+    });
+  };
+
+  const Plan scan_t = make_scan(t_src, "t");
+  const Plan scan_b = make_scan(t_b, "b");
+  const Plan scan_c = make_scan(t_c, "c");
+  const Plan scan_bin_a = make_scan(t_bin, "a");
+  const Plan scan_bin_b = make_scan(t_bin, "b");
+  const Plan scan_bin_c = make_scan(t_bin, "c");
+  const auto proj_a = [&](Expression expr) {
+    return Plan(std::make_shared<RelationRenamePlan>(
+        std::make_shared<ProjectionPlan>(
+            scan_t, std::vector<NamedExpression>{NamedExpression(
+                        "s", std::move(expr))}),
+        "a", ""));
+  };
+  const Plan proj_concat_ci = proj_a(concat_arr_ci);
+  const Plan proj_concat_bin = proj_a(concat_arr_bin);
+  const Plan proj_arr_pipe = proj_a(pipe_col_arr);
+  const Plan proj_collate_arr_bin = proj_a(collate_arr_bin);
+  const Plan proj_concat_plain = proj_a(concat_plain);
+  ASSERT_EQ(proj_concat_ci->GetSchema().GetColumn(0).Type(),
+            ValueType::kVarChar);
+  ASSERT_EQ(proj_concat_ci->GetSchema().GetColumn(0).GetCollation(), 0U);
+  ASSERT_EQ(proj_concat_bin->GetSchema().GetColumn(0).GetCollation(), 0U);
+  ASSERT_EQ(proj_arr_pipe->GetSchema().GetColumn(0).GetCollation(), 0U);
+  ASSERT_EQ(proj_collate_arr_bin->GetSchema().GetColumn(0).GetCollation(), 0U);
+  ASSERT_EQ(proj_concat_plain->GetSchema().GetColumn(0).GetCollation(), 0U);
+
+  const Plan join_concat_ci = std::make_shared<ProductPlan>(
+      proj_concat_ci, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan join_concat_bin = std::make_shared<ProductPlan>(
+      proj_concat_bin, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan join_arr_pipe = std::make_shared<ProductPlan>(
+      proj_arr_pipe, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan union_bin_collate_arr = std::make_shared<RelationRenamePlan>(
+      std::make_shared<SetOperationPlan>(
+          std::vector<Plan>{scan_bin_a, proj_collate_arr_bin},
+          SetOperationKind::kUnionAll),
+      "a", "");
+  ASSERT_EQ(union_bin_collate_arr->GetSchema().GetColumn(0).GetCollation(),
+            static_cast<uint8_t>(Collation::kBinary));
+  const Plan join_union_bin_collate_arr = std::make_shared<ProductPlan>(
+      union_bin_collate_arr, std::vector<ColumnName>{ColumnName("a", "s")},
+      scan_bin_b, std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan join_concat_plain = std::make_shared<ProductPlan>(
+      proj_concat_plain, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Expression ac_bc =
+      BinaryExpressionExp(MakeEq("a", "s", "c", "s"), BinaryOperation::kAnd,
+                          MakeEq("b", "s", "c", "s"));
+
+  EXPECT_EQ(join_keys("hash_join", join_concat_ci, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("merge_join", join_concat_ci, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_concat_bin, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_arr_pipe, scan_c, ac_bc), 2U);
+  EXPECT_EQ(
+      join_keys("hash_join", join_union_bin_collate_arr, scan_bin_c, ac_bc),
+      2U);
+  EXPECT_FALSE(uses_index_lookup(proj_concat_ci));
+  EXPECT_FALSE(uses_index_lookup(proj_collate_arr_bin));
+  EXPECT_EQ(join_keys("hash_join", join_concat_plain, scan_c, ac_bc), 1U);
+  EXPECT_TRUE(uses_index_lookup(proj_concat_plain));
   rtx.Abort();
 }
 

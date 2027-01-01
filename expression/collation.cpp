@@ -265,11 +265,12 @@ bool HoldsCollation(const Value& value,  // NOLINT(misc-no-recursion)
 }
 
 // Text functions that build a new, untagged string whatever they are given.
+// `concat` is intentionally excluded: it is overloaded for ARRAY (`CONCAT` and
+// `||`), where `EvalConcat` preserves element collation tags verbatim.
 bool BuildsUntaggedText(std::string_view name) {
-  static constexpr std::array<std::string_view, 15> kNames = {
-      "concat", "initcap", "left",    "lower",   "lpad",
-      "ltrim",  "repeat",  "replace", "reverse", "right",
-      "rpad",   "rtrim",   "substr",  "trim",    "upper"};
+  static constexpr std::array<std::string_view, 14> kNames = {
+      "initcap", "left",  "lower", "lpad",  "ltrim",  "repeat", "replace",
+      "reverse", "right", "rpad",  "rtrim", "substr", "trim",   "upper"};
   return std::ranges::find(kNames, name) != kNames.end();
 }
 
@@ -321,7 +322,12 @@ bool MayProduceCollationImpl(  // NOLINT(misc-no-recursion)
       if (name == "collate" && call.Args().size() == 2) {
         const std::optional<std::string_view> spec =
             LiteralCollationSpec(call.Args()[1]);
-        return !spec.has_value() || CollationOfSpec(*spec) == collation;
+        if (!spec.has_value() || CollationOfSpec(*spec) == collation) {
+          return true;
+        }
+        // `COLLATE(x, spec)` only retags scalar VARCHAR; ARRAY/STRUCT operands
+        // retain their nested element collations verbatim.
+        return may(call.Args()[0].get());
       }
       if (name == "if" || name == "nullif") {
         return AnyValueBranch(*expression, may);
