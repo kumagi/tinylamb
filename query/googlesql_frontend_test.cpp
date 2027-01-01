@@ -1592,6 +1592,325 @@ TEST(GoogleSqlFrontendTest, DistinctOnDepthCapRejectsExcessiveNesting) {
   EXPECT_NE(result.error.find("DISTINCT ON"), std::string::npos)
       << result.error;
 }
+
+TEST(GoogleSqlFrontendTest, AutoZygotePoolParallelIsolationAndReap) {
+  using namespace std::chrono_literals;
+  if (!std::filesystem::exists("/usr/bin/python3")) {
+    GTEST_SKIP() << "/usr/bin/python3 unavailable";
+  }
+
+  auto save_env = [](const char* name) -> std::optional<std::string> {
+    const char* v = ::tinylamb::platform::GetEnv(name);
+    return v != nullptr ? std::optional<std::string>(v) : std::nullopt;
+  };
+  auto restore_env_var = [](const char* name,
+                            const std::optional<std::string>& val) {
+    if (val) {
+      (void)::tinylamb::platform::SetEnv(name, val->c_str(), 1);
+    } else {
+      (void)::tinylamb::platform::UnsetEnv(name);
+    }
+  };
+
+  const auto prev_bin = save_env("TINYLAMB_GOOGLESQL_BIN");
+  const auto prev_sock = save_env("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+  const auto prev_disable = save_env("TINYLAMB_DISABLE_AUTO_ZYGOTE");
+  const auto prev_max_threads = save_env("TINYLAMB_MAX_THREADS");
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("tinylamb_fe_zpool_" + RandomString(12));
+  ASSERT_TRUE(std::filesystem::create_directories(dir));
+  const auto stall_started = dir / "stall_started";
+  const auto stall_release = dir / "stall_release";
+  const auto fake_zygote = dir / "fake_zygote.py";
+
+  std::future<GoogleSqlParseResult> stall_fut;
+  const UnwindGuard cleanup([&] {
+    std::ofstream(stall_release).close();
+    if (stall_fut.valid()) {
+      (void)stall_fut.get();
+    }
+    GoogleSqlFrontend::SetAutoZygoteExecutableForTest({});
+    GoogleSqlFrontend::ClearParseCacheForTest();
+    restore_env_var("TINYLAMB_GOOGLESQL_BIN", prev_bin);
+    restore_env_var("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK", prev_sock);
+    restore_env_var("TINYLAMB_DISABLE_AUTO_ZYGOTE", prev_disable);
+    restore_env_var("TINYLAMB_MAX_THREADS", prev_max_threads);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+
+  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_MAX_THREADS", "1", 1), 0);
+  EXPECT_EQ(GoogleSqlFrontend::AutoZygotePoolLimitForTest(), 1U);
+  restore_env_var("TINYLAMB_MAX_THREADS", prev_max_threads);
+  const size_t pool_limit = GoogleSqlFrontend::AutoZygotePoolLimitForTest();
+  if (pool_limit < 2U) {
+    GTEST_SKIP() << "need >= 2 worker slots to test concurrent zygote pool";
+  }
+  EXPECT_LE(pool_limit, 16U);
+
+  {
+    std::ofstream py(fake_zygote);
+    py << "#!/usr/bin/python3\n"
+          "import array, os, signal, socket, sys, time\n"
+          "sock_path = None\n"
+          "for a in sys.argv[1:]:\n"
+          "  if a.startswith('--zygote_sock='):\n"
+          "    sock_path = a.split('=', 1)[1]\n"
+          "if not sock_path:\n"
+          "  sys.exit(1)\n"
+          "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n"
+          "def on_term(signum, frame):\n"
+          "  raise SystemExit(0)\n"
+          "signal.signal(signal.SIGTERM, on_term)\n"
+          "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+          "try:\n"
+          "  srv.bind(sock_path)\n"
+          "  srv.listen(16)\n"
+          "  pid = os.getpid()\n"
+          "  while True:\n"
+          "    conn, _ = srv.accept()\n"
+          "    try:\n"
+          "      fds = array.array('i')\n"
+          "      cmsg_len = socket.CMSG_SPACE(2 * fds.itemsize)\n"
+          "      data, ancdata, _, _ = conn.recvmsg(1, cmsg_len)\n"
+          "      for cmsg_level, cmsg_type, cmsg_data in ancdata:\n"
+          "        if (cmsg_level == socket.SOL_SOCKET and\n"
+          "            cmsg_type == socket.SCM_RIGHTS):\n"
+          "          fds.frombytes(cmsg_data[:len(cmsg_data) -\n"
+          "                                  (len(cmsg_data) % "
+          "fds.itemsize)])\n"
+          "      if len(fds) < 2:\n"
+          "        for fd in fds:\n"
+          "          os.close(fd)\n"
+          "        continue\n"
+          "      in_fd, out_fd = fds[0], fds[1]\n"
+          "      for fd in fds[2:]:\n"
+          "        os.close(fd)\n"
+          "      chunks = []\n"
+          "      while True:\n"
+          "        b = os.read(in_fd, 4096)\n"
+          "        if not b:\n"
+          "          break\n"
+          "        chunks.append(b)\n"
+          "      os.close(in_fd)\n"
+          "      sql = b''.join(chunks).decode('utf-8', 'replace')\n"
+          "      if '/* drop ' in sql:\n"
+          "        os.close(out_fd)\n"
+          "        continue\n"
+          "      if '/* stall ' in sql:\n"
+          "        open('"
+       << stall_started.string()
+       << "', 'w').close()\n"
+          "        dl = time.monotonic() + 5.0\n"
+          "        while (not os.path.exists('"
+       << stall_release.string()
+       << "') and\n"
+          "               time.monotonic() < dl):\n"
+          "          time.sleep(0.01)\n"
+          "      os.write(out_fd, f'QueryStatement [pid={pid}]\\n'.encode())\n"
+          "      os.close(out_fd)\n"
+          "      conn.sendall(b'\\x00')\n"
+          "    finally:\n"
+          "      conn.close()\n"
+          "except SystemExit:\n"
+          "  pass\n"
+          "finally:\n"
+          "  srv.close()\n"
+          "  try:\n"
+          "    os.unlink(sock_path)\n"
+          "  except OSError:\n"
+          "    pass\n"
+          "  try:\n"
+          "    os.rmdir(os.path.dirname(sock_path))\n"
+          "  except OSError:\n"
+          "    pass\n";
+    ASSERT_TRUE(py.good());
+  }
+  std::filesystem::permissions(fake_zygote, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_BIN"), 0);
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK"),
+            0);
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_AUTO_ZYGOTE"), 0);
+  GoogleSqlFrontend::SetAutoZygoteExecutableForTest(fake_zygote.string());
+
+  auto extract_pid = [](const std::string& ast) -> int64_t {
+    const size_t p = ast.find("[pid=");
+    if (p == std::string::npos) {
+      return -1;
+    }
+    const size_t e = ast.find(']', p + 5);
+    return e == std::string::npos ? -1
+                                  : std::stoll(ast.substr(p + 5, e - p - 5));
+  };
+
+  const std::string tag = RandomString(8);
+  stall_fut = std::async(std::launch::async, [&] {
+    return GoogleSqlFrontend::Parse("SELECT /* stall " + tag + " */ 1;");
+  });
+  const auto wait_dl = std::chrono::steady_clock::now() + 5s;
+  while (!std::filesystem::exists(stall_started) &&
+         std::chrono::steady_clock::now() < wait_dl) {
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_TRUE(std::filesystem::exists(stall_started));
+
+  auto fast_fut = std::async(std::launch::async, [&] {
+    return GoogleSqlFrontend::Parse("SELECT /* fast " + tag + " */ 1;");
+  });
+  ASSERT_EQ(fast_fut.wait_for(5s), std::future_status::ready);
+  const GoogleSqlParseResult fast_res = fast_fut.get();
+  std::ofstream(stall_release).close();
+  const GoogleSqlParseResult stall_res = stall_fut.get();
+
+  ASSERT_TRUE(fast_res.ok) << fast_res.error;
+  ASSERT_TRUE(stall_res.ok) << stall_res.error;
+  const int64_t fast_pid = extract_pid(fast_res.ast);
+  const int64_t stall_pid = extract_pid(stall_res.ast);
+  EXPECT_GT(fast_pid, 0);
+  EXPECT_GT(stall_pid, 0);
+  EXPECT_NE(fast_pid, stall_pid);
+  EXPECT_EQ(GoogleSqlFrontend::AutoZygoteLivePidsForTest().size(), 2U);
+
+  (void)GoogleSqlFrontend::Parse("SELECT /* drop " + tag + " */ 1;");
+  const GoogleSqlParseResult after_res =
+      GoogleSqlFrontend::Parse("SELECT /* after " + tag + " */ 1;");
+  ASSERT_TRUE(after_res.ok) << after_res.error;
+  const int64_t after_pid = extract_pid(after_res.ast);
+  EXPECT_TRUE(after_pid == fast_pid || after_pid == stall_pid) << after_res.ast;
+  const int64_t dropped_pid = after_pid == fast_pid ? stall_pid : fast_pid;
+  EXPECT_NE(::kill(static_cast<pid_t>(dropped_pid), 0), 0);
+  const auto remaining = GoogleSqlFrontend::AutoZygoteLivePidsForTest();
+  ASSERT_EQ(remaining.size(), 1U);
+  EXPECT_EQ(remaining[0], after_pid);
+
+  const size_t reaped = GoogleSqlFrontend::ReapIdleAutoZygotesForTest(0);
+  EXPECT_EQ(reaped, 1U);
+  EXPECT_TRUE(GoogleSqlFrontend::AutoZygoteLivePidsForTest().empty());
+  EXPECT_NE(::kill(static_cast<pid_t>(after_pid), 0), 0);
+}
+
+TEST(GoogleSqlFrontendTest,
+     SharedSqlMaskingPreservesLiteralsCommentsAndRewrites) {
+  auto save_env = [](const char* name) -> std::optional<std::string> {
+    const char* v = ::tinylamb::platform::GetEnv(name);
+    return v != nullptr ? std::optional<std::string>(v) : std::nullopt;
+  };
+  const auto prev_bin = save_env("TINYLAMB_GOOGLESQL_BIN");
+  const auto prev_sock = save_env("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("tinylamb_fe_mask_" + RandomString(12));
+  ASSERT_TRUE(std::filesystem::create_directories(dir));
+  const auto stub = dir / "stub.sh";
+  {
+    std::ofstream sh(stub);
+    sh << "#!/bin/sh\n"
+          "sql=$(cat)\n"
+          "if printf '%s' \"$sql\" | grep -Eiq "
+          "'between[[:space:]]+symmetric|escape[[:space:]]|unique'; then\n"
+          "  printf 'ERROR: Syntax error: unsupported ISO spelling\\n'\n"
+          "  exit 1\n"
+          "fi\n"
+          "if printf '%s' \"$sql\" | grep -Eiq 'create[[:space:]]+table'; "
+          "then\n"
+          "  printf 'CreateTableStatement [0-10]\\n  TableElementList [0-10]\\n"
+          "    ColumnDefinition [0-5]\\n'\n"
+          "  exit 0\n"
+          "fi\n"
+          "printf 'QueryStatement [0-10]\\n'\n";
+    ASSERT_TRUE(sh.good());
+  }
+  std::filesystem::permissions(stub, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  const UnwindGuard cleanup([&] {
+    GoogleSqlFrontend::ClearParseCacheForTest();
+    if (prev_bin) {
+      (void)::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN",
+                                         prev_bin->c_str(), 1);
+    } else {
+      (void)::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_BIN");
+    }
+    if (prev_sock) {
+      (void)::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK",
+                                         prev_sock->c_str(), 1);
+    } else {
+      (void)::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK"),
+            0);
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", stub.c_str(), 1),
+      0);
+
+  const std::string tag = RandomString(8);
+  const std::vector<std::string> unchanged = {
+      "SELECT /* " + tag + " */ a, b FROM t WHERE id = 1",
+      "SELECT 'GROUP BY DISTINCT a ILIKE b AT TIME ZONE c FETCH FIRST 1 ROW "
+      "ONLY EXCLUDE CURRENT ROW JSON_TABLE(x)' AS s_" +
+          tag,
+      "SELECT \"ILIKE\" AS d_" + tag + ", `ilike` AS bt, 'it\\'s ILIKE x' AS e",
+      "SELECT '''ILIKE AT TIME ZONE''' AS tq, r'''ILIKE\\''' AS rq_" + tag,
+      "SELECT $tag$ILIKE FETCH FIRST 1 ROW ONLY JSON_TABLE(x)$tag$ AS dq_" +
+          tag,
+      "SELECT '日本語 ILIKE café' -- ILIKE " + tag +
+          "\n# AT TIME ZONE\n"
+          "/* FETCH FIRST 1 ROW ONLY */ FROM t",
+      "CREATE TABLE t_" + tag + " (id INT64) OPTIONS (description = 'x')",
+  };
+  for (const std::string& sql : unchanged) {
+    const GoogleSqlParseResult r = GoogleSqlFrontend::Parse(sql);
+    ASSERT_TRUE(r.ok) << "SQL: " << sql << "\nErr: " << r.error;
+    EXPECT_EQ(r.source_sql, sql);
+  }
+
+  const auto gbd = GoogleSqlFrontend::Parse("SELECT a FROM t_" + tag +
+                                            " GROUP BY DISTINCT a");
+  const auto gbd_all = GoogleSqlFrontend::Parse("SELECT a FROM t_" + tag +
+                                                " GROUP BY DISTINCT ALL");
+  const auto eng = GoogleSqlFrontend::Parse("CREATE TABLE t_eng_" + tag +
+                                            " (x INT64) ENGINE = lstable");
+  const auto combined = GoogleSqlFrontend::Parse(
+      "SELECT 'ILIKE' AS s, TIMESTAMP '2024-01-01 00:00:00+00' AT TIME ZONE "
+      "'UTC' AS ts FROM t_" +
+      tag +
+      " WHERE x ILIKE '%a%' /* FETCH FIRST */ GROUP BY DISTINCT s "
+      "FETCH FIRST 3 ROWS ONLY");
+  const auto jt = GoogleSqlFrontend::Parse("SELECT * FROM JSON_TABLE(doc_" +
+                                           tag + ", '$')");
+  const auto sym = GoogleSqlFrontend::Parse(
+      "SELECT 1 FROM t_" + tag + " WHERE x BETWEEN SYMMETRIC 10 AND 2");
+  const auto esc = GoogleSqlFrontend::Parse("SELECT 1 FROM t_" + tag +
+                                            " WHERE x LIKE 'a!%' ESCAPE '!'");
+  const auto uniq =
+      GoogleSqlFrontend::Parse("CREATE TABLE t_u_" + tag + " (a INT64 UNIQUE)");
+
+  ASSERT_TRUE(gbd.ok) << gbd.error;
+  EXPECT_NE(gbd.source_sql.find("GROUP BY a"), std::string::npos);
+  ASSERT_TRUE(gbd_all.ok) << gbd_all.error;
+  EXPECT_NE(gbd_all.source_sql.find("GROUP BY ALL"), std::string::npos);
+  ASSERT_TRUE(eng.ok) << eng.error;
+  EXPECT_NE(eng.source_sql.find("OPTIONS (engine = 'lstable')"),
+            std::string::npos);
+  ASSERT_TRUE(combined.ok) << combined.error;
+  EXPECT_NE(combined.source_sql.find("'ILIKE'"), std::string::npos);
+  EXPECT_NE(combined.source_sql.find("EXTRACT(DATETIME FROM ("),
+            std::string::npos);
+  EXPECT_NE(combined.source_sql.find("LIKE LOWER("), std::string::npos);
+  EXPECT_NE(combined.source_sql.find("GROUP BY s"), std::string::npos);
+  EXPECT_NE(combined.source_sql.find("LIMIT 3"), std::string::npos);
+  EXPECT_FALSE(jt.ok);
+  EXPECT_TRUE(jt.not_implemented);
+  ASSERT_TRUE(sym.ok) << sym.error;
+  EXPECT_NE(sym.source_sql.find("BETWEEN"), std::string::npos);
+  EXPECT_EQ(sym.source_sql.find("SYMMETRIC"), std::string::npos);
+  ASSERT_TRUE(esc.ok) << esc.error;
+  EXPECT_NE(esc.source_sql.find("__like_escape("), std::string::npos);
+  ASSERT_TRUE(uniq.ok) << uniq.error;
+  EXPECT_NE(uniq.ast.find("UniqueConstraint"), std::string::npos);
+}
 #endif
 
 }  // namespace tinylamb

@@ -4,9 +4,11 @@
 #define TINYLAMB_GOOGLESQL_FRONTEND_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace tinylamb {
 
@@ -57,6 +59,21 @@ class GoogleSqlFrontend {
   static void ClearParseCacheForTest();
   // Test hook: pure parser for TINYLAMB_PARSE_CACHE_SIZE -> per-shard cap.
   [[nodiscard]] static size_t ParseCachePerShardLimitForTest(const char* env);
+  // Test hook: max auto-zygote worker slots allowed by ParallelWorkerCount().
+  // Returns 0 on non-POSIX platforms or when the frontend is disabled.
+  [[nodiscard]] static size_t AutoZygotePoolLimitForTest();
+  // Test hook: PIDs of currently live auto-zygote worker processes.
+  [[nodiscard]] static std::vector<int64_t> AutoZygoteLivePidsForTest();
+  // Test hook: overrides the executable spawned by AutoZygoteManager when
+  // non-empty; clearing terminates override workers and re-enables probing the
+  // default executable. Ignored when TINYLAMB_GOOGLESQL_BIN or
+  // TINYLAMB_GOOGLESQL_ZYGOTE_SOCK is set.
+  static void SetAutoZygoteExecutableForTest(std::string_view path);
+  // Test hook: reaps idle auto-zygote workers unused for at least `idle_ms`
+  // milliseconds (0 reaps all currently idle workers). Returns count reaped.
+  static size_t ReapIdleAutoZygotesForTest(int64_t idle_ms);
+  // Test hook: terminates and reaps all live auto-zygote workers.
+  static void ShutdownAutoZygotesForTest(bool permanent = false);
 };
 
 }  // namespace tinylamb
