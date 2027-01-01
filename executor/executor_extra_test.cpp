@@ -3450,4 +3450,28 @@ TEST(ExecutorExtraTest,
   db->DeleteAll();
 }
 
+TEST(ExecutorExtraTest, IndexScanSparseProjectionReturnsFalseWhenIteratorNull) {
+  const std::string name = "idx_sparse_null_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const Schema sc(
+      "t", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    TransactionContext w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, sc).HasValue());
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "t", IndexSchema("pk", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl, ro.GetTable("t"));
+  std::vector<std::pair<std::vector<Value>, std::vector<Value>>> empty_ranges;
+  IndexScan scan(ro.txn_, *tbl, tbl->GetIndex(0), std::move(empty_ranges), true,
+                 nullptr, sc);
+
+  EXPECT_FALSE(scan.TrySetSparseProjection({NamedExpression("id")}));
+  ASSERT_SUCCESS(ro.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

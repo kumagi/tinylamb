@@ -1011,8 +1011,9 @@ bool IndexScan::TrySetProjection(const std::vector<NamedExpression>& columns,
 bool IndexScan::TrySetSparseProjection(
     const std::vector<NamedExpression>& columns,
     const Expression& extra_predicate) {
-  if (lock_rows_ || projection_ || sparse_projection_ || columns.empty() ||
-      !runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+  if (!ok() || !iter_ || lock_rows_ || projection_ || sparse_projection_ ||
+      columns.empty() || !runtime_filters_.empty() ||
+      !varchar_runtime_filters_.empty() ||
       !composite_runtime_filters_.empty()) {
     return false;
   }
