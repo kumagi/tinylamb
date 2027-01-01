@@ -61,6 +61,33 @@ inline bool HasUnescapedLikeUnderscore(std::string_view pattern) noexcept {
   return false;
 }
 
+// Returns true iff a UTF-8 lead byte in the up to 3 bytes immediately before
+// `pos` has `Utf8SequenceLength` reaching strictly past `pos` (so
+// `EscapedLikeMatchUtf8`'s `%` retry cursor could skip over `pos`). Always
+// false at every code-point boundary of valid UTF-8 text.
+[[nodiscard]] inline bool Utf8BoundaryMayBeSwallowed(std::string_view value,
+                                                     size_t pos) noexcept {
+  if (pos >= 1) {
+    const auto b1 = static_cast<uint8_t>(value[pos - 1]);
+    if (static_cast<uint8_t>(b1 - 0xC2U) <= (0xF4U - 0xC2U)) {
+      return true;
+    }
+  }
+  if (pos >= 2) {
+    const auto b2 = static_cast<uint8_t>(value[pos - 2]);
+    if (static_cast<uint8_t>(b2 - 0xE0U) <= (0xF4U - 0xE0U)) {
+      return true;
+    }
+  }
+  if (pos >= 3) {
+    const auto b3 = static_cast<uint8_t>(value[pos - 3]);
+    if (static_cast<uint8_t>(b3 - 0xF0U) <= (0xF4U - 0xF0U)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Reference UTF-8 / escape-aware LIKE matcher (semantic ground truth).
 inline bool EscapedLikeMatchUtf8(std::string_view value,
                                  std::string_view pattern) {
@@ -178,6 +205,7 @@ struct CompiledLikePattern {
 
     std::vector<std::vector<Token>> segs(1);
     bool saw_pct = false, lead_pct = false, prev_pct = false;
+    bool saw_non_ascii = false;
     for (size_t i = 0; i < pattern.size(); ++i) {
       const char ch = pattern[i];
       if (ch == '%') {
@@ -196,11 +224,12 @@ struct CompiledLikePattern {
       }
       auto b = static_cast<uint8_t>(
           (ch == '\\' && i + 1 < pattern.size()) ? pattern[++i] : ch);
-      if (b >= kAlphabet) {
-        out.fallback_only = true;
-        return out;
-      }
+      saw_non_ascii |= (b >= kAlphabet);
       segs.back().push_back({b, false});
+    }
+    if (out.has_underscore && saw_non_ascii) {
+      out.fallback_only = true;
+      return out;
     }
 
     out.has_any_percent = saw_pct;
@@ -249,16 +278,56 @@ struct CompiledLikePattern {
   }
 
   [[nodiscard]] bool Matches(std::string_view value) const {
+    const size_t n = value.size();
+    if (!fallback_only && !has_underscore) {
+      // Lean proof: lean/TinylambOpt/TextMatch/LikeSegmentChain.lean
+      // (anchored_chain_iff). Without `_`, bytewise matching is exact on valid
+      // UTF-8 (and misses are always exact); `Utf8BoundaryMayBeSwallowed`
+      // guards matched `%`-preceded boundaries against malformed UTF-8 leads or
+      // continuation-byte needles whose retry cursor diverges.
+      if (!has_any_percent) {
+        return value == head_literal;
+      }
+      size_t pos = 0, end = n;
+      if (head_anchor) {
+        if (end < head_literal.size() || !value.starts_with(head_literal)) {
+          return false;
+        }
+        pos += head_literal.size();
+      }
+      if (tail_anchor) {
+        const size_t tlen = tail_literal.size();
+        if (end - pos < tlen ||
+            value.substr(end - tlen, tlen) != tail_literal) {
+          return false;
+        }
+        if (Utf8BoundaryMayBeSwallowed(value, end - tlen)) {
+          return EscapedLikeMatchUtf8(value, source);
+        }
+        end -= tlen;
+      }
+      for (const std::string& seg : interior_literals) {
+        if (end - pos < seg.size()) {
+          return false;
+        }
+        const size_t found = value.substr(pos, end - pos).find(seg);
+        if (found == std::string_view::npos) {
+          return false;
+        }
+        if (Utf8BoundaryMayBeSwallowed(value, pos + found)) {
+          return EscapedLikeMatchUtf8(value, source);
+        }
+        pos += found + seg.size();
+      }
+      return true;
+    }
     if (fallback_only || !IsAllAscii(value)) {
       // Lean proof: lean/TinylambOpt/TextMatch/LikeUnderscore.lean
       // (raw_like_fast_sound)
       return EscapedLikeMatchUtf8(value, source);
     }
-    const size_t n = value.size();
     if (!has_any_percent) {
-      return has_underscore
-                 ? (n == head_wild.size() && MatchWildAt(value, head_wild))
-                 : value == head_literal;
+      return n == head_wild.size() && MatchWildAt(value, head_wild);
     }
     size_t pos = 0, end = n;
     auto match_ends = [&](size_t hlen, auto&& hmatch, size_t tlen,
@@ -277,29 +346,6 @@ struct CompiledLikePattern {
       }
       return true;
     };
-
-    if (!has_underscore) {
-      // Lean proof: lean/TinylambOpt/TextMatch/LikeSegmentChain.lean
-      // (anchored_chain_iff)
-      if (!match_ends(
-              head_literal.size(),
-              [&](std::string_view v) { return v == head_literal; },
-              tail_literal.size(),
-              [&](std::string_view v) { return v == tail_literal; })) {
-        return false;
-      }
-      for (const std::string& seg : interior_literals) {
-        if (end - pos < seg.size()) {
-          return false;
-        }
-        const size_t found = value.substr(pos, end - pos).find(seg);
-        if (found == std::string_view::npos) {
-          return false;
-        }
-        pos += found + seg.size();
-      }
-      return true;
-    }
 
     if (!match_ends(
             head_wild.size(),

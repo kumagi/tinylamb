@@ -1572,25 +1572,49 @@ struct SsaExprEnv {
         [&] { return b.ConstI64(0); });
   }
 
-  SsaValueId EmitIsAllAsciiView(SsaSliceView text) {
-    const SsaValueId z64 = b.ConstI64(0);
-    const SsaValueId vec_end = b.And(text.length, b.ConstI64(~int64_t{15}));
-    const std::array<SsaValueId, 1> v_inits{b.ConstU8(0, 16)};
-    auto vl = b.BeginLoop(SsaRegionKind::kLoopVec, "ascii.vec", z64, vec_end,
-                          v_inits, 16);
-    const SsaValueId ld =
-        b.Load(b.Gep(text.data, vl.iv, 1), SsaType::U8(16), 1);
-    const std::array<SsaValueId, 1> v_nxt{b.Or(vl.carried[0], ld)};
-    const SsaValueId v_or = b.EndLoop(vl, v_nxt)[0];
-    const SsaValueId v_hi = b.ReduceOr(v_or);
-    const std::array<SsaValueId, 1> t_inits{v_hi};
-    auto tl = b.BeginLoop(SsaRegionKind::kLoopVec, "ascii.tail", vec_end,
-                          text.length, t_inits, 1);
-    const std::array<SsaValueId, 1> t_nxt{
-        b.Or(tl.carried[0], b.LoadAt(text.data, tl.iv, SsaType::U8()))};
-    const SsaValueId all_or = b.EndLoop(tl, t_nxt)[0];
-    return b.ICmp(SsaCmpPred::kEq, b.And(all_or, b.ConstU8(0x80)),
-                  b.ConstU8(0));
+  // Returns true iff one of the up to 3 bytes immediately before `pos` is a
+  // UTF-8 lead byte whose `Utf8SequenceLength` reaches strictly past `pos` (so
+  // `EscapedLikeMatchUtf8`'s `%` retry cursor could skip over `pos`). Always
+  // false at every code-point boundary of valid UTF-8 text.
+  SsaValueId EmitUtf8BoundaryMayBeSwallowed(SsaValueId data, SsaValueId pos) {
+    auto in_lead = [&](SsaValueId off, uint8_t lo) {
+      const SsaValueId ch = b.LoadAt(data, off, SsaType::U8());
+      return b.ICmp(SsaCmpPred::kULe, b.Sub(ch, b.ConstU8(lo)),
+                    b.ConstU8(static_cast<uint8_t>(0xF4U - lo)));
+    };
+    return EmitIfElse1(
+        b, b.ICmp(SsaCmpPred::kUGe, pos, b.ConstI64(1)), "u8b.1",
+        SsaType::Bool(),
+        [&] {
+          const SsaValueId b1 = in_lead(b.Sub(pos, b.ConstI64(1)), 0xC2U);
+          const SsaValueId rest = EmitIfElse1(
+              b, b.ICmp(SsaCmpPred::kUGe, pos, b.ConstI64(2)), "u8b.2",
+              SsaType::Bool(),
+              [&] {
+                const SsaValueId b2 = in_lead(b.Sub(pos, b.ConstI64(2)), 0xE0U);
+                const SsaValueId b3 = EmitIfElse1(
+                    b, b.ICmp(SsaCmpPred::kUGe, pos, b.ConstI64(3)), "u8b.3",
+                    SsaType::Bool(),
+                    [&] { return in_lead(b.Sub(pos, b.ConstI64(3)), 0xF0U); },
+                    [&] { return b.ConstBool(false); });
+                return Bor(b2, b3);
+              },
+              [&] { return b.ConstBool(false); });
+          return Bor(b1, rest);
+        },
+        [&] { return b.ConstBool(false); });
+  }
+
+  SsaValueId EmitSuffixBoundaryGuard(SsaSliceView text, SsaValueId hit,
+                                     SsaValueId suffix_len, std::string tag) {
+    return EmitIfElse1(
+        b, b.ICmp(SsaCmpPred::kNe, hit, b.ConstI64(0)), std::move(tag),
+        SsaType::Bool(),
+        [&] {
+          return EmitUtf8BoundaryMayBeSwallowed(text.data,
+                                                b.Sub(text.length, suffix_len));
+        },
+        [&] { return b.ConstBool(false); });
   }
 
   std::pair<SsaValueId, SsaValueId> EmitContainsExactMatch(
@@ -1611,68 +1635,62 @@ struct SsaExprEnv {
     const SsaValueId len_le2 =
         b.ICmp(SsaCmpPred::kULe, needle.length, b.ConstI64(2));
 
-    // Loop 1: 16-byte SIMD scan tracking {found, vhi, next_iv}.
-    const std::array<SsaValueId, 3> v_inits{b.ConstBool(false),
-                                            b.ConstU8(0, 16), b.ConstI64(0)};
+    // Loop 1: 16-byte SIMD scan tracking {found, pos_or_next_iv}.
+    const std::array<SsaType, 2> mrts{SsaType::Bool(), SsaType::I64()};
+    const std::array<SsaValueId, 2> v_inits{b.ConstBool(false), b.ConstI64(0)};
     auto vl = b.BeginLoop(SsaRegionKind::kLoopVec, "likecnt.vec", b.ConstI64(0),
                           vec_lim, v_inits, 16);
     const SsaValueId ld0 =
         b.Load(b.Gep(text.data, vl.iv, 1), SsaType::U8(16), 1);
     const SsaValueId ld1 =
         b.Load(b.Gep(text.data, b.Add(vl.iv, off_diff), 1), SsaType::U8(16), 1);
-    const SsaValueId next_vhi = b.Or(vl.carried[1], ld0);
     const SsaValueId mask16 =
         b.BitMask(b.And(b.ICmp(SsaCmpPred::kEq, ld0, vb0),
                         b.ICmp(SsaCmpPred::kEq, ld1, vb1)),
                   SsaType::U16());
-    const SsaValueId v_hit = EmitIfElse1(
-        b, b.ICmp(SsaCmpPred::kNe, mask16, b.ConstI(SsaType::U16(), 0)),
-        "likecnt.vchk", SsaType::Bool(),
-        [&]() -> SsaValueId {
-          const std::array<SsaValueId, 2> m_inits{mask16, b.ConstBool(false)};
-          auto mw = b.BeginWhile("likecnt.m", m_inits);
-          const SsaValueId bit16 = b.Cttz(mw.carried[0], true);
-          const SsaValueId pos = b.Add(vl.iv, b.ZExt(bit16, SsaType::I64()));
-          const SsaValueId matched = EmitIfElse1(
-              b, len_le2, "likecnt.v2", SsaType::I64(),
-              [&] { return b.ConstI64(1); },
-              [&] {
-                return EmitAffixMatch({needle.length, b.Gep(text.data, pos, 1)},
-                                      needle, false);
-              });
-          const SsaValueId ok = b.ICmp(SsaCmpPred::kNe, matched, b.ConstI64(0));
-          const std::array<SsaValueId, 2> hit_y{mw.carried[0],
-                                                b.ConstBool(true)};
-          b.BreakIf(ok, hit_y);
-          const SsaValueId rem = b.Blsr(mw.carried[0]);
-          const std::array<SsaValueId, 2> miss_y{rem, b.ConstBool(false)};
-          b.BreakIf(b.ICmp(SsaCmpPred::kEq, rem, b.ConstI(SsaType::U16(), 0)),
-                    miss_y);
-          return b.EndLoop(mw, miss_y)[1];
-        },
-        [&] { return b.ConstBool(false); });
+    auto vchk = b.BeginIf(
+        "likecnt.vchk",
+        b.ICmp(SsaCmpPred::kNe, mask16, b.ConstI(SsaType::U16(), 0)), mrts);
+    const std::array<SsaValueId, 3> m_inits{mask16, b.ConstBool(false),
+                                            b.ConstI64(0)};
+    auto mw = b.BeginWhile("likecnt.m", m_inits);
+    const SsaValueId bit16 = b.Cttz(mw.carried[0], true);
+    const SsaValueId pos = b.Add(vl.iv, b.ZExt(bit16, SsaType::I64()));
+    const SsaValueId matched = EmitIfElse1(
+        b, len_le2, "likecnt.v2", SsaType::I64(), [&] { return b.ConstI64(1); },
+        [&] {
+          return EmitAffixMatch({needle.length, b.Gep(text.data, pos, 1)},
+                                needle, false);
+        });
+    const SsaValueId ok = b.ICmp(SsaCmpPred::kNe, matched, b.ConstI64(0));
+    const std::array<SsaValueId, 3> hit_y{mw.carried[0], b.ConstBool(true),
+                                          pos};
+    b.BreakIf(ok, hit_y);
+    const SsaValueId rem = b.Blsr(mw.carried[0]);
+    const std::array<SsaValueId, 3> miss_y{rem, b.ConstBool(false),
+                                           b.ConstI64(0)};
+    b.BreakIf(b.ICmp(SsaCmpPred::kEq, rem, b.ConstI(SsaType::U16(), 0)),
+              miss_y);
+    const auto mout = b.EndLoop(mw, miss_y);
+    const std::array<SsaValueId, 2> vchk_t{mout[1], mout[2]};
+    b.BeginElse(vchk, vchk_t);
+    const std::array<SsaValueId, 2> vchk_f{b.ConstBool(false), b.ConstI64(0)};
+    const auto vchk_out = b.EndIf(vchk, vchk_f);
+    const std::array<SsaValueId, 2> v_hit_y{b.ConstBool(true), vchk_out[1]};
+    b.BreakIf(vchk_out[0], v_hit_y);
     const SsaValueId next_iv = b.Add(vl.iv, b.ConstI64(16), SsaCheckMode::kNuw);
-    const std::array<SsaValueId, 3> v_hit_y{b.ConstBool(true), next_vhi,
-                                            next_iv};
-    b.BreakIf(v_hit, v_hit_y);
-    const std::array<SsaValueId, 3> v_next{b.ConstBool(false), next_vhi,
-                                           next_iv};
+    const std::array<SsaValueId, 2> v_next{b.ConstBool(false), next_iv};
     const auto vout = b.EndLoop(vl, v_next);
 
-    const SsaValueId init_shi = b.ReduceOr(vout[1]);
-    const std::array<SsaType, 2> trts{SsaType::I64(), SsaType::Bool()};
-    auto tih = b.BeginIf("likecnt.vh", vout[0], trts);
-    const SsaValueId v_na =
-        b.ICmp(SsaCmpPred::kNe, b.And(init_shi, b.ConstU8(0x80)), b.ConstU8(0));
-    const std::array<SsaValueId, 2> v_res{b.ConstI64(1), v_na};
+    auto tih = b.BeginIf("likecnt.vh", vout[0], mrts);
+    const std::array<SsaValueId, 2> v_res{b.ConstBool(true), vout[1]};
     b.BeginElse(tih, v_res);
-    const std::array<SsaValueId, 2> t_inits{b.ConstBool(false), init_shi};
-    auto tl = b.BeginLoop(SsaRegionKind::kLoopVec, "likecnt.tail", vout[2],
+    const std::array<SsaValueId, 2> t_inits{b.ConstBool(false), b.ConstI64(0)};
+    auto tl = b.BeginLoop(SsaRegionKind::kLoopVec, "likecnt.tail", vout[1],
                           limit, t_inits, 1);
     const SsaValueId c0 = b.LoadAt(text.data, tl.iv, SsaType::U8());
     const SsaValueId c1 =
         b.LoadAt(text.data, b.Add(tl.iv, off_diff), SsaType::U8());
-    const SsaValueId next_shi = b.Or(tl.carried[1], c0);
     const SsaValueId t_hit = EmitIfElse1(
         b,
         Band(b.ICmp(SsaCmpPred::kEq, c0, b0_8),
@@ -1689,15 +1707,19 @@ struct SsaExprEnv {
           return b.ICmp(SsaCmpPred::kNe, m, b.ConstI64(0));
         },
         [&] { return b.ConstBool(false); });
-    const std::array<SsaValueId, 2> t_hy{b.ConstBool(true), next_shi};
+    const std::array<SsaValueId, 2> t_hy{b.ConstBool(true), tl.iv};
     b.BreakIf(t_hit, t_hy);
-    const std::array<SsaValueId, 2> t_ny{b.ConstBool(false), next_shi};
+    const std::array<SsaValueId, 2> t_ny{b.ConstBool(false), b.ConstI64(0)};
     const auto tout = b.EndLoop(tl, t_ny);
-    const SsaValueId t_na =
-        b.ICmp(SsaCmpPred::kNe, b.And(tout[1], b.ConstU8(0x80)), b.ConstU8(0));
-    const std::array<SsaValueId, 2> t_res{b.ZExt(tout[0], SsaType::I64()),
-                                          t_na};
-    const auto scan_res = b.EndIf(tih, t_res);
+    const auto match = b.EndIf(tih, tout);
+    // A byte-level miss is always an exact miss; on a hit, only a malformed
+    // UTF-8 lead byte reaching strictly past `match[1]` requires fallback.
+    const SsaValueId bad = EmitIfElse1(
+        b, match[0], "likecnt.u8", SsaType::Bool(),
+        [&] { return EmitUtf8BoundaryMayBeSwallowed(text.data, match[1]); },
+        [&] { return b.ConstBool(false); });
+    const std::array<SsaValueId, 2> scan_res{b.ZExt(match[0], SsaType::I64()),
+                                             bad};
     b.BeginElse(ih, scan_res);
     const std::array<SsaValueId, 2> short_res{b.ConstI64(0),
                                               b.ConstBool(false)};
@@ -4319,8 +4341,14 @@ struct SsaExprEnv {
                                 const SsaValueId suf_d =
                                     b.Gep(pattern.data,
                                           b.Sub(pattern.length, like_len), 1);
-                                return EmitAffixMatch(text, {like_len, suf_d},
-                                                      true);
+                                const SsaValueId hit = EmitAffixMatch(
+                                    text, {like_len, suf_d}, true);
+                                const SsaValueId bad = EmitSuffixBoundaryGuard(
+                                    text, hit, like_len, "like.suf.u8");
+                                return EmitIfElse1(
+                                    b, bad, "like.suf.rt", SsaType::I64(),
+                                    runtime_compare_pos, [&] { return hit; },
+                                    SsaBranchHint::kUnlikely);
                               },
                               [&] {
                                 return EmitIfElse1(
@@ -4362,7 +4390,8 @@ struct SsaExprEnv {
                                                 b, na, "like.cnt.u8",
                                                 SsaType::I64(),
                                                 runtime_compare_pos,
-                                                [&] { return fast; });
+                                                [&] { return fast; },
+                                                SsaBranchHint::kUnlikely);
                                           },
                                           [&] {
                                             const SsaValueId cand =
@@ -4431,12 +4460,32 @@ struct SsaExprEnv {
                                                     b.ConstI64(
                                                         kLikeDescAffixHasInterior)),
                                                 z64);
-                                            return EmitIfElse1(
+                                            const SsaValueId need_rt = EmitIfElse1(
                                                 b,
-                                                Band(b.ICmp(SsaCmpPred::kNe,
-                                                            both, z64),
-                                                     has_int),
-                                                "like.aff.int", SsaType::I64(),
+                                                b.ICmp(SsaCmpPred::kNe, both,
+                                                       z64),
+                                                "like.aff.chk", SsaType::Bool(),
+                                                [&] {
+                                                  return EmitIfElse1(
+                                                      b, has_int, "like.aff.u8",
+                                                      SsaType::Bool(),
+                                                      [&] {
+                                                        return b.ConstBool(
+                                                            true);
+                                                      },
+                                                      [&] {
+                                                        return EmitUtf8BoundaryMayBeSwallowed(
+                                                            text.data,
+                                                            b.Sub(text.length,
+                                                                  tlen));
+                                                      });
+                                                },
+                                                [&] {
+                                                  return b.ConstBool(false);
+                                                });
+                                            return EmitIfElse1(
+                                                b, need_rt, "like.aff.int",
+                                                SsaType::I64(),
                                                 runtime_compare_pos,
                                                 [&] { return both; });
                                           },
@@ -8484,8 +8533,7 @@ struct SsaVecExprEnv {
                     act_nn,
                     b.And(l_inl, b.ICmp(SsaCmpPred::kNe, inl_hi, v_zero)));
                 const SsaValueId le8_v = Splat1(lk.needle_le8);
-                const SsaValueId fast_ok =
-                    b.And(b.And(len_ok, l_inl), b.And(le8_v, b.Not(inl_na)));
+                const SsaValueId fast_ok = b.And(b.And(len_ok, l_inl), le8_v);
                 const SsaValueId start_b = b.ZExt(
                     b.Select(len_ok, b.Sub(l_len, lk.needle_len32_v), Vi32(0)),
                     V64());
@@ -8506,18 +8554,20 @@ struct SsaVecExprEnv {
                                     lk.suf_val_v));
                 const SsaValueId need_long =
                     b.And(act_nn, b.And(len_ok, b.Not(fast_ok)));
+                const SsaValueId inl_check = b.And(fast_hit, inl_na);
                 if (l.slice_base == kInvalidSsaValue) {
-                  return {fast_hit, b.Or(inl_na, need_long)};
+                  return {fast_hit, b.Or(inl_check, need_long)};
                 }
                 const auto [mv, long_na] = run_cand_lanes(
-                    PackMask(need_long), PackMask(fast_hit),
+                    PackMask(b.Or(need_long, inl_check)), PackMask(fast_hit),
                     [&](SsaSliceView sv) -> std::pair<SsaValueId, SsaValueId> {
-                      const SsaValueId is_ascii = senv.EmitIsAllAsciiView(sv);
                       const SsaValueId hit = senv.EmitAffixMatch(
                           sv, {lk.needle_len, lk.suf_data}, /*suffix=*/true);
-                      return {hit, b.Not(is_ascii)};
+                      const SsaValueId bad = senv.EmitSuffixBoundaryGuard(
+                          sv, hit, lk.needle_len, "vlk.sf.u8");
+                      return {hit, bad};
                     });
-                return {mv, b.Or(inl_na, Splat1(long_na))};
+                return {mv, Splat1(long_na)};
               };
               auto emit_like_contains =
                   [&]() -> std::pair<SsaValueId, SsaValueId> {

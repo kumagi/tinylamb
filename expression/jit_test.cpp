@@ -34960,4 +34960,511 @@ TEST(JitTest, PostPreReserveFailureSuppressesRecompileUntilEpochAdvances) {
   EXPECT_EQ(budget.ColumnarUsed(), baseline_col);
 }
 
+TEST(JitTest, Utf8LikeCompiledPatternParityAndAntiBacktrack) {
+  using BO = BinaryOperation;
+  const ScopeExit restore_fast([] { SetFastLikeDisabledForTest(false); });
+  SetFastLikeDisabledForTest(false);
+
+  // Pin `Utf8BoundaryMayBeSwallowed` across all 256 byte values against
+  // `Utf8SequenceLength` at distances 1..4.
+  for (uint32_t b = 0; b < 256U; ++b) {
+    const char ch = static_cast<char>(b);
+    const size_t seq_len = Utf8SequenceLength(static_cast<unsigned char>(b));
+    const std::string s1{ch};
+    const std::string s2{ch, 'x'};
+    const std::string s3{ch, 'x', 'x'};
+    const std::string s4{ch, 'x', 'x', 'x'};
+    EXPECT_FALSE(Utf8BoundaryMayBeSwallowed(s1, 0)) << b;
+    EXPECT_EQ(Utf8BoundaryMayBeSwallowed(s1, 1), seq_len > 1U) << b;
+    EXPECT_EQ(Utf8BoundaryMayBeSwallowed(s2, 2), seq_len > 2U) << b;
+    EXPECT_EQ(Utf8BoundaryMayBeSwallowed(s3, 3), seq_len > 3U) << b;
+    EXPECT_FALSE(Utf8BoundaryMayBeSwallowed(s4, 4)) << b;
+  }
+
+  // Non-underscore ASCII and multi-byte UTF-8 patterns stay off `fallback_only`
+  // so `Matches` skips `IsAllAscii`; `_` + non-ASCII retains fallback.
+  EXPECT_FALSE(CompiledLikePattern::Compile("%google%").fallback_only);
+  EXPECT_FALSE(
+      CompiledLikePattern::Compile("%\xD0\xBC\xD0\xB8\xD1\x80%").fallback_only);
+  EXPECT_FALSE(
+      CompiledLikePattern::Compile("%\xE6\x97\xA5\xE6\x9C\xAC").fallback_only);
+  EXPECT_FALSE(CompiledLikePattern::Compile(
+                   "\xD0\xBF\xD1\x80\xD0\xB8%a%\xF0\x9F\x98\x80")
+                   .fallback_only);
+  EXPECT_TRUE(
+      CompiledLikePattern::Compile("%\xD0\xBC_\xD1\x80%").fallback_only);
+
+  const std::vector<std::string> values = {
+      "",
+      "a",
+      "google",
+      "https://example.com/search?q=google",
+      "\xC3\xA9",
+      "\xC3\xA9"
+      "google",
+      "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 google \xD0\xBC\xD0\xB8"
+      "\xD1\x80",
+      "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_google_\xE3\x83\x86\xE3\x82\xB9"
+      "\xE3\x83\x88",
+      "\xF0\x9F\x98\x80google\xF0\x9F\x9A\x80",
+      "a\xC3\xA9"
+      "b",
+      "\xD0\xBF\xD1\x80\xD0\xB8_\xD0\xB2\xD0\xB5\xD1\x82%\xD0\xBC\xD0\xB8"
+      "\xD1\x80",
+      // Truncated multi-byte leads before match.
+      "\xC3"
+      "a",
+      "ab\xC3"
+      "a",
+      "\xC3"
+      "google",
+      "\xC3"
+      "google_google",
+      "a\xC3"
+      "b",
+      "\xE2"
+      "a",
+      "\xE2"
+      "ab",
+      "\xE2\x82"
+      "google",
+      "\xF0"
+      "a",
+      "\xF0\x9F"
+      "a",
+      "\xF0\x9F\x98"
+      "google",
+      // Truncated leads at/inside match end and invalid standalone bytes.
+      "\xC3\xA9\xC3",
+      "abc\xE2\x82",
+      "\xE2\x82\xAC",
+      "a\xC3",
+      "\xC3\xA9\xA9",
+      "\x80\x81"
+      "google",
+      "\xBF"
+      "a",
+      "\xC3\xBF"
+      "a",
+      "\xC0\xAF"
+      "google",
+      "\xC1"
+      "a",
+      "\xF5"
+      "a",
+      "\xFF"
+      "a",
+      "\xC3\xC3"
+      "a",
+      "\xC3\xC3",
+      "a\xE6x\xA9",
+      "a\xC3x\xA9",
+      "a\xC3\xA9"
+      "b\xC3"
+      "c",
+      "\xE6\x97\xA5",
+  };
+
+  const std::vector<std::string> patterns = {
+      "",
+      "%",
+      "%%%",
+      "_",
+      "__",
+      "_%_",
+      "%_%",
+      "a",
+      "%a",
+      "%a%",
+      "a%",
+      "a%a",
+      "a%b",
+      "a%b%c",
+      "%a%b%c%",
+      "%google%",
+      "%go%",
+      "google%",
+      "%google",
+      "%\xD0\xBC\xD0\xB8\xD1\x80%",
+      "%\xE6\x97\xA5\xE6\x9C\xAC%",
+      "%\xF0\x9F\x98\x80%\xF0\x9F\x9A\x80%",
+      "\xD0\xBF\xD1\x80\xD0\xB8%\xD0\xBC\xD0\xB8\xD1\x80",
+      R"(%\_%)",
+      R"(%\%%)",
+      "a_\xC3\xA9%",
+      "_\xC3\xA9",
+      "a\xC3",
+      "a%\xC3",
+      "%\xC3",
+      "%\xE2\x82",
+      "%\x82\xAC",
+      // Continuation-byte needles (0x80..0xBF).
+      "%\xA9",
+      "%\xA9%",
+      "%\x80%",
+      "%\x80\x81%",
+      "%\xBF"
+      "a%",
+      "a%\xA9",
+      // Multi-segment boundaries splitting multi-byte code points.
+      "%\xC3%\xA9%",
+      "%a\xC3%\xA9"
+      "b%",
+      "%\xE6%\x97%\xA5%",
+      "a\xC3%\xA9"
+      "b",
+      "\xC3%\xA9",
+      "\xC3%a",
+      "%a\xE6%\xA9%",
+  };
+
+  for (const std::string& pat : patterns) {
+    const CompiledLikePattern compiled = CompiledLikePattern::Compile(pat);
+    for (const std::string& val : values) {
+      const bool ref = EscapedLikeMatchUtf8(val, pat);
+      EXPECT_EQ(compiled.Matches(val), ref)
+          << "pat_len=" << pat.size() << " val_len=" << val.size();
+      EXPECT_EQ(EscapedLikeMatch(val, pat), ref);
+    }
+  }
+
+  // Repeated wildcards over long valid UTF-8 text (anti-backtrack).
+  std::string repeat_pat = "%";
+  for (int i = 0; i < 150; ++i) {
+    repeat_pat += "a%";
+  }
+  const std::string cyr_prefix =
+      "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82";
+  const std::string long_a = cyr_prefix + std::string(1500, 'a') + cyr_prefix;
+  EXPECT_TRUE(CompiledLikePattern::Compile(repeat_pat).Matches(long_a));
+  EXPECT_FALSE(CompiledLikePattern::Compile(repeat_pat + "b").Matches(long_a));
+  EXPECT_TRUE(
+      CompiledLikePattern::Compile(repeat_pat + "b").Matches(long_a + "b"));
+
+  // ESCAPE, trailing escape errors, und:ci collation, NULL, and BYTES.
+  const Row empty_row;
+  const Schema empty_schema;
+  auto eval_escape = [&](const Value& text, const Value& pat,
+                         const Value& esc) {
+    return FunctionCallExp("__like_escape",
+                           {ConstantValueExp(text), ConstantValueExp(pat),
+                            ConstantValueExp(esc)})
+        ->TryEvaluate(empty_row, empty_schema);
+  };
+  const auto esc_ok = eval_escape(Value("\xD0\xBF"
+                                        "100%_\xD0\xBC"),
+                                  Value("\xD0\xBF"
+                                        "100!%!_\xD0\xBC"),
+                                  Value("!"));
+  ASSERT_TRUE(esc_ok.HasValue()) << esc_ok.GetStatus();
+  EXPECT_EQ(esc_ok.Value(), Value(true));
+  const auto esc_mb =
+      eval_escape(Value("\xE6\x97\xA5%"), Value("\xE6\x97\xA5\xC2\xA7%"),
+                  Value("\xC2\xA7"));
+  ASSERT_TRUE(esc_mb.HasValue()) << esc_mb.GetStatus();
+  EXPECT_EQ(esc_mb.Value(), Value(true));
+  EXPECT_FALSE(
+      eval_escape(Value("\xD0\xBF"), Value("abc!"), Value("!")).HasValue());
+  EXPECT_FALSE(TryEvaluateBinary(BO::kLike, Value("\xD0\xBF"), Value("abc\\"))
+                   .HasValue());
+
+  const uint8_t ci_tag = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const auto ci_hit = TryEvaluateBinary(
+      BO::kLike,
+      Value("\xD0\xBF\xD1\x80\xD0\xB8 GoOgLe \xD0\xBC").WithCollation(ci_tag),
+      Value("%google%"));
+  ASSERT_TRUE(ci_hit.HasValue()) << ci_hit.GetStatus();
+  EXPECT_EQ(ci_hit.Value(), Value(true));
+  EXPECT_FALSE(TryEvaluateBinary(BO::kLike, Value("abc").WithCollation(ci_tag),
+                                 Value("a_c"))
+                   .HasValue());
+
+  const auto null_lhs = TryEvaluateBinary(BO::kLike, Value(), Value("%a%"));
+  ASSERT_TRUE(null_lhs.HasValue());
+  EXPECT_TRUE(null_lhs.Value().IsNull());
+  const auto null_rhs =
+      TryEvaluateBinary(BO::kLike, Value("\xD0\xBF"), Value());
+  ASSERT_TRUE(null_rhs.HasValue());
+  EXPECT_TRUE(null_rhs.Value().IsNull());
+
+  EXPECT_FALSE(
+      TryEvaluateBinary(BO::kLike, Value::Bytes("google"), Value::Bytes("%go%"))
+          .HasValue());
+}
+
+TEST(JitTest, Utf8LikeSimdAndScalarParityWithoutValidUtf8Deopt) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using DK = LambScalar::DerivedKind;
+  using VT = ValueType;
+
+  DrainBackgroundTasksForTest();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+
+  auto make_text_frame = [](std::string_view pat) {
+    const size_t header = 1U + LambScalar::kDerivedSlotWords;
+    const size_t body = 1U + (pat.size() + 7U) / 8U;
+    std::vector<int64_t> frame(header + body, 0);
+    frame[0] = static_cast<int64_t>(header);
+    frame[header] = static_cast<int64_t>(pat.size());
+    if (!pat.empty()) {
+      std::memcpy(frame.data() + header + 1, pat.data(), pat.size());
+    }
+    return frame;
+  };
+  auto to_slice = [](const std::string& s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+
+  // Valid UTF-8 rows across inline (<=12B) and long (>12B, >32B) sizes, with
+  // hits around SIMD 16-byte chunk boundaries and valid UTF-8 misses.
+  const std::vector<std::string> valid_pool = {
+      "",
+      "google",
+      "\xD0\xBF.ru",
+      "\xD0\xBF\xD1\x80\xD0\xB8.ru",
+      "\xC3\xA9"
+      "go",
+      "\xC3\xA9"
+      "google",
+      "\xE6\x97\xA5"
+      "google",
+      "\xF0\x9F\x98\x80"
+      "google",
+      "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82_\xD0\xBC\xD0\xB8"
+      "\xD1\x80_long_suffix_val",
+      "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82_\xD0\xBC\xD0\xB8"
+      "\xD1\x80_no_match_at_all_1234567890",
+      std::string(15, 'x') + "google_tail",
+      std::string(16, 'x') + "google_tail",
+      std::string(17, 'x') + "google_tail",
+      "\xD0\xB0\xD0\xB1\xD0\xB2\xD0\xB3\xD0\xB4\xD0\xB5\xD0\xB6\xD0\xB7"
+      "google\xD0\xB8\xD0\xB9\xD0\xBA\xD0\xBB_suffix",
+      "0123456789abcdef\xE6\x97\xA5\xE6\x9C\xAC"
+      "google0123456789",
+      "a\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82"
+      "b",
+      "\xD0\xBF\xD1\x80\xD0\xB8_mid_\xD0\xBC\xD0\xB8\xD1\x80",
+      "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82.org",
+      "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_suffix",
+      "exact_match",
+      "gxgxgxgxgxgxgxgxgoogle",
+      "\xF0\x9F\x98\x80\xF0\x9F\x9A\x80\xF0\x9F\x98\x80\xF0\x9F\x9A\x80"
+      "_no_hit_here",
+  };
+
+  constexpr size_t kRows = 128;
+  std::vector<StringSlice> valid_slices(kRows);
+  std::vector<uint32_t> sel(kRows);
+  std::vector<uint64_t> null_bm(kRows / 64U, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    valid_slices[i] = to_slice(valid_pool[i % valid_pool.size()]);
+    sel[i] = static_cast<uint32_t>(i);
+    if (i % 29U == 0U) {
+      null_bm[i >> 6U] |= (uint64_t{1} << (i & 63U));
+    }
+  }
+  const LambScalar::Input valid_in{valid_slices.data(), nullptr};
+  const LambScalar::Input valid_null_in{valid_slices.data(), null_bm.data()};
+
+  const std::array<std::string_view, 5> simd_patterns = {
+      "%google%", "%go%", "%_suffix", "%.ru", "%long_suffix_val"};
+  const std::array<std::string_view, 11> all_patterns = {
+      "%google%",
+      "%go%",
+      "%_suffix",
+      "%.ru",
+      "%long_suffix_val",
+      "exact_match",
+      "\xD0\xBF\xD1\x80\xD0\xB8%",
+      "a%b",
+      "\xD0\xBF\xD1\x80\xD0\xB8%\xD0\xBC\xD0\xB8\xD1\x80",
+      "%\xD0\xBC\xD0\xB8\xD1\x80%",
+      "%a%b%"};
+
+  for (const BO op : {BO::kLike, BO::kNotLike}) {
+    const LambScalar prog{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kFrameSlot, 0, 0, {}, VT::kVarChar},
+         LambScalar::Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+         {kBinary, 0, 1, op, VT::kInt64}}};
+    ASSERT_TRUE(prog.Valid());
+    auto stage_k = JitInt64Kernels::CompileStage(prog);
+    auto sel_k = JitInt64Kernels::CompileSelection(prog);
+    ASSERT_TRUE(stage_k.has_value());
+    ASSERT_TRUE(sel_k.has_value());
+    const LambScalar* pp[] = {&prog};
+
+    for (const std::string_view pat : all_patterns) {
+      auto frame = make_text_frame(pat);
+      ASSERT_TRUE(PopulateLambDerivedFrame(prog, frame));
+      const bool expect_no_deopt =
+          std::ranges::find(simd_patterns, pat) != simd_patterns.end();
+
+      // Dense Tier A/B stage (with and without NULLs).
+      for (const bool with_nulls : {false, true}) {
+        const LambScalar::Input& col = with_nulls ? valid_null_in : valid_in;
+        std::vector<int64_t> got(kRows, -1), ref(kRows, -1);
+        std::vector<uint64_t> gn(kRows / 64U, 0), rn(kRows / 64U, 0);
+        bool ran_llvm = false;
+        ASSERT_EQ(stage_k->RunStage(&col, frame.data(), nullptr, kRows,
+                                    got.data(), gn.data(), nullptr, nullptr,
+                                    nullptr, nullptr, &ran_llvm),
+                  kRows);
+        const LambScalar::Output orf{&col, frame.data(), ref.data(), rn.data()};
+        ASSERT_EQ(RunStageTierC0(pp, nullptr, std::span(&orf, 1), nullptr, 0,
+                                 kRows, nullptr, nullptr, nullptr, nullptr),
+                  kRows);
+        EXPECT_EQ(gn, rn) << "pat=" << pat << " nulls=" << with_nulls;
+        for (size_t i = 0; i < kRows; ++i) {
+          if (((rn[i >> 6U] >> (i & 63U)) & 1ULL) == 0ULL) {
+            EXPECT_EQ(got[i], ref[i])
+                << "pat=" << pat << " nulls=" << with_nulls << " i=" << i;
+          }
+        }
+        if (expect_no_deopt) {
+          EXPECT_TRUE(ran_llvm) << "unexpected UTF-8 deopt for pat=" << pat
+                                << " nulls=" << with_nulls;
+        }
+      }
+
+      // Selection-indexed scalar `kGen` path.
+      {
+        std::vector<int64_t> got(kRows, -1);
+        std::vector<uint64_t> gn(kRows / 64U, 0);
+        ASSERT_EQ(stage_k->RunStage(&valid_in, frame.data(), sel.data(), kRows,
+                                    got.data(), gn.data()),
+                  kRows);
+        EXPECT_EQ(gn[0], 0ULL);
+        EXPECT_EQ(gn[1], 0ULL);
+        for (size_t i = 0; i < kRows; ++i) {
+          const bool m =
+              EscapedLikeMatchUtf8(valid_pool[i % valid_pool.size()], pat);
+          EXPECT_EQ(got[i], (op == BO::kLike ? m : !m) ? 1 : 0)
+              << "pat=" << pat << " i=" << i;
+        }
+      }
+
+      // Dense selection kernel.
+      {
+        std::vector<uint32_t> got_rows(kRows, 0), ref_rows(kRows, 0);
+        bool ran_llvm = false;
+        const uint64_t gn =
+            sel_k->RunSelection(&valid_in, frame.data(), nullptr, kRows,
+                                got_rows.data(), nullptr, &ran_llvm);
+        const uint64_t rn =
+            RunStageTierC0({}, &prog, {}, nullptr, 0, kRows, &valid_in,
+                           frame.data(), ref_rows.data(), nullptr);
+        ASSERT_EQ(gn, rn) << "pat=" << pat;
+        got_rows.resize(gn);
+        ref_rows.resize(rn);
+        EXPECT_EQ(got_rows, ref_rows) << "pat=" << pat;
+        if (expect_no_deopt) {
+          EXPECT_TRUE(ran_llvm)
+              << "unexpected UTF-8 selection deopt for pat=" << pat;
+        }
+      }
+    }
+
+    // Invalid UTF-8 parity across SIMD, scalar `kGen`, selection, and Tier C0.
+    const std::vector<std::string> invalid_pool = {
+        "\xC3"
+        "google",
+        "0123456789abcdef\xC3"
+        "google",
+        "0123456789abcdef0123456789abcdef\xE2\x82"
+        "google",
+        "\xE2\x82"
+        "google",
+        "\xF0\x9F\x98"
+        "google",
+        "\xC3"
+        "google_google",
+        "\xC3"
+        "a",
+        "ab\xC3"
+        "a",
+        "a\xC3"
+        "b",
+        "a\xE2\x82"
+        "b",
+        "\xC3\xA9",
+        "\xC3\xA9\xA9",
+        "a\xC3\xA9",
+        "\x80\x81"
+        "google",
+        "\xC0\xAF"
+        "google",
+        "\xF5"
+        "google",
+        "abc\xC3",
+        "a\xC3",
+        "\xE2\x82\xAC",
+        "\xE2"
+        "a_suffix",
+        "\xF0\x9F\x98_suffix",
+        "\xC3.ru",
+        "0123456789abcdef\xC3.ru",
+        "a\xC3\xA9"
+        "b\xC3"
+        "c",
+        "a\xC3x\xA9",
+        "a\xE6x\xA9",
+    };
+    std::vector<StringSlice> inv_slices(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      inv_slices[i] = to_slice(invalid_pool[i % invalid_pool.size()]);
+    }
+    const LambScalar::Input inv_in{inv_slices.data(), nullptr};
+    const std::array<std::string_view, 14> inv_patterns = {
+        "%google%", "%_suffix", "%.ru",       "%a",        "a%b",
+        "%\xA9",    "%\xA9%",   "%\x80\x81%", "\xC3%\xA9", "a%\xA9",
+        "a\xC3",    "a%\xC3",   "%\x82\xAC",  "%a%b%c%"};
+    for (const std::string_view pat : inv_patterns) {
+      auto frame = make_text_frame(pat);
+      ASSERT_TRUE(PopulateLambDerivedFrame(prog, frame));
+      std::vector<int64_t> got(kRows, -1), got_gen(kRows, -1), ref(kRows, -1);
+      std::vector<uint64_t> gn(kRows / 64U, 0), ggn(kRows / 64U, 0),
+          rn(kRows / 64U, 0);
+      ASSERT_EQ(stage_k->RunStage(&inv_in, frame.data(), nullptr, kRows,
+                                  got.data(), gn.data()),
+                kRows);
+      ASSERT_EQ(stage_k->RunStage(&inv_in, frame.data(), sel.data(), kRows,
+                                  got_gen.data(), ggn.data()),
+                kRows);
+      const LambScalar::Output orf{&inv_in, frame.data(), ref.data(),
+                                   rn.data()};
+      ASSERT_EQ(RunStageTierC0(pp, nullptr, std::span(&orf, 1), nullptr, 0,
+                               kRows, nullptr, nullptr, nullptr, nullptr),
+                kRows);
+      EXPECT_EQ(got, ref) << "inv pat_len=" << pat.size();
+      EXPECT_EQ(got_gen, ref) << "inv gen pat_len=" << pat.size();
+
+      std::vector<uint32_t> got_rows(kRows, 0), ref_rows(kRows, 0);
+      const uint64_t sn = sel_k->RunSelection(&inv_in, frame.data(), nullptr,
+                                              kRows, got_rows.data(), nullptr);
+      const uint64_t srn =
+          RunStageTierC0({}, &prog, {}, nullptr, 0, kRows, &inv_in,
+                         frame.data(), ref_rows.data(), nullptr);
+      ASSERT_EQ(sn, srn);
+      got_rows.resize(sn);
+      ref_rows.resize(srn);
+      EXPECT_EQ(got_rows, ref_rows);
+    }
+
+    // Trailing unescaped backslash stays a SQL error.
+    auto bad_frame = make_text_frame("\xD0\xBF\\");
+    ASSERT_TRUE(PopulateLambDerivedFrame(prog, bad_frame));
+    std::vector<int64_t> bad_out(kRows, -1);
+    std::vector<uint64_t> bad_n(kRows / 64U, 0);
+    EXPECT_EQ(stage_k->RunStage(&valid_in, bad_frame.data(), nullptr, kRows,
+                                bad_out.data(), bad_n.data()),
+              UINT64_MAX);
+  }
+}
+
 }  // namespace tinylamb
