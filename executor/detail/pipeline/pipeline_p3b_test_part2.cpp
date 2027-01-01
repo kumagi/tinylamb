@@ -40575,10 +40575,17 @@ TEST(PipelineP3bTest, OocLazyCrossJoinReleaseParallelWorkerLifecycle) {
 
   class TrackingCloneOp final : public PipelineOperator {
    public:
-    explicit TrackingCloneOp(std::shared_ptr<std::atomic<size_t>> releases,
-                             std::shared_ptr<std::atomic<size_t>> open_budget)
+    explicit TrackingCloneOp(
+        std::shared_ptr<std::atomic<size_t>> releases,
+        std::shared_ptr<std::atomic<size_t>> open_budget,
+        std::shared_ptr<std::atomic<size_t>> unique_clones = nullptr,
+        std::shared_ptr<std::atomic<size_t>> proto_releases = nullptr,
+        bool is_clone = false)
         : releases_(std::move(releases)),
-          open_budget_(std::move(open_budget)) {}
+          open_budget_(std::move(open_budget)),
+          unique_clones_(std::move(unique_clones)),
+          proto_releases_(std::move(proto_releases)),
+          is_clone_(is_clone) {}
 
     Status Open(PipelineContext* /*ctx*/) override {
       if (open_budget_ != nullptr) {
@@ -40601,11 +40608,21 @@ TEST(PipelineP3bTest, OocLazyCrossJoinReleaseParallelWorkerLifecycle) {
     }
     [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
     std::unique_ptr<PipelineOperator> CloneForWorker() const override {
-      return std::make_unique<TrackingCloneOp>(releases_, open_budget_);
+      return std::make_unique<TrackingCloneOp>(releases_, open_budget_,
+                                               unique_clones_, proto_releases_,
+                                               /*is_clone=*/true);
     }
     void ReleaseScratch() noexcept override {
       if (releases_ != nullptr) {
         releases_->fetch_add(1, std::memory_order_relaxed);
+      }
+      if (!is_clone_) {
+        if (proto_releases_ != nullptr) {
+          proto_releases_->fetch_add(1, std::memory_order_relaxed);
+        }
+      } else if (unique_clones_ != nullptr &&
+                 !released_once_.exchange(true, std::memory_order_acq_rel)) {
+        unique_clones_->fetch_add(1, std::memory_order_relaxed);
       }
     }
     [[nodiscard]] std::string Describe() const override {
@@ -40615,6 +40632,10 @@ TEST(PipelineP3bTest, OocLazyCrossJoinReleaseParallelWorkerLifecycle) {
    private:
     std::shared_ptr<std::atomic<size_t>> releases_;
     std::shared_ptr<std::atomic<size_t>> open_budget_;
+    std::shared_ptr<std::atomic<size_t>> unique_clones_;
+    std::shared_ptr<std::atomic<size_t>> proto_releases_;
+    bool is_clone_{false};
+    std::atomic<bool> released_once_{false};
   };
 
   auto make_ctx = [&](JoinKind kind) {
@@ -40651,7 +40672,10 @@ TEST(PipelineP3bTest, OocLazyCrossJoinReleaseParallelWorkerLifecycle) {
     auto rsrc = std::make_shared<TrackingParallelSource>(
         rs, std::move(rbatches), /*parallel=*/true, uint64_t{4096});
     auto op_releases = std::make_shared<std::atomic<size_t>>(0);
-    auto left_op = std::make_shared<TrackingCloneOp>(op_releases, nullptr);
+    auto unique_clones_released = std::make_shared<std::atomic<size_t>>(0);
+    auto proto_releases = std::make_shared<std::atomic<size_t>>(0);
+    auto left_op = std::make_shared<TrackingCloneOp>(
+        op_releases, nullptr, unique_clones_released, proto_releases);
     {
       OocLazyCrossJoinSource join(make_ctx(JoinKind::kSingle),
                                   {.source = lsrc,
@@ -40682,6 +40706,8 @@ TEST(PipelineP3bTest, OocLazyCrossJoinReleaseParallelWorkerLifecycle) {
       EXPECT_EQ(lsrc->released_per_worker[0]->load(), 1U);
       EXPECT_EQ(lsrc->released_per_worker[1]->load(), 0U);
       EXPECT_EQ(op_releases->load(), 1U);
+      EXPECT_EQ(unique_clones_released->load(), 1U);
+      EXPECT_EQ(proto_releases->load(), 0U);
       EXPECT_EQ(rsrc->total_releases.load(),
                 rsrc->open_parallel_workers.load());
 
@@ -40702,15 +40728,22 @@ TEST(PipelineP3bTest, OocLazyCrossJoinReleaseParallelWorkerLifecycle) {
         w1_rows += t1.Size();
       }
       EXPECT_EQ(w1_rows, 4U);
+      // PullStreamTile invokes ReleaseScratch() once at stream EOF on lane 1,
+      // and ReleaseParallelWorker(1) invokes the idempotent hook again.
+      EXPECT_EQ(unique_clones_released->load(), 2U);
+      EXPECT_EQ(op_releases->load(), 2U);
       join.ReleaseParallelWorker(1);
       EXPECT_EQ(lsrc->released_per_worker[1]->load(), 1U);
+      EXPECT_EQ(op_releases->load(), 3U);
     }
     // Destructor releases remaining lanes (2 and 3) once each, never right.
     ASSERT_EQ(lsrc->released_per_worker.size(), 4U);
     for (size_t w = 0; w < 4; ++w) {
       EXPECT_EQ(lsrc->released_per_worker[w]->load(), 1U);
     }
-    EXPECT_EQ(op_releases->load(), 4U);
+    EXPECT_EQ(unique_clones_released->load(), 4U);
+    EXPECT_EQ(op_releases->load(), 5U);
+    EXPECT_EQ(proto_releases->load(), 0U);
     EXPECT_EQ(rsrc->total_releases.load(), rsrc->open_parallel_workers.load());
     EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
   }
