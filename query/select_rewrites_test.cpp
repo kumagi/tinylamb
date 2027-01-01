@@ -3790,5 +3790,52 @@ TEST_F(SelectRewritesTest, FlattenGroupedDerivedKeepsRaisingInnerPredicates) {
             BinaryOperation::kGreaterThan);
 }
 
+TEST_F(SelectRewritesTest, FlattenDerivedJoinSourceKeepsRaisingPredicates) {
+  for (const char* sql : {
+           // Raising inner WHERE moved into a LEFT JOIN ON.
+           "SELECT t.id, d.id FROM items t LEFT JOIN "
+           "(SELECT id FROM items WHERE 1 / (id - 1) = 2) d ON t.id = d.id",
+           // Safe inner WHERE, raising outer-join ON.
+           "SELECT t.id, d.id FROM items t LEFT JOIN "
+           "(SELECT id FROM items WHERE id > 1) d "
+           "ON t.id = d.id AND 1 / (d.id - 1) = 1",
+           // Raising inner WHERE lifted above an INNER JOIN.
+           "SELECT t.id FROM items t JOIN "
+           "(SELECT id FROM items WHERE 1 / (id - 1) = 2) d ON t.id = d.id",
+           // Safe inner WHERE on the preserved side, raising ON.
+           "SELECT d.id FROM (SELECT id FROM items WHERE id > 1) d "
+           "LEFT JOIN items t ON d.id = t.id AND 1 / (d.id - 1) = 1",
+       }) {
+    SCOPED_TRACE(sql);
+    auto stmt = ParseSelect(sql);
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->Sources().size(), 2U);
+
+    const bool flattened = FlattenDerivedSources(stmt.get(), *ctx_);
+
+    EXPECT_FALSE(flattened);
+    EXPECT_TRUE(stmt->Sources()[0].query != nullptr ||
+                stmt->Sources()[1].query != nullptr);
+  }
+
+  auto safe = ParseSelect(
+      "SELECT t.id, d.id FROM items t LEFT JOIN "
+      "(SELECT id FROM items WHERE id > 1) d ON t.id = d.id");
+  ASSERT_NE(safe, nullptr);
+
+  const bool flattened = FlattenDerivedSources(safe.get(), *ctx_);
+
+  EXPECT_TRUE(flattened);
+  ASSERT_EQ(safe->Sources().size(), 2U);
+  EXPECT_EQ(safe->Sources()[1].query, nullptr);
+  const Expression& on = safe->Sources()[1].join_condition;
+  ASSERT_NE(on, nullptr);
+  ASSERT_EQ(on->Type(), TypeTag::kBinaryExp);
+  ASSERT_EQ(on->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+  const Expression& first = on->AsBinaryExpression().Left();
+  ASSERT_EQ(first->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(first->AsBinaryExpression().Op(), BinaryOperation::kGreaterThan);
+}
+
 }  // namespace
 }  // namespace tinylamb

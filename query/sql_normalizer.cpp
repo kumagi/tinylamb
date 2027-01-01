@@ -1203,19 +1203,62 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
       }
     }
   }
+  if (*rb_where) {
+    // Beside an outer WHERE (tolerant AND), inside an outer-join ON (skipped
+    // when no pair matches) or above a sibling join (skipped when the join
+    // drops the row), the inner WHERE no longer sees every base row, so it
+    // must be total.
+    vector<Column> jcols;
+    for (slot_t c = 0; c < base_schema.ColumnCount(); ++c) {
+      jcols.push_back(base_schema.GetColumn(c).Projected(
+          CN(dalias, base_schema.GetColumn(c).Name().name)));
+    }
+    const Schema dsc("", jcols);
+    if (!SafeToReduceEvaluationCountWithSchema(*rb_where, dsc) &&
+        (where_to_on || m.where || sources.size() > 1)) {
+      return false;
+    }
+    // Conversely, a sibling ON or UNNEST now also runs on rows the inner
+    // WHERE rejects (even `NULL AND raising` evaluates its right side), so
+    // it must be total as well.
+    for (size_t j = 0; j < sources.size(); ++j) {
+      if (j == index) {
+        continue;
+      }
+      const auto& s = sources[j];
+      auto st = IsPlainTableSource(s, false, true, true)
+                    ? ctx.GetTable(s.table)
+                    : StatusOr<std::shared_ptr<Table>>(Status::kNotExists);
+      if (!st.HasValue() || !st.Value()) {
+        // Without every sibling schema a bare name could resolve wrongly.
+        jcols.clear();
+        break;
+      }
+      const Str qual = SourceEffectiveName(s);
+      const auto& tsc = st.Value()->GetSchema();
+      for (slot_t c = 0; c < tsc.ColumnCount(); ++c) {
+        jcols.push_back(
+            tsc.GetColumn(c).Projected(CN(qual, tsc.GetColumn(c).Name().name)));
+      }
+    }
+    const Schema jsc("", std::move(jcols));
+    if (sources.size() > 1 && rg::any_of(sources, [&](const Src& s) {
+          return rg::any_of(
+              std::array<const Expr*, 2>{&s.join_condition, &s.unnest},
+              [&](const Expr* e) {
+                return *e && !SafeToReduceEvaluationCountWithSchema(*e, jsc);
+              });
+        })) {
+      return false;
+    }
+  }
   const size_t on_idx =
       index > 0 ? index : (sources.size() > 1 ? size_t{1} : index);
   if (where_to_on) {
+    // Inner WHERE first, so the ON never runs on rows it rejects.
     sources[on_idx].join_condition =
-        AndExpr(sources[on_idx].join_condition, *rb_where);
+        AndExpr(*rb_where, sources[on_idx].join_condition);
   } else {
-    // Merging a potentially raising inner WHERE with an outer WHERE via AND
-    // lets EvaluateConjunctsTolerant suppress the inner error on FALSE rows.
-    if (m.where && *rb_where &&
-        !SafeToReduceEvaluationCountWithSchema(inner->WhereClause(),
-                                               base_schema)) {
-      return false;
-    }
     m.where = AndExpr(*rb_where, std::move(m.where));
   }
   sources[index].table = base.table;
