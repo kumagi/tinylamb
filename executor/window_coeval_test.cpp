@@ -49,6 +49,7 @@
 #include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "executor/high_ir.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
@@ -57,6 +58,17 @@
 #include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
+#include "plan/aggregation_plan.hpp"
+#include "plan/empty_plan.hpp"
+#include "plan/index_scan_plan.hpp"
+#include "plan/projection_plan.hpp"
+#include "plan/sample_plan.hpp"
+#include "plan/set_operation_plan.hpp"
+#include "plan/sort_plan.hpp"
+#include "plan/topn_plan.hpp"
+#include "plan/values_plan.hpp"
+#include "plan/vector_search_plan.hpp"
+#include "plan/window_plan.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
 #include "type/row.hpp"
@@ -3891,6 +3903,382 @@ TEST_F(ParallelPartitionWindowTest,
         EXPECT_EQ(streamed, 0U);
       }
     }
+  }
+}
+
+TEST_F(ParallelPartitionWindowTest,
+       AnalyzeOrderPreservesElidedOrderShapesForNonSpillCapableWindows) {
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64),
+            Column("a", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema =
+      schema + Schema("", {Column("rn", ValueType::kInt64)});
+  auto win_call = std::make_shared<WindowFunctionCallExpression>();
+  win_call->function = "ROW_NUMBER";
+  win_call->partition_by = {ColumnValueExp("p")};
+  win_call->order_by = {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                        .ascending = false,
+                                        .nulls_first = false}};
+  const std::vector<NamedExpression> win_outs{{"rn", win_call}};
+
+  std::vector<Row> rows;
+  for (int64_t i = 0; i < 320; ++i) {
+    rows.emplace_back(
+        Row({Value(i), Value(i % 7), Value(319 - i), Value((i * 13) % 29)}));
+  }
+  Plan values = std::make_shared<ValuesPlan>(schema, rows);
+  const std::vector<SortKey> col_sort_keys{
+      SortKey{.expression = ColumnValueExp("a"),
+              .ascending = true,
+              .nulls_first = true}};
+  const Expression expr_key = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  const std::vector<SortKey> expr_sort_keys{
+      SortKey{.expression = expr_key, .ascending = true, .nulls_first = true}};
+  const std::vector<TopNKey> expr_topn_keys{
+      TopNKey{.expression = expr_key, .ascending = true, .nulls_first = true}};
+
+  auto find_window = [](const HighProgram& prog) -> const LambOp* {
+    const LambOp* found = nullptr;
+    for (const auto& op : prog.Instructions()) {
+      if (op.op == HighOp::kWindow) {
+        EXPECT_EQ(found, nullptr);
+        found = &op;
+      }
+    }
+    return found;
+  };
+
+  auto verify_spill_order = [&](const Schema& in_s, const Schema& out_s,
+                                const std::vector<NamedExpression>& outs,
+                                bool preserve_order,
+                                const std::vector<Row>& ordered_rows) {
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 20));
+    OocQueryMetrics metrics;
+    PipelineContext ctx(context_.get(), std::move(grant), /*worker_count=*/1);
+    OocQueryScope scope(&metrics, &ctx.grant);
+    ctx.permitted_dop = 1;
+    std::vector<Row> out;
+    bool spilled = false;
+    {
+      OocWindowSink sink(in_s, out_s, outs, preserve_order,
+                         /*spill_capable_plan=*/false,
+                         /*plan_memory_budget_bytes=*/size_t{48} << 10);
+      EXPECT_EQ(sink.SupportsParallelConsume(), !preserve_order);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      for (size_t off = 0; off < ordered_rows.size(); off += 64) {
+        const size_t cnt = std::min<size_t>(64, ordered_rows.size() - off);
+        DataChunk chunk(in_s, cnt);
+        for (size_t i = 0; i < cnt; ++i) chunk.Append(ordered_rows[off + i]);
+        arena.Reset();
+        TileView tile;
+        ASSERT_SUCCESS(TileViewFromDataChunk(chunk, arena, &tile));
+        ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+        if (off == 64) ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      TileView batch;
+      while (true) {
+        batch.Reset();
+        arena.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, got,
+                              src->NextTile(&ctx, arena, &batch, 64));
+        if (!got) break;
+        for (uint32_t r = 0; r < batch.Size(); ++r) {
+          out.push_back(batch.RowAt(r));
+        }
+      }
+      spilled = sink.Spilled();
+    }
+    EXPECT_TRUE(spilled);
+    ASSERT_EQ(out.size(), ordered_rows.size());
+    for (size_t i = 0; i < ordered_rows.size(); ++i) {
+      EXPECT_EQ(out[i][0], ordered_rows[i][0]) << "row=" << i;
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+  };
+
+  // 0. Unordered SQL window stays ordered == false (parallel-eligible).
+  {
+    Plan win = std::make_shared<WindowPlan>(values, win_outs);
+    const HighProgram prog = ImportHigh(win);
+    const LambOp* wop = find_window(prog);
+    ASSERT_NE(wop, nullptr);
+    EXPECT_FALSE(wop->Window()->ordered);
+    EXPECT_TRUE(wop->provided_order.empty());
+  }
+
+  // 1. Bernoulli SamplePlan propagates order; Reservoir and System do not.
+  {
+    Plan sorted = std::make_shared<SortPlan>(values, col_sort_keys);
+    TableSampleSpec bern_spec;
+    bern_spec.method = TableSampleMethod::kBernoulli;
+    bern_spec.unit = TableSampleUnit::kPercent;
+    bern_spec.size = ConstantValueExp(Value(50.0));
+    Plan bern_sample = std::make_shared<SamplePlan>(sorted, bern_spec);
+    Plan bern_win = std::make_shared<WindowPlan>(bern_sample, win_outs);
+    ASSERT_TRUE(bern_win->IsOrderedBy({ColumnValueExp("a")}, {true}, {true}));
+    const HighProgram bern_prog = ImportHigh(bern_win);
+    const LambOp* bern_wop = find_window(bern_prog);
+    ASSERT_NE(bern_wop, nullptr);
+    EXPECT_TRUE(bern_wop->Window()->ordered);
+    ASSERT_EQ(bern_wop->provided_order.size(), 1U);
+    EXPECT_EQ(bern_wop->provided_order[0].slot, 2U);
+    EXPECT_TRUE(bern_wop->provided_order[0].ascending);
+
+    std::vector<Row> sorted_rows = rows;
+    std::sort(sorted_rows.begin(), sorted_rows.end(),
+              [](const Row& l, const Row& r) {
+                return l[2].AsInt64() < r[2].AsInt64();
+              });
+    verify_spill_order(schema, out_schema, win_outs,
+                       bern_wop->Window()->ordered, sorted_rows);
+
+    for (const TableSampleMethod m :
+         {TableSampleMethod::kReservoir, TableSampleMethod::kSystem}) {
+      TableSampleSpec spec;
+      spec.method = m;
+      spec.unit = TableSampleUnit::kPercent;
+      spec.size = ConstantValueExp(Value(50.0));
+      Plan win = std::make_shared<WindowPlan>(
+          std::make_shared<SamplePlan>(sorted, spec), win_outs);
+      const HighProgram prog = ImportHigh(win);
+      const LambOp* wop = find_window(prog);
+      ASSERT_NE(wop, nullptr);
+      EXPECT_FALSE(wop->Window()->ordered);
+    }
+  }
+
+  // 2. VectorSearchPlan registers distance ASC order for WindowPlan.
+  {
+    Column emb_col("emb", ValueType::kBytes);
+    emb_col.SetVectorDimension(4);
+    const Schema vec_schema("vt", {Column("id", ValueType::kInt64), emb_col});
+    ASSIGN_OR_ASSERT_FAIL(Table, vec_table,
+                          database_->CreateTable(*context_, vec_schema));
+    const float raw_vec[4] = {1.0F, 0.0F, 0.0F, 0.0F};
+    Plan vs = std::make_shared<VectorSearchPlan>(
+        vec_table, TableStatistics(vec_schema), "vt", "idx_v", "emb", size_t{1},
+        Value::VectorFromPayload(std::string_view(
+            reinterpret_cast<const char*>(raw_vec), sizeof(raw_vec))),
+        size_t{16}, size_t{32});
+    auto vs_win_call = std::make_shared<WindowFunctionCallExpression>();
+    vs_win_call->function = "ROW_NUMBER";
+    vs_win_call->order_by = {WindowOrderTerm{.expression = ColumnValueExp("id"),
+                                             .ascending = false,
+                                             .nulls_first = false}};
+    const std::vector<NamedExpression> vs_outs{{"rn", vs_win_call}};
+    Plan vs_win = std::make_shared<WindowPlan>(vs, vs_outs);
+    ASSERT_TRUE(
+        vs_win->IsOrderedBy({ColumnValueExp("distance")}, {true}, {true}));
+    const HighProgram vs_prog = ImportHigh(vs_win);
+    const LambOp* vs_wop = find_window(vs_prog);
+    ASSERT_NE(vs_wop, nullptr);
+    EXPECT_TRUE(vs_wop->Window()->ordered);
+    ASSERT_EQ(vs_wop->provided_order.size(), 1U);
+    EXPECT_EQ(vs_wop->provided_order[0].slot, 2U);
+    EXPECT_TRUE(vs_wop->provided_order[0].ascending);
+
+    const Schema vs_in_schema("vt", {Column("id", ValueType::kInt64),
+                                     Column("distance", ValueType::kDouble,
+                                            Constraint(Constraint::kNotNull))});
+    const Schema vs_out_schema =
+        vs_in_schema + Schema("", {Column("rn", ValueType::kInt64)});
+    std::vector<Row> dist_rows;
+    dist_rows.reserve(256);
+    for (int64_t i = 0; i < 256; ++i) {
+      dist_rows.emplace_back(
+          Row({Value(i), Value(static_cast<double>(i) * 0.01)}));
+    }
+    verify_spill_order(vs_in_schema, vs_out_schema, vs_outs,
+                       vs_wop->Window()->ordered, dist_rows);
+  }
+
+  // 3. Expression-keyed SortPlan / TopNPlan (including through ProjectionPlan)
+  // mark WindowPlan::ordered = true even when provided_order has no slot.
+  {
+    Plan expr_sort = std::make_shared<SortPlan>(values, expr_sort_keys);
+    Plan expr_sort_win = std::make_shared<WindowPlan>(expr_sort, win_outs);
+    ASSERT_TRUE(expr_sort_win->IsOrderedBy({expr_key}, {true}, {true}));
+    const HighProgram es_prog = ImportHigh(expr_sort_win);
+    const LambOp* es_wop = find_window(es_prog);
+    ASSERT_NE(es_wop, nullptr);
+    EXPECT_TRUE(es_wop->Window()->ordered);
+
+    std::vector<Row> expr_sorted_rows = rows;
+    std::sort(expr_sorted_rows.begin(), expr_sorted_rows.end(),
+              [](const Row& l, const Row& r) {
+                return (l[2].AsInt64() + 1) < (r[2].AsInt64() + 1);
+              });
+    verify_spill_order(schema, out_schema, win_outs, es_wop->Window()->ordered,
+                       expr_sorted_rows);
+
+    Plan expr_topn =
+        std::make_shared<TopNPlan>(values, expr_topn_keys, size_t{100}, 0);
+    Plan expr_proj = std::make_shared<ProjectionPlan>(
+        expr_topn, std::vector<NamedExpression>{{"id", ColumnValueExp("id")},
+                                                {"p", ColumnValueExp("p")},
+                                                {"a", ColumnValueExp("a")},
+                                                {"v", ColumnValueExp("v")}});
+    Plan expr_topn_win = std::make_shared<WindowPlan>(expr_proj, win_outs);
+    ASSERT_TRUE(expr_topn_win->IsOrderedBy({expr_key}, {true}, {true}));
+    const HighProgram et_prog = ImportHigh(expr_topn_win);
+    const LambOp* et_wop = find_window(et_prog);
+    ASSERT_NE(et_wop, nullptr);
+    EXPECT_TRUE(et_wop->Window()->ordered);
+  }
+
+  // 4. StreamAggregatePlan over pinned-prefix IndexScanPlan, affine
+  // ProjectionPlan over IndexScanPlan (plus negative control dropping the
+  // ordered key), and ordered UNION ALL with EmptyPlan / DummyScanPlan
+  // branches (plus unordered UNION ALL negative control).
+  {
+    const Schema ix_schema(
+        "ix", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+               Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, ix_db,
+                          Database::Create("win_ix_" + RandomString()));
+    const ScopeExit cleanup_ix_db([&] { ix_db->DeleteAll(); });
+    {
+      TransactionContext tx = ix_db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, created, ix_db->CreateTable(tx, ix_schema));
+      ASSERT_SUCCESS(
+          created
+              .Insert(tx.txn_, Row({Value(5), Value(2), Value(1), Value(10)}))
+              .GetStatus());
+      ASSERT_SUCCESS(ix_db->CreateIndex(
+          tx, "ix", IndexSchema("idx_ab", {0, 1}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    TransactionContext ix_rtx = ix_db->BeginReadOnlyContext();
+    const ScopeExit abort_ix_rtx([&] { (void)ix_rtx.Abort(); });
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ix_table,
+                          ix_rtx.GetTable("ix"));
+    ASSERT_GE(ix_table->IndexCount(), 1U);
+    const Index& idx_ab = ix_table->GetIndex(0);
+    TableStatistics ix_stats(ix_schema);
+    Plan pin_scan = std::make_shared<IndexScanPlan>(
+        *ix_table, idx_ab, ix_stats, std::vector<Value>{Value(5)},
+        std::vector<Value>{Value(5)}, /*ascending=*/true, Expression{},
+        std::vector<ColumnName>{ColumnName("ix", "b")});
+
+    // 4a. Pinned-prefix IndexScanPlan -> StreamAggregatePlan -> WindowPlan.
+    AggregatePayload agg_payload;
+    agg_payload.group_keys = {{"b", ColumnValueExp(ColumnName("ix", "b"))}};
+    agg_payload.aggregates = {
+        {"cnt", std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                      nullptr, false)}};
+    Plan stream_agg =
+        std::make_shared<StreamAggregatePlan>(pin_scan, std::move(agg_payload));
+    auto agg_win_call = std::make_shared<WindowFunctionCallExpression>();
+    agg_win_call->function = "ROW_NUMBER";
+    agg_win_call->partition_by = {ColumnValueExp("cnt")};
+    agg_win_call->order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp("cnt"),
+                        .ascending = false,
+                        .nulls_first = false}};
+    Plan agg_win = std::make_shared<WindowPlan>(
+        stream_agg, std::vector<NamedExpression>{{"rn", agg_win_call}});
+    ASSERT_TRUE(agg_win->IsOrderedBy({ColumnValueExp("b")}, {true}, {true}));
+    const HighProgram agg_prog = ImportHigh(agg_win);
+    const LambOp* agg_wop = find_window(agg_prog);
+    ASSERT_NE(agg_wop, nullptr);
+    EXPECT_TRUE(agg_wop->Window()->ordered);
+
+    // 4b. IndexScanPlan -> ProjectionPlan(k * 1 AS expr_k) -> WindowPlan vs
+    // ProjectionPlan(p, v) dropping the ordered key completely.
+    Plan idx_scan = std::make_shared<IndexScanPlan>(
+        *ix_table, idx_ab, ix_stats, std::vector<Value>{}, std::vector<Value>{},
+        /*ascending=*/true, Expression{},
+        std::vector<ColumnName>{ColumnName("ix", "a"), ColumnName("ix", "b")});
+    const Expression affine_a = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("ix", "a")), BinaryOperation::kMultiply,
+        ConstantValueExp(Value(1)));
+    Plan affine_proj = std::make_shared<ProjectionPlan>(
+        idx_scan, std::vector<NamedExpression>{
+                      {"expr_a", affine_a},
+                      {"p", ColumnValueExp(ColumnName("ix", "p"))},
+                      {"v", ColumnValueExp(ColumnName("ix", "v"))}});
+    Plan affine_win = std::make_shared<WindowPlan>(affine_proj, win_outs);
+    ASSERT_TRUE(
+        affine_win->IsOrderedBy({ColumnValueExp("expr_a")}, {true}, {true}));
+    const HighProgram affine_prog = ImportHigh(affine_win);
+    const LambOp* affine_wop = find_window(affine_prog);
+    ASSERT_NE(affine_wop, nullptr);
+    EXPECT_TRUE(affine_wop->Window()->ordered);
+
+    Plan drop_proj = std::make_shared<ProjectionPlan>(
+        idx_scan, std::vector<NamedExpression>{
+                      {"p", ColumnValueExp(ColumnName("ix", "p"))},
+                      {"v", ColumnValueExp(ColumnName("ix", "v"))}});
+    Plan drop_win = std::make_shared<WindowPlan>(drop_proj, win_outs);
+    const HighProgram drop_prog = ImportHigh(drop_win);
+    const LambOp* drop_wop = find_window(drop_prog);
+    ASSERT_NE(drop_wop, nullptr);
+    EXPECT_FALSE(drop_wop->Window()->ordered);
+
+    // Pinned-prefix IndexScanPlan -> ProjectionPlan(b, p, v) dropping pinned
+    // column a (exercises n.projection fallback against non-leading key slot).
+    Plan pin_drop_a_proj = std::make_shared<ProjectionPlan>(
+        pin_scan, std::vector<NamedExpression>{
+                      {"b", ColumnValueExp(ColumnName("ix", "b"))},
+                      {"p", ColumnValueExp(ColumnName("ix", "p"))},
+                      {"v", ColumnValueExp(ColumnName("ix", "v"))}});
+    Plan pin_drop_a_win =
+        std::make_shared<WindowPlan>(pin_drop_a_proj, win_outs);
+    ASSERT_TRUE(
+        pin_drop_a_win->IsOrderedBy({ColumnValueExp("b")}, {true}, {true}));
+    const HighProgram pin_drop_a_prog = ImportHigh(pin_drop_a_win);
+    const LambOp* pin_drop_a_wop = find_window(pin_drop_a_prog);
+    ASSERT_NE(pin_drop_a_wop, nullptr);
+    EXPECT_TRUE(pin_drop_a_wop->Window()->ordered);
+  }
+
+  // 4c. Ordered UNION ALL with EmptyPlan / DummyScanPlan branches vs unordered
+  // UNION ALL.
+  {
+    Plan sorted = std::make_shared<SortPlan>(values, col_sort_keys);
+    Plan empty = std::make_shared<EmptyPlan>(schema);
+    Plan union_empty = std::make_shared<SetOperationPlan>(
+        std::vector<Plan>{sorted, empty}, SetOperationKind::kUnionAll,
+        col_sort_keys);
+    Plan ue_win = std::make_shared<WindowPlan>(union_empty, win_outs);
+    ASSERT_TRUE(ue_win->IsOrderedBy({ColumnValueExp("a")}, {true}, {true}));
+    const HighProgram ue_prog = ImportHigh(ue_win);
+    const LambOp* ue_wop = find_window(ue_prog);
+    ASSERT_NE(ue_wop, nullptr);
+    EXPECT_TRUE(ue_wop->Window()->ordered);
+
+    Plan dummy_proj = std::make_shared<ProjectionPlan>(
+        std::make_shared<DummyScanPlan>(),
+        std::vector<NamedExpression>{{"id", ConstantValueExp(Value(0))},
+                                     {"p", ConstantValueExp(Value(0))},
+                                     {"a", ConstantValueExp(Value(0))},
+                                     {"v", ConstantValueExp(Value(0))}});
+    Plan union_dummy = std::make_shared<SetOperationPlan>(
+        std::vector<Plan>{sorted, dummy_proj}, SetOperationKind::kUnionAll,
+        col_sort_keys);
+    Plan ud_win = std::make_shared<WindowPlan>(union_dummy, win_outs);
+    ASSERT_TRUE(ud_win->IsOrderedBy({ColumnValueExp("a")}, {true}, {true}));
+    const HighProgram ud_prog = ImportHigh(ud_win);
+    const LambOp* ud_wop = find_window(ud_prog);
+    ASSERT_NE(ud_wop, nullptr);
+    EXPECT_TRUE(ud_wop->Window()->ordered);
+
+    Plan union_unord = std::make_shared<SetOperationPlan>(
+        std::vector<Plan>{sorted, empty}, SetOperationKind::kUnionAll);
+    Plan uu_win = std::make_shared<WindowPlan>(union_unord, win_outs);
+    const HighProgram uu_prog = ImportHigh(uu_win);
+    const LambOp* uu_wop = find_window(uu_prog);
+    ASSERT_NE(uu_wop, nullptr);
+    EXPECT_FALSE(uu_wop->Window()->ordered);
   }
 }
 

@@ -2774,7 +2774,8 @@ size_t Importer::Add(const Plan& binding) {
   ids_.emplace(p->ResourceId(), id);
   const auto& n = nodes_[id];
   if (n.inputs.empty() && n.Scan() &&
-      (n.Scan()->reports_order || n.Scan()->index))
+      (n.Scan()->reports_order || n.Scan()->index ||
+       n.Scan()->vector_search.has_value()))
     scan_sources_.emplace_back(p, id);
   return id;
 }

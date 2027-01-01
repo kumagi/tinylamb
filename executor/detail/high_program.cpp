@@ -8430,10 +8430,17 @@ bool SortedSetOpLowerable(const LambOp& node, std::span<const LambOp> code) {
 }
 
 void HighProgram::AnalyzeOrder() {
-  for (auto& n : nodes_) {
+  // Tracks ordering from nodes whose Plan::IsOrderedBy can elide an outer
+  // SortPlan even when provided_order cannot capture all keys (e.g. expression
+  // keys like ORDER BY a + 1 without a column_slot).
+  std::vector<bool> opaque_order(nodes_.size(), false);
+  for (size_t i = 0; i < nodes_.size(); ++i) {
+    auto& n = nodes_[i];
     if (n.inputs.empty()) continue;
-    const auto& input = nodes_[n.inputs[0].producer];
+    const size_t prod = n.inputs[0].producer;
+    const auto& input = nodes_[prod];
     const auto& keys = input.provided_order;
+    const bool input_opaque = opaque_order[prod];
     // Rebinding a producer, even behind a projection, can split a run.
     // Restore the full sort before advertising order to later consumers.
     if (n.op == HighOp::kIncrementalSort &&
@@ -8459,12 +8466,27 @@ void HighProgram::AnalyzeOrder() {
       case HighOp::kOrder:
       case HighOp::kTopN:
       case HighOp::kIncrementalSort:
-        if (append(n.OrderKeys())) append(n.SuffixKeys());
+        if (!append(n.OrderKeys()) || !append(n.SuffixKeys())) {
+          if (!n.OrderKeys().empty() || !n.SuffixKeys().empty()) {
+            opaque_order[i] = true;
+          }
+        }
         break;
       case HighOp::kAlias:
       case HighOp::kFilter:
       case HighOp::kSlice:
-        if (!n.shared_cte) order = keys;
+        if (!n.shared_cte) {
+          order = keys;
+          opaque_order[i] = input_opaque;
+        }
+        break;
+      case HighOp::kSample:
+        if (!n.shared_cte && n.Source() && n.Source()->sample.has_value() &&
+            n.Source()->sample->method != TableSampleMethod::kReservoir &&
+            n.Source()->sample->method != TableSampleMethod::kSystem) {
+          order = keys;
+          opaque_order[i] = input_opaque;
+        }
         break;
       case HighOp::kMap:
         for (auto key : keys) {
@@ -8477,10 +8499,51 @@ void HighProgram::AnalyzeOrder() {
           key.slot = pos;
           order.push_back(key);
         }
+        if (!n.shared_cte && !input.shared_cte) {
+          if (input_opaque) {
+            opaque_order[i] = true;
+          } else if (order.empty() && !keys.empty()) {
+            // ProjectionPlan::IsOrderedBy can drop a pinned leading index
+            // column (via IndexPinnedSkip) or translate order-preserving
+            // expressions (e.g. k * 1) back to an underlying ordered column.
+            // Check n.projection (populated by AnalyzeLiveness for bare-column
+            // maps) or n.columns against every slot in keys.
+            auto matches_key = [&](size_t slot) noexcept {
+              return std::ranges::any_of(keys, [&](const LambOrderKey& key) {
+                return key.slot == slot;
+              });
+            };
+            if (!n.projection.empty()) {
+              for (const size_t src_slot : n.projection) {
+                if (matches_key(src_slot)) {
+                  opaque_order[i] = true;
+                  break;
+                }
+              }
+            } else {
+              for (const auto& col : n.columns) {
+                if (!col.expression) continue;
+                bool touches_key = false;
+                for (const ColumnName& cn : col.expression->TouchedColumns()) {
+                  const auto slot =
+                      high_detail::ResolveColumnOffset(input.schema, cn);
+                  if (slot && matches_key(*slot)) {
+                    touches_key = true;
+                    break;
+                  }
+                }
+                if (touches_key) {
+                  opaque_order[i] = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
         break;
       case HighOp::kDistinct: {
         auto& distinct = *n.Distinct();
-        distinct.ordered = !keys.empty();
+        distinct.ordered = !keys.empty() || input_opaque;
         if (auto slots = AdjacentKeys(n, input)) {
           n.op = HighOp::kUniqueAdjacent;
           n.inputs.front().keys = std::move(*slots);
@@ -8491,14 +8554,20 @@ void HighProgram::AnalyzeOrder() {
         }
         // Both adjacent elimination and the ordered OOC sink emit a
         // subsequence of the input, including after spill and replay.
-        if (distinct.ordered && !n.shared_cte && !input.shared_cte)
+        if (distinct.ordered && !n.shared_cte && !input.shared_cte) {
           order = keys;
+          opaque_order[i] = input_opaque;
+        }
         break;
       }
       case HighOp::kWindow:
-        n.Window()->ordered = !n.Window()->spec->spill_capable && !keys.empty();
+        n.Window()->ordered =
+            !n.Window()->spec->spill_capable && (!keys.empty() || input_opaque);
         n.Window()->partition_ordered = CoversPartition(n, input);
-        if (n.Window()->ordered) order = keys;
+        if (n.Window()->ordered) {
+          order = keys;
+          opaque_order[i] = input_opaque;
+        }
         break;
       case HighOp::kMergeJoin:
       case HighOp::kBandJoin: {
@@ -8551,6 +8620,7 @@ void HighProgram::AnalyzeOrder() {
           }
           order.push_back(key);
         }
+        opaque_order[i] = input_opaque;
         break;
       }
       case HighOp::kLateMaterializationJoin: {
@@ -8589,17 +8659,17 @@ void HighProgram::AnalyzeOrder() {
         // input order) or fall back to that same OocSortSink, so propagate
         // only the prefix proven by the input with matching ASC/NULLS FIRST
         // and collation (also guarding against producer rebinding).
-        for (size_t i = 0; i < spec->groups.size(); ++i) {
+        for (size_t gi = 0; gi < spec->groups.size(); ++gi) {
           const Collation col_collation =
-              CollationOf(n.schema.GetColumn(i).GetCollation());
+              CollationOf(n.schema.GetColumn(gi).GetCollation());
           if (spec->stream_aggregate) {
             if (input.shared_cte) break;
             if (!spec->planner_order_proven) {
-              if (i >= keys.size()) break;
-              const auto& expr = spec->groups[i].expression;
+              if (gi >= keys.size()) break;
+              const auto& expr = spec->groups[gi].expression;
               const auto slot =
                   high_detail::ResolveColumnExprOffset(input.schema, expr);
-              const auto& have = keys[i];
+              const auto& have = keys[gi];
               if (!slot || have.slot != *slot || !have.ascending ||
                   !have.nulls_first.value_or(true) ||
                   have.collation != col_collation ||
@@ -8611,7 +8681,11 @@ void HighProgram::AnalyzeOrder() {
               }
             }
           }
-          order.push_back({i, true, true, col_collation});
+          order.push_back({gi, true, true, col_collation});
+        }
+        if (spec->ordered && !n.shared_cte && !input.shared_cte &&
+            order.size() < spec->groups.size()) {
+          opaque_order[i] = true;
         }
         break;
       }
@@ -8637,21 +8711,23 @@ void HighProgram::AnalyzeOrder() {
               order.push_back({*term.column_slot, term.ascending,
                                term.nulls_first, term.collation});
             }
+          } else {
+            opaque_order[i] = true;
           }
           break;
         }
         // UNION ALL with OrderKeys lowers to serial OocMergeAppendSource.
         // Its min-heap preserves a leading key prefix only when every branch
         // is already ordered by that prefix without order-changing coercion.
-        for (size_t i = 0; i < terms.size(); ++i) {
-          const auto& term = terms[i];
+        for (size_t ti = 0; ti < terms.size(); ++ti) {
+          const auto& term = terms[ti];
           if (!term.column_slot ||
               *term.column_slot >= n.schema.ColumnCount()) {
             break;
           }
           const size_t slot = *term.column_slot;
           const Column& dst = n.schema.GetColumn(slot);
-          const auto prefix = terms.first(i + 1);
+          const auto prefix = terms.first(ti + 1);
           const bool all_ordered =
               std::ranges::all_of(n.inputs, [&](const HighInput& edge) {
                 const auto& child = nodes_[edge.producer];
@@ -8663,6 +8739,11 @@ void HighProgram::AnalyzeOrder() {
           if (!all_ordered) break;
           order.push_back(
               {slot, term.ascending, term.nulls_first, term.collation});
+        }
+        // EmptyPlan / DummyScanPlan branches unconditionally satisfy
+        // IsOrderedBy without populating provided_order in AnalyzeOrder.
+        if (order.size() < terms.size()) {
+          opaque_order[i] = true;
         }
         break;
       }
