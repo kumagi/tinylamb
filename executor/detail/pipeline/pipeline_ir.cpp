@@ -4685,6 +4685,7 @@ class PartitionWiseChainSource final : public PipelineSource {
                 .fixed_root_fanout_bits = fanout_bits,
                 .initial_bit_offset = 0,
                 .producer_id = static_cast<uint32_t>(w),
+                .report_skew_fallback_telemetry = false,
             };
             RecursivePartitioner partitioner(
                 opts,
@@ -4769,7 +4770,6 @@ class PartitionWiseChainSource final : public PipelineSource {
         RETURN_IF_FAIL(leaves_.AdoptFrom(std::move(worker_leaves[w])));
       }
       std::vector<PartitionGroup> buckets(fanout);
-      std::vector<uint8_t> any_leaf_skew(fanout, 0);
       for (size_t b = 0; b < fanout; ++b) buckets[b].partition_id = b;
       for (size_t i = 0; i < leaves_.leaves.size(); ++i) {
         const auto& leaf = leaves_.leaves[i];
@@ -4785,9 +4785,6 @@ class PartitionWiseChainSource final : public PipelineSource {
         PartitionGroup& g = buckets[leaf.root_bucket];
         g.leaf_indices.push_back(i);
         g.total_bytes += leaf.estimated_bytes;
-        if (leaf.skew_fallback) {
-          any_leaf_skew[leaf.root_bucket] = 1;
-        }
       }
       uint64_t merged_skew_fallbacks = 0;
       for (size_t b = 0; b < fanout; ++b) {
@@ -4795,9 +4792,7 @@ class PartitionWiseChainSource final : public PipelineSource {
         if (g.leaf_indices.empty()) continue;
         g.skew_fallback = (budget > 0 && g.total_bytes > budget);
         if (g.skew_fallback) {
-          if (any_leaf_skew[b] == 0) {
-            ProcessMemoryBudget::Global().RecordSkewFallback();
-          }
+          ProcessMemoryBudget::Global().RecordSkewFallback();
           ++merged_skew_fallbacks;
         }
         groups_.push_back(std::move(g));

@@ -2036,7 +2036,9 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
             pending_partitions_.pop_back();
             if (skew_fallback) {
               ++skew_fallback_count_;
-              ProcessMemoryBudget::Global().RecordSkewFallback();
+              if (options_.report_skew_fallback_telemetry) {
+                ProcessMemoryBudget::Global().RecordSkewFallback();
+              }
             }
             continue;
           }

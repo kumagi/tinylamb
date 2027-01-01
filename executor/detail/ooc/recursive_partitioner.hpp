@@ -83,6 +83,7 @@ class RecursivePartitioner {
     uint32_t fixed_root_fanout_bits{0};
     uint32_t initial_bit_offset{0};
     uint32_t producer_id{0};
+    bool report_skew_fallback_telemetry{true};
   };
 
   using RowHashFn = std::function<uint64_t(const Row&)>;
