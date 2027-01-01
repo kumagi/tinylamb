@@ -1576,6 +1576,22 @@ Status RunParallelScoped(PipelineContext* ctx, size_t count, Fn&& fn) {
   return Status::kSuccess;
 }
 
+// Bounds concurrent RecursivePartitioner::Finalize lanes by free grant headroom
+// so simultaneous oversized-partition splits do not starve one another on the
+// shared query grant (b6bea375d). Unlimited grants stay fully parallel.
+[[nodiscard]] size_t ComputeGrantBoundedFinalizeLanes(
+    const PipelineContext* ctx, size_t count, size_t max_split_bytes) noexcept {
+  if (count == 0) return 0;
+  if (count == 1 || ctx == nullptr || ctx->grant.Unlimited() ||
+      max_split_bytes == 0) {
+    return count;
+  }
+  const size_t granted = ctx->grant.GrantedBytes();
+  const size_t used = ctx->grant.UsedBytes();
+  const size_t headroom = granted > used ? granted - used : 0;
+  return std::clamp<size_t>(headroom / max_split_bytes, 1, count);
+}
+
 // Reports uncompressed in-memory output bytes to L1a wave-boundary observers
 // when the underlying source omits out-of-line StringSlice payloads
 // (TileVectorSource) or reports compressed on-disk bytes
@@ -17110,24 +17126,19 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
   // Each concurrent Finalize may split an oversized partition costing up to
   // its partitioner's effective budget, so only run as many at once as the
   // grant's free headroom covers (serially when it covers just one).
-  size_t lanes = spilled_workers.size();
-  if (!ctx->grant.Unlimited() && lanes > 1) {
+  size_t max_split_bytes = 0;
+  if (!ctx->grant.Unlimited() && spilled_workers.size() > 1) {
     const size_t grant_op = ctx->grant.OperatorBudgetBytes();
-    size_t split_bytes = 0;
     for (const size_t wi : spilled_workers) {
       size_t b = workers_[wi]->budget_bytes_;
       if (b == 0 || grant_op < b) {
         b = grant_op;
       }
-      split_bytes = std::max(split_bytes, b);
-    }
-    const size_t granted = ctx->grant.GrantedBytes();
-    const size_t used = ctx->grant.UsedBytes();
-    const size_t headroom = granted > used ? granted - used : 0;
-    if (split_bytes > 0) {
-      lanes = std::clamp<size_t>(headroom / split_bytes, 1, lanes);
+      max_split_bytes = std::max(max_split_bytes, b);
     }
   }
+  const size_t lanes = ComputeGrantBoundedFinalizeLanes(
+      ctx, spilled_workers.size(), max_split_bytes);
   return RunParallelScoped(ctx, lanes, [&](size_t lane) -> Status {
     for (size_t idx = lane; idx < spilled_workers.size(); idx += lanes) {
       const size_t wi = spilled_workers[idx];
@@ -26733,6 +26744,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       if (w == nullptr) {
         return;
       }
+      w->ResetInt64KeyIndex();
+      w->compact_.reset();
+      w->compact_active_ = false;
+      w->agg_table_.reset();
       if (w->grant_cache_.has_value()) {
         w->grant_cache_->ReleaseAll();
       }
@@ -26740,6 +26755,27 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       w->mem_bytes_ = 0;
       w->charged_sum_slots_ = 0;
       w.reset();
+    };
+    auto release_worker_hash_index = [](OocGroupAggSink& w) noexcept {
+      if (!w.compact_active_ || !w.compact_) return size_t{0};
+      const size_t idx_bytes =
+          w.compact_->buckets.size() * CompactState::kBucketEntryBytes +
+          w.compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
+      w.compact_->ResetDense();
+      std::vector<CompactState::BucketEntry>().swap(w.compact_->buckets);
+      if (idx_bytes == 0) return size_t{0};
+      size_t rel = std::min(w.mem_bytes_, idx_bytes);
+      if (w.grant_cache_.has_value()) {
+        rel = std::min(rel, w.grant_cache_->HeldBytes());
+      }
+      if (rel > 0) {
+        w.ReleaseMemBytes(rel);
+        if (w.grant_cache_.has_value()) {
+          w.grant_cache_->Release(rel);
+          w.grant_cache_->FlushUnusedCache();
+        }
+      }
+      return rel;
     };
     auto release_all_workers = [&]() {
       for (auto& w : workers_) {
@@ -26801,27 +26837,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         // keeping every live exact sum / wide numeric charged until retired.
         // If prepare_merge() falls back to serial merge, SyncCompactSumStorage
         // charges any subsequent promotions on the adopted destination table.
-        auto release_worker_hash_index = [](OocGroupAggSink& w) noexcept {
-          if (!w.compact_) return size_t{0};
-          const size_t idx_bytes =
-              w.compact_->buckets.size() * CompactState::kBucketEntryBytes +
-              w.compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
-          w.compact_->ResetDense();
-          std::vector<CompactState::BucketEntry>().swap(w.compact_->buckets);
-          if (idx_bytes == 0) return size_t{0};
-          size_t rel = std::min(w.mem_bytes_, idx_bytes);
-          if (w.grant_cache_.has_value()) {
-            rel = std::min(rel, w.grant_cache_->HeldBytes());
-          }
-          if (rel > 0) {
-            w.ReleaseMemBytes(rel);
-            if (w.grant_cache_.has_value()) {
-              w.grant_cache_->Release(rel);
-              w.grant_cache_->FlushUnusedCache();
-            }
-          }
-          return rel;
-        };
         for (size_t ai = 0; ai < active_indices.size(); ++ai) {
           OocGroupAggSink& w = *workers_[active_indices[ai]];
           total_partial_bytes -= w.TrimUnusedSumStorage();
@@ -28856,19 +28871,73 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         size_t total_all_bytes = total_partial_bytes;
         if (all_spilled_have_root_bucket) {
           combined_worker_leaves_.resize(workers_.size());
+          std::vector<size_t> open_workers;
           for (const size_t wi : active_indices) {
             auto& w = workers_[wi];
             if (!combined_worker_leaves_[wi].has_value() &&
                 w->partitioner_ != nullptr) {
-              if (w->HasPendingGroups()) {
-                RETURN_IF_FAIL(w->FlushPartialTableInto(w->partitioner_.get()));
-              }
-              PartitionLeafSet w_leaves;
-              RETURN_IF_FAIL(w->partitioner_->Finalize(&w_leaves));
-              RETURN_IF_FAIL(w->partition_key_status_);
-              w->partitioner_.reset();
-              combined_worker_leaves_[wi].emplace(std::move(w_leaves));
+              open_workers.push_back(wi);
             }
+          }
+          if (!open_workers.empty()) {
+            auto free_worker_tables_and_cache = [](OocGroupAggSink* w) {
+              w->ResetInt64KeyIndex();
+              w->compact_.reset();
+              w->compact_active_ = false;
+              w->agg_table_.reset();
+              w->ResetAllMemBytes();
+              if (w->grant_cache_.has_value()) {
+                w->grant_cache_->ReleaseAll();
+              }
+            };
+            RETURN_IF_FAIL(RunParallelScoped(
+                ctx, open_workers.size(), [&](size_t idx) -> Status {
+                  OocGroupAggSink* w = workers_[open_workers[idx]].get();
+                  Status st =
+                      w->HasPendingGroups()
+                          ? w->FlushPartialTableInto(w->partitioner_.get())
+                          : Status::kSuccess;
+                  if (st.ok() && w->partitioner_ != nullptr) {
+                    st = w->partitioner_->FlushStagedTiles();
+                  }
+                  if (!st.ok()) {
+                    free_worker_tables_and_cache(w);
+                  } else if (w->grant_cache_.has_value()) {
+                    w->grant_cache_->FlushUnusedCache();
+                  }
+                  return st;
+                }));
+            size_t max_open_split = 0;
+            if (!ctx->grant.Unlimited() && open_workers.size() > 1) {
+              const size_t grant_op = ctx->grant.OperatorBudgetBytes();
+              for (const size_t wi : open_workers) {
+                size_t wb = workers_[wi]->budget_bytes_;
+                if (wb == 0 || grant_op < wb) wb = grant_op;
+                max_open_split = std::max(max_open_split, wb);
+              }
+            }
+            const size_t open_lanes = ComputeGrantBoundedFinalizeLanes(
+                ctx, open_workers.size(), max_open_split);
+            RETURN_IF_FAIL(
+                RunParallelScoped(ctx, open_lanes, [&](size_t lane) -> Status {
+                  for (size_t idx = lane; idx < open_workers.size();
+                       idx += open_lanes) {
+                    const size_t wi = open_workers[idx];
+                    OocGroupAggSink* w = workers_[wi].get();
+                    PartitionLeafSet w_leaves;
+                    Status st = w->partitioner_->Finalize(&w_leaves);
+                    if (st.ok()) {
+                      st = w->partition_key_status_;
+                    }
+                    w->partitioner_.reset();
+                    if (st.ok()) {
+                      combined_worker_leaves_[wi].emplace(std::move(w_leaves));
+                    }
+                    free_worker_tables_and_cache(w);
+                    RETURN_IF_FAIL(st);
+                  }
+                  return Status::kSuccess;
+                }));
           }
           for (const size_t wi : active_indices) {
             if (!combined_worker_leaves_[wi].has_value()) continue;
@@ -28889,191 +28958,199 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             (budget_bytes_ == 0 || total_all_bytes <= budget_bytes_);
 
         if (all_spilled_have_root_bucket && shared_buckets > 0) {
-          const auto shard_hash_fn =
-              MakePackedPartitionHash(group_keys_.size());
           std::vector<PartitionLeafSet> bucket_leaves;
           bucket_leaves.reserve(shared_buckets);
           for (size_t b = 0; b < shared_buckets; ++b) {
             bucket_leaves.emplace_back(&ctx->spill_store);
           }
-          std::vector<std::vector<Row>> resident_buckets(shared_buckets);
-          std::vector<size_t> resident_bytes(shared_buckets, 0);
-          size_t total_resident_bytes = 0;
-          QueryMemoryGrant::LocalBatchCache resident_cache(
-              &ctx->grant, ComputeOocGrantRefillBytes(budget_bytes_));
-          std::unique_ptr<RecursivePartitioner> resident_part;
-          bool spill_resident = !all_fit_in_memory;
-          auto ensure_resident_part = [&]() {
-            if (!resident_part) {
-              RecursivePartitioner::Options ropts;
-              ropts.spill_store = &ctx->spill_store;
-              ropts.memory_budget_bytes = budget_bytes_;
-              ropts.grant = &ctx->grant;
-              ropts.fixed_root_fanout_bits = shared_root_fanout_bits_;
-              ropts.force_spill = true;
-              resident_part =
-                  std::make_unique<RecursivePartitioner>(ropts, shard_hash_fn);
-            }
-          };
-          auto push_resident_row = [&](Row&& r,
-                                       bool allow_spill_fallback) -> Status {
-            const uint32_t b = RecursivePartitioner::RadixBucket(
-                shard_hash_fn(r), 0, shared_root_fanout_bits_);
-            const size_t rb = EstimateRowMemoryBytes(r);
-            const bool over_budget =
-                (budget_bytes_ > 0 &&
-                 WillAddExceed(total_resident_bytes, rb, budget_bytes_));
-            if (allow_spill_fallback &&
-                (over_budget || !resident_cache.Reserve(rb))) {
-              spill_resident = true;
-              ensure_resident_part();
-              for (size_t bi = 0; bi < shared_buckets; ++bi) {
-                for (Row& prev : resident_buckets[bi]) {
-                  RETURN_IF_FAIL(resident_part->AddRow(std::move(prev)));
-                }
-                std::vector<Row>().swap(resident_buckets[bi]);
-                resident_bytes[bi] = 0;
-              }
-              total_resident_bytes = 0;
-              resident_cache.ReleaseAll();
-              return resident_part->AddRow(std::move(r));
-            }
-            if (!allow_spill_fallback && !resident_cache.Reserve(rb)) {
-              return StatusError(
-                  SC::kMemoryLimitExceeded,
-                  "OOC group-agg resident bucket grant exhausted");
-            }
-            const Status ps = RunAllocSafeWithRollback(
-                [&]() -> Status {
-                  resident_buckets[b].push_back(std::move(r));
-                  return Status::kSuccess;
-                },
-                [&]() noexcept { resident_cache.Release(rb); });
-            RETURN_IF_FAIL(ps);
-            resident_bytes[b] = SaturatingAddBytes(resident_bytes[b], rb);
-            total_resident_bytes = SaturatingAddBytes(total_resident_bytes, rb);
-            return Status::kSuccess;
-          };
-          auto route_resident = [&](Row&& packed) -> Status {
-            if (spill_resident) {
-              ensure_resident_part();
-              return resident_part->AddRow(std::move(packed));
-            }
-            return push_resident_row(std::move(packed),
-                                     /*allow_spill_fallback=*/true);
-          };
+          std::vector<size_t> resident_workers;
+          resident_workers.reserve(active_indices.size());
           for (const size_t wi : active_indices) {
             auto& w = workers_[wi];
-            if (w->compact_active_ && w->compact_ != nullptr &&
-                !w->compact_->Empty()) {
-              std::string blob;
-              for (size_t g = 0; g < w->compact_->Size(); ++g) {
-                if ((g & 4095U) == 0) {
-                  RETURN_IF_FAIL(CheckOocCancel(ctx));
-                }
-                ASSIGN_OR_RETURN(
-                    Row, packed,
-                    w->compact_->PackGroupPartial(g, aggregates_, &blob));
-                RETURN_IF_FAIL(route_resident(std::move(packed)));
-              }
-              w->compact_->Reset();
-            } else if (w->agg_table_ != nullptr && !w->agg_table_->empty()) {
-              std::string blob;
-              for (size_t g = w->flushed_groups_; g < w->agg_table_->size();
-                   ++g) {
-                if (((g - w->flushed_groups_) & 4095U) == 0) {
-                  RETURN_IF_FAIL(CheckOocCancel(ctx));
-                }
-                ASSIGN_OR_RETURN(Row, packed,
-                                 PackAggTableGroup(w->agg_table_.get(), g,
-                                                   aggregates_, &blob));
-                RETURN_IF_FAIL(route_resident(std::move(packed)));
-              }
-              w->agg_table_.reset();
-            }
-            w->ResetInt64KeyIndex();
-            w->ResetAllMemBytes();
+            bool has_inmem = false;
             if (wi < combined_worker_leaves_.size() &&
                 combined_worker_leaves_[wi].has_value()) {
               auto& w_leaves = combined_worker_leaves_[wi]->leaves;
               for (PartitionLeaf& lf : w_leaves) {
                 if (lf.in_memory) {
-                  RETURN_IF_FAIL(ForEachLeafRow(
-                      &ctx->spill_store, lf, ctx, [&](Row&& r) -> Status {
-                        return route_resident(std::move(r));
-                      }));
-                } else {
-                  const uint32_t b = lf.root_bucket;
-                  PartitionLeaf moved = std::move(lf);
-                  moved.producer_id = static_cast<uint32_t>(wi + 1);
-                  lf.segment_id = kInvalidSpillSegmentId;
-                  lf.in_memory = false;
-                  lf.row_count = 0;
-                  lf.estimated_bytes = 0;
-                  bucket_leaves[b].leaves.push_back(std::move(moved));
+                  if (lf.row_count > 0) has_inmem = true;
+                  continue;
                 }
-              }
-              combined_worker_leaves_[wi].reset();
-            }
-            if (w->grant_cache_.has_value()) {
-              w->grant_cache_->ReleaseAll();
-            }
-            w.reset();
-          }
-          if (resident_part != nullptr) {
-            PartitionLeafSet r_leaves(&ctx->spill_store);
-            RETURN_IF_FAIL(resident_part->Finalize(&r_leaves));
-            resident_part.reset();
-            for (PartitionLeaf& lf : r_leaves.leaves) {
-              if (lf.in_memory) {
-                RETURN_IF_FAIL(ForEachLeafRow(
-                    &ctx->spill_store, lf, ctx, [&](Row&& r) -> Status {
-                      return push_resident_row(std::move(r),
-                                               /*allow_spill_fallback=*/false);
-                    }));
-              } else {
                 const uint32_t b = lf.root_bucket;
                 PartitionLeaf moved = std::move(lf);
-                moved.producer_id = static_cast<uint32_t>(workers_.size() + 1);
+                moved.producer_id = static_cast<uint32_t>(wi + 1);
+                lf.segment_id = kInvalidSpillSegmentId;
+                lf.in_memory = false;
+                lf.row_count = 0;
+                lf.estimated_bytes = 0;
+                bucket_leaves[b].leaves.push_back(std::move(moved));
+              }
+              if (!has_inmem) {
+                combined_worker_leaves_[wi].reset();
+              }
+            }
+            if (w->HasPendingGroups() || has_inmem) {
+              resident_workers.push_back(wi);
+            } else {
+              release_worker(w);
+            }
+          }
+          if (!resident_workers.empty()) {
+            // Reclaim dead probe indexes, unused sum slots and cached grant
+            // credit before parallel columnar flushing into shared buckets.
+            size_t max_part_budget = 0;
+            const size_t grant_op = ctx->grant.OperatorBudgetBytes();
+            for (const size_t wi : resident_workers) {
+              OocGroupAggSink& rw = *workers_[wi];
+              (void)rw.TrimUnusedSumStorage();
+              (void)release_worker_hash_index(rw);
+              if (rw.grant_cache_.has_value()) {
+                rw.grant_cache_->FlushUnusedCache();
+              }
+              size_t eff_b =
+                  rw.budget_bytes_ > 0 ? rw.budget_bytes_ : budget_bytes_;
+              if (!ctx->grant.Unlimited() &&
+                  (eff_b == 0 || (grant_op > 0 && grant_op < eff_b))) {
+                eff_b = grant_op;
+              }
+              max_part_budget = std::max(max_part_budget, eff_b);
+            }
+            const size_t total_workers = workers_.size();
+            std::vector<std::unique_ptr<RecursivePartitioner>> resident_parts(
+                resident_workers.size());
+            const Status flush_st = RunParallelScoped(
+                ctx, resident_workers.size(), [&](size_t idx) -> Status {
+                  const size_t wi = resident_workers[idx];
+                  OocGroupAggSink* rw = workers_[wi].get();
+                  const size_t w_budget =
+                      rw->budget_bytes_ > 0 ? rw->budget_bytes_ : budget_bytes_;
+                  bool inmem_all_columnar = true;
+                  if (wi < combined_worker_leaves_.size() &&
+                      combined_worker_leaves_[wi].has_value()) {
+                    for (const PartitionLeaf& lf :
+                         combined_worker_leaves_[wi]->leaves) {
+                      if (lf.in_memory && lf.row_count > 0 && !lf.columnar) {
+                        inmem_all_columnar = false;
+                        break;
+                      }
+                    }
+                  }
+                  const ScopeExit cleanup_rw([&]() noexcept {
+                    rw->ResetInt64KeyIndex();
+                    rw->compact_.reset();
+                    rw->compact_active_ = false;
+                    rw->agg_table_.reset();
+                    rw->ResetAllMemBytes();
+                    if (wi < combined_worker_leaves_.size() &&
+                        combined_worker_leaves_[wi].has_value()) {
+                      combined_worker_leaves_[wi].reset();
+                    }
+                    if (rw->grant_cache_.has_value()) {
+                      rw->grant_cache_->ReleaseAll();
+                    }
+                  });
+                  RecursivePartitioner::Options ropts;
+                  ropts.spill_store = &ctx->spill_store;
+                  ropts.memory_budget_bytes = w_budget;
+                  ropts.grant = &ctx->grant;
+                  ropts.fixed_root_fanout_bits = shared_root_fanout_bits_;
+                  ropts.force_spill = true;
+                  ropts.producer_id =
+                      static_cast<uint32_t>(total_workers + wi + 1);
+                  const bool use_tile =
+                      CanUseTileSpill(w_budget) && inmem_all_columnar;
+                  std::unique_ptr<RecursivePartitioner> part =
+                      use_tile
+                          ? std::make_unique<RecursivePartitioner>(
+                                ropts,
+                                MakePackedTilePartitionHash(group_keys_.size()))
+                          : std::make_unique<RecursivePartitioner>(
+                                ropts,
+                                MakePackedPartitionHash(group_keys_.size()));
+                  if (rw->HasPendingGroups()) {
+                    RETURN_IF_FAIL(rw->FlushPartialTableInto(part.get()));
+                  }
+                  if (wi < combined_worker_leaves_.size() &&
+                      combined_worker_leaves_[wi].has_value()) {
+                    auto& w_leaves = *combined_worker_leaves_[wi];
+                    for (size_t li = 0; li < w_leaves.leaves.size(); ++li) {
+                      const PartitionLeaf& lf = w_leaves.leaves[li];
+                      if (!lf.in_memory || lf.row_count == 0) continue;
+                      if (use_tile) {
+                        RETURN_IF_FAIL(RecursivePartitioner::ReadLeafTiles(
+                            &ctx->spill_store, lf,
+                            [&](TileView&& tile) -> Status {
+                              RETURN_IF_FAIL(CheckOocCancel(ctx));
+                              return part->AddTile(tile);
+                            },
+                            SpillStore::kBlockSize, &ctx->grant));
+                      } else {
+                        RETURN_IF_FAIL(ForEachLeafRow(
+                            &ctx->spill_store, lf, ctx, [&](Row&& r) -> Status {
+                              return part->AddRow(std::move(r));
+                            }));
+                      }
+                      w_leaves.DropLeaf(li);
+                    }
+                  }
+                  RETURN_IF_FAIL(part->FlushStagedTiles());
+                  resident_parts[idx] = std::move(part);
+                  return Status::kSuccess;
+                });
+            for (const size_t wi : resident_workers) {
+              release_worker(workers_[wi]);
+            }
+            RETURN_IF_FAIL(flush_st);
+
+            std::vector<PartitionLeafSet> resident_leaves;
+            resident_leaves.reserve(resident_workers.size());
+            for (size_t idx = 0; idx < resident_workers.size(); ++idx) {
+              resident_leaves.emplace_back(&ctx->spill_store);
+            }
+            const size_t fin_lanes = ComputeGrantBoundedFinalizeLanes(
+                ctx, resident_workers.size(), max_part_budget);
+            const Status fin_st =
+                RunParallelScoped(ctx, fin_lanes, [&](size_t lane) -> Status {
+                  for (size_t idx = lane; idx < resident_workers.size();
+                       idx += fin_lanes) {
+                    RETURN_IF_FAIL(
+                        resident_parts[idx]->Finalize(&resident_leaves[idx]));
+                    resident_parts[idx].reset();
+                  }
+                  return Status::kSuccess;
+                });
+            resident_parts.clear();
+            RETURN_IF_FAIL(fin_st);
+            for (auto& r_leaves : resident_leaves) {
+              for (PartitionLeaf& lf : r_leaves.leaves) {
+                if (lf.in_memory || !lf.has_root_bucket ||
+                    lf.root_bucket >= shared_buckets) {
+                  return StatusError(
+                      SC::kCorrupt,
+                      "MA-7 resident flush emitted unbucketed leaf");
+                }
+                const uint32_t b = lf.root_bucket;
+                PartitionLeaf moved = std::move(lf);
                 lf.segment_id = kInvalidSpillSegmentId;
                 bucket_leaves[b].leaves.push_back(std::move(moved));
               }
+              r_leaves.DropAll();
             }
-          }
-          int32_t res_cache_idx = -1;
-          if (total_resident_bytes > 0) {
-            ASSIGN_OR_RETURN(int32_t, adopted_idx,
-                             leaves.AdoptGrantCache(std::move(resident_cache)));
-            res_cache_idx = adopted_idx;
           }
           for (size_t b = 0; b < shared_buckets; ++b) {
-            if (!resident_buckets[b].empty()) {
-              PartitionLeaf lf;
-              lf.in_memory = true;
-              lf.row_count = resident_buckets[b].size();
-              lf.estimated_bytes = resident_bytes[b];
-              lf.memory_rows = std::move(resident_buckets[b]);
-              lf.root_bucket = static_cast<uint32_t>(b);
-              lf.has_root_bucket = true;
-              lf.producer_id = static_cast<uint32_t>(workers_.size() + 1);
-              lf.root_fanout_bits =
-                  static_cast<uint8_t>(shared_root_fanout_bits_);
-              lf.cache_index = res_cache_idx;
-              bucket_leaves[b].leaves.push_back(std::move(lf));
-            }
             for (PartitionLeaf& lf : bucket_leaves[b].leaves) {
               leaves.leaves.push_back(std::move(lf));
             }
             bucket_leaves[b].leaves.clear();
           }
-          if (res_cache_idx < 0) {
-            resident_cache.ReleaseAll();
-          }
           workers_.clear();
           combined_worker_leaves_.clear();
         } else {
-          constexpr size_t kMaxShards = 16;
-          size_t max_shards = std::min(kMaxShards, active_indices.size());
+          const size_t dop =
+              std::max<size_t>(1, ParallelWorkerCount(active_indices.size()));
+          const size_t tasks = std::min(active_indices.size(), dop);
+          size_t max_shards =
+              std::min(active_indices.size(), std::max<size_t>(2, dop));
           if (budget_bytes_ > 0) {
             const size_t min_shard_span =
                 std::max<size_t>(size_t{32} << 10, SpillStore::kBlockSize);
@@ -29085,9 +29162,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               std::bit_floor(std::max<size_t>(2, max_shards));
           // Reserve all scatter buffers before publishing anything. A fixed
           // array includes the Row headers, so only their payloads consume
-          // the remaining space. Leave room for the partition writers.
+          // the remaining space. Leave room for the partition writers. Under
+          // SpillRequested(), cap each batch tightly instead of serializing.
           struct ShardBatch {
-            std::array<Row, 64> rows;
+            std::array<Row, 32> rows;
             size_t count{};
             size_t bytes{};
           };
@@ -29101,14 +29179,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           const size_t available =
               budget_bytes_ ? budget_bytes_ - std::min(budget_bytes_, resident)
                             : SIZE_MAX;
+          const size_t batch_cap =
+              ctx->grant.SpillRequested()
+                  ? std::min<size_t>(size_t{8} << 10, SpillStore::kBlockSize)
+                  : SpillStore::kBlockSize;
           const size_t batch_bytes =
-              std::min(SpillStore::kBlockSize,
-                       available / 4 / active_indices.size() / num_shards);
+              std::min(batch_cap, available / 4 / tasks / num_shards);
           QueryMemoryGrant::LocalBatchCache scatter(&ctx->grant, 0);
           const bool buffered =
               batch_bytes > sizeof(ShardBatch) &&
-              !ctx->grant.SpillRequested() &&
-              scatter.Reserve(batch_bytes * num_shards * active_indices.size());
+              scatter.Reserve(batch_bytes * num_shards * tasks);
           if (buffered) {
             ProcessMemoryBudget::Global().RecordOperatorPeakBytes(
                 SaturatingAddBytes(resident, scatter.HeldBytes()));
@@ -29125,7 +29205,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
 
           std::vector<std::unique_ptr<RecursivePartitioner>> shard_parts(
               num_shards);
-          std::array<std::mutex, kMaxShards> shard_mu;
+          std::vector<std::unique_ptr<std::mutex>> shard_mu;
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                shard_mu.reserve(num_shards);
+                for (size_t s = 0; s < num_shards; ++s) {
+                  shard_mu.push_back(std::make_unique<std::mutex>());
+                }
+                return Status::kSuccess;
+              },
+              "group agg scatter shard mutex out of memory",
+              SC::kMemoryLimitExceeded));
           for (size_t s = 0; s < num_shards; ++s) {
             RecursivePartitioner::Options sopts;
             sopts.spill_store = &ctx->spill_store;
@@ -29136,17 +29226,26 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 std::make_unique<RecursivePartitioner>(sopts, shard_hash_fn);
           }
 
-          // Without a reservation, a single producer feeds the existing
-          // grant-aware partition writers directly. No per-row lock is needed.
-          const size_t tasks = buffered ? active_indices.size() : 1;
+          // Scatter across `tasks` workers even when buffering cannot be
+          // reserved, taking the per-shard lock directly on AddRow so reading,
+          // decoding, hashing and partial-state packing still stay parallel.
           const Status scatter_st =
               RunParallelScoped(ctx, tasks, [&](size_t task) -> Status {
-                std::vector<ShardBatch> batches(buffered ? num_shards : 0);
+                std::vector<ShardBatch> batches;
+                if (buffered) {
+                  RETURN_IF_FAIL(RunAllocSafe(
+                      [&]() -> Status {
+                        batches.resize(num_shards);
+                        return Status::kSuccess;
+                      },
+                      "group agg scatter batch out of memory",
+                      SC::kMemoryLimitExceeded));
+                }
                 auto flush_shard = [&](size_t s,
                                        Row* oversized = nullptr) -> Status {
                   auto& batch = batches[s];
                   if (!batch.count && !oversized) return Status::kSuccess;
-                  std::scoped_lock lock(shard_mu[s]);
+                  std::scoped_lock lock(*shard_mu[s]);
                   for (size_t i = 0; i < batch.count; ++i) {
                     Row& row = batch.rows[i];
                     RETURN_IF_FAIL(shard_parts[s]->AddRow(std::move(row)));
@@ -29161,8 +29260,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 auto route_row = [&](Row&& packed) -> Status {
                   const size_t s = static_cast<size_t>(shard_hash_fn(packed)) &
                                    (num_shards - 1);
-                  if (!buffered)
+                  if (!buffered) {
+                    if (tasks > 1) {
+                      std::scoped_lock lock(*shard_mu[s]);
+                      return shard_parts[s]->AddRow(std::move(packed));
+                    }
                     return shard_parts[s]->AddRow(std::move(packed));
+                  }
                   auto& batch = batches[s];
                   const size_t payload =
                       EstimateRowMemoryBytes(packed) - sizeof(Row);
@@ -29179,37 +29283,51 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 for (size_t idx = task; idx < active_indices.size();
                      idx += tasks) {
                   const size_t wi = active_indices[idx];
-                  auto& w = workers_[wi];
-                  if (w->compact_active_ && w->compact_ != nullptr &&
-                      !w->compact_->Empty()) {
+                  OocGroupAggSink* sw = workers_[wi].get();
+                  const ScopeExit cleanup_sw([&]() noexcept {
+                    sw->ResetInt64KeyIndex();
+                    sw->compact_.reset();
+                    sw->compact_active_ = false;
+                    sw->agg_table_.reset();
+                    sw->partitioner_.reset();
+                    sw->ResetAllMemBytes();
+                    if (wi < combined_worker_leaves_.size() &&
+                        combined_worker_leaves_[wi].has_value()) {
+                      combined_worker_leaves_[wi].reset();
+                    }
+                    if (sw->grant_cache_.has_value()) {
+                      sw->grant_cache_->ReleaseAll();
+                    }
+                  });
+                  if (sw->compact_active_ && sw->compact_ != nullptr &&
+                      !sw->compact_->Empty()) {
                     std::string blob;
-                    for (size_t g = 0; g < w->compact_->Size(); ++g) {
+                    for (size_t g = 0; g < sw->compact_->Size(); ++g) {
                       if ((g & 4095U) == 0) {
+                        RETURN_IF_FAIL(CheckOocCancel(ctx));
+                      }
+                      ASSIGN_OR_RETURN(Row, packed,
+                                       sw->compact_->PackGroupPartial(
+                                           g, aggregates_, &blob));
+                      RETURN_IF_FAIL(route_row(std::move(packed)));
+                    }
+                    sw->compact_->Reset();
+                  } else if (sw->agg_table_ != nullptr &&
+                             !sw->agg_table_->empty()) {
+                    std::string blob;
+                    for (size_t g = sw->flushed_groups_;
+                         g < sw->agg_table_->size(); ++g) {
+                      if (((g - sw->flushed_groups_) & 4095U) == 0) {
                         RETURN_IF_FAIL(CheckOocCancel(ctx));
                       }
                       ASSIGN_OR_RETURN(
                           Row, packed,
-                          w->compact_->PackGroupPartial(g, aggregates_, &blob));
+                          PackAggTableGroup(sw->agg_table_.get(), g,
+                                            aggregates_, &blob));
                       RETURN_IF_FAIL(route_row(std::move(packed)));
                     }
-                    w->compact_->Reset();
-                  } else if (w->agg_table_ != nullptr &&
-                             !w->agg_table_->empty()) {
-                    std::string blob;
-                    for (size_t g = w->flushed_groups_;
-                         g < w->agg_table_->size(); ++g) {
-                      if (((g - w->flushed_groups_) & 4095U) == 0) {
-                        RETURN_IF_FAIL(CheckOocCancel(ctx));
-                      }
-                      ASSIGN_OR_RETURN(Row, packed,
-                                       PackAggTableGroup(w->agg_table_.get(), g,
-                                                         aggregates_, &blob));
-                      RETURN_IF_FAIL(route_row(std::move(packed)));
-                    }
-                    w->agg_table_.reset();
+                    sw->agg_table_.reset();
                   }
-                  w->ResetInt64KeyIndex();
-                  w->ResetAllMemBytes();
 
                   auto drain_leaves =
                       [&](PartitionLeafSet* w_leaves) -> Status {
@@ -29232,17 +29350,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                       combined_worker_leaves_[wi].has_value()) {
                     RETURN_IF_FAIL(drain_leaves(&*combined_worker_leaves_[wi]));
                     combined_worker_leaves_[wi].reset();
-                  } else if (w->partitioner_ != nullptr) {
+                  } else if (sw->partitioner_ != nullptr) {
                     PartitionLeafSet w_leaves;
-                    RETURN_IF_FAIL(w->partitioner_->Finalize(&w_leaves));
-                    RETURN_IF_FAIL(w->partition_key_status_);
-                    w->partitioner_.reset();
+                    RETURN_IF_FAIL(sw->partitioner_->Finalize(&w_leaves));
+                    RETURN_IF_FAIL(sw->partition_key_status_);
+                    sw->partitioner_.reset();
                     RETURN_IF_FAIL(drain_leaves(&w_leaves));
                   }
-                  if (w->grant_cache_.has_value()) {
-                    w->grant_cache_->ReleaseAll();
-                  }
-                  w.reset();
                 }
                 for (size_t s = 0; s < batches.size(); ++s)
                   RETURN_IF_FAIL(flush_shard(s));
@@ -29258,10 +29372,19 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           for (size_t s = 0; s < num_shards; ++s) {
             shard_leaves.emplace_back(&ctx->spill_store);
           }
+          const size_t grant_op = ctx->grant.OperatorBudgetBytes();
+          const size_t eff_shard_budget =
+              (shard_budget == 0 || (grant_op > 0 && grant_op < shard_budget))
+                  ? grant_op
+                  : shard_budget;
+          const size_t fin_lanes = ComputeGrantBoundedFinalizeLanes(
+              ctx, num_shards, eff_shard_budget);
           RETURN_IF_FAIL(
-              RunParallelScoped(ctx, num_shards, [&](size_t s) -> Status {
-                RETURN_IF_FAIL(shard_parts[s]->Finalize(&shard_leaves[s]));
-                shard_parts[s].reset();
+              RunParallelScoped(ctx, fin_lanes, [&](size_t lane) -> Status {
+                for (size_t s = lane; s < num_shards; s += fin_lanes) {
+                  RETURN_IF_FAIL(shard_parts[s]->Finalize(&shard_leaves[s]));
+                  shard_parts[s].reset();
+                }
                 return Status::kSuccess;
               }));
           for (size_t s = 0; s < num_shards; ++s) {
