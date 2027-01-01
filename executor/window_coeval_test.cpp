@@ -2896,7 +2896,7 @@ TEST_F(ParallelPartitionWindowTest, OrderDependentOrImpureWindowsStaySerial) {
   EXPECT_TRUE(make_sink(plain, false, false)->SupportsParallelConsume());
   EXPECT_FALSE(make_sink(plain, true, false)->SupportsParallelConsume());
   EXPECT_FALSE(make_sink(plain, false, true)->SupportsParallelConsume());
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       make_sink(unpartitioned, false, false)->SupportsParallelConsume());
   EXPECT_FALSE(
       make_sink(volatile_key, false, false)->SupportsParallelConsume());
@@ -3213,6 +3213,59 @@ TEST_F(WindowPartitionSpillTest,
     EXPECT_EQ(run->rows, reference.rows);
     EXPECT_EQ(run->used_after, 0U);
     EXPECT_EQ(run->consumers_after, 0U);
+  }
+}
+
+TEST_F(ParallelPartitionWindowTest,
+       UnpartitionedWindowParallelConsumeMatchesSerialAndSpill) {
+  auto make_global = [](const std::string& fn, const std::string& arg,
+                        bool ordered, bool ascending = true,
+                        bool nulls_first = false) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = fn;
+    if (!arg.empty()) w->args = {ColumnValueExp(arg)};
+    if (ordered) {
+      w->order_by = {WindowOrderTerm{.expression = ColumnValueExp("g"),
+                                     .ascending = ascending,
+                                     .nulls_first = nulls_first}};
+    }
+    return w;
+  };
+  const std::vector<NamedExpression> global_outputs{
+      {"rk", make_global("RANK", "", true, true, true)},
+      {"dr", make_global("DENSE_RANK", "", true, false, false)},
+      {"sum_all", make_global("SUM", "v", false)},
+      {"sum_run", make_global("SUM", "v", true, true, true)},
+      {"part_sum", MakePartitionWindow("SUM", "v", "g", false, std::nullopt)},
+  };
+  const Schema global_out =
+      input_schema_ + Schema("", {Column("rk", ValueType::kInt64),
+                                  Column("dr", ValueType::kInt64),
+                                  Column("sum_all", ValueType::kInt64),
+                                  Column("sum_run", ValueType::kInt64),
+                                  Column("part_sum", ValueType::kInt64)});
+
+  for (const size_t row_count : {size_t{0}, size_t{1}, size_t{1500}}) {
+    const std::vector<Row> rows = MakeRows(row_count);
+    for (const size_t budget : {size_t{64} << 20, size_t{64} << 10}) {
+      ASSIGN_OR_ASSERT_FAIL(
+          WindowWorkersRun, serial,
+          RunWindowSinkWorkers(*context_, input_schema_, global_out,
+                               global_outputs, rows, 1, budget));
+      ASSIGN_OR_ASSERT_FAIL(
+          WindowWorkersRun, parallel,
+          RunWindowSinkWorkers(*context_, input_schema_, global_out,
+                               global_outputs, rows, 4, budget));
+
+      EXPECT_TRUE(serial.parallel_consume);
+      EXPECT_TRUE(parallel.parallel_consume);
+      EXPECT_EQ(parallel.tuple_partitions, 0U);
+      EXPECT_EQ(parallel.rows, serial.rows);
+      EXPECT_EQ(serial.used_after, 0U);
+      EXPECT_EQ(serial.consumers_after, 0U);
+      EXPECT_EQ(parallel.used_after, 0U);
+      EXPECT_EQ(parallel.consumers_after, 0U);
+    }
   }
 }
 

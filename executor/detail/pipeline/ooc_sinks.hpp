@@ -2746,8 +2746,9 @@ class OocWindowSink final : public PipelineSink {
   std::unique_ptr<RankingTopKState> topk_state_;
   std::vector<std::unique_ptr<RankingTopKWorker>> topk_workers_;
   bool parallel_topk_mode_{false};
-  // Per-worker tuple buffers of a parallel general PARTITION BY window;
-  // `parallel_buffered_bytes_` is their total, updated once per tile.
+  // Per-worker tuple buffers of a parallel general window (partitioned or
+  // unpartitioned); `parallel_buffered_bytes_` is their total, updated once
+  // per tile.
   std::vector<std::unique_ptr<WindowConsumeWorker>> window_workers_;
   bool parallel_window_mode_{false};
   std::atomic<size_t> parallel_buffered_bytes_{0};

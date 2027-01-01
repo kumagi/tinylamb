@@ -9464,11 +9464,14 @@ bool OocWindowSink::SupportsParallelConsume() const noexcept {
 
 bool OocWindowSink::SupportsParallelPartitionConsume() const noexcept {
   // Workers only append raw input tuples; window values are computed after
-  // Combine. Arrival order across workers is arbitrary, so a consumer that
-  // relies on input order, or input clustered by partition, stays serial.
-  // A worker that leaves the tuple path evaluates computed PARTITION BY /
-  // ORDER BY keys on its own thread, so those must be pure (no subquery
-  // needs the caller's evaluation context).
+  // Combine. Both partitioned and unpartitioned windows are eligible because
+  // unpartitioned windows leave `partition_spill_ok_` false (spilling to
+  // `ExternalSorter` via `CombineWindowWorkers`) and finalize after `Combine`
+  // via `TryFinalizeTupleWindow` or the OOC sorter chain. Arrival order across
+  // workers is arbitrary, so a consumer that relies on input order, or input
+  // clustered by partition, stays serial. A worker that leaves the tuple path
+  // evaluates computed PARTITION BY / ORDER BY keys on its own thread, so
+  // those must be pure (no subquery needs the caller's evaluation context).
   if (preserve_input_order_ || input_partition_ordered_ ||
       ranking_limit_.has_value() || outputs_.empty() ||
       !ooc::TupleRowLayout::CanRepresent(input_schema_)) {
@@ -9485,8 +9488,7 @@ bool OocWindowSink::SupportsParallelPartitionConsume() const noexcept {
         return false;
       }
       const auto& call = item.expression->AsWindowFunctionCallExpression();
-      if (call.partition_by.empty() ||
-          !std::ranges::all_of(call.partition_by, pure_key) ||
+      if (!std::ranges::all_of(call.partition_by, pure_key) ||
           !std::ranges::all_of(call.order_by, [&](const WindowOrderTerm& t) {
             return pure_key(t.expression);
           })) {
