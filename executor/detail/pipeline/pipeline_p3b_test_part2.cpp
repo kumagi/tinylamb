@@ -39313,5 +39313,181 @@ TEST(PipelineP3bTest,
   }
 }
 
+TEST(PipelineP3bTest,
+     GroupAggExec06CompactStateSourceRetryPreservesGroupsAndPublishesCount) {
+  class InjectOnceHavingExpr final : public ExpressionBase {
+   public:
+    InjectOnceHavingExpr(std::shared_ptr<std::atomic<size_t>> remaining_fails,
+                         StatusCode fail_code)
+        : remaining_fails_(std::move(remaining_fails)), fail_code_(fail_code) {}
+
+    [[nodiscard]] TypeTag NodeKind() const override {
+      return TypeTag::kInvalid;
+    }
+    [[nodiscard]] Value Evaluate(const Row& /*row*/,
+                                 const Schema& /*schema*/) const override {
+      return Value(true);
+    }
+    [[nodiscard]] StatusOr<Value> TryEvaluate(
+        const Row& /*row*/, const Schema& /*schema*/) const override {
+      size_t cur = remaining_fails_->load(std::memory_order_relaxed);
+      while (cur > 0) {
+        if (remaining_fails_->compare_exchange_weak(
+                cur, cur - 1, std::memory_order_acq_rel)) {
+          return StatusError(fail_code_, "injected HAVING error");
+        }
+      }
+      return Value(true);
+    }
+    [[nodiscard]] std::string ToString() const override {
+      return "inject_once_having";
+    }
+    void Dump(std::ostream& o) const override { o << ToString(); }
+
+   private:
+    std::shared_ptr<std::atomic<size_t>> remaining_fails_;
+    StatusCode fail_code_;
+  };
+
+  constexpr size_t kWorkers = 4;
+  constexpr int64_t kGroups = 6000;
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("k", ValueType::kInt64), Column("sv", ValueType::kInt64)});
+  const TestKnobsGuard knobs(size_t{2} << 20, /*always_spill=*/false);
+  QueryMemoryCoordinator coord(nullptr);
+
+  std::vector<std::string> expect_rows;
+  for (int64_t g = 0; g < kGroups; ++g) {
+    if (4 * g + 6 > 10000) {
+      expect_rows.push_back(Row({Value(g), Value(4 * g + 6)}).ToString());
+    }
+  }
+  std::ranges::sort(expect_rows);
+
+  for (int mode = 0; mode < 5; ++mode) {
+    SCOPED_TRACE(mode);
+    const bool parallel = (mode == 2 || mode == 3);
+    const bool has_limit = (mode == 1);
+    const bool drop_all = (mode == 4);
+    const StatusCode inject_code = mode == 3 ? StatusCode::kQueryCanceled
+                                             : StatusCode::kMemoryLimitExceeded;
+    auto remaining_fails = std::make_shared<std::atomic<size_t>>(1);
+    const int64_t threshold = drop_all ? 1000000 : 10000;
+    const Expression having = BinaryExpressionExp(
+        std::make_shared<InjectOnceHavingExpr>(remaining_fails, inject_code),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp("sv"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(threshold))));
+
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{8} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+    OocGroupAggSink sink(
+        schema, {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        out_schema);
+    sink.SetHavingPredicate(having);
+    if (has_limit) sink.SetOutputLimit(25);
+    ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+    for (size_t w = 0; w < kWorkers; ++w) {
+      DataChunk chunk(schema, 1024);
+      for (int64_t g = 0; g < kGroups; ++g) {
+        chunk.Append(Row({Value(g), Value(g + static_cast<int64_t>(w))}));
+        if (chunk.Size() >= 1024) {
+          ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, w, chunk));
+          chunk.Reset(schema, 1024);
+        }
+      }
+      if (chunk.Size() > 0) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, w, chunk));
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_TRUE(sink.HasDeferredGroupCount());
+    ASSERT_EQ(src->SupportsParallelPull(), !has_limit);
+
+    std::vector<std::string> got_rows;
+    bool saw_injected = false;
+    if (parallel) {
+      ASSERT_SUCCESS(src->OpenParallel(&ctx, kWorkers));
+      std::vector<TileArena> arenas;
+      arenas.reserve(kWorkers);
+      for (size_t w = 0; w < kWorkers; ++w) {
+        arenas.push_back(MakePipelineWireArena());
+      }
+      std::vector<bool> done(kWorkers, false);
+      size_t active = kWorkers;
+      while (active > 0) {
+        for (size_t w = 0; w < kWorkers; ++w) {
+          if (done[w]) continue;
+          TileView tile;
+          const StatusOr<bool> res =
+              src->NextTileParallel(&ctx, w, arenas[w], &tile, 1024);
+          if (!res.HasValue()) {
+            ASSERT_FALSE(saw_injected);
+            ASSERT_EQ(res.GetStatus().GetCode(), inject_code);
+            saw_injected = true;
+            continue;
+          }
+          if (!res.Value()) {
+            done[w] = true;
+            --active;
+            arenas[w].ReleaseAll();
+            continue;
+          }
+          for (uint32_t r = 0; r < tile.Size(); ++r) {
+            got_rows.push_back(tile.RowAt(r).ToString());
+          }
+          arenas[w].Reset();
+        }
+      }
+    } else {
+      ASSERT_SUCCESS(src->Open(&ctx));
+      TileArena arena = MakePipelineWireArena();
+      for (;;) {
+        TileView tile;
+        const StatusOr<bool> res = src->NextTile(&ctx, arena, &tile, 1024);
+        if (!res.HasValue()) {
+          ASSERT_FALSE(saw_injected);
+          ASSERT_EQ(res.GetStatus().GetCode(), inject_code);
+          saw_injected = true;
+          continue;
+        }
+        if (!res.Value()) break;
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          got_rows.push_back(tile.RowAt(r).ToString());
+        }
+        arena.Reset();
+      }
+      arena.ReleaseAll();
+    }
+    src.reset();
+
+    EXPECT_TRUE(saw_injected);
+    EXPECT_EQ(remaining_fails->load(), 0U);
+    std::ranges::sort(got_rows);
+    if (mode == 3) {
+      EXPECT_EQ(got_rows, expect_rows);
+      EXPECT_TRUE(sink.HasDeferredGroupCount());
+    } else if (has_limit) {
+      EXPECT_EQ(got_rows.size(), 25U);
+      EXPECT_EQ(sink.OutputGroupsSnapshot(), 25U);
+    } else if (drop_all) {
+      EXPECT_TRUE(got_rows.empty());
+      EXPECT_EQ(sink.OutputGroupsSnapshot(), 0U);
+    } else {
+      EXPECT_EQ(got_rows, expect_rows);
+      EXPECT_FALSE(sink.HasDeferredGroupCount());
+      EXPECT_EQ(sink.OutputGroupsSnapshot(), expect_rows.size());
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
