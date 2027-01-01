@@ -1,9 +1,11 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
@@ -4297,6 +4299,47 @@ void EnsureScalarPlan(std::unique_ptr<ScalarPredicatePlan>* slot,
     slot->reset();
   }
 }
+// Returns true if `src` can reach an unbound `OnDemand` DeferredPipelineSource
+// (whose Open triggers `ctx->publish_stage` -> `ExecuteBlockingStages`), so an
+// enclosing `OocLazyCrossJoinSource` must stay serial rather than invoke
+// `publish_stage` from a `RunParallelTasks` worker. Fails closed at depth 16
+// and for non-parallel `OocCrossJoinProbeSource` (whose `left_` is private and
+// whose `SupportsParallelPull()` already requires
+// `left_->SupportsParallelPull`).
+template <typename LazyFn>
+bool SourceReachesUnboundOnDemand(const PipelineSource* src,
+                                  const LazyFn& on_lazy,
+                                  size_t depth = 0) noexcept {
+  if (src == nullptr) return false;
+  if (depth >= 16) return true;
+  if (const auto* def = dynamic_cast<const DeferredPipelineSource*>(src);
+      def != nullptr) {
+    return def->OnDemand() && def->Bound() == nullptr;
+  }
+  if (const auto* lazy = dynamic_cast<const OocLazyCrossJoinSource*>(src);
+      lazy != nullptr) {
+    return on_lazy(lazy, depth + 1);
+  }
+  if (const auto* probe = dynamic_cast<const OocAdaptiveHashProbeSource*>(src);
+      probe != nullptr) {
+    return SourceReachesUnboundOnDemand(probe->ProbeInput(), on_lazy,
+                                        depth + 1);
+  }
+  if (const auto* concat = dynamic_cast<const OocConcatSource*>(src);
+      concat != nullptr) {
+    for (const auto& in : concat->Inputs()) {
+      if (SourceReachesUnboundOnDemand(in.source.get(), on_lazy, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (const auto* cprobe = dynamic_cast<const OocCrossJoinProbeSource*>(src);
+      cprobe != nullptr) {
+    return !cprobe->SupportsParallelPull();
+  }
+  return false;
+}
 }  // namespace
 
 struct OocScalarCrossState {
@@ -4327,6 +4370,21 @@ struct OocScalarCrossState {
   std::optional<size_t> last_multi_worker;
   bool use_multi_worker_pull{false};
   size_t multi_worker_id_for_pull{0};
+
+  struct ParallelSingleProbe {
+    std::condition_variable cv;
+    std::vector<OpVec> worker_ops;
+    std::atomic<size_t> next_slot{0};
+    std::atomic<bool> stop{false};
+    size_t slot_count{0};
+    size_t active_helpers{0};
+    uint8_t seen{0};
+    Row captured;
+    size_t captured_bytes{0};
+    Status error{Status::kSuccess};
+    bool initialized{false};
+  };
+  std::unique_ptr<ParallelSingleProbe> parallel_probe;
 };
 
 void OocCrossJoinContext::BindResidual(Expression predicate) {
@@ -5336,11 +5394,19 @@ void OocLazyCrossJoinSource::ResetState(PipelineContext* ctx) {
 }
 
 bool OocLazyCrossJoinSource::CanParallelLeftSingle() const noexcept {
+  struct LazyVisitor {
+    bool operator()(const OocLazyCrossJoinSource* l, size_t d) const noexcept {
+      return SourceReachesUnboundOnDemand(l->left_.source.get(), *this, d) ||
+             SourceReachesUnboundOnDemand(l->right_.source.get(), *this, d);
+    }
+  };
   if (cross_ctx_ == nullptr || AlwaysSpill() ||
       IsRightOuter(cross_ctx_->kind) ||
       !CanUseScalarFastPath(*cross_ctx_, /*scalar_is_left=*/false) ||
       left_.source == nullptr || right_.source == nullptr ||
-      !left_.source->SupportsParallelPull()) {
+      !left_.source->SupportsParallelPull() ||
+      SourceReachesUnboundOnDemand(left_.source.get(), LazyVisitor{}) ||
+      SourceReachesUnboundOnDemand(right_.source.get(), LazyVisitor{})) {
     return false;
   }
   if (!IsConstantPredicate(cross_ctx_->residual) && !StageEvalEnabled()) {
@@ -5360,7 +5426,7 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
   if (state == SingleBroadcastState::kError) {
     return single_broadcast_error_;
   }
-  std::scoped_lock lk(single_broadcast_mu_);
+  std::unique_lock lk(single_broadcast_mu_);
   state = single_broadcast_state_.load(std::memory_order_relaxed);
   if (state == SingleBroadcastState::kReady) {
     return Status::kSuccess;
@@ -5380,6 +5446,270 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
                                   std::memory_order_release);
     return st;
   };
+  if (scalar_state_ != nullptr && strict_single) {
+    if (scalar_state_->parallel_probe == nullptr && !right_opened_ &&
+        ctx != nullptr && ctx->permitted_dop > 1 && right_.source != nullptr &&
+        right_.source->SupportsParallelPull() &&
+        std::ranges::all_of(right_.operators, [](const auto& op) {
+          return op != nullptr && op->IsParallelSafe() &&
+                 !op->MaxInputDemand().has_value();
+        })) {
+      constexpr size_t kMinRowsPerRightWorker = 1024;
+      const auto est = right_.source->EstimatedRowCount();
+      if (!est.has_value() || *est > kMinRowsPerRightWorker) {
+        size_t limit = std::min(ctx->permitted_dop,
+                                ParallelWorkerCount(ctx->permitted_dop));
+        if (parallel_left_single_) {
+          limit =
+              std::min(limit, std::max<size_t>(1, parallel_workers_.size()));
+        }
+        if (est.has_value() && *est > 0) {
+          const uint64_t row_workers = *est / kMinRowsPerRightWorker +
+                                       (*est % kMinRowsPerRightWorker != 0);
+          limit = static_cast<size_t>(std::min<uint64_t>(limit, row_workers));
+        }
+        if (const auto max_w = right_.source->MaxParallelWorkers(ctx);
+            max_w.has_value()) {
+          limit = std::min(limit, std::max<size_t>(1, *max_w));
+        }
+        size_t right_dop = 1;
+        if (limit > 1) {
+          constexpr size_t kMinRightWorkerBytes = size_t{64} << 10;
+          size_t budget = ctx->OperatorBudgetBytes();
+          if (const size_t granted = ctx->grant.GrantedBytes(); granted > 0) {
+            const size_t used = ctx->grant.UsedBytes();
+            const size_t headroom = granted > used ? (granted - used) : 0;
+            budget = std::min(budget, headroom);
+          }
+          if (ctx->grant.Unlimited()) {
+            right_dop = limit;
+          } else if (budget > 0) {
+            const size_t eff = QueryMemoryGrant::ComputeEffectiveDop(
+                limit, budget, kMinRightWorkerBytes);
+            right_dop = std::min(limit, std::max<size_t>(1, eff));
+          }
+        }
+        if (right_dop > 1) {
+          std::unique_ptr<OocScalarCrossState::ParallelSingleProbe> probe;
+          bool opened_parallel = false;
+          ScopeExit release_on_fail([&]() {
+            if (opened_parallel) {
+              for (size_t s = 0; s < right_dop; ++s) {
+                right_.source->ReleaseParallelWorker(s);
+              }
+            }
+          });
+          const Status init_st = RunExceptionSafe(
+              [&]() -> Status {
+                probe = std::make_unique<
+                    OocScalarCrossState::ParallelSingleProbe>();
+                probe->slot_count = right_dop;
+                probe->worker_ops.resize(right_dop);
+                for (size_t w = 0; w < right_dop; ++w) {
+                  probe->worker_ops[w].reserve(right_.operators.size());
+                }
+                right_opened_ = true;
+                RETURN_IF_FAIL(right_.source->OpenParallel(ctx, right_dop));
+                opened_parallel = true;
+                for (const auto& op : right_.operators) {
+                  bool opened_shared = false;
+                  for (size_t w = 0; w < right_dop; ++w) {
+                    if (auto cloned = op->CloneForWorker(); cloned != nullptr) {
+                      std::shared_ptr<PipelineOperator> sc(std::move(cloned));
+                      RETURN_IF_FAIL(sc->Open(ctx));
+                      probe->worker_ops[w].push_back(std::move(sc));
+                    } else {
+                      if (!opened_shared) {
+                        RETURN_IF_FAIL(op->Open(ctx));
+                        opened_shared = true;
+                      }
+                      probe->worker_ops[w].push_back(op);
+                    }
+                  }
+                }
+                probe->initialized = true;
+                return Status::kSuccess;
+              },
+              "cross join parallel scalar right open failed unexpectedly");
+          if (!init_st.ok()) {
+            return fail(init_st);
+          }
+          opened_parallel = false;
+          scalar_state_->parallel_probe = std::move(probe);
+        }
+      }
+    }
+    if (scalar_state_->parallel_probe != nullptr &&
+        scalar_state_->parallel_probe->initialized) {
+      OocScalarCrossState::ParallelSingleProbe* probe =
+          scalar_state_->parallel_probe.get();
+      auto drain_helper = [&]() {
+        TileArena pull_arena = MakePipelineWireArena();
+        TileView tile;
+        ScopeExit cleanup(
+            [&]() { ResetWireTile(ctx, pull_arena, tile, /*release=*/true); });
+        while (true) {
+          const size_t slot =
+              probe->next_slot.fetch_add(1, std::memory_order_relaxed);
+          if (slot >= probe->slot_count) {
+            break;
+          }
+          bool slot_eof = false;
+          ScopeExit rel_slot(
+              [&]() { right_.source->ReleaseParallelWorker(slot); });
+          while (!slot_eof && !probe->stop.load(std::memory_order_acquire)) {
+            if (const Status cancel_st = CheckOocCancel(ctx); !cancel_st.ok()) {
+              probe->stop.store(true, std::memory_order_release);
+              std::scoped_lock err_lk(single_broadcast_mu_);
+              if (probe->error.ok()) probe->error = cancel_st;
+              break;
+            }
+            ResetWireTile(ctx, pull_arena, tile);
+            const StatusOr<bool> got_or = PullStreamTile(
+                ctx, right_.source.get(), probe->worker_ops[slot], pull_arena,
+                &tile, kDefaultVectorSize, &slot_eof, slot);
+            if (!got_or.HasValue()) {
+              probe->stop.store(true, std::memory_order_release);
+              std::scoped_lock err_lk(single_broadcast_mu_);
+              if (probe->error.ok()) probe->error = got_or.GetStatus();
+              break;
+            }
+            if (!got_or.Value() || tile.Empty()) {
+              continue;
+            }
+            if (tile.Size() > 1) {
+              probe->stop.store(true, std::memory_order_release);
+              std::scoped_lock err_lk(single_broadcast_mu_);
+              if (probe->error.ok()) {
+                probe->error =
+                    InvalidArg("single join matched more than one row");
+              }
+              break;
+            }
+            Row row_copy;
+            const Status row_st = RunAllocSafe(
+                [&]() -> Status {
+                  row_copy = tile.RowAt(0);
+                  return Status::kSuccess;
+                },
+                "cross join single row allocation failed");
+            if (!row_st.ok()) {
+              probe->stop.store(true, std::memory_order_release);
+              std::scoped_lock err_lk(single_broadcast_mu_);
+              if (probe->error.ok()) probe->error = row_st;
+              break;
+            }
+            const size_t row_bytes = EstimateRowMemoryBytes(row_copy);
+            std::scoped_lock row_lk(single_broadcast_mu_);
+            if (probe->stop.load(std::memory_order_relaxed)) {
+              break;
+            }
+            if (probe->seen >= 1) {
+              probe->stop.store(true, std::memory_order_release);
+              if (probe->error.ok()) {
+                probe->error =
+                    InvalidArg("single join matched more than one row");
+              }
+              break;
+            }
+            if (single_grant_cache_.has_value() &&
+                !single_grant_cache_->Reserve(row_bytes)) {
+              probe->stop.store(true, std::memory_order_release);
+              if (probe->error.ok()) {
+                probe->error =
+                    StatusError(StatusCode::kMemoryLimitExceeded,
+                                "cross join single row exceeds operator grant");
+              }
+              break;
+            }
+            probe->captured = std::move(row_copy);
+            probe->captured_bytes = row_bytes;
+            probe->seen = 1;
+          }
+        }
+      };
+      ++probe->active_helpers;
+      lk.unlock();
+      if (parallel_left_single_) {
+        const Status hst = RunExceptionSafe(
+            [&]() {
+              drain_helper();
+              return Status::kSuccess;
+            },
+            "cross join parallel scalar right failed unexpectedly");
+        lk.lock();
+        if (!hst.ok()) {
+          probe->stop.store(true, std::memory_order_release);
+          if (probe->error.ok()) probe->error = hst;
+        }
+      } else {
+        const auto deadline = Transaction::ThreadStatementDeadlineNs();
+        const Status run_st = RunParallelTasks(probe->slot_count, [&](size_t) {
+          Transaction::ScopedThreadStatementDeadline deadline_guard(deadline);
+          ScopedStatementAsyncTierSubmits submits_guard(
+              &ctx->async_tier_submits);
+          jit_detail::ScopedThreadJitCompileSink jit_guard(&ctx->jit_compile_ns,
+                                                           &ctx->jit_compiles);
+          OocQueryScope scope(&ctx->ooc_metrics, &ctx->grant);
+          const Status hst = RunExceptionSafe(
+              [&]() {
+                drain_helper();
+                return Status::kSuccess;
+              },
+              "cross join parallel scalar right failed unexpectedly");
+          if (!hst.ok()) {
+            probe->stop.store(true, std::memory_order_release);
+            std::scoped_lock err_lk(single_broadcast_mu_);
+            if (probe->error.ok()) probe->error = hst;
+          }
+        });
+        lk.lock();
+        if (!run_st.ok() && probe->error.ok()) {
+          probe->error = run_st;
+        }
+      }
+      --probe->active_helpers;
+      if (probe->active_helpers == 0 &&
+          single_broadcast_state_.load(std::memory_order_relaxed) ==
+              SingleBroadcastState::kUnchecked) {
+        const size_t claimed = probe->next_slot.load(std::memory_order_relaxed);
+        for (size_t s = claimed; s < probe->slot_count; ++s) {
+          right_.source->ReleaseParallelWorker(s);
+        }
+        probe->worker_ops.clear();
+        if (!probe->error.ok()) {
+          probe->captured = Row();
+          ReleaseCacheBytes(single_grant_cache_, probe->captured_bytes);
+          const Status err = probe->error;
+          (void)fail(err);
+        } else {
+          right_stream_eof_ = true;
+          right_.source->MarkObservedComplete();
+          for (const auto& op : right_.operators) {
+            if (op != nullptr) op->MarkObservedComplete();
+          }
+          single_right_rows_ = probe->seen;
+          single_right_row_ = std::move(probe->captured);
+          single_right_bytes_ = probe->captured_bytes;
+          probe->captured_bytes = 0;
+          scalar_state_->right_state.store(OocScalarCrossState::kStateReady,
+                                           std::memory_order_release);
+          single_broadcast_state_.store(SingleBroadcastState::kReady,
+                                        std::memory_order_release);
+        }
+        probe->cv.notify_all();
+      } else {
+        probe->cv.wait(lk, [&]() {
+          return single_broadcast_state_.load(std::memory_order_relaxed) !=
+                 SingleBroadcastState::kUnchecked;
+        });
+      }
+      return single_broadcast_state_.load(std::memory_order_relaxed) ==
+                     SingleBroadcastState::kReady
+                 ? Status::kSuccess
+                 : single_broadcast_error_;
+    }
+  }
   if (const Status open_st = EnsureRightOpened(ctx); !open_st.ok()) {
     return fail(open_st);
   }
@@ -5492,6 +5822,16 @@ Status OocLazyCrossJoinSource::Open(PipelineContext* ctx) {
 }
 
 bool OocLazyCrossJoinSource::SupportsParallelPull() const noexcept {
+  struct LazyVisitor {
+    bool operator()(const OocLazyCrossJoinSource* l, size_t d) const noexcept {
+      return SourceReachesUnboundOnDemand(l->left_.source.get(), *this, d) ||
+             SourceReachesUnboundOnDemand(l->right_.source.get(), *this, d);
+    }
+  };
+  if (SourceReachesUnboundOnDemand(left_.source.get(), LazyVisitor{}) ||
+      SourceReachesUnboundOnDemand(right_.source.get(), LazyVisitor{})) {
+    return false;
+  }
   if (CanParallelLeftSingle()) {
     return true;
   }
@@ -5510,6 +5850,16 @@ bool OocLazyCrossJoinSource::SupportsParallelPull() const noexcept {
 
 std::optional<size_t> OocLazyCrossJoinSource::MaxParallelWorkers(
     PipelineContext* ctx) {
+  struct LazyVisitor {
+    bool operator()(const OocLazyCrossJoinSource* l, size_t d) const noexcept {
+      return SourceReachesUnboundOnDemand(l->left_.source.get(), *this, d) ||
+             SourceReachesUnboundOnDemand(l->right_.source.get(), *this, d);
+    }
+  };
+  if (SourceReachesUnboundOnDemand(left_.source.get(), LazyVisitor{}) ||
+      SourceReachesUnboundOnDemand(right_.source.get(), LazyVisitor{})) {
+    return size_t{1};
+  }
   if (CanParallelLeftSingle() && left_.source != nullptr) {
     if (cross_ctx_->kind != JoinKind::kInner) {
       return left_.source->MaxParallelWorkers(ctx);

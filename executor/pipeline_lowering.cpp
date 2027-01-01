@@ -5442,9 +5442,300 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       LoweredStream left_stream;
       RETURN_IF_FAIL(
           lower.Input(&left_stream, compact ? &left_layout : nullptr));
+      const auto join_kind = ins.Join()->kind;
+      const bool is_eager_cross =
+          join_kind == JK::kRightOuter || join_kind == JK::kFullOuter;
+      const size_t right_prod_id = ins.inputs[1].producer;
+      auto is_right_subtree_pure = [&](size_t root) -> bool {
+        size_t cur = root;
+        for (size_t depth = 0; depth < 32 && cur < code.size(); ++depth) {
+          const LambOp& raw = code[cur];
+          if (raw.shared_cte || !raw.regions.empty()) return false;
+          auto inst = frame ? frame->Instantiate(raw) : nullptr;
+          const LambOp& node = inst ? *inst : raw;
+          if (node.ContainsParameterSlots()) return false;
+          switch (node.op) {
+            case HighOp::kScan:
+            case HighOp::kIndexScan:
+            case HighOp::kIndexOnlyScan: {
+              const auto& scan = node.Scan();
+              const Schema& scan_schema = (scan && scan->table)
+                                              ? scan->table->GetSchema()
+                                              : node.schema;
+              const auto eff = (inst || !(scan_schema == node.schema))
+                                   ? node.Evaluation(scan_schema)
+                                   : high.Effects(cur);
+              return eff.CanDiscard(LambEvaluation::Scope::kRow);
+            }
+            case HighOp::kAlias:
+            case HighOp::kFilter:
+            case HighOp::kMap: {
+              if (node.inputs.size() != 1) return false;
+              const size_t src = node.inputs[0].producer;
+              if (src >= code.size()) return false;
+              if (!high.Effects(cur, node, code[src].schema)
+                       .CanDiscard(LambEvaluation::Scope::kRow)) {
+                return false;
+              }
+              cur = src;
+              continue;
+            }
+            case HighOp::kReduce: {
+              if (node.inputs.size() != 1) return false;
+              const size_t src = node.inputs[0].producer;
+              if (src >= code.size()) return false;
+              const auto eff = high.Effects(cur, node, code[src].schema);
+              optional<uint64_t> upper;
+              if (eff.needs_count_bound) {
+                upper = graph->state_plan ? high.Cardinality(src).upper_bound
+                                          : InputRowBound(high, src, ctx.txn_);
+              }
+              if (!eff.CanDiscard(LambEvaluation::Scope::kWholeGroup, upper)) {
+                return false;
+              }
+              cur = src;
+              continue;
+            }
+            default:
+              return false;
+          }
+        }
+        return false;
+      };
+      const bool right_pure = is_right_subtree_pure(right_prod_id);
       LoweredStream right_stream;
-      RETURN_IF_FAIL(
-          lower.Input(&right_stream, compact ? &right_layout : nullptr, 1));
+      const size_t right_req = LambColumnDemand::Count(ins.inputs[1].required);
+      const bool right_narrow = compact && right_req != 0 &&
+                                right_req != ins.inputs[1].required.size();
+      bool lowered_right_stream_agg = false;
+      if (!right_narrow) {
+        // A grouped StreamAggregate on the RHS (e.g., constant-filtered
+        // scalar subquery `GROUP BY k`) would otherwise embed serial
+        // `OocStreamGroupAggSource` inside `OocLazyCrossJoinSource`. Lower it
+        // via `OocGroupAggSink` + `BreakWithSink` so its scan runs in parallel
+        // (deferring `OnDemand` when `!right_pure` to preserve empty-left
+        // error suppression).
+        vector<size_t> wrappers;
+        size_t cur = right_prod_id;
+        while (cur < code.size() && wrappers.size() < 8) {
+          const LambOp& raw = code[cur];
+          if (raw.shared_cte || !raw.regions.empty() ||
+              raw.inputs.size() != 1) {
+            break;
+          }
+          if (raw.op == HighOp::kAlias || raw.op == HighOp::kMap ||
+              (raw.op == HighOp::kFilter && !raw.reduced_filter &&
+               !raw.predicate_enforced)) {
+            wrappers.push_back(cur);
+            cur = raw.inputs[0].producer;
+            continue;
+          }
+          break;
+        }
+        if (cur < code.size()) {
+          const size_t agg_id = cur;
+          const LambOp& raw_agg = code[agg_id];
+          auto agg_inst = frame ? frame->Instantiate(raw_agg) : nullptr;
+          const LambOp& agg = agg_inst ? *agg_inst : raw_agg;
+          const auto reduce =
+              agg.op == HighOp::kReduce ? agg.Reduction() : nullptr;
+          const bool agg_eligible =
+              reduce && reduce->spec && reduce->bindings &&
+              reduce->bindings->states.size() == reduce->transitions.size() &&
+              reduce->spec->stream_aggregate && !reduce->spec->groups.empty() &&
+              reduce->finalizers.empty() && !raw_agg.shared_cte &&
+              raw_agg.regions.empty() && agg.inputs.size() == 1;
+          if (agg_eligible && agg.inputs.front().producer < code.size()) {
+            const size_t agg_in_id = agg.inputs.front().producer;
+            const auto& in_card = high.Cardinality(agg_in_id);
+            const bool singleton_reduce =
+                in_card.upper_bound.has_value() && *in_card.upper_bound <= 1;
+            vector<Expression> agg_owners;
+            agg_owners.reserve(reduce->transitions.size());
+            bool owners_ok = !singleton_reduce;
+            for (const auto& transition : reduce->transitions) {
+              if (transition.state !=
+                      LambValue::State(
+                          agg_id,
+                          reduce->bindings->states[agg_owners.size()]) ||
+                  !transition.aggregate ||
+                  transition.aggregate->Type() != TT::kAggregateExp ||
+                  transition.aggregate->AsAggregateExpression()
+                      .HasInnerGroupBy()) {
+                owners_ok = false;
+                break;
+              }
+              agg_owners.push_back(transition.aggregate);
+            }
+            if (owners_ok) {
+              const auto& spec = *reduce->spec;
+              LoweredStream agg_stream;
+              vector<size_t> input_slots;
+              LowerCtx agg_lower = lower;
+              agg_lower.consumer = &agg;
+              RETURN_IF_FAIL(agg_lower.Input(&agg_stream, &input_slots));
+              auto* ptss =
+                  Dyn<ParallelTableScanSource>(agg_stream.source.get());
+              if (ptss != nullptr &&
+                  AreOperatorsRescannable(agg_stream.operators)) {
+                ConfigureState(
+                    *graph,
+                    std::static_pointer_cast<ParallelTableScanSource>(
+                        agg_stream.source),
+                    [](auto& scan) { scan.SetCapturePositions(false); });
+              }
+              auto group_key_exprs = ExtractGroupKeyExprs(spec.groups);
+              const Schema& agg_schema = agg.schema;
+              vector<size_t> unique_group_slots;
+              vector<optional<size_t>> unique_agg_slots;
+              if (TryBuildUniqueReduceSlots(
+                      agg, code, agg_in_id, spec, group_key_exprs, agg_owners,
+                      agg_stream.schema, agg_schema, &unique_group_slots,
+                      &unique_agg_slots)) {
+                agg_stream.operators.push_back(MakeState<UniqueReduceOp>(
+                    graph, agg_stream.schema, agg_schema,
+                    std::move(unique_group_slots), std::move(agg_owners),
+                    std::move(unique_agg_slots), agg.label, spec.explain));
+                agg_stream.schema = agg_schema;
+                RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, &agg_stream,
+                                                          agg, agg_schema));
+                if (spec.having) {
+                  agg_stream.operators.push_back(
+                      MakeState<FilterOp>(graph, spec.having, agg_schema));
+                }
+              } else {
+                const bool can_stream = lowering_admission::CanLowerStreamAgg(
+                    agg_owners, agg_stream.schema);
+                const auto src_est =
+                    agg_stream.source ? agg_stream.source->EstimatedRowCount()
+                                      : nullopt;
+                optional<uint64_t> tlcs_rows;
+                if (ptss != nullptr && ptss->TablePtr() != nullptr) {
+                  if (const auto tlcs = ptss->TablePtr()->GetBackingTlcsStore();
+                      tlcs != nullptr) {
+                    tlcs_rows = tlcs->TotalRows();
+                  }
+                }
+                const uint64_t eff_rows = std::max<uint64_t>(
+                    {src_est.value_or(0), tlcs_rows.value_or(0),
+                     in_card.rows.value_or(0),
+                     in_card.access_rows.value_or(0)});
+                const bool has_bound =
+                    src_est.has_value() || tlcs_rows.has_value() ||
+                    in_card.rows.has_value() || in_card.access_rows.has_value();
+                const bool known_small =
+                    (src_est.has_value() || tlcs_rows.has_value()) &&
+                    eff_rows <= 1024;
+                const bool can_parallel_agg =
+                    agg_stream.source != nullptr &&
+                    agg_stream.source->SupportsParallelPull() &&
+                    rg::all_of(agg_stream.operators,
+                               [](const auto& op) {
+                                 return op != nullptr && op->IsParallelSafe() &&
+                                        !op->MaxInputDemand().has_value();
+                               }) &&
+                    !known_small;
+                bool use_parallel_sink = !can_stream;
+                bool defer_agg = false;
+                if (can_stream && can_parallel_agg) {
+                  if (right_pure || is_eager_cross) {
+                    use_parallel_sink = true;
+                  } else if (has_bound && eff_rows >= 4096) {
+                    const auto& lcard =
+                        high.Cardinality(ins.inputs[0].producer);
+                    const auto lsrc_est =
+                        left_stream.source
+                            ? left_stream.source->EstimatedRowCount()
+                            : nullopt;
+                    const bool left_has_bound =
+                        lsrc_est.has_value() || lcard.rows.has_value();
+                    const uint64_t left_rows =
+                        lsrc_est.value_or(lcard.rows.value_or(0));
+                    if (!left_has_bound || eff_rows >= left_rows) {
+                      use_parallel_sink = true;
+                      defer_agg = true;
+                    }
+                  }
+                }
+                if (use_parallel_sink) {
+                  const size_t stages_before = graph->stages.size();
+                  auto sink = MakeAggSink(graph, agg, agg_stream.schema,
+                                          std::move(group_key_exprs),
+                                          std::move(agg_owners), agg_schema,
+                                          std::move(input_slots));
+                  const auto label = sink->Describe();
+                  RETURN_IF_FAIL(HighLowering::BreakWithSink(
+                      graph, &agg_stream, std::move(sink), label, agg_schema,
+                      false, agg.Completion(agg_id)));
+                  RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, &agg_stream,
+                                                            agg, agg_schema));
+                  if (defer_agg) {
+                    auto* producer =
+                        Dyn<DeferredPipelineSource>(agg_stream.source.get());
+                    while (producer && producer->UpstreamStageId() &&
+                           *producer->UpstreamStageId() >= stages_before) {
+                      auto& writer =
+                          graph->stages[*producer->UpstreamStageId()];
+                      if (writer.output_binding.get() != producer) break;
+                      producer->DeferUntilOpen();
+                      producer =
+                          Dyn<DeferredPipelineSource>(writer.source.get());
+                    }
+                  }
+                  agg_stream.schema = agg_schema;
+                } else {
+                  RETURN_IF_FAIL(ReturnSource(
+                      &agg_stream,
+                      MakeState<OocStreamGroupAggSource>(
+                          graph, std::move(agg_stream.source),
+                          std::move(agg_stream.operators), agg_stream.schema,
+                          std::move(group_key_exprs), std::move(agg_owners),
+                          spec.having, agg_schema, agg.label, spec.explain,
+                          /*require_ordered_input=*/true),
+                      agg_schema));
+                }
+              }
+              if (graph->runtime_facts &&
+                  !(rpt != nullptr && rpt->recording_transfer_scan) &&
+                  agg.resource_id != 0 && agg_stream.source != nullptr &&
+                  agg_stream.operators.empty()) {
+                graph->runtime_facts->Attach(
+                    agg_stream.source->MutableRuntimeFactCounter(),
+                    agg.resource_id);
+              }
+              for (size_t wi = wrappers.size(); wi > 0; --wi) {
+                const size_t wid = wrappers[wi - 1];
+                const LambOp& raw_w = code[wid];
+                auto w_inst = frame ? frame->Instantiate(raw_w) : nullptr;
+                const LambOp& wn = w_inst ? *w_inst : raw_w;
+                if (wn.op == HighOp::kAlias) {
+                  const auto& rn = wn.Source();
+                  if (rn && (!rn->alias.empty() || !rn->name.empty())) {
+                    agg_stream.operators.push_back(
+                        MakeState<RenameOp>(graph, rn->name, rn->alias));
+                  }
+                  agg_stream.schema = wn.schema;
+                } else if (wn.op == HighOp::kMap) {
+                  const Schema& src_schema = agg_stream.schema;
+                  agg_stream.operators.push_back(MakeState<ProjectOp>(
+                      graph, wn.columns, src_schema,
+                      wn.RebindProjection({}, src_schema)));
+                  agg_stream.schema = wn.schema;
+                } else if (wn.op == HighOp::kFilter && wn.predicate) {
+                  agg_stream.operators.push_back(MakeState<FilterOp>(
+                      graph, wn.predicate, agg_stream.schema));
+                }
+              }
+              right_stream = std::move(agg_stream);
+              lowered_right_stream_agg = true;
+            }
+          }
+        }
+      }
+      if (!lowered_right_stream_agg) {
+        RETURN_IF_FAIL(
+            lower.Input(&right_stream, compact ? &right_layout : nullptr, 1));
+      }
       record_layout(left_layout, right_layout, left_stream.schema,
                     right_stream.schema);
       const auto output_schema =
@@ -5464,14 +5755,36 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
               residual ? BinaryExpressionExp(eq, BO::kAnd, residual) : eq;
         }
       }
-      const bool prefer_bnl = prod->nested_loop || residual != nullptr ||
-                              ins.Join()->kind != JK::kInner;
+      const bool prefer_bnl =
+          prod->nested_loop || residual != nullptr || join_kind != JK::kInner;
       auto cross_ctx = MakeCrossJoinContext(
-          graph, ins.Join()->kind, left_stream.schema, right_stream.schema,
+          graph, join_kind, left_stream.schema, right_stream.schema,
           output_schema, std::move(residual), prefer_bnl, right_stream.source,
           right_stream.operators, mark_null_aware);
-      if (ins.Join()->kind == JK::kRightOuter ||
-          ins.Join()->kind == JK::kFullOuter) {
+      const bool right_already_staged =
+          Dyn<const DeferredPipelineSource>(right_stream.source.get()) !=
+              nullptr ||
+          Dyn<const RowVectorSource>(right_stream.source.get()) != nullptr ||
+          Dyn<const EmptyPipelineSource>(right_stream.source.get()) != nullptr;
+      const auto right_src_est = right_stream.source
+                                     ? right_stream.source->EstimatedRowCount()
+                                     : nullopt;
+      const bool right_parallel_heavy =
+          !right_already_staged && right_stream.source != nullptr &&
+          right_stream.source->SupportsParallelPull() &&
+          rg::all_of(right_stream.operators,
+                     [](const auto& op) {
+                       return op != nullptr && op->IsParallelSafe() &&
+                              !op->MaxInputDemand().has_value();
+                     }) &&
+          (!right_src_est.has_value() || *right_src_est > 1024);
+      const auto& right_card = high.Cardinality(right_prod_id);
+      const bool materialize_bounded_right =
+          empty_key_cross && join_kind != JK::kMark &&
+          join_kind != JK::kNullAwareAnti && right_parallel_heavy &&
+          right_card.upper_bound.has_value() && *right_card.upper_bound <= 16 &&
+          right_pure;
+      if (is_eager_cross || materialize_bounded_right) {
         auto build_sink = MakeState<OocCrossJoinBuildSink>(graph, cross_ctx);
         PushStage(graph, "", std::move(right_stream.source),
                   std::move(right_stream.operators), std::move(build_sink));

@@ -38815,5 +38815,496 @@ TEST(PipelineP3bTest, FreeJoinParallelSpillFallbackAndLifecycleContracts) {
   }
 }
 
+TEST(PipelineP3bTest,
+     OocLazyCrossJoinSourceParallelStrictSingleRightAndOnDemand) {
+  const Schema ls("l", {Column("id", ValueType::kInt64)});
+  const Schema rs("r", {Column("rv", ValueType::kInt64),
+                        Column("rs", ValueType::kVarChar)});
+  const Schema out_s(
+      "o", {Column("id", ValueType::kInt64), Column("rv", ValueType::kInt64),
+            Column("rs", ValueType::kVarChar)});
+
+  class ParallelSlotSource final : public PipelineSource {
+   public:
+    ParallelSlotSource(Schema schema, size_t max_workers, uint64_t est_rows,
+                       std::vector<std::vector<Row>> slot_rows,
+                       std::optional<size_t> error_slot = std::nullopt,
+                       Status error_status = Status::kSuccess)
+        : schema_(std::move(schema)),
+          max_workers_(max_workers),
+          est_rows_(est_rows),
+          slot_rows_(std::move(slot_rows)),
+          error_slot_(error_slot),
+          error_status_(error_status) {}
+
+    [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+      return true;
+    }
+    [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+        const noexcept override {
+      return est_rows_;
+    }
+    [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+        PipelineContext* /*ctx*/) override {
+      return max_workers_;
+    }
+    Status Open(PipelineContext* /*ctx*/) override {
+      open_serial_count.fetch_add(1, std::memory_order_relaxed);
+      serial_done_ = false;
+      return Status::kSuccess;
+    }
+    Status OpenParallel(PipelineContext* /*ctx*/,
+                        size_t worker_count) override {
+      open_parallel_count.fetch_add(1, std::memory_order_relaxed);
+      open_parallel_workers.store(worker_count, std::memory_order_relaxed);
+      worker_done_.assign(worker_count, 0);
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& arena,
+                            TileView* out, size_t /*max_rows*/) override {
+      if (serial_done_) return false;
+      serial_done_ = true;
+      if (error_slot_.has_value()) return error_status_;
+      std::vector<Row> all;
+      for (const auto& bucket : slot_rows_) {
+        all.insert(all.end(), bucket.begin(), bucket.end());
+      }
+      if (all.empty()) return false;
+      TileBuilder b;
+      ScopeExit abort_b([&]() { b.Abort(); });
+      b.Reset(arena, schema_, static_cast<uint32_t>(all.size()), false, true);
+      for (const Row& r : all) RETURN_IF_FAIL(b.AppendRow(r));
+      RETURN_IF_FAIL(b.Finish(out));
+      return true;
+    }
+    StatusOr<bool> NextTileParallel(PipelineContext* /*ctx*/, size_t worker_id,
+                                    TileArena& arena, TileView* out,
+                                    size_t /*max_rows*/) override {
+      if (worker_id >= worker_done_.size() || worker_done_[worker_id] != 0) {
+        return false;
+      }
+      worker_done_[worker_id] = 1;
+      if (error_slot_.has_value() && *error_slot_ == worker_id) {
+        return error_status_;
+      }
+      if (worker_id >= slot_rows_.size() || slot_rows_[worker_id].empty()) {
+        return false;
+      }
+      const auto& bucket = slot_rows_[worker_id];
+      TileBuilder b;
+      ScopeExit abort_b([&]() { b.Abort(); });
+      b.Reset(arena, schema_, static_cast<uint32_t>(bucket.size()), false,
+              true);
+      for (const Row& r : bucket) RETURN_IF_FAIL(b.AppendRow(r));
+      RETURN_IF_FAIL(b.Finish(out));
+      return true;
+    }
+    void ReleaseParallelWorker(size_t /*worker_id*/) noexcept override {
+      released_workers.fetch_add(1, std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "ParallelSlotSource";
+    }
+
+    std::atomic<size_t> open_serial_count{0};
+    std::atomic<size_t> open_parallel_count{0};
+    std::atomic<size_t> open_parallel_workers{0};
+    std::atomic<size_t> released_workers{0};
+
+   private:
+    Schema schema_;
+    size_t max_workers_{1};
+    uint64_t est_rows_{0};
+    std::vector<std::vector<Row>> slot_rows_;
+    std::optional<size_t> error_slot_;
+    Status error_status_{Status::kSuccess};
+    bool serial_done_{false};
+    std::vector<uint8_t> worker_done_;
+  };
+
+  auto make_ctx = [&]() {
+    auto ctx = std::make_shared<OocCrossJoinContext>();
+    ctx->kind = JoinKind::kSingle;
+    ctx->left_width = 1;
+    ctx->right_width = 2;
+    ctx->left_schema = ls;
+    ctx->right_schema = rs;
+    ctx->combined_schema = out_s;
+    ctx->output_schema = out_s;
+    return ctx;
+  };
+
+  std::vector<Row> left_rows;
+  for (int64_t i = 0; i < 64; ++i) {
+    left_rows.push_back(Row({Value(i)}));
+  }
+  auto& coord = QueryMemoryCoordinator::Global();
+  const size_t avail = ParallelWorkerCount(4);
+
+  auto run_join = [&](std::vector<Row> left,
+                      const std::shared_ptr<ParallelSlotSource>& right,
+                      bool parallel_left, QueryMemoryGrant grant)
+      -> std::pair<StatusOr<std::vector<Row>>, size_t> {
+    PipelineContext pctx(nullptr, std::move(grant), 4);
+    std::vector<Row> actual;
+    Status err = Status::kSuccess;
+    {
+      OocLazyCrossJoinSource join(
+          make_ctx(),
+          {.source = std::make_shared<RowVectorSource>(std::move(left)),
+           .operators = {},
+           .schema = ls,
+           .provably_null_cols = {}},
+          {.source = right,
+           .operators = {},
+           .schema = rs,
+           .provably_null_cols = {}});
+      if (parallel_left) {
+        err = join.OpenParallel(&pctx, 4);
+        if (err.ok()) {
+          std::mutex mu;
+          std::vector<Status> statuses(4, Status::kSuccess);
+          const Status pst = RunParallelTasks(4, [&](size_t wid) {
+            while (true) {
+              TileArena a = MakePipelineWireArena();
+              TileView t;
+              auto got = join.NextTileParallel(&pctx, wid, a, &t, 16);
+              if (!got.HasValue()) {
+                statuses[wid] = got.GetStatus();
+                return;
+              }
+              if (!got.Value()) break;
+              std::scoped_lock lk(mu);
+              for (uint32_t r = 0; r < t.Size(); ++r) {
+                actual.push_back(t.RowAt(r));
+              }
+            }
+          });
+          if (!pst.ok()) err = pst;
+          for (const Status& st : statuses) {
+            if (err.ok() && !st.ok()) err = st;
+          }
+        }
+      } else {
+        err = join.Open(&pctx);
+        while (err.ok()) {
+          TileArena a = MakePipelineWireArena();
+          TileView t;
+          auto got = join.NextTile(&pctx, a, &t, 16);
+          if (!got.HasValue()) {
+            err = got.GetStatus();
+            break;
+          }
+          if (!got.Value()) break;
+          for (uint32_t r = 0; r < t.Size(); ++r) {
+            actual.push_back(t.RowAt(r));
+          }
+        }
+      }
+    }
+    const size_t residual_bytes = pctx.grant.UsedBytes();
+    if (!err.ok()) return {err, residual_bytes};
+    std::ranges::sort(actual, [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    return {std::move(actual), residual_bytes};
+  };
+
+  for (const bool parallel_left : {false, true}) {
+    SCOPED_TRACE(parallel_left);
+
+    {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                            coord.AcquireGrant(size_t{4} << 20, 0));
+      auto rsrc = std::make_shared<ParallelSlotSource>(
+          rs, 4, 4096, std::vector<std::vector<Row>>(4));
+      auto [res, used] = run_join(left_rows, rsrc, parallel_left, std::move(g));
+
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, std::move(res));
+      ASSERT_EQ(rows.size(), 64U);
+      EXPECT_TRUE(rows[0][1].IsNull());
+      EXPECT_EQ(used, 0U);
+      if (avail >= 2) {
+        EXPECT_EQ(rsrc->open_parallel_count.load(), 1U);
+        EXPECT_GE(rsrc->open_parallel_workers.load(), 2U);
+        EXPECT_EQ(rsrc->released_workers.load(),
+                  rsrc->open_parallel_workers.load());
+      }
+    }
+
+    {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                            coord.AcquireGrant(size_t{4} << 20, 0));
+      std::vector<std::vector<Row>> buckets(4);
+      buckets[avail >= 2 ? 1 : 0].push_back(
+          Row({Value(int64_t{77}), Value("parallel_scalar_broadcast_str")}));
+      auto rsrc = std::make_shared<ParallelSlotSource>(rs, 4, 4096, buckets);
+      auto [res, used] = run_join(left_rows, rsrc, parallel_left, std::move(g));
+
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, std::move(res));
+      ASSERT_EQ(rows.size(), 64U);
+      EXPECT_EQ(rows[0][1].AsInt64(), 77);
+      EXPECT_EQ(rows[0][2].AsStringView(), "parallel_scalar_broadcast_str");
+      EXPECT_EQ(used, 0U);
+      if (avail >= 2) {
+        EXPECT_EQ(rsrc->released_workers.load(),
+                  rsrc->open_parallel_workers.load());
+      }
+    }
+
+    {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                            coord.AcquireGrant(size_t{4} << 20, 0));
+      std::vector<std::vector<Row>> buckets(4);
+      buckets[0].push_back(
+          Row({Value(int64_t{1}), Value(std::string(64, 'a'))}));
+      buckets[avail >= 2 ? 1 : 0].push_back(
+          Row({Value(int64_t{2}), Value(std::string(64, 'b'))}));
+      auto rsrc = std::make_shared<ParallelSlotSource>(rs, 4, 4096, buckets);
+      auto [res, used] = run_join(left_rows, rsrc, parallel_left, std::move(g));
+
+      EXPECT_FALSE(res.HasValue());
+      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+      EXPECT_EQ(used, 0U);
+      if (avail >= 2) {
+        EXPECT_EQ(rsrc->released_workers.load(),
+                  rsrc->open_parallel_workers.load());
+      }
+    }
+
+    {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                            coord.AcquireGrant(size_t{4} << 20, 0));
+      std::vector<std::vector<Row>> buckets(4);
+      buckets[0].push_back(Row({Value(int64_t{1}), Value("a")}));
+      buckets[0].push_back(Row({Value(int64_t{2}), Value("b")}));
+      auto rsrc = std::make_shared<ParallelSlotSource>(
+          rs, 4, 4096, buckets, size_t{0},
+          StatusError(StatusCode::kRuntimeError, "must not open"));
+      auto [res, used] = run_join({}, rsrc, parallel_left, std::move(g));
+
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, std::move(res));
+      EXPECT_TRUE(rows.empty());
+      EXPECT_EQ(rsrc->open_parallel_count.load(), 0U);
+      EXPECT_EQ(rsrc->open_serial_count.load(), 0U);
+      EXPECT_EQ(used, 0U);
+    }
+
+    {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                            coord.AcquireGrant(size_t{4} << 20, 0));
+      std::vector<std::vector<Row>> buckets(4);
+      buckets[0].push_back(Row({Value(int64_t{1}), Value("a")}));
+      buckets[0].push_back(Row({Value(int64_t{2}), Value("b")}));
+      auto rsrc = std::make_shared<ParallelSlotSource>(rs, 4, 4096, buckets);
+      auto [res, used] = run_join(left_rows, rsrc, parallel_left, std::move(g));
+
+      EXPECT_FALSE(res.HasValue());
+      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+      EXPECT_EQ(used, 0U);
+      if (avail >= 2) {
+        EXPECT_EQ(rsrc->released_workers.load(),
+                  rsrc->open_parallel_workers.load());
+      }
+    }
+
+    {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                            coord.AcquireGrant(size_t{4} << 20, 0));
+      auto rsrc = std::make_shared<ParallelSlotSource>(
+          rs, 4, 4096, std::vector<std::vector<Row>>(4), size_t{0},
+          StatusError(StatusCode::kRuntimeError, "division by zero"));
+      auto [res, used] = run_join(left_rows, rsrc, parallel_left, std::move(g));
+
+      EXPECT_FALSE(res.HasValue());
+      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kRuntimeError);
+      EXPECT_EQ(used, 0U);
+      if (avail >= 2) {
+        EXPECT_EQ(rsrc->released_workers.load(),
+                  rsrc->open_parallel_workers.load());
+      }
+    }
+
+    {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, g,
+                            coord.AcquireGrant(size_t{160} << 10, 0));
+      std::vector<std::vector<Row>> buckets(4);
+      buckets[0].push_back(
+          Row({Value(int64_t{1}), Value(std::string(size_t{200} << 10, 'z'))}));
+      auto rsrc = std::make_shared<ParallelSlotSource>(rs, 4, 4096, buckets);
+      auto [res, used] = run_join(left_rows, rsrc, parallel_left, std::move(g));
+
+      EXPECT_FALSE(res.HasValue());
+      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+      EXPECT_EQ(used, 0U);
+      if (rsrc->open_parallel_count.load() > 0) {
+        EXPECT_EQ(rsrc->released_workers.load(),
+                  rsrc->open_parallel_workers.load());
+      }
+    }
+  }
+
+  for (const bool empty_left : {true, false}) {
+    auto def = std::make_shared<DeferredPipelineSource>("OnDemandAgg");
+    def->SetUpstreamStageId(0);
+    def->DeferUntilOpen();
+    std::atomic<size_t> publish_calls{0};
+    PipelineContext pctx(nullptr, QueryMemoryGrant{}, 4);
+    pctx.publish_stage = [&](size_t stage_id) -> Status {
+      EXPECT_EQ(stage_id, 0U);
+      publish_calls.fetch_add(1, std::memory_order_relaxed);
+      if (empty_left) {
+        return StatusError(StatusCode::kRuntimeError, "must not run");
+      }
+      return def->Bind(
+          std::make_shared<RowVectorSource>(std::vector<Row>{
+              Row({Value(int64_t{9}), Value("lazy_deferred_scalar")})}),
+          std::nullopt);
+    };
+    OocLazyCrossJoinSource join(
+        make_ctx(),
+        {.source = std::make_shared<RowVectorSource>(
+             empty_left ? std::vector<Row>{} : left_rows),
+         .operators = {},
+         .schema = ls,
+         .provably_null_cols = {}},
+        {.source = def,
+         .operators = {},
+         .schema = rs,
+         .provably_null_cols = {}});
+
+    EXPECT_FALSE(join.SupportsParallelPull());
+    EXPECT_EQ(join.MaxParallelWorkers(&pctx), std::optional<size_t>{1});
+    ASSERT_SUCCESS(join.Open(&pctx));
+    size_t count = 0;
+    while (true) {
+      TileArena a = MakePipelineWireArena();
+      TileView t;
+      ASSIGN_OR_ASSERT_FAIL(bool, got, join.NextTile(&pctx, a, &t, 32));
+      if (!got) break;
+      for (uint32_t r = 0; r < t.Size(); ++r) {
+        EXPECT_EQ(t.RowAt(r)[1].AsInt64(), 9);
+      }
+      count += t.Size();
+    }
+
+    EXPECT_EQ(publish_calls.load(), empty_left ? 0U : 1U);
+    EXPECT_EQ(count, empty_left ? 0U : 64U);
+  }
+
+  // Nested wrappers around an unbound OnDemand DeferredPipelineSource must
+  // also clamp outer OocLazyCrossJoinSource to serial until bound.
+  {
+    auto def = std::make_shared<DeferredPipelineSource>("NestedOnDemandAgg");
+    def->SetUpstreamStageId(0);
+    def->DeferUntilOpen();
+    PipelineContext pctx(nullptr, QueryMemoryGrant{}, 4);
+    auto inner = std::make_shared<OocLazyCrossJoinSource>(
+        make_ctx(),
+        OocSetOpInputStream{.source = std::make_shared<RowVectorSource>(
+                                std::vector<Row>{Row({Value(int64_t{1})})}),
+                            .operators = {},
+                            .schema = ls,
+                            .provably_null_cols = {}},
+        OocSetOpInputStream{.source = def,
+                            .operators = {},
+                            .schema = rs,
+                            .provably_null_cols = {}});
+    auto make_nested_ctx = [&](JoinKind kind, const Schema& l,
+                               const Schema& r) {
+      auto c = std::make_shared<OocCrossJoinContext>();
+      c->kind = kind;
+      c->left_width = l.ColumnCount();
+      c->right_width = r.ColumnCount();
+      c->left_schema = l;
+      c->right_schema = r;
+      c->combined_schema = l + r;
+      c->output_schema = l + r;
+      return c;
+    };
+    OocLazyCrossJoinSource outer_right(
+        make_nested_ctx(JoinKind::kSingle, ls, out_s),
+        {.source = std::make_shared<RowVectorSource>(left_rows),
+         .operators = {},
+         .schema = ls,
+         .provably_null_cols = {}},
+        {.source = inner,
+         .operators = {},
+         .schema = out_s,
+         .provably_null_cols = {}});
+    OocLazyCrossJoinSource outer_left(
+        make_nested_ctx(JoinKind::kInner, out_s, rs),
+        {.source = inner,
+         .operators = {},
+         .schema = out_s,
+         .provably_null_cols = {}},
+        {.source = std::make_shared<RowVectorSource>(
+             std::vector<Row>{Row({Value(int64_t{1}), Value("x")})}),
+         .operators = {},
+         .schema = rs,
+         .provably_null_cols = {}});
+    auto cprobe_ctx = make_nested_ctx(JoinKind::kInner, out_s, rs);
+    OocCrossJoinBuildSink cbuild(cprobe_ctx);
+    ASSERT_SUCCESS(cbuild.Init(&pctx, 1));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, cbuild_done,
+                          cbuild.Finalize(&pctx));
+    (void)cbuild_done;
+    auto cprobe = std::make_shared<OocCrossJoinProbeSource>(
+        cprobe_ctx, OocSetOpInputStream{.source = inner,
+                                        .operators = {},
+                                        .schema = out_s,
+                                        .provably_null_cols = {}});
+    OocLazyCrossJoinSource outer_cprobe(
+        make_nested_ctx(JoinKind::kSingle, ls, out_s + rs),
+        {.source = std::make_shared<RowVectorSource>(left_rows),
+         .operators = {},
+         .schema = ls,
+         .provably_null_cols = {}},
+        {.source = cprobe,
+         .operators = {},
+         .schema = out_s + rs,
+         .provably_null_cols = {}});
+    std::vector<OocSetOpInputStream> concat_ins;
+    concat_ins.push_back(OocSetOpInputStream{
+        .source = std::make_shared<RowVectorSource>(std::vector<Row>{}),
+        .operators = {},
+        .schema = rs,
+        .provably_null_cols = {}});
+    concat_ins.push_back(OocSetOpInputStream{.source = def,
+                                             .operators = {},
+                                             .schema = rs,
+                                             .provably_null_cols = {}});
+    auto concat = std::make_shared<OocConcatSource>(std::move(concat_ins), rs);
+    OocLazyCrossJoinSource outer_concat(
+        make_ctx(),
+        {.source = std::make_shared<RowVectorSource>(left_rows),
+         .operators = {},
+         .schema = ls,
+         .provably_null_cols = {}},
+        {.source = concat,
+         .operators = {},
+         .schema = rs,
+         .provably_null_cols = {}});
+
+    EXPECT_FALSE(outer_right.SupportsParallelPull());
+    EXPECT_EQ(outer_right.MaxParallelWorkers(&pctx), std::optional<size_t>{1});
+    EXPECT_FALSE(outer_left.SupportsParallelPull());
+    EXPECT_EQ(outer_left.MaxParallelWorkers(&pctx), std::optional<size_t>{1});
+    EXPECT_FALSE(outer_cprobe.SupportsParallelPull());
+    EXPECT_EQ(outer_cprobe.MaxParallelWorkers(&pctx), std::optional<size_t>{1});
+    EXPECT_FALSE(outer_concat.SupportsParallelPull());
+    EXPECT_EQ(outer_concat.MaxParallelWorkers(&pctx), std::optional<size_t>{1});
+
+    ASSERT_SUCCESS(def->Bind(
+        std::make_shared<RowVectorSource>(
+            std::vector<Row>{Row({Value(int64_t{9}), Value("bound_scalar")})}),
+        std::nullopt));
+    EXPECT_TRUE(outer_right.SupportsParallelPull());
+    EXPECT_TRUE(outer_left.SupportsParallelPull());
+    EXPECT_TRUE(outer_cprobe.SupportsParallelPull());
+    EXPECT_TRUE(outer_concat.SupportsParallelPull());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
