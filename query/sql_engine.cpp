@@ -1952,6 +1952,14 @@ string ParamTypesSignature(const vector<Value>& parameters) {
       }
     }
     sig.push_back(c);
+    if (!v.IsNull() && !v.IsVector()) {
+      if (const uint8_t tag = v.Collation(); tag != 0) {
+        sig.append(std::to_string(tag));
+      }
+      if (v.type == VT::kNumeric) {
+        sig.append(std::to_string(v.value.numeric_value.Scale()));
+      }
+    }
   }
   return sig;
 }

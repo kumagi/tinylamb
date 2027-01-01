@@ -2513,5 +2513,73 @@ TEST(SqlTemplateTest, Opt27PipeAggFilterAndStructProtoGuards) {
   db->DeleteAll();
 }
 
+TEST(SqlTemplateTest, Opt27ParamTypesSignatureDistinguishesValueMetadata) {
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  auto db_or = Database::Create("sql_template_opt27_sig-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+  const std::string sql = "SELECT $1;";
+  auto run_one = [&](const Value& p) -> Value {
+    auto res = engine.ExecuteParameterized(ctx, sql, {p});
+    EXPECT_TRUE(res.HasValue()) << engine.LastError();
+    if (!res.HasValue()) {
+      return Value();
+    }
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess) << q.GetStatus();
+    EXPECT_EQ(rows.size(), 1U);
+    return rows.empty() ? Value() : rows[0][0];
+  };
+
+  const Value v_s1 = run_one(Value(int64_t{1}));
+  const uint64_t cached_before =
+      PlanCacheStats().template_hits.load() + PlanCacheStats().replays.load();
+  const Value v_s2 = run_one(Value(int64_t{2}));
+  const uint64_t cached_after =
+      PlanCacheStats().template_hits.load() + PlanCacheStats().replays.load();
+  const Value v_u = run_one(Value(int64_t{3}).WithUnsigned());
+  const Value v_b = run_one(Value(int64_t{4}).WithCollation(4));
+  const Value v_s5 = run_one(Value(int64_t{5}));
+  const Value v_str = run_one(Value("a"));
+  const Value v_bin = run_one(Value("b").WithCollation(1));
+  const Value v_ci = run_one(Value("c").WithCollation(2));
+  const Value v_json = run_one(Value("{\"k\":1}").WithJson());
+  const Value num_s9 = Value::Numeric(Numeric128::Parse("1.23", 38, 9).Value());
+  const Value num_s2 = Value::Numeric(Numeric128::Parse("4.50", 38, 2).Value());
+  const Value v_n9 = run_one(num_s9);
+  const Value v_n2 = run_one(num_s2);
+
+  EXPECT_EQ(v_s1, Value(int64_t{1}));
+  EXPECT_EQ(v_s2, Value(int64_t{2}));
+  EXPECT_GT(cached_after, cached_before);
+  EXPECT_EQ(v_u.type, ValueType::kInt64);
+  EXPECT_EQ(v_u.AsInt64(), 3);
+  EXPECT_EQ(v_b.type, ValueType::kInt64);
+  EXPECT_EQ(v_b.AsInt64(), 4);
+  EXPECT_EQ(v_s5, Value(int64_t{5}));
+  ASSERT_EQ(v_str.type, ValueType::kVarChar);
+  EXPECT_EQ(v_str.AsStringView(), "a");
+  ASSERT_EQ(v_bin.type, ValueType::kVarChar);
+  EXPECT_EQ(v_bin.AsStringView(), "b");
+  ASSERT_EQ(v_ci.type, ValueType::kVarChar);
+  EXPECT_EQ(v_ci.AsStringView(), "c");
+  ASSERT_EQ(v_json.type, ValueType::kVarChar);
+  EXPECT_EQ(v_json.AsStringView(), "{\"k\":1}");
+  ASSERT_EQ(v_n9.type, ValueType::kNumeric);
+  EXPECT_EQ(v_n9.AsNumeric(), num_s9.AsNumeric());
+  ASSERT_EQ(v_n2.type, ValueType::kNumeric);
+  EXPECT_EQ(v_n2.AsNumeric(), num_s2.AsNumeric());
+
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb
