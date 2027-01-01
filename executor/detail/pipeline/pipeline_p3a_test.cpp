@@ -13703,30 +13703,6 @@ TEST(PipelineP3aTest, TypedTileCallPreservesVectorConstantTag) {
 }
 
 TEST(PipelineP3aTest, JoinPartitionChainEmptyBuildPreservesThrowingOps) {
-  struct TrackingSource final : PipelineSource {
-    std::vector<Row> rows;
-    size_t idx{0};
-    bool opened{false};
-    explicit TrackingSource(std::vector<Row> r) : rows(std::move(r)) {}
-    Status Open(PipelineContext*) override {
-      opened = true;
-      return Status::kSuccess;
-    }
-    StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
-                            size_t max_rows) override {
-      if (idx >= rows.size()) {
-        out->Reset();
-        return false;
-      }
-      DataChunk chunk;
-      const size_t take = std::min(max_rows, rows.size() - idx);
-      for (size_t i = 0; i < take; ++i) chunk.Append(rows[idx++]);
-      RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, out));
-      return true;
-    }
-    std::string Describe() const override { return "TrackingSource"; }
-  };
-
   const Schema a_schema(
       "a", {Column("k", ValueType::kInt64), Column("va", ValueType::kInt64)});
   const Schema b_schema(
@@ -13763,9 +13739,11 @@ TEST(PipelineP3aTest, JoinPartitionChainEmptyBuildPreservesThrowingOps) {
 
   // 1. len == 1: empty inner build with throwing vs safe probe_ops.
   for (const bool throwing : {false, true}) {
-    auto probe_src = std::make_shared<TrackingSource>(
+    auto probe_counter = std::make_shared<RuntimeFactCounter>();
+    auto probe_src = std::make_shared<RowVectorSource>(
         std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})});
-    auto build_src = std::make_shared<TrackingSource>(std::vector<Row>{});
+    probe_src->SetRuntimeFactCounter(probe_counter);
+    auto build_src = std::make_shared<EmptyPipelineSource>();
     OocHashJoinSpec spec;
     spec.kind = JoinKind::kInner;
     spec.left_schema = a_schema;
@@ -13812,7 +13790,7 @@ TEST(PipelineP3aTest, JoinPartitionChainEmptyBuildPreservesThrowingOps) {
     } else {
       EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
       EXPECT_NE(exp.find("partition_chains=1/0"), std::string::npos) << exp;
-      EXPECT_FALSE(probe_src->opened);
+      EXPECT_FALSE(probe_counter->started.load(std::memory_order_acquire));
     }
   }
 
@@ -13821,8 +13799,11 @@ TEST(PipelineP3aTest, JoinPartitionChainEmptyBuildPreservesThrowingOps) {
   enum class Case2 { kSafeShortCircuit, kThrowingBuild1, kThrowingProbe1 };
   for (const Case2 tc : {Case2::kSafeShortCircuit, Case2::kThrowingBuild1,
                          Case2::kThrowingProbe1}) {
-    auto probe_src = std::make_shared<TrackingSource>(
+    auto probe_counter = std::make_shared<RuntimeFactCounter>();
+    auto build1_counter = std::make_shared<RuntimeFactCounter>();
+    auto probe_src = std::make_shared<RowVectorSource>(
         std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})});
+    probe_src->SetRuntimeFactCounter(probe_counter);
     auto b0_rows =
         tc == Case2::kThrowingProbe1
             ? std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{20})})}
@@ -13831,8 +13812,9 @@ TEST(PipelineP3aTest, JoinPartitionChainEmptyBuildPreservesThrowingOps) {
         tc == Case2::kThrowingBuild1
             ? std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{30})})}
             : std::vector<Row>{};
-    auto build0_src = std::make_shared<TrackingSource>(std::move(b0_rows));
-    auto build1_src = std::make_shared<TrackingSource>(std::move(b1_rows));
+    auto build0_src = std::make_shared<RowVectorSource>(std::move(b0_rows));
+    auto build1_src = std::make_shared<RowVectorSource>(std::move(b1_rows));
+    build1_src->SetRuntimeFactCounter(build1_counter);
 
     OocHashJoinSpec spec0;
     spec0.kind = JoinKind::kInner;
@@ -13901,8 +13883,8 @@ TEST(PipelineP3aTest, JoinPartitionChainEmptyBuildPreservesThrowingOps) {
     if (tc == Case2::kSafeShortCircuit) {
       EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
       EXPECT_NE(exp.find("partition_chains=1/0"), std::string::npos) << exp;
-      EXPECT_FALSE(build1_src->opened);
-      EXPECT_FALSE(probe_src->opened);
+      EXPECT_FALSE(build1_counter->started.load(std::memory_order_acquire));
+      EXPECT_FALSE(probe_counter->started.load(std::memory_order_acquire));
     } else {
       EXPECT_FALSE(exec.GetStatus().ok()) << "tc=" << static_cast<int>(tc);
       if (tc == Case2::kThrowingProbe1) {

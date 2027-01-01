@@ -5605,8 +5605,6 @@ class TileSegmentReaderSource final : public PipelineSource {
   bool eof_{false};
 };
 
-struct SharedSnapshotScanReaderTag {};
-
 // A4 (L12): Co-partitioned HashJoin -> ... -> HashJoin ->
 // [GroupAgg/Distinct/Window] chain source (or root HashJoin -> ... -> HashJoin
 // when `sink_factory` is null). Partitions every build stream and the leaf
@@ -6920,18 +6918,23 @@ class JoinPartitionChainSource final : public PipelineSource {
 
   static bool HasPotentiallyThrowingSource(const PipelineSource* src,
                                            size_t depth = 0) noexcept {
-    if (src == nullptr) return false;
+    if (src == nullptr) return true;
     if (depth > 16) return true;
     if (const auto* deferred =
             dynamic_cast<const DeferredPipelineSource*>(src)) {
       if (deferred->OnDemand() || !deferred->Bound()) return true;
       return HasPotentiallyThrowingSource(deferred->Bound().get(), depth + 1);
     }
+    if (dynamic_cast<const EmptyPipelineSource*>(src) != nullptr ||
+        dynamic_cast<const TileVectorSource*>(src) != nullptr ||
+        dynamic_cast<const RowVectorSource*>(src) != nullptr ||
+        dynamic_cast<const SpillableStoreSource*>(src) != nullptr ||
+        dynamic_cast<const TileSegmentReaderSource*>(src) != nullptr ||
+        dynamic_cast<const OocSharedCteSource*>(src) != nullptr) {
+      return false;
+    }
     if (const auto* tc = dynamic_cast<const TupleCollectionSource*>(src)) {
       return tc->HasFusedQualifyFilter();
-    }
-    if (dynamic_cast<const SharedSnapshotScanReaderTag*>(src) != nullptr) {
-      return true;
     }
     if (const auto* scan = dynamic_cast<const ParallelTableScanSource*>(src)) {
       const auto& conjuncts = scan->RowFilterConjuncts();
@@ -6968,29 +6971,7 @@ class JoinPartitionChainSource final : public PipelineSource {
       }
       return false;
     }
-    if (dynamic_cast<const StreamingExecutorSource*>(src) != nullptr ||
-        dynamic_cast<const LegacySource*>(src) != nullptr ||
-        dynamic_cast<const OocAdaptiveHashProbeSource*>(src) != nullptr ||
-        dynamic_cast<const OocStreamGroupAggSource*>(src) != nullptr ||
-        dynamic_cast<const OocApplySource*>(src) != nullptr ||
-        dynamic_cast<const OocMergeJoinSource*>(src) != nullptr ||
-        dynamic_cast<const OocBandJoinSource*>(src) != nullptr ||
-        dynamic_cast<const OocIEJoinSource*>(src) != nullptr ||
-        dynamic_cast<const OocFreeJoinSource*>(src) != nullptr ||
-        dynamic_cast<const OocDhjLookupSource*>(src) != nullptr ||
-        dynamic_cast<const OocDhjExpandSource*>(src) != nullptr ||
-        dynamic_cast<const OocLazyCrossJoinSource*>(src) != nullptr ||
-        dynamic_cast<const OocRecursiveCteSource*>(src) != nullptr ||
-        dynamic_cast<const OocBitmapScanSource*>(src) != nullptr ||
-        dynamic_cast<const OocMultiIndexCoveringSource*>(src) != nullptr ||
-        dynamic_cast<const OocConcatSource*>(src) != nullptr ||
-        dynamic_cast<const OocMergeAppendSource*>(src) != nullptr ||
-        dynamic_cast<const IncrementalSortSource*>(src) != nullptr ||
-        dynamic_cast<const PartitionWiseChainSource*>(src) != nullptr ||
-        dynamic_cast<const JoinPartitionChainSource*>(src) != nullptr) {
-      return true;
-    }
-    return false;
+    return true;
   }
 
   Status OpenImpl(PipelineContext* ctx, size_t worker_count, bool parallel) {
@@ -11722,9 +11703,7 @@ void RenderStreamTreeDirect(
   RenderSourceOrSnapshot(out, cur, is_dump, weak_src, snapshot, direct_src);
 }
 
-class SharedSnapshotScanHub::ReaderSource final
-    : public PipelineSource,
-      public SharedSnapshotScanReaderTag {
+class SharedSnapshotScanHub::ReaderSource final : public PipelineSource {
  public:
   ReaderSource(std::shared_ptr<SharedSnapshotScanHub> hub, size_t reader_id)
       : hub_(std::move(hub)), reader_id_(reader_id) {}
