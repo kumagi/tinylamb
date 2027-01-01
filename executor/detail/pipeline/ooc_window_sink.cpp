@@ -25,6 +25,7 @@
 #include "common/constants.hpp"
 #include "common/container_util.hpp"
 #include "common/flat_hash_map.hpp"
+#include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/extended_float.hpp"
@@ -9151,6 +9152,99 @@ struct OocWindowSink::RankingTopKState {
     ReconcilePartMeta(total_add, buffered_bytes, cache);
     return true;
   }
+
+  // Const-safe final sort (and DENSE_RANK trim to `limit` distinct peer
+  // groups) without mutating `store`, `buffered_bytes`, or `grant_cache`.
+  void SortPartHeapForFinalize(PartHeap* ph) const {
+    if (ph->rows.empty()) {
+      return;
+    }
+    auto entry_less = [this](const Entry& a, const Entry& b) {
+      return EntryPrecedes(a, b);
+    };
+    if (dense) {
+      std::sort(ph->rows.begin(), ph->rows.end(), entry_less);
+      size_t groups = 0;
+      size_t keep = ph->rows.size();
+      for (size_t i = 0; i < ph->rows.size(); ++i) {
+        if (i == 0 || EntryPrecedes(ph->rows[i - 1], ph->rows[i], false)) {
+          if (groups == limit) {
+            keep = i;
+            break;
+          }
+          ++groups;
+        }
+      }
+      ph->rows.resize(keep);
+    } else {
+      // Every entry beyond the heap is tied with its last sorted entry.
+      const size_t prefix = std::min(ph->rows.size(), limit);
+      std::sort(ph->rows.begin(), ph->rows.begin() + prefix, entry_less);
+    }
+  }
+
+  [[nodiscard]] bool PassesRejectBoundFrom(const RankingTopKState& src,
+                                           const Entry& cand,
+                                           const Entry& bound) const {
+    bool keep = with_ties;
+    bool tied = true;
+    if (!order_specs.empty()) {
+      size_t start_t = 0;
+      if (cand.fast_kind != FastKey0Kind::kNone &&
+          bound.fast_kind != FastKey0Kind::kNone) {
+        const bool an = cand.fast_kind == FastKey0Kind::kNull;
+        const bool bn = bound.fast_kind == FastKey0Kind::kNull;
+        if (an || bn) {
+          if (an != bn) {
+            return order_specs[0].NullsFirst() ? an : !an;
+          }
+          start_t = 1;
+        } else if (cand.fast_kind == bound.fast_kind &&
+                   (cand.fast_kind == FastKey0Kind::kInt64 ||
+                    cand.fast_kind == FastKey0Kind::kDate ||
+                    cand.fast_kind == FastKey0Kind::kTime)) {
+          if (cand.fast_i64 != bound.fast_i64) {
+            const bool lt = cand.fast_i64 < bound.fast_i64;
+            return order_specs[0].Ascending() ? lt : !lt;
+          }
+          start_t = 1;
+        } else if (cand.fast_kind == FastKey0Kind::kDouble &&
+                   bound.fast_kind == FastKey0Kind::kDouble) {
+          const int c = ColumnStore::CompareRawDouble(
+              cand.fast_f64, bound.fast_f64, order_specs[0].Ascending());
+          if (c != 0) {
+            return c < 0;
+          }
+          start_t = 1;
+        }
+      }
+      for (size_t t = start_t; t < order_specs.size(); ++t) {
+        const slot_t slot = group->order_slots[t];
+        const SortKeyOrder& ord = order_specs[t];
+        int c = 0;
+        if (src.use_columnar && use_columnar) {
+          c = ColumnStore::CompareSlotsAcross(src.store, cand.col_slot, store,
+                                              bound.col_slot, slot, ord);
+        } else if (src.use_columnar) {
+          c = ord.Compare(src.store.ReadValue(cand.col_slot, slot),
+                          KeyAt(bound.full_row, slot));
+        } else {
+          c = ord.Compare(KeyAt(cand.full_row, slot),
+                          use_columnar ? store.ReadValue(bound.col_slot, slot)
+                                       : KeyAt(bound.full_row, slot));
+        }
+        if (c != 0) {
+          keep = (c < 0);
+          tied = false;
+          break;
+        }
+      }
+    }
+    if (tied && !with_ties) {
+      keep = cand.seq < bound.seq;
+    }
+    return keep;
+  }
 };
 
 struct OocWindowSink::RankingTopKWorker {
@@ -10173,9 +10267,52 @@ Status OocWindowSink::CombineWindowWorkers(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
+std::unique_ptr<OocWindowSink::RankingTopKState>
+OocWindowSink::MakeRankingTopKState() const {
+  auto st = std::make_unique<RankingTopKState>();
+  st->limit = *ranking_limit_;
+  const std::string_view fn = ranking_function_;
+  st->with_ties = (fn == "RANK" || fn == "DENSE_RANK");
+  st->dense = fn == "DENSE_RANK";
+  st->rank_only = std::ranges::all_of(groups_[0].calls, [](const auto& cs) {
+    return IsRankingWindowFunction(cs.expr->function);
+  });
+  st->input_width = input_schema_.ColumnCount();
+  st->base_cols = st->input_width + outputs_.size();
+  st->group = groups_.data();
+  st->order_specs.reserve(groups_[0].order_by.size());
+  for (const WindowOrderTerm& t : groups_[0].order_by) {
+    st->order_specs.emplace_back(t.ascending, t.nulls_first,
+                                 CollationOfExpression(t.expression));
+  }
+  if (!groups_[0].order_slots.empty() &&
+      groups_[0].order_slots[0] < st->input_width && !st->order_specs.empty() &&
+      st->order_specs[0].KeyCollation() == Collation::kNone) {
+    st->fast_key0_slot = groups_[0].order_slots[0];
+  }
+  st->part_key_scratch.resize(groups_[0].partition_by.size());
+  st->unpartitioned = groups_[0].partition_by.empty();
+  if (!st->unpartitioned && groups_[0].partition_by.size() == 1 &&
+      groups_[0].partition_slots[0] < st->input_width) {
+    const Column& pcol = input_schema_.GetColumn(groups_[0].partition_slots[0]);
+    if (pcol.Type() == VT::kVarChar && pcol.GetCollation() == 0 &&
+        !pcol.IsVector()) {
+      st->single_varchar_part = true;
+    } else {
+      st->single_int_part = true;
+    }
+  }
+  if (groups_[0].computed_keys.empty() &&
+      st->store.InitFromSchema(input_schema_)) {
+    st->use_columnar = true;
+  }
+  return st;
+}
+
 Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
   worker_count_ = std::max<size_t>(1, worker_count);
   topk_workers_.clear();
+  topk_shards_.clear();
   parallel_topk_mode_ = false;
   window_workers_.clear();
   parallel_window_mode_ = false;
@@ -10209,48 +10346,6 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
                            !ranking_limit_.has_value() && !want_parallel_window;
   ranking_topk_active_ = false;
   topk_state_.reset();
-  auto make_topk_state = [&]() -> std::unique_ptr<RankingTopKState> {
-    auto st = std::make_unique<RankingTopKState>();
-    st->limit = *ranking_limit_;
-    const std::string_view fn = ranking_function_;
-    st->with_ties = (fn == "RANK" || fn == "DENSE_RANK");
-    st->dense = fn == "DENSE_RANK";
-    st->rank_only = std::ranges::all_of(groups_[0].calls, [](const auto& cs) {
-      return IsRankingWindowFunction(cs.expr->function);
-    });
-    st->input_width = input_schema_.ColumnCount();
-    st->base_cols = st->input_width + outputs_.size();
-    st->group = groups_.data();
-    st->order_specs.reserve(groups_[0].order_by.size());
-    for (const WindowOrderTerm& t : groups_[0].order_by) {
-      st->order_specs.emplace_back(t.ascending, t.nulls_first,
-                                   CollationOfExpression(t.expression));
-    }
-    if (!groups_[0].order_slots.empty() &&
-        groups_[0].order_slots[0] < st->input_width &&
-        !st->order_specs.empty() &&
-        st->order_specs[0].KeyCollation() == Collation::kNone) {
-      st->fast_key0_slot = groups_[0].order_slots[0];
-    }
-    st->part_key_scratch.resize(groups_[0].partition_by.size());
-    st->unpartitioned = groups_[0].partition_by.empty();
-    if (!st->unpartitioned && groups_[0].partition_by.size() == 1 &&
-        groups_[0].partition_slots[0] < st->input_width) {
-      const Column& pcol =
-          input_schema_.GetColumn(groups_[0].partition_slots[0]);
-      if (pcol.Type() == VT::kVarChar && pcol.GetCollation() == 0 &&
-          !pcol.IsVector()) {
-        st->single_varchar_part = true;
-      } else {
-        st->single_int_part = true;
-      }
-    }
-    if (groups_[0].computed_keys.empty() &&
-        st->store.InitFromSchema(input_schema_)) {
-      st->use_columnar = true;
-    }
-    return st;
-  };
   if (ranking_limit_.has_value() && groups_.size() == 1 && !outputs_.empty()) {
     // TryEnableRankingLimit validated every output and the shared ordering.
     ranking_topk_active_ = true;
@@ -10273,12 +10368,12 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
         w->in_mem_budget = per_worker_in_mem;
         w->next_seq = wi;
         w->seq_step = worker_count_;
-        w->topk_state = make_topk_state();
+        w->topk_state = MakeRankingTopKState();
         w->grant_cache.emplace(&ctx->grant, per_worker_refill);
         topk_workers_[wi] = std::move(w);
       }
     } else {
-      topk_state_ = make_topk_state();
+      topk_state_ = MakeRankingTopKState();
     }
   }
   ooc_mode_ = false;
@@ -10749,6 +10844,41 @@ Status OocWindowSink::TransitionStreamTuplesToSorter(PipelineContext* ctx,
 }
 
 Status OocWindowSink::TransitionTopKToOoc(PipelineContext* ctx) {
+  if (ooc_mode_) {
+    return Status::kSuccess;
+  }
+  if (!topk_shards_.empty()) {
+    const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
+    ASSIGN_OR_RETURN(
+        std::unique_ptr<ExternalSorter>, local_sorter,
+        MakeWindowGroupSorter(
+            ctx, input_schema_, base_cols, groups_[0], budget_bytes_,
+            ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
+    for (auto& shard : topk_shards_) {
+      if (shard == nullptr || shard->topk_state == nullptr) {
+        shard.reset();
+        continue;
+      }
+      shard->topk_state->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
+      RETURN_IF_FAIL(local_sorter->MergeKeyOrders(
+          shard->topk_state->order_specs, groups_[0].partition_by.size()));
+      RETURN_IF_FAIL(shard->topk_state->DrainToSorter(ctx, local_sorter.get()));
+      shard->topk_state.reset();
+      shard.reset();
+    }
+    topk_shards_.clear();
+    if (local_sorter->Spilled()) {
+      runtime_spilled_->store(true, std::memory_order_relaxed);
+    }
+    stage0_sorter_ = std::move(local_sorter);
+    buffered_bytes_ = 0;
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+    }
+    ooc_mode_ = true;
+    ranking_topk_active_ = false;
+    return Status::kSuccess;
+  }
   RETURN_IF_FAIL(DrainTopKStateToSorter(
       ctx, input_schema_, outputs_.size(), groups_[0], budget_bytes_,
       &topk_state_, &stage0_sorter_, &buffered_bytes_, &grant_cache_,
@@ -11215,10 +11345,24 @@ Status OocWindowSink::ConsumeRankingTopK(PipelineContext* ctx,
 
 StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     PipelineContext* ctx) {
-  auto make_empty_output = [&]() -> std::shared_ptr<PipelineSource> {
-    topk_state_.reset();
+  auto release_topk_states = [&]() noexcept {
+    if (topk_state_ != nullptr) {
+      topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
+      topk_state_.reset();
+    }
+    for (auto& shard : topk_shards_) {
+      if (shard != nullptr && shard->topk_state != nullptr) {
+        shard->topk_state->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
+        shard->topk_state.reset();
+      }
+      shard.reset();
+    }
+    topk_shards_.clear();
     ranking_topk_active_ = false;
     buffered_bytes_ = 0;
+  };
+  auto make_empty_output = [&]() -> std::shared_ptr<PipelineSource> {
+    release_topk_states();
     if (grant_cache_.has_value()) {
       grant_cache_->ReleaseAll();
     }
@@ -11226,30 +11370,53 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
         std::vector<TileView>{}, "WindowOutput", std::move(consumer_guard_),
         std::move(grant_cache_));
   };
-  RankingTopKState* st = topk_state_.get();
-  if (st == nullptr || st->limit == 0) {
+  std::vector<RankingTopKState*> states;
+  states.reserve(topk_shards_.size() + (topk_state_ != nullptr ? 1U : 0U));
+  if (topk_state_ != nullptr) {
+    states.push_back(topk_state_.get());
+  }
+  for (const auto& shard : topk_shards_) {
+    if (shard != nullptr && shard->topk_state != nullptr) {
+      states.push_back(shard->topk_state.get());
+    }
+  }
+  if (states.empty() || states[0]->limit == 0) {
     return make_empty_output();
   }
 
-  auto entry_less = [st](const RankingTopKState::Entry& a,
-                         const RankingTopKState::Entry& b) {
-    return st->EntryPrecedes(a, b);
-  };
+  const RankingTopKState* lead = states[0];
+  const bool unpartitioned = lead->unpartitioned;
+  const bool rank_only = lead->rank_only;
+  const size_t base_cols = lead->base_cols;
+  const size_t input_width = lead->input_width;
+  const SpecGroup* group = lead->group;
+  bool all_columnar = true;
   size_t total_rows = 0;
   size_t active_parts = 0;
-  if (st->unpartitioned) {
-    total_rows = st->global_heap.rows.size();
-    active_parts = total_rows > 0 ? 1 : 0;
-  } else {
-    for (const auto& ph : st->part_heaps) {
-      if (!ph.rows.empty()) {
-        total_rows += ph.rows.size();
+  size_t peak_kept = 0;
+  std::vector<size_t> state_offsets;
+  state_offsets.reserve(states.size() + 1);
+  state_offsets.push_back(0);
+  for (const RankingTopKState* st : states) {
+    all_columnar = all_columnar && st->use_columnar;
+    peak_kept = SaturatingAddSize(peak_kept, st->peak_kept_rows);
+    if (unpartitioned) {
+      total_rows += st->global_heap.rows.size();
+      if (!st->global_heap.rows.empty()) {
         ++active_parts;
       }
+      state_offsets.push_back(state_offsets.back() + 1);
+    } else {
+      for (const auto& ph : st->part_heaps) {
+        if (!ph.rows.empty()) {
+          total_rows += ph.rows.size();
+          ++active_parts;
+        }
+      }
+      state_offsets.push_back(state_offsets.back() + st->part_heaps.size());
     }
   }
-  RecordPeakRows(*runtime_peak_resident_rows_,
-                 std::max(st->peak_kept_rows, total_rows));
+  RecordPeakRows(*runtime_peak_resident_rows_, std::max(peak_kept, total_rows));
   runtime_partitions_->store(active_parts, std::memory_order_relaxed);
   if (total_rows == 0) {
     return make_empty_output();
@@ -11267,8 +11434,32 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     }
     grant_cache_->FlushUnusedCache();
   };
-  const bool emit_tiles = (output_schema_.ColumnCount() == st->base_cols);
-  if (st->use_columnar && st->rank_only && emit_tiles) {
+  const bool emit_tiles = (output_schema_.ColumnCount() == base_cols);
+  const size_t dop_cap =
+      ctx != nullptr ? std::max<size_t>(1, ctx->permitted_dop) : size_t{1};
+  const size_t fin_work =
+      std::max(active_parts / 16U, total_rows / kDefaultVectorSize);
+  const size_t finalize_workers =
+      (ctx != nullptr && !unpartitioned && !preserve_input_order_ &&
+       rank_only && emit_tiles && active_parts >= 32 &&
+       (active_parts >= 64 || total_rows >= kDefaultVectorSize * 2U))
+          ? ParallelWorkerCount(std::min({dop_cap, fin_work, active_parts}))
+          : size_t{1};
+  auto finish_tile_output =
+      [&](std::vector<TileView> out_tiles) -> std::shared_ptr<PipelineSource> {
+    release_topk_states();
+    size_t retained_bytes = 0;
+    for (const TileView& t : out_tiles) {
+      retained_bytes = SaturatingAddSize(retained_bytes, t.EstimateBytes());
+    }
+    settle_grant_cache(retained_bytes);
+    return std::make_shared<TileVectorSource>(
+        std::move(out_tiles), "WindowOutput", std::move(consumer_guard_),
+        std::move(grant_cache_));
+  };
+
+  if (all_columnar && rank_only && emit_tiles &&
+      (!preserve_input_order_ || states.size() == 1)) {
     struct EmittedSlot {
       uint32_t slot;
       uint64_t seq;
@@ -11276,6 +11467,151 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
       int64_t rk;
       int64_t dr;
     };
+    auto flush_emitted_for =
+        [&](const RankingTopKState& st, std::vector<EmittedSlot>* emitted,
+            std::vector<uint32_t>* batch_slots, std::vector<int64_t>* batch_rn,
+            std::vector<int64_t>* batch_rk, std::vector<int64_t>* batch_dr,
+            std::vector<TileView>* dst_tiles) -> Status {
+      if (emitted->empty()) {
+        return Status::kSuccess;
+      }
+      const size_t n_emit = emitted->size();
+      for (size_t base = 0; base < n_emit; base += kDefaultVectorSize) {
+        const size_t cnt = std::min(kDefaultVectorSize, n_emit - base);
+        batch_slots->resize(cnt);
+        batch_rn->resize(cnt);
+        batch_rk->resize(cnt);
+        batch_dr->resize(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+          (*batch_slots)[i] = (*emitted)[base + i].slot;
+          (*batch_rn)[i] = (*emitted)[base + i].rn;
+          (*batch_rk)[i] = (*emitted)[base + i].rk;
+          (*batch_dr)[i] = (*emitted)[base + i].dr;
+        }
+        TileView tile;
+        RETURN_IF_FAIL(st.store.EmitPinnedTile(
+            *batch_slots, *batch_rn, *batch_rk, *batch_dr, *group,
+            outputs_.size(), output_schema_, &tile));
+        dst_tiles->push_back(std::move(tile));
+      }
+      emitted->clear();
+      return Status::kSuccess;
+    };
+    if (finalize_workers >= 2) {
+      const size_t total_slots = state_offsets.back();
+      std::vector<std::vector<TileView>> worker_tiles(finalize_workers);
+      std::vector<Status> worker_statuses(finalize_workers, Status::kSuccess);
+      std::atomic<bool> cancelled{false};
+      auto slot_bound = [&](size_t t) noexcept {
+        return (total_slots / finalize_workers) * t +
+               std::min(t, total_slots % finalize_workers);
+      };
+      RETURN_IF_FAIL(RunParallelTasks(finalize_workers, [&](size_t t) {
+        OocQueryScope worker_scope(&ctx->ooc_metrics, &ctx->grant);
+        const size_t lo = slot_bound(t);
+        const size_t hi = slot_bound(t + 1);
+        if (lo >= hi || cancelled.load(std::memory_order_relaxed)) {
+          return;
+        }
+        worker_statuses[t] = RunAllocSafe(
+            [&]() -> Status {
+              std::vector<EmittedSlot> emitted;
+              emitted.reserve(kDefaultVectorSize);
+              std::vector<uint32_t> batch_slots;
+              std::vector<int64_t> batch_rn;
+              std::vector<int64_t> batch_rk;
+              std::vector<int64_t> batch_dr;
+              size_t si = static_cast<size_t>(
+                              std::upper_bound(state_offsets.begin(),
+                                               state_offsets.end(), lo) -
+                              state_offsets.begin()) -
+                          1;
+              size_t pi = lo - state_offsets[si];
+              const RankingTopKState* cur_st = nullptr;
+              for (size_t s = lo; s < hi; ++s) {
+                while (pi >= states[si]->part_heaps.size()) {
+                  ++si;
+                  pi = 0;
+                }
+                RankingTopKState* st = states[si];
+                RankingTopKState::PartHeap& ph = st->part_heaps[pi++];
+                if (ph.rows.empty()) {
+                  continue;
+                }
+                if (cancelled.load(std::memory_order_relaxed)) {
+                  return Status::kSuccess;
+                }
+                if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+                  cancelled.store(true, std::memory_order_relaxed);
+                  return cst;
+                }
+                if (cur_st != nullptr && cur_st != st) {
+                  RETURN_IF_FAIL(flush_emitted_for(
+                      *cur_st, &emitted, &batch_slots, &batch_rn, &batch_rk,
+                      &batch_dr, &worker_tiles[t]));
+                }
+                cur_st = st;
+                st->SortPartHeapForFinalize(&ph);
+                size_t rank = 0;
+                size_t dense_rank = 0;
+                for (size_t i = 0; i < ph.rows.size(); ++i) {
+                  if ((i & 1023U) == 0) {
+                    if (cancelled.load(std::memory_order_relaxed)) {
+                      return Status::kSuccess;
+                    }
+                    if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+                      cancelled.store(true, std::memory_order_relaxed);
+                      return cst;
+                    }
+                  }
+                  if (i == 0 ||
+                      st->EntryPrecedes(ph.rows[i - 1], ph.rows[i], false)) {
+                    rank = i + 1;
+                    ++dense_rank;
+                  }
+                  emitted.push_back(
+                      EmittedSlot{.slot = ph.rows[i].col_slot,
+                                  .seq = ph.rows[i].seq,
+                                  .rn = static_cast<int64_t>(i + 1),
+                                  .rk = static_cast<int64_t>(rank),
+                                  .dr = static_cast<int64_t>(dense_rank)});
+                  if (emitted.size() == kDefaultVectorSize) {
+                    RETURN_IF_FAIL(flush_emitted_for(
+                        *cur_st, &emitted, &batch_slots, &batch_rn, &batch_rk,
+                        &batch_dr, &worker_tiles[t]));
+                  }
+                }
+                std::vector<RankingTopKState::Entry>().swap(ph.rows);
+              }
+              if (cur_st != nullptr) {
+                RETURN_IF_FAIL(flush_emitted_for(
+                    *cur_st, &emitted, &batch_slots, &batch_rn, &batch_rk,
+                    &batch_dr, &worker_tiles[t]));
+              }
+              return Status::kSuccess;
+            },
+            "ranking topk finalize allocation failed",
+            SC::kMemoryLimitExceeded);
+        if (!worker_statuses[t].ok()) {
+          cancelled.store(true, std::memory_order_relaxed);
+        }
+      }));
+      for (const Status& st : worker_statuses) {
+        RETURN_IF_FAIL(st);
+      }
+      size_t total_tiles = 0;
+      for (const auto& wt : worker_tiles) {
+        total_tiles += wt.size();
+      }
+      std::vector<TileView> out_tiles;
+      out_tiles.reserve(total_tiles);
+      for (auto& wt : worker_tiles) {
+        for (TileView& tile : wt) {
+          out_tiles.push_back(std::move(tile));
+        }
+      }
+      return finish_tile_output(std::move(out_tiles));
+    }
     std::vector<TileView> out_tiles;
     out_tiles.reserve((total_rows + kDefaultVectorSize - 1) /
                       kDefaultVectorSize);
@@ -11287,44 +11623,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     std::vector<int64_t> batch_rn;
     std::vector<int64_t> batch_rk;
     std::vector<int64_t> batch_dr;
-    auto flush_emitted = [&]() -> Status {
-      if (emitted.empty()) return Status::kSuccess;
-      const size_t n_emit = emitted.size();
-      for (size_t base = 0; base < n_emit; base += kDefaultVectorSize) {
-        const size_t cnt = std::min(kDefaultVectorSize, n_emit - base);
-        batch_slots.resize(cnt);
-        batch_rn.resize(cnt);
-        batch_rk.resize(cnt);
-        batch_dr.resize(cnt);
-        for (size_t i = 0; i < cnt; ++i) {
-          batch_slots[i] = emitted[base + i].slot;
-          batch_rn[i] = emitted[base + i].rn;
-          batch_rk[i] = emitted[base + i].rk;
-          batch_dr[i] = emitted[base + i].dr;
-        }
-        TileView tile;
-        RETURN_IF_FAIL(st->store.EmitPinnedTile(
-            batch_slots, batch_rn, batch_rk, batch_dr, *st->group,
-            outputs_.size(), output_schema_, &tile));
-        out_tiles.push_back(std::move(tile));
+    auto collect_part = [&](RankingTopKState& st,
+                            RankingTopKState::PartHeap& ph) -> Status {
+      if (ph.rows.empty()) {
+        return Status::kSuccess;
       }
-      emitted.clear();
-      return Status::kSuccess;
-    };
-    auto collect_part = [&](RankingTopKState::PartHeap& ph) -> Status {
-      if (ph.rows.empty()) return Status::kSuccess;
       RETURN_IF_FAIL(ctx->CheckCancelled());
-      if (st->dense) {
-        st->CompactDense(&ph, &buffered_bytes_, &grant_cache_);
-      } else {
-        const size_t prefix = std::min(ph.rows.size(), st->limit);
-        std::sort(ph.rows.begin(), ph.rows.begin() + prefix, entry_less);
-      }
+      st.SortPartHeapForFinalize(&ph);
       size_t rank = 0;
       size_t dense_rank = 0;
       for (size_t i = 0; i < ph.rows.size(); ++i) {
         if ((i & 1023U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
-        if (i == 0 || st->EntryPrecedes(ph.rows[i - 1], ph.rows[i], false)) {
+        if (i == 0 || st.EntryPrecedes(ph.rows[i - 1], ph.rows[i], false)) {
           rank = i + 1;
           ++dense_rank;
         }
@@ -11334,17 +11644,25 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
                                       .rk = static_cast<int64_t>(rank),
                                       .dr = static_cast<int64_t>(dense_rank)});
         if (!preserve_input_order_ && emitted.size() == kDefaultVectorSize) {
-          RETURN_IF_FAIL(flush_emitted());
+          RETURN_IF_FAIL(flush_emitted_for(st, &emitted, &batch_slots,
+                                           &batch_rn, &batch_rk, &batch_dr,
+                                           &out_tiles));
         }
       }
       std::vector<RankingTopKState::Entry>().swap(ph.rows);
       return Status::kSuccess;
     };
-    if (st->unpartitioned) {
-      RETURN_IF_FAIL(collect_part(st->global_heap));
-    } else {
-      for (auto& ph : st->part_heaps) {
-        RETURN_IF_FAIL(collect_part(ph));
+    for (RankingTopKState* st : states) {
+      if (unpartitioned) {
+        RETURN_IF_FAIL(collect_part(*st, st->global_heap));
+      } else {
+        for (auto& ph : st->part_heaps) {
+          RETURN_IF_FAIL(collect_part(*st, ph));
+        }
+      }
+      if (!preserve_input_order_) {
+        RETURN_IF_FAIL(flush_emitted_for(*st, &emitted, &batch_slots, &batch_rn,
+                                         &batch_rk, &batch_dr, &out_tiles));
       }
     }
     if (preserve_input_order_ && !emitted.empty()) {
@@ -11352,22 +11670,136 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
                 [](const EmittedSlot& a, const EmittedSlot& b) {
                   return a.seq < b.seq;
                 });
+      RETURN_IF_FAIL(flush_emitted_for(*states[0], &emitted, &batch_slots,
+                                       &batch_rn, &batch_rk, &batch_dr,
+                                       &out_tiles));
     }
-    RETURN_IF_FAIL(flush_emitted());
     std::vector<EmittedSlot>().swap(emitted);
-    topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
-    topk_state_.reset();
-    ranking_topk_active_ = false;
-    buffered_bytes_ = 0;
-    size_t retained_bytes = 0;
-    for (const TileView& t : out_tiles) {
-      retained_bytes = SaturatingAddSize(retained_bytes, t.EstimateBytes());
-    }
-    settle_grant_cache(retained_bytes);
-    return std::make_shared<TileVectorSource>(
-        std::move(out_tiles), "WindowOutput", std::move(consumer_guard_),
-        std::move(grant_cache_));
+    return finish_tile_output(std::move(out_tiles));
   }
+
+  auto build_ranked_row = [&](RankingTopKState& st,
+                              RankingTopKState::Entry& entry, size_t rn,
+                              size_t rank, size_t dense_rank) -> Row {
+    Row out_row = st.use_columnar ? st.store.MaterializeKeyedRow(
+                                        entry.col_slot, base_cols, entry.seq)
+                                  : std::move(entry.full_row);
+    for (const CallSpec& cs : group->calls) {
+      const std::string_view fn = cs.expr->function;
+      const size_t v = fn == "ROW_NUMBER" ? rn
+                       : fn == "RANK"     ? rank
+                                          : dense_rank;
+      out_row.values_[input_width + cs.output_idx] =
+          Value(static_cast<int64_t>(v));
+    }
+    return TrimToWidth(std::move(out_row), base_cols);
+  };
+
+  if (rank_only && emit_tiles && !preserve_input_order_ &&
+      finalize_workers >= 2) {
+    const size_t total_slots = state_offsets.back();
+    std::vector<std::vector<TileView>> worker_tiles(finalize_workers);
+    std::vector<Status> worker_statuses(finalize_workers, Status::kSuccess);
+    std::atomic<bool> cancelled{false};
+    auto slot_bound = [&](size_t t) noexcept {
+      return (total_slots / finalize_workers) * t +
+             std::min(t, total_slots % finalize_workers);
+    };
+    RETURN_IF_FAIL(RunParallelTasks(finalize_workers, [&](size_t t) {
+      OocQueryScope worker_scope(&ctx->ooc_metrics, &ctx->grant);
+      const size_t lo = slot_bound(t);
+      const size_t hi = slot_bound(t + 1);
+      if (lo >= hi || cancelled.load(std::memory_order_relaxed)) {
+        return;
+      }
+      worker_statuses[t] = RunAllocSafe(
+          [&]() -> Status {
+            std::vector<Row> tile_row_buf;
+            tile_row_buf.reserve(kDefaultVectorSize);
+            auto flush_buf = [&]() -> Status {
+              if (tile_row_buf.empty()) {
+                return Status::kSuccess;
+              }
+              TileView tile;
+              RETURN_IF_FAIL(PackRowSliceToPinnedTile(output_schema_,
+                                                      tile_row_buf, &tile));
+              worker_tiles[t].push_back(std::move(tile));
+              tile_row_buf.clear();
+              return Status::kSuccess;
+            };
+            size_t si =
+                static_cast<size_t>(std::upper_bound(state_offsets.begin(),
+                                                     state_offsets.end(), lo) -
+                                    state_offsets.begin()) -
+                1;
+            size_t pi = lo - state_offsets[si];
+            for (size_t s = lo; s < hi; ++s) {
+              while (pi >= states[si]->part_heaps.size()) {
+                ++si;
+                pi = 0;
+              }
+              RankingTopKState* st = states[si];
+              RankingTopKState::PartHeap& ph = st->part_heaps[pi++];
+              if (ph.rows.empty()) {
+                continue;
+              }
+              if (cancelled.load(std::memory_order_relaxed)) {
+                return Status::kSuccess;
+              }
+              if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return cst;
+              }
+              st->SortPartHeapForFinalize(&ph);
+              size_t rank = 0;
+              size_t dense_rank = 0;
+              for (size_t i = 0; i < ph.rows.size(); ++i) {
+                if ((i & 1023U) == 0) {
+                  if (cancelled.load(std::memory_order_relaxed)) {
+                    return Status::kSuccess;
+                  }
+                  if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+                    cancelled.store(true, std::memory_order_relaxed);
+                    return cst;
+                  }
+                }
+                if (i == 0 ||
+                    st->EntryPrecedes(ph.rows[i - 1], ph.rows[i], false)) {
+                  rank = i + 1;
+                  ++dense_rank;
+                }
+                tile_row_buf.push_back(
+                    build_ranked_row(*st, ph.rows[i], i + 1, rank, dense_rank));
+                if (tile_row_buf.size() == kDefaultVectorSize) {
+                  RETURN_IF_FAIL(flush_buf());
+                }
+              }
+              std::vector<RankingTopKState::Entry>().swap(ph.rows);
+            }
+            return flush_buf();
+          },
+          "ranking topk finalize allocation failed", SC::kMemoryLimitExceeded);
+      if (!worker_statuses[t].ok()) {
+        cancelled.store(true, std::memory_order_relaxed);
+      }
+    }));
+    for (const Status& st : worker_statuses) {
+      RETURN_IF_FAIL(st);
+    }
+    size_t total_tiles = 0;
+    for (const auto& wt : worker_tiles) {
+      total_tiles += wt.size();
+    }
+    std::vector<TileView> out_tiles;
+    out_tiles.reserve(total_tiles);
+    for (auto& wt : worker_tiles) {
+      for (TileView& tile : wt) {
+        out_tiles.push_back(std::move(tile));
+      }
+    }
+    return finish_tile_output(std::move(out_tiles));
+  }
+
   std::vector<TileView> out_tiles;
   std::vector<Row> tile_row_buf;
   if (emit_tiles && !preserve_input_order_) {
@@ -11414,48 +11846,31 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
   // Rows kept for a running aggregate go through the general evaluator,
   // which sees exactly the per-partition prefix the limit preserves.
   std::vector<SequencedRow> generic_rows;
-  auto emit_part = [&](RankingTopKState::PartHeap& ph) -> Status {
+  auto emit_part = [&](RankingTopKState& st,
+                       RankingTopKState::PartHeap& ph) -> Status {
     if (ph.rows.empty()) {
       return Status::kSuccess;
     }
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    if (st->dense) {
-      st->CompactDense(&ph, &buffered_bytes_, &grant_cache_);
-    } else {
-      // Every entry beyond the heap is tied with its last sorted entry.
-      const size_t prefix = std::min(ph.rows.size(), st->limit);
-      std::sort(ph.rows.begin(), ph.rows.begin() + prefix, entry_less);
-    }
+    st.SortPartHeapForFinalize(&ph);
     size_t rank = 0;
     size_t dense_rank = 0;
     for (size_t i = 0; i < ph.rows.size(); ++i) {
       if ((i & 1023U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
-      if (i == 0 || st->EntryPrecedes(ph.rows[i - 1], ph.rows[i], false)) {
+      if (i == 0 || st.EntryPrecedes(ph.rows[i - 1], ph.rows[i], false)) {
         rank = i + 1;
         ++dense_rank;
       }
-      if (!st->rank_only) {
+      if (!rank_only) {
         Row in_row =
-            st->use_columnar
-                ? st->store.MaterializeInputRow(ph.rows[i].col_slot)
-                : TrimToWidth(std::move(ph.rows[i].full_row), st->input_width);
+            st.use_columnar
+                ? st.store.MaterializeInputRow(ph.rows[i].col_slot)
+                : TrimToWidth(std::move(ph.rows[i].full_row), input_width);
         generic_rows.push_back(
             SequencedRow{.seq = ph.rows[i].seq, .row = std::move(in_row)});
         continue;
       }
-      Row out_row = st->use_columnar ? st->store.MaterializeKeyedRow(
-                                           ph.rows[i].col_slot, st->base_cols,
-                                           ph.rows[i].seq)
-                                     : std::move(ph.rows[i].full_row);
-      for (const CallSpec& cs : st->group->calls) {
-        const std::string_view fn = cs.expr->function;
-        const size_t v = fn == "ROW_NUMBER" ? i + 1
-                         : fn == "RANK"     ? rank
-                                            : dense_rank;
-        out_row.values_[st->input_width + cs.output_idx] =
-            Value(static_cast<int64_t>(v));
-      }
-      Row trimmed = TrimToWidth(std::move(out_row), st->base_cols);
+      Row trimmed = build_ranked_row(st, ph.rows[i], i + 1, rank, dense_rank);
       if (preserve_input_order_) {
         seq_rows.push_back(
             SequencedRow{.seq = ph.rows[i].seq, .row = std::move(trimmed)});
@@ -11467,14 +11882,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     return Status::kSuccess;
   };
 
-  if (st->unpartitioned) {
-    RETURN_IF_FAIL(emit_part(st->global_heap));
-  } else {
-    for (auto& ph : st->part_heaps) {
-      RETURN_IF_FAIL(emit_part(ph));
+  for (RankingTopKState* st : states) {
+    if (unpartitioned) {
+      RETURN_IF_FAIL(emit_part(*st, st->global_heap));
+    } else {
+      for (auto& ph : st->part_heaps) {
+        RETURN_IF_FAIL(emit_part(*st, ph));
+      }
     }
   }
-  if (!st->rank_only) {
+  if (!rank_only) {
     std::sort(generic_rows.begin(), generic_rows.end(),
               [](const SequencedRow& a, const SequencedRow& b) {
                 return a.seq < b.seq;
@@ -11488,9 +11905,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
       in_mem_rows_.push_back(std::move(sr.row));
     }
     std::vector<SequencedRow>().swap(generic_rows);
-    topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
-    topk_state_.reset();
-    ranking_topk_active_ = false;
+    release_topk_states();
     buffered_bytes_ = retained_bytes;
     settle_grant_cache(retained_bytes);
     return Finalize(ctx);
@@ -11512,22 +11927,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     }
     std::vector<SequencedRow>().swap(seq_rows);
   }
-  topk_state_->ReleaseDensePart(&buffered_bytes_, &grant_cache_);
-  topk_state_.reset();
-  ranking_topk_active_ = false;
-  buffered_bytes_ = 0;
   if (emit_tiles) {
     RETURN_IF_FAIL(flush_tile_buf());
     std::vector<Row>().swap(tile_row_buf);
-    size_t retained_bytes = 0;
-    for (const TileView& t : out_tiles) {
-      retained_bytes = SaturatingAddSize(retained_bytes, t.EstimateBytes());
-    }
-    settle_grant_cache(retained_bytes);
-    return std::make_shared<TileVectorSource>(
-        std::move(out_tiles), "WindowOutput", std::move(consumer_guard_),
-        std::move(grant_cache_));
+    return finish_tile_output(std::move(out_tiles));
   }
+  release_topk_states();
   size_t retained_bytes = 0;
   for (const Row& r : out_rows) {
     retained_bytes =
@@ -15195,7 +15600,7 @@ Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {
   if (ooc_mode_) {
     return Status::kSuccess;
   }
-  if (topk_state_ != nullptr) {
+  if (topk_state_ != nullptr || !topk_shards_.empty()) {
     return TransitionTopKToOoc(ctx);
   }
   if (in_mem_tuples_.has_value()) {
@@ -15306,7 +15711,7 @@ Status OocWindowSink::OnSpillRequested(PipelineContext* ctx) {
   if (!ooc_mode_ && tuple_partitioner_ == nullptr &&
       (!in_mem_rows_.empty() ||
        (in_mem_tuples_.has_value() && !in_mem_tuples_->Empty()) ||
-       topk_state_ != nullptr)) {
+       topk_state_ != nullptr || !topk_shards_.empty())) {
     RETURN_IF_FAIL(TransitionToOoc(ctx));
   }
   if (tuple_partitioner_ != nullptr) {
@@ -15455,6 +15860,581 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
     ooc_mode_ = true;
     parallel_topk_mode_ = false;
     return Status::kSuccess;
+  }
+
+  // Release unused per-worker grant cache before attempting parallel merge.
+  for (auto& w : topk_workers_) {
+    if (w != nullptr && w->grant_cache.has_value()) {
+      w->grant_cache->FlushUnusedCache();
+    }
+  }
+
+  // Parallel radix-partitioned merge across disjoint partition-key shards.
+  // Source workers stay read-only so any OOM/budget miss destroys the temporary
+  // shards and falls back cleanly to the in-place serial merge below.
+  if (ctx != nullptr) {
+    const RankingTopKState* first_st = nullptr;
+    std::vector<size_t> active_wis;
+    active_wis.reserve(topk_workers_.size());
+    size_t total_part_heaps = 0;
+    size_t total_entries = 0;
+    size_t total_part_slots = 0;
+    size_t max_part_heaps_len = 0;
+    bool all_columnar = true;
+    bool all_single_int = true;
+    bool all_single_varchar = true;
+    ValueType common_int_type = VT::kNull;
+    for (size_t wi = 0; wi < topk_workers_.size(); ++wi) {
+      const auto& w = topk_workers_[wi];
+      if (w == nullptr || w->topk_state == nullptr) {
+        continue;
+      }
+      const RankingTopKState& wst = *w->topk_state;
+      if (first_st == nullptr) {
+        first_st = &wst;
+      }
+      all_columnar = all_columnar && wst.use_columnar;
+      if (!wst.single_int_part) {
+        all_single_int = false;
+      } else if (wst.int_part_type != VT::kNull) {
+        if (common_int_type == VT::kNull) {
+          common_int_type = wst.int_part_type;
+        } else if (common_int_type != wst.int_part_type) {
+          all_single_int = false;
+        }
+      }
+      if (!wst.single_varchar_part) {
+        all_single_varchar = false;
+      }
+      if (!wst.unpartitioned) {
+        size_t wp = 0;
+        size_t we = 0;
+        for (const auto& ph : wst.part_heaps) {
+          if (!ph.rows.empty()) {
+            ++wp;
+            we += ph.rows.size();
+          }
+        }
+        if (wp > 0) {
+          active_wis.push_back(wi);
+          total_part_heaps += wp;
+          total_entries += we;
+          total_part_slots += wst.part_heaps.size();
+          max_part_heaps_len =
+              std::max(max_part_heaps_len, wst.part_heaps.size());
+        }
+      }
+    }
+    constexpr size_t kMaxShards = 32768;
+    const size_t dop_cap = std::max<size_t>(1, ctx->permitted_dop);
+    const size_t work_units =
+        std::max(total_part_heaps / 16U, total_entries / 512U);
+    const size_t raw_shards =
+        (first_st != nullptr && !first_st->unpartitioned &&
+         first_st->limit > 0 && active_wis.size() >= 2 &&
+         total_part_heaps >= 32 && max_part_heaps_len <= UINT32_MAX)
+            ? ParallelWorkerCount(
+                  std::min({dop_cap, work_units, total_part_heaps, kMaxShards}))
+            : size_t{1};
+    const size_t num_shards =
+        raw_shards >= 2 ? std::bit_floor(raw_shards) : size_t{1};
+    if (num_shards >= 2) {
+      enum class ShardMode : uint8_t {
+        kSingleInt,
+        kSingleVarChar,
+        kGeneric,
+      };
+      const ShardMode shard_mode = all_single_int ? ShardMode::kSingleInt
+                                   : all_single_varchar
+                                       ? ShardMode::kSingleVarChar
+                                       : ShardMode::kGeneric;
+      constexpr uint64_t kNullPartHash = 0x9E3779B97F4A7C15ULL;
+      constexpr uint16_t kNoShard = std::numeric_limits<uint16_t>::max();
+      const size_t mask = num_shards - 1;
+      const size_t num_active = active_wis.size();
+      const size_t offsets_count = num_active <= SIZE_MAX / (num_shards + 1)
+                                       ? num_active * (num_shards + 1)
+                                       : SIZE_MAX;
+      const size_t offsets_bytes = offsets_count <= SIZE_MAX / sizeof(size_t)
+                                       ? offsets_count * sizeof(size_t)
+                                       : SIZE_MAX;
+      const size_t parts_bytes = total_part_heaps <= SIZE_MAX / sizeof(uint32_t)
+                                     ? total_part_heaps * sizeof(uint32_t)
+                                     : SIZE_MAX;
+      const size_t scratch_bytes =
+          total_part_slots <= SIZE_MAX / sizeof(uint16_t)
+              ? total_part_slots * sizeof(uint16_t)
+              : SIZE_MAX;
+      const size_t csr_bytes = SaturatingAddSize(
+          SaturatingAddSize(offsets_bytes, parts_bytes), scratch_bytes);
+      const bool csr_fits =
+          csr_bytes != SIZE_MAX &&
+          (in_mem_budget_ == 0 || csr_bytes <= in_mem_budget_);
+      if (csr_fits) {
+        QueryMemoryGrant::LocalBatchCache csr_cache(
+            &ctx->grant,
+            std::max<size_t>(size_t{16} << 10,
+                             std::min<size_t>(csr_bytes, size_t{256} << 10)));
+        if (csr_cache.Reserve(csr_bytes)) {
+          std::vector<std::vector<size_t>> worker_offsets;
+          std::vector<std::vector<uint32_t>> worker_parts;
+          bool parallel_oom = false;
+          const Status csr_alloc_st = RunAllocSafe(
+              [&]() {
+                worker_offsets.resize(num_active);
+                worker_parts.resize(num_active);
+              },
+              "ranking topk shard index allocation failed",
+              SC::kMemoryLimitExceeded);
+          if (!csr_alloc_st.ok()) {
+            parallel_oom = true;
+          }
+          const SpecGroup& grp = groups_[0];
+          const slot_t pslot =
+              grp.partition_slots.empty() ? 0 : grp.partition_slots[0];
+          if (!parallel_oom) {
+            std::vector<Status> p1_statuses(num_active, Status::kSuccess);
+            std::vector<uint8_t> p1_oom(num_active, 0);
+            RETURN_IF_FAIL(RunParallelTasks(num_active, [&](size_t aw) {
+              OocQueryScope worker_scope(&ctx->ooc_metrics, &ctx->grant);
+              const RankingTopKState& src_st =
+                  *topk_workers_[active_wis[aw]]->topk_state;
+              const size_t np = src_st.part_heaps.size();
+              const Status st = RunAllocSafe(
+                  [&]() -> Status {
+                    std::vector<uint16_t> part_shard(np, kNoShard);
+                    std::vector<size_t> counts(num_shards, 0);
+                    if (shard_mode == ShardMode::kSingleInt) {
+                      for (size_t pi = 0; pi < np; ++pi) {
+                        if ((pi & 4095U) == 0) {
+                          RETURN_IF_FAIL(ctx->CheckCancelled());
+                        }
+                        const auto& rows = src_st.part_heaps[pi].rows;
+                        if (rows.empty()) {
+                          continue;
+                        }
+                        uint64_t h = kNullPartHash;
+                        if (src_st.use_columnar) {
+                          const auto& cb = src_st.store.cols[pslot];
+                          const uint32_t s = rows[0].col_slot;
+                          if (cb.is_null[s] == 0) {
+                            h = HashInt64(cb.i64[s]);
+                          }
+                        } else {
+                          const Value& pv = KeyAt(rows[0].full_row, pslot);
+                          if (!pv.IsNull()) {
+                            h = HashInt64(pv.value.int_value);
+                          }
+                        }
+                        const auto sh = static_cast<uint16_t>(h & mask);
+                        part_shard[pi] = sh;
+                        ++counts[sh];
+                      }
+                    } else if (shard_mode == ShardMode::kSingleVarChar) {
+                      for (size_t pi = 0; pi < np; ++pi) {
+                        if ((pi & 4095U) == 0) {
+                          RETURN_IF_FAIL(ctx->CheckCancelled());
+                        }
+                        const auto& rows = src_st.part_heaps[pi].rows;
+                        if (rows.empty()) {
+                          continue;
+                        }
+                        uint64_t h = kNullPartHash;
+                        if (src_st.use_columnar) {
+                          const auto& cb = src_st.store.cols[pslot];
+                          const uint32_t s = rows[0].col_slot;
+                          if (cb.is_null[s] == 0) {
+                            h = HashBytes64(cb.slices[s].View());
+                          }
+                        } else {
+                          const Value& pv = KeyAt(rows[0].full_row, pslot);
+                          if (!pv.IsNull()) {
+                            h = HashBytes64(pv.RawBytesView());
+                          }
+                        }
+                        const auto sh = static_cast<uint16_t>(h & mask);
+                        part_shard[pi] = sh;
+                        ++counts[sh];
+                      }
+                    } else {
+                      const relational_detail::GroupKeyTransparentHash hasher;
+                      if (!src_st.single_int_part &&
+                          !src_st.single_varchar_part) {
+                        size_t iter = 0;
+                        for (const auto& [key_row, pi] :
+                             src_st.generic_part_map) {
+                          if ((iter++ & 4095U) == 0) {
+                            RETURN_IF_FAIL(ctx->CheckCancelled());
+                          }
+                          if (pi >= np || src_st.part_heaps[pi].rows.empty()) {
+                            continue;
+                          }
+                          const uint64_t h =
+                              SplitMix64Finalizer(hasher(key_row.values_));
+                          const auto sh = static_cast<uint16_t>(h & mask);
+                          part_shard[pi] = sh;
+                          ++counts[sh];
+                        }
+                      } else {
+                        std::vector<Value> key_scratch(1);
+                        for (size_t pi = 0; pi < np; ++pi) {
+                          if ((pi & 4095U) == 0) {
+                            RETURN_IF_FAIL(ctx->CheckCancelled());
+                          }
+                          const auto& rows = src_st.part_heaps[pi].rows;
+                          if (rows.empty()) {
+                            continue;
+                          }
+                          Value pv = src_st.use_columnar
+                                         ? src_st.store.ReadValue(
+                                               rows[0].col_slot, pslot)
+                                         : KeyAt(rows[0].full_row, pslot);
+                          key_scratch[0] =
+                              relational_detail::CanonicalDistinctValue(
+                                  std::move(pv));
+                          const uint64_t h =
+                              SplitMix64Finalizer(hasher(key_scratch));
+                          const auto sh = static_cast<uint16_t>(h & mask);
+                          part_shard[pi] = sh;
+                          ++counts[sh];
+                        }
+                      }
+                    }
+                    auto& offs = worker_offsets[aw];
+                    offs.resize(num_shards + 1);
+                    size_t sum = 0;
+                    for (size_t s = 0; s < num_shards; ++s) {
+                      offs[s] = sum;
+                      sum += counts[s];
+                    }
+                    offs[num_shards] = sum;
+                    auto& parts = worker_parts[aw];
+                    parts.resize(sum);
+                    std::vector<size_t> cursor(offs.begin(),
+                                               offs.begin() + num_shards);
+                    for (size_t pi = 0; pi < np; ++pi) {
+                      const uint16_t sh = part_shard[pi];
+                      if (sh != kNoShard) {
+                        parts[cursor[sh]++] = static_cast<uint32_t>(pi);
+                      }
+                    }
+                    return Status::kSuccess;
+                  },
+                  "ranking topk shard scatter allocation failed",
+                  SC::kMemoryLimitExceeded);
+              if (!st.ok()) {
+                if (st.GetCode() == SC::kMemoryLimitExceeded) {
+                  p1_oom[aw] = 1;
+                } else {
+                  p1_statuses[aw] = st;
+                }
+              }
+            }));
+            for (const Status& st : p1_statuses) {
+              if (!st.ok()) {
+                worker_parts.clear();
+                worker_offsets.clear();
+                csr_cache.ReleaseAll();
+                return st;
+              }
+            }
+            for (uint8_t oom : p1_oom) {
+              parallel_oom = parallel_oom || (oom != 0);
+            }
+          }
+
+          if (!parallel_oom) {
+            std::vector<std::unique_ptr<RankingTopKWorker>> shards;
+            std::vector<Status> p2_statuses;
+            std::vector<uint8_t> p2_oom;
+            const Status sh_alloc_st = RunAllocSafe(
+                [&]() {
+                  shards.resize(num_shards);
+                  p2_statuses.assign(num_shards, Status::kSuccess);
+                  p2_oom.assign(num_shards, 0);
+                },
+                "ranking topk shard vector allocation failed",
+                SC::kMemoryLimitExceeded);
+            if (!sh_alloc_st.ok()) {
+              parallel_oom = true;
+            } else {
+              std::atomic<bool> cancel_merge{false};
+              const size_t per_shard_refill = ComputeOocGrantRefillBytes(
+                  in_mem_budget_ / num_shards, size_t{16} << 10);
+              RETURN_IF_FAIL(RunParallelTasks(num_shards, [&](size_t s) {
+                OocQueryScope worker_scope(&ctx->ooc_metrics, &ctx->grant);
+                if (cancel_merge.load(std::memory_order_relaxed)) {
+                  return;
+                }
+                size_t shard_parts = 0;
+                for (size_t aw = 0; aw < num_active; ++aw) {
+                  shard_parts +=
+                      worker_offsets[aw][s + 1] - worker_offsets[aw][s];
+                }
+                if (shard_parts == 0) {
+                  return;
+                }
+                std::unique_ptr<RankingTopKWorker> shard;
+                const Status st = RunAllocSafe(
+                    [&]() -> Status {
+                      shard = std::make_unique<RankingTopKWorker>();
+                      shard->budget_bytes = budget_bytes_;
+                      shard->in_mem_budget = in_mem_budget_;
+                      shard->grant_cache.emplace(&ctx->grant, per_shard_refill);
+                      shard->topk_state = MakeRankingTopKState();
+                      RankingTopKState& dst = *shard->topk_state;
+                      dst.order_specs = merged_order_specs;
+                      if (!all_columnar) {
+                        dst.store.Clear();
+                        dst.use_columnar = false;
+                      }
+                      if (shard_mode == ShardMode::kSingleInt) {
+                        dst.single_int_part = true;
+                        dst.single_varchar_part = false;
+                        dst.int_part_type = common_int_type;
+                        dst.int_part_unsigned = false;
+                      } else if (shard_mode == ShardMode::kSingleVarChar) {
+                        dst.single_int_part = false;
+                        dst.single_varchar_part = true;
+                      } else {
+                        dst.single_int_part = false;
+                        dst.single_varchar_part = false;
+                      }
+                      size_t part_iter = 0;
+                      for (size_t aw = 0; aw < num_active; ++aw) {
+                        const size_t lo = worker_offsets[aw][s];
+                        const size_t hi = worker_offsets[aw][s + 1];
+                        if (lo == hi) {
+                          continue;
+                        }
+                        const RankingTopKState& src_st =
+                            *topk_workers_[active_wis[aw]]->topk_state;
+                        for (size_t idx = lo; idx < hi; ++idx) {
+                          if (cancel_merge.load(std::memory_order_relaxed)) {
+                            return Status::kSuccess;
+                          }
+                          if ((part_iter++ & 255U) == 0) {
+                            if (const Status cst = ctx->CheckCancelled();
+                                !cst.ok()) {
+                              cancel_merge.store(true,
+                                                 std::memory_order_relaxed);
+                              return cst;
+                            }
+                          }
+                          const RankingTopKState::PartHeap& src_ph =
+                              src_st.part_heaps[worker_parts[aw][idx]];
+                          if (src_ph.rows.empty()) {
+                            continue;
+                          }
+                          const RankingTopKState::Entry& rep = src_ph.rows[0];
+                          RankingTopKState::PartHeap* dst_ph =
+                              src_st.use_columnar
+                                  ? dst.ResolvePartForStore(
+                                        src_st.store, rep.col_slot,
+                                        /*allow_dense_part=*/false,
+                                        shard->in_mem_budget,
+                                        &shard->buffered_bytes,
+                                        &shard->grant_cache)
+                                  : dst.ResolvePartForRow(
+                                        rep.full_row,
+                                        /*allow_dense_part=*/false,
+                                        shard->in_mem_budget,
+                                        &shard->buffered_bytes,
+                                        &shard->grant_cache);
+                          if (dst_ph == nullptr) {
+                            p2_oom[s] = 1;
+                            cancel_merge.store(true, std::memory_order_relaxed);
+                            return Status::kSuccess;
+                          }
+                          for (size_t ei = 0; ei < src_ph.rows.size(); ++ei) {
+                            if ((ei & 1023U) == 0) {
+                              if (cancel_merge.load(
+                                      std::memory_order_relaxed)) {
+                                return Status::kSuccess;
+                              }
+                              if (const Status cst = ctx->CheckCancelled();
+                                  !cst.ok()) {
+                                cancel_merge.store(true,
+                                                   std::memory_order_relaxed);
+                                return cst;
+                              }
+                            }
+                            const RankingTopKState::Entry& cand =
+                                src_ph.rows[ei];
+                            if (const RankingTopKState::Entry* bound =
+                                    dst.RejectBound(*dst_ph);
+                                bound != nullptr && !dst.PassesRejectBoundFrom(
+                                                        src_st, cand, *bound)) {
+                              continue;
+                            }
+                            if (dst.use_columnar) {
+                              uint32_t new_slot = 0;
+                              size_t new_str_bytes = 0;
+                              bool copied = dst.store.CopySlotFrom(
+                                  src_st.store, cand.col_slot, &new_slot,
+                                  &new_str_bytes, &shard->buffered_bytes,
+                                  shard->in_mem_budget, &shard->grant_cache);
+                              if (!copied && dst.store.CanCompactArena()) {
+                                dst.CompactArenaIfNeeded(&shard->buffered_bytes,
+                                                         &shard->grant_cache);
+                                copied = dst.store.CopySlotFrom(
+                                    src_st.store, cand.col_slot, &new_slot,
+                                    &new_str_bytes, &shard->buffered_bytes,
+                                    shard->in_mem_budget, &shard->grant_cache);
+                              }
+                              if (!copied) {
+                                p2_oom[s] = 1;
+                                cancel_merge.store(true,
+                                                   std::memory_order_relaxed);
+                                return Status::kSuccess;
+                              }
+                              RankingTopKState::Entry dst_cand{
+                                  .col_slot = new_slot,
+                                  .seq = cand.seq,
+                                  .row_bytes = new_str_bytes,
+                                  .fast_i64 = cand.fast_i64,
+                                  .fast_f64 = cand.fast_f64,
+                                  .fast_kind = cand.fast_kind};
+                              if (!dst.TryPushCandidate(dst_ph, &dst_cand,
+                                                        &shard->buffered_bytes,
+                                                        shard->in_mem_budget,
+                                                        &shard->grant_cache)) {
+                                dst.store.ReleaseSlot(dst_cand.col_slot,
+                                                      dst_cand.row_bytes);
+                                p2_oom[s] = 1;
+                                cancel_merge.store(true,
+                                                   std::memory_order_relaxed);
+                                return Status::kSuccess;
+                              }
+                              dst.CompactArenaIfNeeded(&shard->buffered_bytes,
+                                                       &shard->grant_cache);
+                            } else {
+                              RankingTopKState::Entry dst_cand;
+                              dst_cand.seq = cand.seq;
+                              dst_cand.full_row =
+                                  src_st.use_columnar
+                                      ? src_st.store.MaterializeKeyedRow(
+                                            cand.col_slot, dst.base_cols,
+                                            cand.seq)
+                                      : cand.full_row;
+                              dst_cand.row_bytes =
+                                  EstimateRowMemoryBytes(dst_cand.full_row) +
+                                  sizeof(RankingTopKState::Entry) - sizeof(Row);
+                              dst.StampFastKey0(&dst_cand);
+                              if (!dst.TryPushCandidate(dst_ph, &dst_cand,
+                                                        &shard->buffered_bytes,
+                                                        shard->in_mem_budget,
+                                                        &shard->grant_cache)) {
+                                p2_oom[s] = 1;
+                                cancel_merge.store(true,
+                                                   std::memory_order_relaxed);
+                                return Status::kSuccess;
+                              }
+                            }
+                          }
+                        }
+                      }
+                      return Status::kSuccess;
+                    },
+                    "ranking topk shard merge allocation failed",
+                    SC::kMemoryLimitExceeded);
+                if (!st.ok()) {
+                  if (st.GetCode() == SC::kMemoryLimitExceeded) {
+                    p2_oom[s] = 1;
+                  } else {
+                    p2_statuses[s] = st;
+                  }
+                  cancel_merge.store(true, std::memory_order_relaxed);
+                  return;
+                }
+                if (p2_oom[s] != 0) {
+                  return;
+                }
+                shards[s] = std::move(shard);
+              }));
+              worker_parts.clear();
+              worker_offsets.clear();
+              csr_cache.ReleaseAll();
+              for (const Status& st : p2_statuses) {
+                if (!st.ok()) {
+                  shards.clear();
+                  return st;
+                }
+              }
+              size_t total_merged_bytes = 0;
+              for (size_t s = 0; s < num_shards; ++s) {
+                if (p2_oom[s] != 0) {
+                  parallel_oom = true;
+                  break;
+                }
+                if (shards[s] != nullptr) {
+                  total_merged_bytes = SaturatingAddSize(
+                      total_merged_bytes, shards[s]->buffered_bytes);
+                }
+              }
+              if (!parallel_oom && in_mem_budget_ > 0 &&
+                  total_merged_bytes > in_mem_budget_) {
+                parallel_oom = true;
+              }
+              if (parallel_oom) {
+                // Free every shard state before its grant cache releases, then
+                // fall through to the in-place serial merge on intact workers.
+                shards.clear();
+              } else {
+                if (grant_cache_.has_value()) {
+                  grant_cache_->ReleaseAll();
+                }
+                buffered_bytes_ = 0;
+                topk_shards_.clear();
+                topk_shards_.reserve(num_shards);
+                for (auto& shard : shards) {
+                  if (shard == nullptr || shard->topk_state == nullptr) {
+                    shard.reset();
+                    continue;
+                  }
+                  bool has_rows = false;
+                  for (const auto& ph : shard->topk_state->part_heaps) {
+                    if (!ph.rows.empty()) {
+                      has_rows = true;
+                      break;
+                    }
+                  }
+                  if (!has_rows) {
+                    shard->topk_state->ReleaseDensePart(&shard->buffered_bytes,
+                                                        &shard->grant_cache);
+                    shard->topk_state.reset();
+                    shard.reset();
+                    continue;
+                  }
+                  buffered_bytes_ =
+                      SaturatingAddSize(buffered_bytes_, shard->buffered_bytes);
+                  if (grant_cache_.has_value() &&
+                      shard->grant_cache.has_value()) {
+                    shard->grant_cache->FlushUnusedCache();
+                    grant_cache_->Absorb(std::move(*shard->grant_cache));
+                  }
+                  shard->grant_cache.reset();
+                  topk_shards_.push_back(std::move(shard));
+                }
+                if (topk_shards_.size() == 1) {
+                  topk_state_ = std::move(topk_shards_[0]->topk_state);
+                  topk_shards_.clear();
+                }
+                for (auto& w : topk_workers_) {
+                  w.reset();
+                }
+                topk_workers_.clear();
+                parallel_topk_mode_ = false;
+                return Status::kSuccess;
+              }
+            }
+          }
+          worker_parts.clear();
+          worker_offsets.clear();
+          csr_cache.ReleaseAll();
+        }
+      }
+    }
   }
 
   // Adopt largest active worker state as base, then merge remaining workers.
@@ -16110,7 +17090,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
 
   // Fast in-memory path when all input stayed well within B_op / 2.
   if (!ooc_mode_) {
-    if (ranking_topk_active_ && topk_state_ != nullptr) {
+    if (ranking_topk_active_ &&
+        (topk_state_ != nullptr || !topk_shards_.empty())) {
       return FinalizeRankingTopK(ctx);
     }
     if (in_mem_tuples_.has_value()) {

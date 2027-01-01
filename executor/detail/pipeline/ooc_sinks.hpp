@@ -2688,6 +2688,7 @@ class OocWindowSink final : public PipelineSink {
       std::vector<Row>* rows, size_t* bytes_counter,
       std::unique_ptr<ExternalSorter>* sorter_out);
   Status TransitionStreamTuplesToSorter(PipelineContext* ctx, bool force_spill);
+  [[nodiscard]] std::unique_ptr<RankingTopKState> MakeRankingTopKState() const;
   Status TransitionTopKToOoc(PipelineContext* ctx);
   static Status TransitionTopKWorkerToOoc(
       PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
@@ -2747,6 +2748,9 @@ class OocWindowSink final : public PipelineSink {
   Status stream_flush_failure_{Status::kSuccess};
   std::unique_ptr<RankingTopKState> topk_state_;
   std::vector<std::unique_ptr<RankingTopKWorker>> topk_workers_;
+  // Disjoint partition shards produced by parallel RankingTopK Combine;
+  // declared after `grant_cache_` for free-before-release destruction order.
+  std::vector<std::unique_ptr<RankingTopKWorker>> topk_shards_;
   bool parallel_topk_mode_{false};
   // Per-worker tuple buffers of a parallel general window (partitioned or
   // unpartitioned); `parallel_buffered_bytes_` is their total, updated once

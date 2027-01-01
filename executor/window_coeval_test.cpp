@@ -3438,5 +3438,275 @@ TEST_F(ParallelPartitionWindowTest,
   }
 }
 
+TEST_F(ParallelPartitionWindowTest, ParallelRankingTopKCombineAndFinalize) {
+  auto make_rank_call = [](const std::string& fn, std::vector<Expression> parts,
+                           std::vector<WindowOrderTerm> orders) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = fn;
+    w->partition_by = std::move(parts);
+    w->order_by = std::move(orders);
+    return w;
+  };
+  auto run_topk = [&](const Schema& in_s, const Schema& out_s,
+                      const std::vector<NamedExpression>& outs, size_t limit,
+                      const std::vector<Row>& rows, size_t workers,
+                      size_t budget, bool spill_after_combine,
+                      bool spill_worker0) -> StatusOr<std::vector<Row>> {
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_RETURN(QueryMemoryGrant, grant,
+                     coord.AcquireGrant(size_t{64} << 20));
+    OocQueryMetrics metrics;
+    PipelineContext ctx(context_.get(), std::move(grant), workers);
+    OocQueryScope scope(&metrics, &ctx.grant);
+    ctx.permitted_dop = workers;
+    std::vector<Row> out;
+    {
+      OocWindowSink sink(in_s, out_s, outs, /*preserve_input_order=*/false,
+                         /*spill_capable_plan=*/true, budget);
+      EXPECT_TRUE(sink.TryEnableRankingLimit(0, limit));
+      EXPECT_TRUE(sink.SupportsParallelConsume());
+      RETURN_IF_FAIL(sink.Init(&ctx, workers));
+      constexpr size_t kChunk = 128;
+      const size_t chunks = (rows.size() + kChunk - 1) / kChunk;
+      std::vector<Status> statuses(workers, Status::kSuccess);
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+        TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+        for (size_t c = w; c < chunks; c += workers) {
+          const size_t off = c * kChunk;
+          const size_t cnt = std::min(kChunk, rows.size() - off);
+          DataChunk chunk(in_s, cnt);
+          for (size_t i = 0; i < cnt; ++i) chunk.Append(rows[off + i]);
+          arena.Reset();
+          TileView tile;
+          Status st = TileViewFromDataChunk(chunk, arena, &tile);
+          if (st.ok()) st = sink.ConsumeTile(&ctx, w, tile);
+          if (st.ok() && spill_worker0 && w == 0 && c == 0) {
+            st = sink.OnSpillRequested(&ctx, 0);
+          }
+          if (!st.ok()) {
+            statuses[w] = st;
+            return;
+          }
+        }
+      }));
+      for (const Status& st : statuses) RETURN_IF_FAIL(st);
+      RETURN_IF_FAIL(sink.Combine(&ctx));
+      if (spill_after_combine) {
+        RETURN_IF_FAIL(sink.OnSpillRequested(&ctx));
+      }
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                       sink.Finalize(&ctx));
+      RETURN_IF_FAIL(src->Open(&ctx));
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView batch;
+      while (true) {
+        batch.Reset();
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got, src->NextTile(&ctx, arena, &batch, 256));
+        if (!got) break;
+        for (uint32_t r = 0; r < batch.Size(); ++r) {
+          out.push_back(batch.RowAt(r));
+        }
+      }
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+    return out;
+  };
+  auto kept_id_ranks = [](const std::vector<Row>& rows, size_t rk_col,
+                          int64_t limit, size_t extra_col = SIZE_MAX) {
+    std::vector<std::array<int64_t, 3>> res;
+    for (const Row& r : rows) {
+      const int64_t rk = r[rk_col].AsInt64();
+      if (rk <= limit) {
+        const int64_t extra =
+            extra_col == SIZE_MAX ? 0 : r[extra_col].AsInt64();
+        res.push_back({r[0].AsInt64(), rk, extra});
+      }
+    }
+    std::sort(res.begin(), res.end());
+    return res;
+  };
+
+  // 1. single_int with 260 partitions (NULL, negative, wide range), ties, NULL
+  // order keys, K = 0 / 1 / 4, RANK and DENSE_RANK, tight budget & spill.
+  {
+    const Schema in_s(
+        "ti", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64),
+               Column("v", ValueType::kInt64)});
+    const Schema out_s = in_s + Schema("", {Column("lim", ValueType::kInt64),
+                                            Column("rk", ValueType::kInt64)});
+    std::vector<Row> rows;
+    int64_t id = 0;
+    // Interleave partitions across chunks so every partition is split across
+    // multiple consume workers and merged in parallel.
+    for (int64_t k = 0; k < 12; ++k) {
+      for (int64_t p = 0; p < 260; ++p) {
+        const Value pv = p == 0     ? Value()
+                         : p == 1   ? Value(int64_t{-100000})
+                         : p == 259 ? Value(int64_t{999999999})
+                                    : Value(p);
+        const Value vv = k % 5 == 0 ? Value() : Value((k / 2) + (p % 3));
+        rows.emplace_back(Row({Value(id++), pv, vv}));
+      }
+    }
+    const std::vector<WindowOrderTerm> ord{
+        WindowOrderTerm{.expression = ColumnValueExp("v"),
+                        .ascending = false,
+                        .nulls_first = true}};
+    for (const std::string& fn :
+         {std::string("RANK"), std::string("DENSE_RANK")}) {
+      const std::vector<NamedExpression> outs{
+          {"lim", make_rank_call(fn, {ColumnValueExp("p")}, ord)},
+          {"rk", make_rank_call("RANK", {ColumnValueExp("p")}, ord)}};
+      for (const size_t limit : {size_t{0}, size_t{1}, size_t{4}}) {
+        ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref,
+                              run_topk(in_s, out_s, outs, limit, rows, 1,
+                                       size_t{64} << 20, false, false));
+        ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, par,
+                              run_topk(in_s, out_s, outs, limit, rows, 4,
+                                       size_t{64} << 20, false, false));
+        const auto exp = kept_id_ranks(ref, 3, static_cast<int64_t>(limit), 4);
+        EXPECT_EQ(kept_id_ranks(par, 3, static_cast<int64_t>(limit), 4), exp);
+        if (limit == 4 && fn == "RANK") {
+          EXPECT_EQ(par.size(), ref.size());
+          ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, par_tight,
+                                run_topk(in_s, out_s, outs, limit, rows, 4,
+                                         size_t{48} << 10, false, false));
+          EXPECT_EQ(kept_id_ranks(par_tight, 3, static_cast<int64_t>(limit), 4),
+                    exp);
+          ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, par_post_spill,
+                                run_topk(in_s, out_s, outs, limit, rows, 4,
+                                         size_t{64} << 20, true, false));
+          EXPECT_EQ(
+              kept_id_ranks(par_post_spill, 3, static_cast<int64_t>(limit), 4),
+              exp);
+        }
+      }
+    }
+    // Empty and single-row inputs.
+    const std::vector<NamedExpression> outs{
+        {"lim", make_rank_call("RANK", {ColumnValueExp("p")}, ord)},
+        {"rk", make_rank_call("DENSE_RANK", {ColumnValueExp("p")}, ord)}};
+    for (const size_t n : {size_t{0}, size_t{1}}) {
+      std::vector<Row> sub(rows.begin(),
+                           rows.begin() + static_cast<ptrdiff_t>(n));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref,
+                            run_topk(in_s, out_s, outs, 3, sub, 1,
+                                     size_t{64} << 20, false, false));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, par,
+                            run_topk(in_s, out_s, outs, 3, sub, 4,
+                                     size_t{64} << 20, false, false));
+      EXPECT_EQ(kept_id_ranks(par, 3, 3, 4), kept_id_ranks(ref, 3, 3, 4));
+    }
+  }
+
+  // 2. single_varchar with >12B strings & NULLs, plus DENSE_RANK ties.
+  {
+    const Schema in_s(
+        "tv",
+        {Column("id", ValueType::kInt64), Column("p", ValueType::kVarChar),
+         Column("v", ValueType::kInt64), Column("pay", ValueType::kVarChar)});
+    const Schema out_s = in_s + Schema("", {Column("dr", ValueType::kInt64)});
+    std::vector<Row> rows;
+    int64_t id = 0;
+    for (int64_t k = 0; k < 10; ++k) {
+      for (int64_t p = 0; p < 180; ++p) {
+        const Value pv =
+            p == 0 ? Value()
+                   : Value("long-varchar-partition-key-" + std::to_string(p));
+        rows.emplace_back(Row(
+            {Value(id++), pv, Value(k / 2),
+             Value("payload-value-exceeding-inline-" + std::to_string(k))}));
+      }
+    }
+    const std::vector<NamedExpression> outs{
+        {"dr",
+         make_rank_call("DENSE_RANK", {ColumnValueExp("p")},
+                        {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                         .ascending = true,
+                                         .nulls_first = false}})}};
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref,
+                          run_topk(in_s, out_s, outs, 3, rows, 1,
+                                   size_t{64} << 20, false, false));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, par,
+                          run_topk(in_s, out_s, outs, 3, rows, 4,
+                                   size_t{64} << 20, false, false));
+    EXPECT_EQ(par.size(), ref.size());
+    EXPECT_EQ(kept_id_ranks(par, 4, 3), kept_id_ranks(ref, 4, 3));
+  }
+
+  // 3. generic_part_map (multi-column und:ci + double -0.0/NaN),
+  // rank_only == false (COUNT(*)), and row mode (!use_columnar via unspecified
+  // NUMERIC payload column) with parallel tile finalize and spill.
+  {
+    Column ci_col("pc", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema in_s("tg", {Column("id", ValueType::kInt64), ci_col,
+                             Column("pd", ValueType::kDouble),
+                             Column("v", ValueType::kInt64)});
+    const Schema out_s = in_s + Schema("", {Column("rk", ValueType::kInt64),
+                                            Column("cnt", ValueType::kInt64)});
+    std::vector<Row> rows;
+    int64_t id = 0;
+    for (int64_t k = 0; k < 8; ++k) {
+      for (int64_t p = 0; p < 160; ++p) {
+        Value pc((k % 2 == 0 ? "Key_" : "key_") + std::to_string(p % 80));
+        pc.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+        const Value pd = p < 80
+                             ? Value(k % 2 == 0 ? -0.0 : 0.0)
+                             : Value(std::numeric_limits<double>::quiet_NaN());
+        rows.emplace_back(Row({Value(id++), std::move(pc), pd, Value(k / 2)}));
+      }
+    }
+    const std::vector<Expression> parts{ColumnValueExp("pc"),
+                                        ColumnValueExp("pd")};
+    const std::vector<WindowOrderTerm> ords{
+        WindowOrderTerm{.expression = ColumnValueExp("v"),
+                        .ascending = true,
+                        .nulls_first = false}};
+    auto cnt_call = make_rank_call("COUNT", parts, ords);
+    const std::vector<NamedExpression> outs{
+        {"rk", make_rank_call("RANK", parts, ords)}, {"cnt", cnt_call}};
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref,
+                          run_topk(in_s, out_s, outs, 3, rows, 1,
+                                   size_t{64} << 20, false, false));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, par,
+                          run_topk(in_s, out_s, outs, 3, rows, 4,
+                                   size_t{64} << 20, false, false));
+    EXPECT_EQ(kept_id_ranks(par, 4, 3, 5), kept_id_ranks(ref, 4, 3, 5));
+
+    // Row-mode (!use_columnar) rank-only parallel tile finalize with worker0
+    // spill (unspecified NUMERIC forces ColumnStore::InitFromSchema == false).
+    const Schema row_in_s =
+        in_s + Schema("", {Column("raw_num", ValueType::kNumeric)});
+    const Schema row_out_s =
+        row_in_s + Schema("", {Column("rk", ValueType::kInt64)});
+    std::vector<Row> row_mode_rows;
+    row_mode_rows.reserve(rows.size());
+    for (const Row& r : rows) {
+      row_mode_rows.emplace_back(
+          Row({r[0], r[1], r[2], r[3],
+               Value::Numeric(Numeric128::FromInt64(r[3].AsInt64()))}));
+    }
+    const std::vector<NamedExpression> row_outs{
+        {"rk", make_rank_call("RANK", parts, ords)}};
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, r_ref,
+        run_topk(row_in_s, row_out_s, row_outs, 3, row_mode_rows, 1,
+                 size_t{64} << 20, false, false));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, r_par,
+        run_topk(row_in_s, row_out_s, row_outs, 3, row_mode_rows, 4,
+                 size_t{64} << 20, false, false));
+    EXPECT_EQ(kept_id_ranks(r_par, 5, 3), kept_id_ranks(r_ref, 5, 3));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, r_spill,
+        run_topk(row_in_s, row_out_s, row_outs, 3, row_mode_rows, 4,
+                 size_t{64} << 20, false, true));
+    EXPECT_EQ(kept_id_ranks(r_spill, 5, 3), kept_id_ranks(r_ref, 5, 3));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
