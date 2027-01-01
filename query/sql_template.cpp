@@ -297,6 +297,12 @@ struct Binder {
                    (cur.IsUnsigned() != param.IsUnsigned() ||
                     cur.Collation() != param.Collation())) {
           return InvArg("SQL template integer metadata mismatch");
+        } else if (cur.type == VT::kVarChar && cur.IsJson() &&
+                   !param.IsJson()) {
+          if (param.Collation() != 0) {
+            return InvArg("SQL template JSON metadata mismatch");
+          }
+          param.SetJson();
         }
         return make_shared<ConstantValue>(std::move(param), cv.FromColumn());
       }
@@ -646,6 +652,14 @@ Str FormatValueAsSqlLiteral(const Value& value) {
     case VT::kNull:
       return "NULL";
     case VT::kInt64:
+      if (value.IsUnsigned()) {
+        return "CAST('" +
+               to_string(static_cast<uint64_t>(value.value.int_value)) +
+               "' AS UINT64)";
+      }
+      if (value.Collation() == 4) {
+        return value.value.int_value != 0 ? "TRUE" : "FALSE";
+      }
       return to_string(value.value.int_value);
     case VT::kDouble: {
       const double d = value.value.double_value;
@@ -928,7 +942,7 @@ struct SqlScanner {
         val.type == VT::kVarChar &&
         EndsWithAnyKeyword(last_non_trivia_end,
                            {"DATE", "TIMESTAMP", "DATETIME", "TIME", "NUMERIC",
-                            "DECIMAL", "BIGNUMERIC", "BIGDECIMAL"});
+                            "DECIMAL", "BIGNUMERIC", "BIGDECIMAL", "JSON"});
     const Str expanded_lit =
         is_typed_kw_arg ? QuoteSqlLiteral(val.value.varchar_value, false)
                         : FormatValueAsSqlLiteral(val);
@@ -940,7 +954,7 @@ struct SqlScanner {
         val.type != VT::kNull &&
         !EndsWithAnyKeyword(last_non_trivia_end,
                             {"DATETIME", "TIME", "NUMERIC", "DECIMAL",
-                             "BIGNUMERIC", "BIGDECIMAL"});
+                             "BIGNUMERIC", "BIGDECIMAL", "JSON"});
     if (can_bind) {
       if (val.type == VT::kInt64 && !val.IsUnsigned() && val.Collation() == 0) {
         parse_lit = val.value.int_value < 0 ? "0" : parse_lit;

@@ -3978,8 +3978,15 @@ vector<Expr> InstallPlanSlots(const Plan& plan,
   vector<char> seen(parameters.size(), 0);
   for (const Expr& expr : slots) {
     const auto* slot = dynamic_cast<const ParameterSlot*>(expr.get());
-    if (slot == nullptr || slot->Index() >= parameters.size() ||
-        slot->GetValue() != parameters[slot->Index()]) {
+    if (slot == nullptr || slot->Index() >= parameters.size()) {
+      return {};
+    }
+    const Value& sv = slot->GetValue();
+    const Value& pv = parameters[slot->Index()];
+    if (sv.type != pv.type || sv.Collation() != pv.Collation() ||
+        (sv.type == ValueType::kNumeric &&
+         sv.value.numeric_value.Scale() != pv.value.numeric_value.Scale()) ||
+        sv != pv) {
       return {};
     }
     seen[slot->Index()] = 1;

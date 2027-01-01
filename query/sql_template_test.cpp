@@ -2561,9 +2561,10 @@ TEST(SqlTemplateTest, Opt27ParamTypesSignatureDistinguishesValueMetadata) {
   EXPECT_EQ(v_s2, Value(int64_t{2}));
   EXPECT_GT(cached_after, cached_before);
   EXPECT_EQ(v_u.type, ValueType::kInt64);
+  EXPECT_TRUE(v_u.IsUnsigned());
   EXPECT_EQ(v_u.AsInt64(), 3);
   EXPECT_EQ(v_b.type, ValueType::kInt64);
-  EXPECT_EQ(v_b.AsInt64(), 4);
+  EXPECT_EQ(v_b.AsInt64(), 1);
   EXPECT_EQ(v_s5, Value(int64_t{5}));
   ASSERT_EQ(v_str.type, ValueType::kVarChar);
   EXPECT_EQ(v_str.AsStringView(), "a");
@@ -2750,6 +2751,143 @@ TEST(SqlTemplateTest, Opt27TaggedVarCharColdVsWarmAndNonTemplatableParity) {
               Value("{\"k\":\"a'b\"}").WithJson());
   ASSERT_EQ(j_nt.type, ValueType::kVarChar);
   EXPECT_EQ(j_nt.AsStringView(), "{\"k\":\"a'b\"}");
+
+  db->DeleteAll();
+}
+
+TEST(SqlTemplateTest, Opt27JsonKwUint64BoolAndBindJsonPreservation) {
+  const auto exp_json_kw =
+      ExpandDollarParameters("SELECT JSON $1;", {Value("{\"a\":1}")});
+  const auto exp_json_ci = ExpandDollarParameters(
+      "SELECT JSON $1;", {Value("{\"a\":1}").WithCollation(2)});
+  const auto exp_json_j = ExpandDollarParameters(
+      "SELECT JSON $1;", {Value("{\"a\":1}").WithJson()});
+  const auto exp_u64 =
+      ExpandDollarParameters("SELECT $1;", {Value(int64_t{-1}).WithUnsigned()});
+  const auto exp_bt = ExpandDollarParameters(
+      "SELECT $1;", {Value(int64_t{1}).WithCollation(4)});
+  const auto exp_bf = ExpandDollarParameters(
+      "SELECT $1;", {Value(int64_t{0}).WithCollation(4)});
+  const auto exp_arr =
+      ExpandDollarParameters("SELECT TO_JSON_STRING($1);",
+                             {Value::Array({Value(int64_t{1}).WithCollation(4),
+                                            Value(int64_t{0}).WithCollation(4)},
+                                           "BOOL")});
+  const auto exp_struct = ExpandDollarParameters(
+      "SELECT TO_JSON_STRING($1);",
+      {Value::Struct({{"u", Value(int64_t{-1}).WithUnsigned()},
+                      {"b", Value(int64_t{1}).WithCollation(4)}})});
+
+  ASSERT_TRUE(exp_json_kw.HasValue());
+  EXPECT_FALSE(exp_json_kw.Value().templatable);
+  EXPECT_EQ(exp_json_kw.Value().expanded_sql, "SELECT JSON '{\"a\":1}';");
+  ASSERT_TRUE(exp_json_ci.HasValue());
+  EXPECT_FALSE(exp_json_ci.Value().templatable);
+  EXPECT_EQ(exp_json_ci.Value().expanded_sql, "SELECT JSON '{\"a\":1}';");
+  ASSERT_TRUE(exp_json_j.HasValue());
+  EXPECT_FALSE(exp_json_j.Value().templatable);
+  EXPECT_EQ(exp_json_j.Value().expanded_sql, "SELECT JSON '{\"a\":1}';");
+  ASSERT_TRUE(exp_u64.HasValue());
+  EXPECT_FALSE(exp_u64.Value().templatable);
+  EXPECT_EQ(exp_u64.Value().expanded_sql,
+            "SELECT CAST('18446744073709551615' AS UINT64);");
+  ASSERT_TRUE(exp_bt.HasValue());
+  EXPECT_EQ(exp_bt.Value().expanded_sql, "SELECT TRUE;");
+  ASSERT_TRUE(exp_bf.HasValue());
+  EXPECT_EQ(exp_bf.Value().expanded_sql, "SELECT FALSE;");
+  ASSERT_TRUE(exp_arr.HasValue());
+  EXPECT_EQ(exp_arr.Value().expanded_sql,
+            "SELECT TO_JSON_STRING([TRUE, FALSE]);");
+  ASSERT_TRUE(exp_struct.HasValue());
+  EXPECT_EQ(exp_struct.Value().expanded_sql,
+            "SELECT TO_JSON_STRING(STRUCT(CAST('18446744073709551615' AS "
+            "UINT64) AS `u`, TRUE AS `b`));");
+
+  SelectStatement json_stmt(
+      {NamedExpression("j", ConstantValueExp(Value("{\"a\":1}").WithJson()))},
+      {}, Expression{});
+  auto json_bound = BindStatementLiterals(json_stmt, {Value("{\"b\":2}")});
+  ASSERT_TRUE(json_bound.HasValue()) << json_bound.GetStatus();
+  const auto& json_val =
+      dynamic_cast<const SelectStatement&>(*json_bound.Value())
+          .SelectList()[0]
+          .expression->AsConstantValue()
+          .GetValue();
+  EXPECT_TRUE(json_val.IsJson());
+  EXPECT_EQ(json_val.AsStringView(), "{\"b\":2}");
+  EXPECT_FALSE(
+      BindStatementLiterals(json_stmt, {Value("{\"b\":2}").WithCollation(2)})
+          .HasValue());
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  auto db_or = Database::Create("sql_template_opt27_r3-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+  const std::string tag = RandomString();
+  auto run_one = [&](std::string_view sql, const Value& p) -> Value {
+    auto res = engine.ExecuteParameterized(ctx, sql, {p});
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    if (!res.HasValue()) {
+      return Value();
+    }
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess) << sql << ": " << q.GetStatus();
+    EXPECT_EQ(rows.size(), 1U) << sql;
+    return rows.empty() ? Value() : rows[0][0];
+  };
+
+  const std::string jkw_sql =
+      "SELECT TO_JSON_STRING(JSON $1) AS jk_" + tag + ";";
+  for (const Value& p :
+       {Value("{\"k\":1}"), Value("{\"k\":1}").WithCollation(2),
+        Value("{\"k\":1}").WithJson()}) {
+    const Value r = run_one(jkw_sql, p);
+    ASSERT_EQ(r.type, ValueType::kVarChar);
+    EXPECT_EQ(r.AsStringView(), "{\"k\":1}");
+  }
+  const Value jkw_nt =
+      run_one("SELECT TO_JSON_STRING(JSON $1) FROM (SELECT 1) WHERE 0x10 = 16;",
+              Value("{\"k\":2}"));
+  ASSERT_EQ(jkw_nt.type, ValueType::kVarChar);
+  EXPECT_EQ(jkw_nt.AsStringView(), "{\"k\":2}");
+
+  const Value umax = run_one("SELECT $1;", Value(int64_t{-1}).WithUnsigned());
+  ASSERT_EQ(umax.type, ValueType::kInt64);
+  EXPECT_TRUE(umax.IsUnsigned());
+  EXPECT_EQ(static_cast<uint64_t>(umax.AsInt64()), UINT64_MAX);
+
+  const Value bt_json =
+      run_one("SELECT TO_JSON_STRING($1);", Value(int64_t{1}).WithCollation(4));
+  const Value bf_json =
+      run_one("SELECT TO_JSON_STRING($1);", Value(int64_t{0}).WithCollation(4));
+  ASSERT_EQ(bt_json.type, ValueType::kVarChar);
+  EXPECT_EQ(bt_json.AsStringView(), "true");
+  ASSERT_EQ(bf_json.type, ValueType::kVarChar);
+  EXPECT_EQ(bf_json.AsStringView(), "false");
+
+  const Value arr_json =
+      run_one("SELECT TO_JSON_STRING($1);",
+              Value::Array({Value(int64_t{1}).WithCollation(4),
+                            Value(int64_t{0}).WithCollation(4)},
+                           "BOOL"));
+  ASSERT_EQ(arr_json.type, ValueType::kVarChar);
+  EXPECT_EQ(arr_json.AsStringView(), "[true,false]");
+
+  const Value st_json =
+      run_one("SELECT TO_JSON_STRING($1);",
+              Value::Struct({{"u", Value(int64_t{-1}).WithUnsigned()},
+                             {"b", Value(int64_t{1}).WithCollation(4)}}));
+  ASSERT_EQ(st_json.type, ValueType::kVarChar);
+  EXPECT_EQ(st_json.AsStringView(),
+            "{\"u\":\"18446744073709551615\",\"b\":true}");
 
   db->DeleteAll();
 }
