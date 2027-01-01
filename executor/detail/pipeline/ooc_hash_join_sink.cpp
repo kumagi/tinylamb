@@ -8653,7 +8653,15 @@ static_assert(kMinRptBloomBytes == BlockedBloomRuntimeFilter::kSplitBlockBytes);
   const size_t op_budget = ActiveBudget(jc, ctx, 0);
   size_t tracked = RuntimeFilterBuilder::kDefaultJoinTrackedKeys;
   if (op_budget > 0) {
-    tracked = std::min(tracked, op_budget / safe_denom / 8U / sizeof(int64_t));
+    // Allow dense-PK joins with 1M-16M keys to retain their staging vector
+    // long enough for `CanUseDenseBitmap` (0 FP, avoiding wasted compaction
+    // sort and Bloom demotion) whenever it fits inside `op_budget / 32`, while
+    // keeping tight budgets bounded by `op_budget / 8` and still demoting to a
+    // budgeted BlockedBloom on overflow or grant exhaustion.
+    const size_t hard = op_budget / safe_denom / 8U / sizeof(int64_t);
+    const size_t comfortable = op_budget / safe_denom / 32U / sizeof(int64_t);
+    const size_t hi = std::min(RuntimeFilterBuilder::kMaxJoinTrackedKeys, hard);
+    tracked = std::clamp(comfortable, std::min(tracked, hi), hi);
   }
   return RuntimeFilterBuilder(
       tracked,
