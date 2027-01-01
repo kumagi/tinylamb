@@ -13689,5 +13689,630 @@ TEST(PipelineP3bTest, Exec01JoinPartitionChainRfRejectsUnsignedSignMismatch) {
   EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used);
 }
 
+class CountingParallelGraceProbeSource final : public PipelineSource {
+ public:
+  explicit CountingParallelGraceProbeSource(
+      std::shared_ptr<PipelineSource> inner)
+      : inner_(std::move(inner)) {}
+
+  Status Open(PipelineContext* ctx) override {
+    open_serial_calls_.fetch_add(1, std::memory_order_relaxed);
+    return inner_->Open(ctx);
+  }
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return inner_->SupportsParallelPull();
+  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override {
+    open_parallel_workers_.store(worker_count, std::memory_order_relaxed);
+    return inner_->OpenParallel(ctx, worker_count);
+  }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    return inner_->NextTile(ctx, arena, out, max_rows);
+  }
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override {
+    next_parallel_calls_.fetch_add(1, std::memory_order_relaxed);
+    return inner_->NextTileParallel(ctx, worker_id, arena, out, max_rows);
+  }
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    release_worker_calls_.fetch_add(1, std::memory_order_relaxed);
+    inner_->ReleaseParallelWorker(worker_id);
+  }
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* ctx) override {
+    return inner_->MaxParallelWorkers(ctx);
+  }
+  [[nodiscard]] bool CanReset() const noexcept override {
+    return inner_->CanReset();
+  }
+  Status Reset(PipelineContext* ctx) override { return inner_->Reset(ctx); }
+  [[nodiscard]] std::string Describe() const override {
+    return "CountingParallelGraceProbeSource";
+  }
+
+  size_t OpenSerialCalls() const noexcept {
+    return open_serial_calls_.load(std::memory_order_relaxed);
+  }
+  size_t OpenParallelWorkers() const noexcept {
+    return open_parallel_workers_.load(std::memory_order_relaxed);
+  }
+  size_t NextParallelCalls() const noexcept {
+    return next_parallel_calls_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  std::shared_ptr<PipelineSource> inner_;
+  std::atomic<size_t> open_serial_calls_{0};
+  std::atomic<size_t> open_parallel_workers_{0};
+  std::atomic<size_t> next_parallel_calls_{0};
+  std::atomic<size_t> release_worker_calls_{0};
+};
+
+struct GraceExec04Result {
+  Status status{Status::kSuccess};
+  std::vector<std::string> rows;
+  bool spilled{false};
+  bool saw_hybrid_p0_open{false};
+  bool used_hybrid_p0{false};
+  bool hybrid_p0_after{false};
+  size_t open_serial_calls{0};
+  size_t open_parallel_workers{0};
+  size_t next_parallel_calls{0};
+  size_t grant_used_after{0};
+  uint64_t live_segments_after{0};
+};
+
+std::vector<DataChunk> MakeExec04Chunks(const Schema& sc,
+                                        const std::vector<Row>& rows,
+                                        size_t chunk_rows = 128) {
+  std::vector<DataChunk> out;
+  for (size_t i = 0; i < rows.size(); i += chunk_rows) {
+    const size_t take = std::min(chunk_rows, rows.size() - i);
+    DataChunk chunk(sc, take);
+    for (size_t j = 0; j < take; ++j) {
+      chunk.Append(rows[i + j]);
+    }
+    out.push_back(std::move(chunk));
+  }
+  return out;
+}
+
+GraceExec04Result RunExec04Join(const OocHashJoinSpec& spec,
+                                const std::vector<Row>& left_rows,
+                                const std::vector<Row>& right_rows,
+                                size_t op_budget, bool always_spill,
+                                size_t grant_bytes, size_t workers,
+                                bool sequential_lane_drain = false,
+                                size_t pull_batch_rows = 64) {
+  GraceExec04Result res;
+  const TestKnobsGuard knobs(op_budget, always_spill);
+  auto jc = std::make_shared<OocHashJoinContext>(spec);
+  if (spec.residual_predicate) {
+    (void)jc->TryBindTupleResidual(spec.residual_predicate,
+                                   spec.residual_schema);
+  }
+  QueryMemoryCoordinator coord;
+  auto grant = coord.AcquireGrant(grant_bytes);
+  if (!grant.HasValue()) {
+    res.status = grant.GetStatus();
+    return res;
+  }
+  PipelineContext ctx(nullptr, grant.MoveValue(), std::max<size_t>(1, workers));
+  const Schema& bsc = spec.build_left ? spec.left_schema : spec.right_schema;
+  const auto& brows = spec.build_left ? left_rows : right_rows;
+  const auto& prows = spec.build_left ? right_rows : left_rows;
+  {
+    OocHashBuildSink build(jc, "Exec04Build");
+    res.status = build.Init(&ctx, 1);
+    for (const DataChunk& c : MakeExec04Chunks(bsc, brows)) {
+      if (!res.status.ok()) break;
+      res.status = TestConsumeChunk(build, &ctx, 0, c);
+    }
+    if (res.status.ok()) {
+      res.status = build.Finalize(&ctx).GetStatus();
+    }
+    res.spilled = jc->spilled;
+    res.saw_hybrid_p0_open = jc->hybrid_p0_resident;
+    if (res.status.ok()) {
+      auto raw_probe = std::make_shared<RowVectorSource>(prows, "Exec04Probe");
+      auto probe_src =
+          std::make_shared<CountingParallelGraceProbeSource>(raw_probe);
+      OocAdaptiveHashProbeSource probe(jc, probe_src, {}, "Exec04Join");
+      if (workers > 1 && probe.SupportsParallelPull()) {
+        res.status = probe.OpenParallel(&ctx, workers);
+        if (res.status.ok()) {
+          std::vector<std::vector<std::string>> per(workers);
+          std::vector<Status> wst(workers, Status::kSuccess);
+          auto drain_one = [&](size_t w) {
+            DataChunk out;
+            for (;;) {
+              auto more =
+                  TestNextChunkParallel(probe, &ctx, w, &out, pull_batch_rows);
+              if (!more.HasValue()) {
+                wst[w] = more.GetStatus();
+                break;
+              }
+              if (!more.Value()) {
+                break;
+              }
+              for (size_t r = 0; r < out.Size(); ++r) {
+                per[w].push_back(GraceCanonRow(out.RowAt(r)));
+              }
+            }
+          };
+          if (sequential_lane_drain) {
+            for (size_t w = 0; w < workers; ++w) {
+              drain_one(w);
+            }
+          } else {
+            res.status = RunParallelTasks(workers, drain_one);
+          }
+          for (size_t w = 0; w < workers; ++w) {
+            if (res.status.ok() && !wst[w].ok()) {
+              res.status = wst[w];
+            }
+            res.rows.insert(res.rows.end(), per[w].begin(), per[w].end());
+          }
+        }
+      } else {
+        res.status = probe.Open(&ctx);
+        DataChunk out;
+        while (res.status.ok()) {
+          auto more = TestNextChunk(probe, &ctx, &out, pull_batch_rows);
+          if (!more.HasValue()) {
+            res.status = more.GetStatus();
+            break;
+          }
+          if (!more.Value()) {
+            break;
+          }
+          for (size_t r = 0; r < out.Size(); ++r) {
+            res.rows.push_back(GraceCanonRow(out.RowAt(r)));
+          }
+        }
+      }
+      res.open_serial_calls = probe_src->OpenSerialCalls();
+      res.open_parallel_workers = probe_src->OpenParallelWorkers();
+      res.next_parallel_calls = probe_src->NextParallelCalls();
+    }
+  }
+  std::ranges::sort(res.rows);
+  res.used_hybrid_p0 = jc->used_hybrid_p0;
+  res.hybrid_p0_after = jc->hybrid_p0_resident;
+  jc.reset();
+  res.grant_used_after = ctx.grant.UsedBytes();
+  res.live_segments_after = ctx.spill_store.Stats().live_segments;
+  return res;
+}
+
+TEST(PipelineP3bTest, GraceParallelProbePartitioningAndWorkStealing) {
+  const Schema ls("l", {Column("lk", ValueType::kInt64),
+                        Column("lv", ValueType::kVarChar)});
+  const Schema rs(
+      "r", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 600; ++i) {
+    left_rows.push_back(Row({Value(i % 250), Value("L" + std::to_string(i))}));
+  }
+  left_rows.push_back(Row({Value(), Value("LN")}));
+  for (int64_t i = 50; i < 500; ++i) {
+    right_rows.push_back(Row({Value(i % 300), Value(i * 3)}));
+  }
+  right_rows.push_back(Row({Value(), Value(int64_t{-1})}));
+  const size_t expected_par = ParallelWorkerCount(4);
+
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                              JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+    OocHashJoinSpec spec;
+    spec.left_schema = ls;
+    spec.right_schema = rs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = kind;
+    spec.build_left = false;
+    spec.partition_count_hint = 16;
+
+    const auto want = GraceReferenceJoin(kind, left_rows, right_rows, {}, 2, 2);
+    const GraceExec04Result par =
+        RunExec04Join(spec, left_rows, right_rows, size_t{4} << 20, true,
+                      size_t{16} << 20, 4, /*sequential_lane_drain=*/false);
+    const GraceExec04Result seq =
+        RunExec04Join(spec, left_rows, right_rows, size_t{4} << 20, true,
+                      size_t{16} << 20, 4, /*sequential_lane_drain=*/true);
+
+    ASSERT_EQ(par.status, Status::kSuccess) << static_cast<int>(kind);
+    EXPECT_TRUE(par.spilled);
+    EXPECT_EQ(par.rows, want);
+    if (expected_par >= 2U) {
+      EXPECT_GE(par.open_parallel_workers, 2U);
+      EXPECT_EQ(par.open_serial_calls, 0U);
+      EXPECT_GT(par.next_parallel_calls, 0U);
+    }
+    EXPECT_EQ(par.grant_used_after, 0U);
+    EXPECT_EQ(par.live_segments_after, 0U);
+    ASSERT_EQ(seq.status, Status::kSuccess);
+    EXPECT_EQ(seq.rows, want);
+    EXPECT_EQ(seq.grant_used_after, 0U);
+    EXPECT_EQ(seq.live_segments_after, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, GraceParallelHybridP0StreamsConcurrentlyWithoutDeadlock) {
+  const Schema ls("l", {Column("lk", ValueType::kInt64),
+                        Column("pad", ValueType::kVarChar)});
+  const Schema rs(
+      "r", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  const Value pad(std::string(3000, 'h'));
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 512; ++i) {
+    left_rows.push_back(Row({Value(i), pad}));
+    left_rows.push_back(Row({Value(i), pad}));
+  }
+  for (int64_t i = 100; i < 650; ++i) {
+    right_rows.push_back(Row({Value(i), Value(i)}));
+  }
+  const size_t expected_par = ParallelWorkerCount(4);
+
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kFullOuter}) {
+    OocHashJoinSpec spec;
+    spec.left_schema = ls;
+    spec.right_schema = rs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = kind;
+    spec.build_left = true;
+    spec.estimated_build_bytes = 1;
+
+    const auto want = GraceReferenceJoin(kind, left_rows, right_rows, {}, 2, 2);
+    const GraceExec04Result par = RunExec04Join(
+        spec, left_rows, right_rows, size_t{2} << 20, /*always_spill=*/false,
+        size_t{16} << 20, 4, /*sequential_lane_drain=*/false, 13);
+    const GraceExec04Result seq = RunExec04Join(
+        spec, left_rows, right_rows, size_t{2} << 20, /*always_spill=*/false,
+        size_t{16} << 20, 4, /*sequential_lane_drain=*/true, 13);
+
+    ASSERT_EQ(par.status, Status::kSuccess) << static_cast<int>(kind);
+    EXPECT_TRUE(par.spilled);
+    EXPECT_TRUE(par.saw_hybrid_p0_open);
+    EXPECT_TRUE(par.used_hybrid_p0);
+    EXPECT_FALSE(par.hybrid_p0_after);
+    EXPECT_EQ(par.rows, want);
+    if (expected_par >= 2U) {
+      EXPECT_GE(par.open_parallel_workers, 2U);
+      EXPECT_EQ(par.open_serial_calls, 0U);
+    }
+    EXPECT_EQ(par.grant_used_after, 0U);
+    EXPECT_EQ(par.live_segments_after, 0U);
+    ASSERT_EQ(seq.status, Status::kSuccess);
+    EXPECT_EQ(seq.rows, want);
+    EXPECT_EQ(seq.grant_used_after, 0U);
+    EXPECT_EQ(seq.live_segments_after, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, GraceVectorizedSpilledBuildAndProbeCoversAllJoinKinds) {
+  const Schema ls(
+      "l", {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  std::vector<Row> left_rows;
+  std::vector<Row> right_no_null;
+  for (int64_t i = 0; i < 160; ++i) {
+    left_rows.push_back(Row({Value(i % 90), Value(i)}));
+  }
+  left_rows.push_back(Row({Value(), Value(int64_t{999})}));
+  for (int64_t i = 20; i < 140; ++i) {
+    right_no_null.push_back(Row({Value(i % 100), Value(i * 2)}));
+  }
+  std::vector<Row> right_with_null = right_no_null;
+  right_with_null.push_back(Row({Value(), Value(int64_t{888})}));
+
+  auto check_case = [&](const OocHashJoinSpec& spec, const std::vector<Row>& l,
+                        const std::vector<Row>& r, const char* tag) {
+    const auto mem =
+        RunExec04Join(spec, l, r, size_t{16} << 20, false, size_t{32} << 20, 1);
+    const auto sp1 =
+        RunExec04Join(spec, l, r, size_t{2} << 20, true, size_t{16} << 20, 1);
+    const auto sp4 =
+        RunExec04Join(spec, l, r, size_t{2} << 20, true, size_t{16} << 20, 4);
+    ASSERT_EQ(mem.status, Status::kSuccess) << tag;
+    ASSERT_EQ(sp1.status, Status::kSuccess) << tag;
+    ASSERT_EQ(sp4.status, Status::kSuccess) << tag;
+    EXPECT_TRUE(sp1.spilled) << tag;
+    EXPECT_EQ(sp1.rows, mem.rows) << tag;
+    EXPECT_EQ(sp4.rows, mem.rows) << tag;
+    EXPECT_EQ(sp1.grant_used_after, 0U) << tag;
+    EXPECT_EQ(sp4.grant_used_after, 0U) << tag;
+    EXPECT_EQ(sp1.live_segments_after, 0U) << tag;
+    EXPECT_EQ(sp4.live_segments_after, 0U) << tag;
+  };
+
+  for (const bool build_left : {false, true}) {
+    for (const JoinKind kind :
+         {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kRightOuter,
+          JoinKind::kFullOuter, JoinKind::kSemi, JoinKind::kAnti,
+          JoinKind::kMark}) {
+      OocHashJoinSpec spec;
+      spec.left_schema = ls;
+      spec.right_schema = rs;
+      spec.left_cols = {0};
+      spec.right_cols = {0};
+      spec.kind = kind;
+      spec.build_left = build_left;
+      spec.mark_null_aware = (kind == JoinKind::kMark && !build_left);
+      check_case(spec, left_rows, right_with_null, "int64_all_kinds");
+    }
+  }
+
+  for (const bool build_has_null : {false, true}) {
+    OocHashJoinSpec spec;
+    spec.left_schema = ls;
+    spec.right_schema = rs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kNullAwareAnti;
+    spec.build_left = false;
+    check_case(spec, left_rows,
+               build_has_null ? right_with_null : right_no_null,
+               "null_aware_anti");
+  }
+
+  {
+    OocHashJoinSpec ns_spec;
+    ns_spec.left_schema = ls;
+    ns_spec.right_schema = rs;
+    ns_spec.left_cols = {0};
+    ns_spec.right_cols = {0};
+    ns_spec.key_null_safe = {true};
+    ns_spec.kind = JoinKind::kFullOuter;
+    check_case(ns_spec, left_rows, right_with_null, "null_safe");
+
+    OocHashJoinSpec res_spec;
+    res_spec.left_schema = ls;
+    res_spec.right_schema = rs;
+    res_spec.left_cols = {0};
+    res_spec.right_cols = {0};
+    res_spec.kind = JoinKind::kLeftOuter;
+    res_spec.residual_schema = ls + rs;
+    res_spec.residual_predicate =
+        BinaryExpressionExp(ColumnValueExp("rv"), BinaryOperation::kGreaterThan,
+                            ColumnValueExp("lv"));
+    check_case(res_spec, left_rows, right_with_null, "residual");
+  }
+
+  {
+    const Schema cls("cl", {Column("k1", ValueType::kInt64),
+                            Column("k2", ValueType::kVarChar),
+                            Column("v", ValueType::kInt64)});
+    const Schema crs("cr", {Column("k1", ValueType::kInt64),
+                            Column("k2", ValueType::kVarChar),
+                            Column("v", ValueType::kInt64)});
+    std::vector<Row> cl, cr;
+    for (int64_t i = 0; i < 120; ++i) {
+      cl.push_back(
+          Row({Value(i % 20), Value("long_string_key_" + std::to_string(i % 7)),
+               Value(i)}));
+      cr.push_back(Row({Value((i + 5) % 20),
+                        Value("long_string_key_" + std::to_string(i % 7)),
+                        Value(i * 10)}));
+    }
+    cl.push_back(Row({Value(int64_t{1}), Value(), Value(int64_t{0})}));
+    cr.push_back(Row({Value(int64_t{1}), Value(), Value(int64_t{0})}));
+    OocHashJoinSpec spec;
+    spec.left_schema = cls;
+    spec.right_schema = crs;
+    spec.left_cols = {0, 1};
+    spec.right_cols = {0, 1};
+    spec.kind = JoinKind::kFullOuter;
+    check_case(spec, cl, cr, "composite_tuple");
+  }
+
+  {
+    const Schema dls("dl", {Column("dk", ValueType::kDouble),
+                            Column("id", ValueType::kInt64)});
+    const Schema drs("dr", {Column("dk", ValueType::kDouble),
+                            Column("id", ValueType::kInt64)});
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<Row> dl = {Row({Value(-0.0), Value(int64_t{1})}),
+                           Row({Value(nan), Value(int64_t{2})}),
+                           Row({Value(1.5), Value(int64_t{3})}),
+                           Row({Value(), Value(int64_t{4})})};
+    std::vector<Row> dr = {Row({Value(0.0), Value(int64_t{10})}),
+                           Row({Value(nan), Value(int64_t{20})}),
+                           Row({Value(2.5), Value(int64_t{30})}),
+                           Row({Value(), Value(int64_t{40})})};
+    OocHashJoinSpec spec;
+    spec.left_schema = dls;
+    spec.right_schema = drs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kFullOuter;
+    check_case(spec, dl, dr, "double_negzero_nan");
+  }
+
+  {
+    const Schema nls("nl", {Column("nk", ValueType::kNumeric)});
+    const Schema nrs("nr", {Column("nk", ValueType::kNumeric)});
+    const auto num = [](int64_t v, uint8_t s) {
+      return Value::Numeric(Numeric128::FromInt64(v, s));
+    };
+    std::vector<Row> nl = {Row({num(100, 2)}), Row({num(250, 2)}),
+                           Row({Value()})};
+    std::vector<Row> nr = {Row({num(1, 0)}), Row({num(3, 0)}), Row({Value()})};
+    OocHashJoinSpec spec;
+    spec.left_schema = nls;
+    spec.right_schema = nrs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kLeftOuter;
+    check_case(spec, nl, nr, "numeric_tuple");
+  }
+
+  {
+    Column lci("lk", ValueType::kVarChar);
+    lci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema sls("sl", {Column("lk", ValueType::kVarChar)});
+    const Schema sls_ci("sl", {lci});
+    const Schema srs("sr", {Column("rk", ValueType::kVarChar)});
+    std::vector<Row> sl = {Row({Value("alpha_payload_012345")}),
+                           Row({ApplyCollation(Value("DELTA_PAYLOAD_012345"),
+                                               Collation::kCaseInsensitive)}),
+                           Row({Value("omega_payload_012345")})};
+    std::vector<Row> sr = {Row({Value("alpha_payload_012345")}),
+                           Row({Value("delta_payload_012345")}),
+                           Row({Value("gamma_payload_012345")})};
+    OocHashJoinSpec spec;
+    spec.left_schema = sls_ci;
+    spec.right_schema = srs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kFullOuter;
+    check_case(spec, sl, sr, "ci_schema");
+
+    // Binary schema on both sides with a runtime und:ci probe row exercises
+    // `GracePartitionCursor::DemoteSliceToRows` mid-partition.
+    spec.left_schema = sls;
+    check_case(spec, sl, sr, "ci_runtime_demote");
+  }
+}
+
+TEST(PipelineP3bTest, GraceVectorizedSpillHandlesSkewRecursiveAndTightGrant) {
+  const Schema ls(
+      "l", {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs("r", {Column("rk", ValueType::kInt64),
+                        Column("rv", ValueType::kVarChar)});
+  const Value pad(std::string(400, 's'));
+  std::vector<Row> skewed_left;
+  std::vector<Row> skewed_right;
+  for (int64_t i = 0; i < 40; ++i) {
+    skewed_left.push_back(Row({Value(int64_t{7}), Value(i)}));
+  }
+  for (int64_t i = 0; i < 200; ++i) {
+    skewed_left.push_back(Row({Value(1000 + i), Value(i)}));
+  }
+  for (int64_t i = 0; i < 200; ++i) {
+    skewed_right.push_back(Row({Value(int64_t{7}), pad}));
+  }
+  skewed_right.push_back(Row({Value(int64_t{1005}), pad}));
+  skewed_right.push_back(Row({Value(int64_t{9999}), pad}));
+
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                              JoinKind::kFullOuter, JoinKind::kAnti}) {
+    OocHashJoinSpec spec;
+    spec.left_schema = ls;
+    spec.right_schema = rs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = kind;
+    spec.partition_count_hint = 16;
+
+    const auto want =
+        RunExec04Join(spec, skewed_left, skewed_right, size_t{16} << 20, false,
+                      size_t{32} << 20, 1);
+    const auto tight =
+        RunExec04Join(spec, skewed_left, skewed_right, size_t{64} << 10, true,
+                      size_t{1} << 20, 1, false, 19);
+    const auto empty_build = RunExec04Join(
+        spec, skewed_left, {}, size_t{64} << 10, true, size_t{2} << 20, 1);
+    const auto empty_probe = RunExec04Join(
+        spec, {}, skewed_right, size_t{64} << 10, true, size_t{2} << 20, 1);
+    const auto want_eb = RunExec04Join(spec, skewed_left, {}, size_t{16} << 20,
+                                       false, size_t{32} << 20, 1);
+    const auto want_ep = RunExec04Join(spec, {}, skewed_right, size_t{16} << 20,
+                                       false, size_t{32} << 20, 1);
+
+    ASSERT_EQ(want.status, Status::kSuccess);
+    ASSERT_EQ(tight.status, Status::kSuccess);
+    EXPECT_EQ(tight.rows, want.rows);
+    EXPECT_EQ(tight.grant_used_after, 0U);
+    EXPECT_EQ(tight.live_segments_after, 0U);
+    ASSERT_EQ(empty_build.status, Status::kSuccess);
+    EXPECT_EQ(empty_build.rows, want_eb.rows);
+    EXPECT_EQ(empty_build.grant_used_after, 0U);
+    EXPECT_EQ(empty_build.live_segments_after, 0U);
+    ASSERT_EQ(empty_probe.status, Status::kSuccess);
+    EXPECT_EQ(empty_probe.rows, want_ep.rows);
+    EXPECT_EQ(empty_probe.grant_used_after, 0U);
+    EXPECT_EQ(empty_probe.live_segments_after, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, GraceOpenParallelClampsToSerialWhenGrantExhausted) {
+  const TestKnobsGuard knobs(size_t{2} << 20, /*always_spill=*/true);
+  const Schema ls(
+      "l", {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 200; ++i) {
+    left_rows.push_back(Row({Value(i % 80), Value(i)}));
+    right_rows.push_back(Row({Value((i + 10) % 80), Value(i * 5)}));
+  }
+  OocHashJoinSpec spec;
+  spec.left_schema = ls;
+  spec.right_schema = rs;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.kind = JoinKind::kInner;
+  spec.partition_count_hint = 16;
+  auto jc = std::make_shared<OocHashJoinContext>(spec);
+  QueryMemoryCoordinator coord;
+  auto grant = coord.AcquireGrant(size_t{8} << 20);
+  ASSERT_TRUE(grant.HasValue());
+  PipelineContext ctx(nullptr, grant.MoveValue(), 4);
+
+  {
+    OocHashBuildSink build(jc, "ExhaustBuild");
+    ASSERT_EQ(build.Init(&ctx, 1), Status::kSuccess);
+    for (const DataChunk& c : MakeExec04Chunks(rs, right_rows)) {
+      ASSERT_EQ(TestConsumeChunk(build, &ctx, 0, c), Status::kSuccess);
+    }
+    ASSERT_EQ(build.Finalize(&ctx).GetStatus(), Status::kSuccess);
+    ASSERT_TRUE(jc->spilled);
+
+    auto raw_probe = std::make_shared<RowVectorSource>(left_rows, "Probe");
+    auto probe_src =
+        std::make_shared<CountingParallelGraceProbeSource>(raw_probe);
+    OocAdaptiveHashProbeSource probe(jc, probe_src, {}, "ExhaustJoin");
+    QueryMemoryGrant::LocalBatchCache holder(&ctx.grant, /*refill_bytes=*/0);
+    const size_t rem = ctx.grant.GrantedBytes() > ctx.grant.UsedBytes()
+                           ? (ctx.grant.GrantedBytes() - ctx.grant.UsedBytes())
+                           : 0;
+    ASSERT_TRUE(holder.Reserve(rem));
+    const Status open_st = probe.OpenParallel(&ctx, 4);
+    holder.ReleaseAll();
+
+    EXPECT_EQ(probe_src->OpenParallelWorkers(), 0U);
+    EXPECT_EQ(probe_src->OpenSerialCalls(), 1U);
+    ASSERT_TRUE(open_st.ok() ||
+                open_st.GetCode() == StatusCode::kMemoryLimitExceeded);
+    if (open_st.ok()) {
+      std::vector<std::string> got;
+      DataChunk out;
+      for (size_t w = 0; w < 4; ++w) {
+        for (;;) {
+          ASSIGN_OR_ASSERT_FAIL(
+              bool, more, TestNextChunkParallel(probe, &ctx, w, &out, 64));
+          if (!more) break;
+          for (size_t r = 0; r < out.Size(); ++r) {
+            got.push_back(GraceCanonRow(out.RowAt(r)));
+          }
+        }
+      }
+      std::ranges::sort(got);
+      EXPECT_EQ(got, GraceReferenceJoin(JoinKind::kInner, left_rows, right_rows,
+                                        {}, 2, 2));
+    }
+  }
+  jc.reset();
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

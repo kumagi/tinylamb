@@ -16389,10 +16389,64 @@ Status BuildGraceNarrowTile(const TileView& src, const Schema& bschema,
       "Grace payload narrow tile alloc failed");
 }
 
+bool CanUseGraceInt64Build(const JoinCtx& jc) noexcept {
+  const Spec& spec = jc.spec;
+  if (spec.residual_predicate != nullptr ||
+      (spec.build_left && spec.kind == JoinKind::kMark &&
+       spec.mark_null_aware) ||
+      (!spec.build_left && spec.kind == JoinKind::kNullAwareAnti &&
+       jc.build_has_null_key)) {
+    return false;
+  }
+  return CanUseColumnarBuild(jc);
+}
+
+bool CanUseGraceTupleBuild(const JoinCtx& jc) noexcept {
+  const Spec& spec = jc.spec;
+  if (jc.any_null_safe || (spec.residual_predicate && !jc.tuple_residual)) {
+    return false;
+  }
+  const bool is_semi = (spec.kind == JoinKind::kSemi && !spec.build_left);
+  const bool is_anti =
+      !spec.build_left &&
+      (spec.kind == JoinKind::kAnti ||
+       (spec.kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
+  const bool is_outer =
+      (spec.kind == JoinKind::kLeftOuter ||
+       spec.kind == JoinKind::kRightOuter || spec.kind == JoinKind::kFullOuter);
+  if (spec.kind != JoinKind::kInner && !is_semi && !is_anti && !is_outer) {
+    return false;
+  }
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  const Schema& bschema = BuildSchema(spec);
+  const Schema& pschema = ProbeSchema(spec);
+  if (bcols.empty() || bcols.size() != pcols.size() ||
+      bschema.ColumnCount() == 0 || pschema.ColumnCount() == 0 ||
+      !ooc::TupleRowLayout::CanRepresent(bschema) ||
+      !ooc::TupleRowLayout::CanRepresent(pschema)) {
+    return false;
+  }
+  for (size_t k = 0; k < bcols.size(); ++k) {
+    if (bcols[k] >= bschema.ColumnCount() ||
+        pcols[k] >= pschema.ColumnCount()) {
+      return false;
+    }
+    const Column& bc = bschema.GetColumn(bcols[k]);
+    const Column& pc = pschema.GetColumn(pcols[k]);
+    if (bc.Type() != pc.Type() || bc.IsUnsigned() != pc.IsUnsigned() ||
+        bc.GetCollation() != 0 || pc.GetCollation() != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   enum class ProbeRead : uint8_t { kReady, kYield, kEof };
+  enum class SliceMode : uint8_t { kRow, kInt64Tile, kTuple };
 
   GracePartitionCursor() = default;
   GracePartitionCursor(const GracePartitionCursor&) = delete;
@@ -16433,6 +16487,27 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
 
   ooc::PartitionState slice;
 
+  // Canonical columnar/tuple slice state (used for whole-partition spilled
+  // builds when eligible; falls back to `slice_build_rows` / `slice_index` on
+  // incompatible build/probe tiles, skew slicing, ordered replay, or side
+  // payload separation).
+  PipelineContext* pipe_ctx{nullptr};
+  OocHashProbeStats* probe_stats{nullptr};
+  OocHashProbeStats local_probe_stats;
+  std::shared_ptr<const OocHashJoinContext::TupleResidual> tuple_residual;
+  bool probe_may_promote_ci{false};
+  bool allow_slice_jit{false};
+  SliceMode slice_mode{SliceMode::kRow};
+  std::unique_ptr<OocHashJoinContext> slice_ctx;
+  size_t slice_reserved_bytes{0};
+  size_t batch_chain_cursor{kNil};
+  std::vector<uint32_t> probe_match_indices;
+  std::vector<uint32_t> build_match_indices;
+  std::vector<uint64_t> tuple_probe_hashes;
+  std::vector<uint8_t> tuple_probe_has_null;
+  std::vector<const uint8_t*> tuple_probe_bptrs;
+  bool tuple_probe_hashes_valid{false};
+
   // R19-3 payload side segment state (all null/empty for full-width pairs).
   std::shared_ptr<GraceSidePayload> side;
   JoinCtx::GracePayloadStats* side_stats{nullptr};
@@ -16457,7 +16532,86 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
             .any_ns = any_null_safe};
   }
 
+  [[nodiscard]] OocHashProbeStats& Stats() noexcept {
+    return probe_stats != nullptr ? *probe_stats : local_probe_stats;
+  }
+
+  Status MakeSliceContext(std::unique_ptr<OocHashJoinContext>* out) const {
+    return RunAllocSafe(
+        [&]() {
+          auto sc = std::make_unique<OocHashJoinContext>(*spec);
+          sc->any_null_safe = any_null_safe;
+          sc->build_total_rows = build_total_rows;
+          sc->build_has_null_key = build_has_null_key;
+          sc->tuple_residual = tuple_residual;
+          sc->probe_may_promote_ci = probe_may_promote_ci;
+          sc->build_key_ci.assign(BuildCols(*spec).size(), 0);
+          sc->spilled = false;
+          sc->finalized = true;
+          *out = std::move(sc);
+        },
+        "Grace slice context alloc failed");
+  }
+
+  Status ReserveSliceDelta(size_t delta, bool is_first) {
+    if (grant_cache == nullptr || delta == 0) {
+      return Status::kSuccess;
+    }
+    bool reserved = false;
+    if (is_first && reload_gate != nullptr) {
+      uint64_t epoch = reload_gate->Epoch();
+      size_t stalled_waits = 0;
+      while (true) {
+        if (grant_cache->Reserve(delta)) {
+          reserved = true;
+          break;
+        }
+        ReleaseCache(grant_cache);
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        const uint64_t prev_epoch = epoch;
+        if (!reload_gate->WaitIfActive(&epoch)) {
+          break;
+        }
+        if (epoch == prev_epoch) {
+          if (++stalled_waits >= 4U) {
+            break;
+          }
+        } else {
+          stalled_waits = 0;
+        }
+      }
+    } else {
+      reserved = grant_cache->Reserve(delta);
+    }
+    if (!reserved && side != nullptr && side->cached_bytes > 0) {
+      side->DropCache();
+      reserved = grant_cache->Reserve(delta);
+    }
+    if (!reserved) {
+      return StatusError(Sc::kMemoryLimitExceeded,
+                         "slice index grant exhausted");
+    }
+    if (!slice_active && reload_gate != nullptr) {
+      slice_active = true;
+      reload_gate->Acquire();
+    }
+    return Status::kSuccess;
+  }
+
   void ClearSlice() noexcept {
+    if (slice_ctx != nullptr) {
+      slice_ctx->ReleaseResidentMemory();
+      slice_ctx.reset();
+    }
+    slice_mode = SliceMode::kRow;
+    slice_reserved_bytes = 0;
+    batch_chain_cursor = kNil;
+    tuple_probe_hashes_valid = false;
+    FreeContainer(probe_match_indices);
+    FreeContainer(build_match_indices);
+    FreeContainer(tuple_probe_hashes);
+    FreeContainer(tuple_probe_has_null);
+    FreeContainer(tuple_probe_bptrs);
     ReleaseRows(slice_build_rows, slice_build_positions);
     FreeContainer(slice_build_matched);
     FreeContainer(slice_row_ids);
@@ -16676,11 +16830,406 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           "Grace probe reader alloc failed"));
       RETURN_IF_FAIL(probe_reader->Open());
     }
-    ResetWireTile(nullptr, active_probe_arena, active_probe_tile,
+    ResetWireTile(pipe_ctx, active_probe_arena, active_probe_tile,
                   /*release=*/true);
     probe_row_in_chunk = 0;
+    batch_chain_cursor = kNil;
+    tuple_probe_hashes_valid = false;
     probe_global_idx = 0;
     probe_pass_eof = (probe_seg_idx >= probe_segs.size());
+    return Status::kSuccess;
+  }
+
+  StatusOr<bool> TryLoadColumnarBuildSlice() {
+    if (chunked_skew_mode || spec->preserve_probe_order || side != nullptr ||
+        next_build_seg_idx != 0 || next_build_offset != 0 ||
+        pending_build_row < pending_build_tile.Size() ||
+        pending_build_skip_rows != 0) {
+      return false;
+    }
+    std::unique_ptr<OocHashJoinContext> sc;
+    RETURN_IF_FAIL(MakeSliceContext(&sc));
+    const bool want_int64 = CanUseGraceInt64Build(*sc);
+    const bool want_tuple = !want_int64 && CanUseGraceTupleBuild(*sc);
+    if (!want_int64 && !want_tuple) {
+      return false;
+    }
+    const Schema& bschema = BuildSchema(*spec);
+    const auto& bcols = BuildCols(*spec);
+    std::vector<TileView> build_tiles;
+    std::optional<ooc::TupleDataCollection> collection;
+    if (want_tuple) {
+      ooc::TupleRowLayout layout;
+      if (!layout.Initialize(bschema, spec->build_left)) {
+        return false;
+      }
+      collection.emplace(std::move(layout));
+    }
+    const size_t bm_bytes =
+        probe_matched_bits.capacity() + probe_unknown_bits.capacity();
+    const size_t avail =
+        budget_bytes > bm_bytes ? (budget_bytes - bm_bytes) : 0;
+    auto safe_add4 = [](size_t a, size_t b, size_t c, size_t d,
+                        size_t* sum) noexcept -> bool {
+      if (a > SIZE_MAX - b) return false;
+      const size_t s1 = a + b;
+      if (s1 > SIZE_MAX - c) return false;
+      const size_t s2 = s1 + c;
+      if (s2 > SIZE_MAX - d) return false;
+      *sum = s2 + d;
+      return true;
+    };
+    auto fail_to_row = [&]() noexcept -> bool {
+      build_tiles.clear();
+      collection.reset();
+      if (sc != nullptr) {
+        sc->ReleaseResidentMemory();
+        sc.reset();
+      }
+      build_slice_reader.reset();
+      reader_seg_idx = std::numeric_limits<size_t>::max();
+      ClearSlice();
+      return false;
+    };
+    size_t slice_b = 0;
+    size_t res_b = 0;
+    size_t total_rows = 0;
+    TileArena warena = MakePipelineWireArena();
+    TileView wtile;
+    ScopeExit release_warena([&]() noexcept {
+      ResetWireTile(pipe_ctx, warena, wtile, /*release=*/true);
+    });
+    for (size_t si = 0; si < build_segs.size(); ++si) {
+      if (build_segs[si] == kInvalidSeg) {
+        continue;
+      }
+      if (!build_slice_reader || reader_seg_idx != si) {
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              build_slice_reader = std::make_unique<SpillSegmentReader>(
+                  spill_store, build_segs[si], io_buf_bytes);
+            },
+            "Grace build reader alloc failed"));
+        reader_seg_idx = si;
+      }
+      RETURN_IF_FAIL(build_slice_reader->Seek(0));
+      while (true) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        const uint64_t off = build_slice_reader->Offset();
+        const bool drop_retained =
+            query_grant != nullptr && query_grant->SpillRequested();
+        ResetWireTile(pipe_ctx, warena, wtile, drop_retained);
+        auto has_or =
+            ReadTile(build_slice_reader.get(), warena, &wtile, &codec_scratch);
+        if (!has_or.HasValue() &&
+            has_or.GetStatus().GetCode() == Sc::kMemoryLimitExceeded) {
+          const bool had_relief =
+              warena.CapacityBytes() > 0 ||
+              (grant_cache != nullptr && grant_cache->CachedBytes() > 0);
+          ResetWireTile(pipe_ctx, warena, wtile, /*release=*/true);
+          FlushUnusedCache(grant_cache);
+          RETURN_IF_FAIL(build_slice_reader->Seek(off));
+          if (had_relief) {
+            has_or = ReadTile(build_slice_reader.get(), warena, &wtile,
+                              &codec_scratch);
+          }
+        }
+        ASSIGN_OR_RETURN(bool, has, has_or);
+        if (!has) {
+          break;
+        }
+        const size_t chunk_n = wtile.Size();
+        if (chunk_n == 0) {
+          continue;
+        }
+        if (want_int64) {
+          if (!CanAppendTileColumnar(wtile, bschema, bcols[0]) ||
+              chunk_n > TileBuilder::kMaxRows ||
+              total_rows > TileBuilder::kMaxRows - chunk_n ||
+              !JoinCtx::FitsGather(total_rows + chunk_n)) {
+            return fail_to_row();
+          }
+          const size_t next_rows = total_rows + chunk_n;
+          const size_t est = EstimateTileBuildMemBytes(wtile, chunk_n);
+          const size_t next_idx =
+              BuildIndexBytes(*spec, next_rows, KeyMode::kInt64);
+          size_t need_total = 0;
+          if ((enforce_budget_cap && budget_bytes > 0 &&
+               WillAdd2Exceed(slice_b, est, next_idx, avail)) ||
+              !safe_add4(slice_b, est, next_idx, bm_bytes, &need_total)) {
+            return StatusError(Sc::kMemoryLimitExceeded,
+                               "slice index grant exhausted");
+          }
+          if (grant_cache != nullptr && need_total > res_b) {
+            RETURN_IF_FAIL(
+                ReserveSliceDelta(need_total - res_b, total_rows == 0));
+            res_b = need_total;
+          }
+          TileView pinned;
+          size_t alloc_bytes = 0;
+          RETURN_IF_FAIL(CloneTileToPinned(
+              wtile, &pinned, nullptr, TileArenaBilling::kExternallyAccounted,
+              &alloc_bytes));
+          const size_t actual =
+              std::max({EstimateTileMemoryBytes(pinned), est, alloc_bytes});
+          if (actual > est) {
+            size_t actual_total = 0;
+            if ((enforce_budget_cap && budget_bytes > 0 &&
+                 WillAdd2Exceed(slice_b, actual, next_idx, avail)) ||
+                !safe_add4(slice_b, actual, next_idx, bm_bytes,
+                           &actual_total)) {
+              return StatusError(Sc::kMemoryLimitExceeded,
+                                 "slice index grant exhausted");
+            }
+            if (grant_cache != nullptr && actual_total > res_b) {
+              RETURN_IF_FAIL(ReserveSliceDelta(actual_total - res_b, false));
+              res_b = actual_total;
+            }
+          }
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() {
+                ReserveGeometric(build_tiles, 1);
+                build_tiles.push_back(std::move(pinned));
+              },
+              "Grace slice tile list alloc failed"));
+          slice_b += actual;
+          total_rows = next_rows;
+        } else {
+          if (total_rows > SIZE_MAX - chunk_n ||
+              !JoinCtx::FitsTupleIndex(total_rows + chunk_n)) {
+            return fail_to_row();
+          }
+          const size_t next_rows = total_rows + chunk_n;
+          const size_t est = collection->AppendAllocationBytes(wtile);
+          const size_t next_idx =
+              BuildIndexBytes(*spec, next_rows, KeyMode::kBytes);
+          size_t need_total = 0;
+          if ((enforce_budget_cap && budget_bytes > 0 &&
+               WillAdd2Exceed(slice_b, est, next_idx, avail)) ||
+              !safe_add4(slice_b, est, next_idx, bm_bytes, &need_total)) {
+            return StatusError(Sc::kMemoryLimitExceeded,
+                               "slice index grant exhausted");
+          }
+          if (grant_cache != nullptr && need_total > res_b) {
+            RETURN_IF_FAIL(
+                ReserveSliceDelta(need_total - res_b, total_rows == 0));
+            res_b = need_total;
+          }
+          bool appended = false;
+          RETURN_IF_FAIL(
+              RunAllocSafe([&]() { appended = collection->AppendTile(wtile); },
+                           "Grace slice tuple append failed"));
+          if (!appended) {
+            return fail_to_row();
+          }
+          slice_b += est;
+          total_rows = next_rows;
+        }
+      }
+    }
+    ResetWireTile(pipe_ctx, warena, wtile, /*release=*/true);
+    if (total_rows == 0) {
+      build_eof = true;
+      return true;
+    }
+    if (want_int64) {
+      if (build_tiles.size() == 1 && !build_tiles[0].HasSelection()) {
+        sc->build_tile = std::move(build_tiles[0]);
+        build_tiles.clear();
+      } else {
+        TileView merged;
+        std::array<std::vector<TileView>*, 1> srcs{&build_tiles};
+        RETURN_IF_FAIL(
+            CoalesceBuildTiles(pipe_ctx, bschema, total_rows, srcs, &merged));
+        sc->build_tile = std::move(merged);
+      }
+      const size_t idx_bytes =
+          BuildIndexBytes(*spec, total_rows, KeyMode::kInt64);
+      sc->key_mode = KeyMode::kInt64;
+      sc->int_key_type = bschema.GetColumn(bcols[0]).Type();
+      const bool existence_only = !any_null_safe && bcols.size() == 1 &&
+                                  ProbeCols(*spec).size() == 1 &&
+                                  IsExistenceDedupEligible(*spec);
+      bool slice_has_null = false;
+      RETURN_IF_FAIL(sc->hash_index.BuildInt64Parallel(
+          *sc->build_tile, bcols[0], /*dop=*/1, nullptr, pipe_ctx,
+          existence_only, &slice_has_null, nullptr, /*reverse_insert=*/true,
+          slice_b, idx_bytes));
+      sc->build_has_null_key |= slice_has_null;
+      if (!spec->build_left && spec->kind == JoinKind::kNullAwareAnti &&
+          sc->build_has_null_key) {
+        return fail_to_row();
+      }
+      if (KeepBuildUnmatched(*spec)) {
+        RETURN_IF_FAIL(
+            RunAllocSafe([&]() { slice_build_matched.assign(total_rows, 0); },
+                         "Grace slice match flags alloc failed"));
+      }
+      slice_ctx = std::move(sc);
+      slice_mode = SliceMode::kInt64Tile;
+      slice_reserved_bytes = res_b;
+    } else {
+      const size_t prepaid = PipelineJoinHashIndex::EstimateFixedBytes(
+          total_rows, KeyMode::kBytes);
+      FlushUnusedCache(grant_cache);
+      if (grant_cache != nullptr && pipe_ctx != nullptr) {
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              sc->resident_grant_cache = std::make_unique<BatchCache>(
+                  &pipe_ctx->grant,
+                  ComputeOocGrantRefillBytes(budget_bytes, 4096));
+            },
+            "Grace slice tuple cache alloc failed"));
+      }
+      RETURN_IF_FAIL(BuildTupleJoinIndexFromCollection(
+          pipe_ctx, *sc, std::move(*collection), /*parallel_dop=*/1, prepaid));
+      collection.reset();
+      FlushUnusedCache(sc->resident_grant_cache.get());
+      if (!sc->tuple_index_ready) {
+        const size_t min_buckets = std::max<size_t>(
+            size_t{2},
+            std::bit_ceil(static_cast<size_t>(
+                (static_cast<unsigned __int128>(total_rows) * 4U + 2U) / 3U)));
+        const size_t min_tbl = OocHashJoinContext::TupleHashTable::Bytes(
+            min_buckets, total_rows, JitHtProbeStage::TupleRecordStride(0));
+        sc->ReleaseResidentMemory();
+        sc.reset();
+        if (grant_cache != nullptr && min_tbl > prepaid) {
+          return StatusError(Sc::kMemoryLimitExceeded,
+                             "slice tuple index grant exhausted");
+        }
+        return fail_to_row();
+      }
+      if (enforce_budget_cap && budget_bytes > 0 &&
+          WillAdd2Exceed(slice_b,
+                         BuildIndexBytes(*spec, total_rows, KeyMode::kBytes),
+                         sc->tuple_table.charged_bytes, avail)) {
+        sc->ReleaseResidentMemory();
+        sc.reset();
+        return StatusError(Sc::kMemoryLimitExceeded,
+                           "slice tuple index exceeds budget");
+      }
+      if (!spec->build_left && spec->kind == JoinKind::kNullAwareAnti &&
+          sc->build_has_null_key) {
+        return fail_to_row();
+      }
+      if (KeepBuildUnmatched(*spec)) {
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              slice_build_matched.assign(sc->build_tuple_ptrs.size(), 0);
+            },
+            "Grace slice match flags alloc failed"));
+      }
+      slice_ctx = std::move(sc);
+      slice_mode = SliceMode::kTuple;
+      slice_reserved_bytes = res_b;
+    }
+    RETURN_IF_FAIL(RewindProbeReader());
+    probe_state.Reset();
+    unmatched_build_cursor = 0;
+    draining_unmatched_build = false;
+    pending_build_tile.Reset();
+    pending_build_row = 0;
+    pending_build_skip_rows = 0;
+    next_build_seg_idx = build_segs.size();
+    next_build_offset = 0;
+    build_eof = true;
+    FlushUnusedCache(grant_cache);
+    return true;
+  }
+
+  Status DemoteSliceToRows() {
+    if (slice_mode == SliceMode::kRow) {
+      return Status::kSuccess;
+    }
+    if (slice_ctx == nullptr || batch_chain_cursor != kNil ||
+        probe_state.active) {
+      return StatusError(Sc::kCorrupt,
+                         "cannot demote Grace slice mid-probe chain");
+    }
+    const size_t bn = slice_mode == SliceMode::kInt64Tile
+                          ? slice_ctx->build_tile->Size()
+                          : slice_ctx->build_tuples->RowCount();
+    const size_t need =
+        EstimateRowFallbackBytes(*slice_ctx, bn, /*include_rows=*/true);
+    size_t newly_reserved = 0;
+    ScopeExit release_new([&]() noexcept {
+      if (grant_cache != nullptr && newly_reserved > 0) {
+        grant_cache->Release(newly_reserved);
+      }
+    });
+    if (grant_cache != nullptr && need > 0) {
+      FlushUnusedCache(grant_cache);
+      FlushUnusedCache(slice_ctx->resident_grant_cache.get());
+      if (!grant_cache->Reserve(need)) {
+        return StatusError(Sc::kMemoryLimitExceeded,
+                           "Grace slice row demotion grant exhausted");
+      }
+      newly_reserved = need;
+    }
+    std::vector<Row> rows;
+    std::vector<RowPosition> positions;
+    if (slice_mode == SliceMode::kInt64Tile) {
+      const TileView& bt = *slice_ctx->build_tile;
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            rows.reserve(bn);
+            positions.reserve(bn);
+            for (uint32_t i = 0; i < bt.Size(); ++i) {
+              rows.push_back(bt.RowAt(i));
+              positions.push_back(bt.PositionAt(i));
+            }
+          },
+          "Grace slice tile demotion alloc failed"));
+    } else {
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() -> Status {
+            return DemoteTupleCollectionToRows(*slice_ctx->build_tuples, &rows,
+                                               &positions);
+          },
+          "Grace slice tuple demotion alloc failed"));
+    }
+    const auto& bcols = BuildCols(*spec);
+    KeyMode new_mode = KeyMode::kBytes;
+    Vt new_int_t = Vt::kInt64;
+    ASSIGN_OR_RETURN(bool, unused_same,
+                     DetectInt64KeyMode(pipe_ctx, rows, bcols, any_null_safe,
+                                        &new_mode, &new_int_t));
+    (void)unused_same;
+    std::vector<uint8_t> new_ci(bcols.size(), 0);
+    bool unused_null = false;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      RETURN_IF_FAIL(PollCancel(pipe_ctx, i));
+      ObserveRowBuildKeyMeta(rows[i], bcols, new_ci, true, unused_null);
+    }
+    PipelineJoinHashIndex new_idx;
+    const JoinSide new_side{.spec = *spec,
+                            .rows = rows,
+                            .ci = &new_ci,
+                            .idx = &new_idx,
+                            .mode = new_mode,
+                            .int_t = new_int_t,
+                            .any_ns = any_null_safe};
+    RETURN_IF_FAIL(BuildHashIndexFromRows(pipe_ctx, new_side, &key_scratch));
+    slice_build_rows = std::move(rows);
+    slice_build_positions = std::move(positions);
+    slice_key_ci = std::move(new_ci);
+    slice_index = std::move(new_idx);
+    key_mode = new_mode;
+    int_key_type = new_int_t;
+    slice_ctx->ReleaseResidentMemory();
+    slice_ctx.reset();
+    release_new.Release();
+    const size_t keep_flags = probe_matched_bits.capacity() +
+                              probe_unknown_bits.capacity() +
+                              (KeepBuildUnmatched(*spec) ? bn : 0U);
+    if (grant_cache != nullptr && slice_reserved_bytes > keep_flags) {
+      grant_cache->Release(slice_reserved_bytes - keep_flags);
+    }
+    slice_reserved_bytes = need + keep_flags;
+    slice_mode = SliceMode::kRow;
+    tuple_probe_hashes_valid = false;
+    FlushUnusedCache(grant_cache);
     return Status::kSuccess;
   }
 
@@ -16693,6 +17242,11 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     slice.PublishSpill();
     ooc::PartitionState::Reload reload(slice,
                                        [this]() noexcept { ClearSlice(); });
+    ASSIGN_OR_RETURN(bool, loaded_columnar, TryLoadColumnarBuildSlice());
+    if (loaded_columnar) {
+      reload.Commit();
+      return Status::kSuccess;
+    }
     size_t seg_idx = next_build_seg_idx;
     uint64_t seg_off = next_build_offset;
     auto open_at = [&](size_t si, uint64_t off) -> Status {
@@ -16751,7 +17305,9 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           disk_seg = seg_idx;
           disk_off = build_slice_reader->Offset();
           disk_base = 0;
-          ResetWireTile(nullptr, warena, wtile);
+          ResetWireTile(
+              pipe_ctx, warena, wtile,
+              query_grant != nullptr && query_grant->SpillRequested());
           wtile_pinned = false;
           ASSIGN_OR_RETURN(bool, has,
                            ReadTile(build_slice_reader.get(), warena, &wtile,
@@ -16807,39 +17363,10 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         }
         if (grant_cache != nullptr && need + bm_bytes > res_b) {
           const size_t d = (need + bm_bytes) - res_b;
-          bool reserved = false;
-          if (slice_build_rows.empty() && reload_gate != nullptr) {
-            uint64_t epoch = reload_gate->Epoch();
-            size_t stalled_waits = 0;
-            while (true) {
-              if (grant_cache->Reserve(d)) {
-                reserved = true;
-                break;
-              }
-              ReleaseCache(grant_cache);
-              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-              const uint64_t prev_epoch = epoch;
-              if (!reload_gate->WaitIfActive(&epoch)) {
-                break;
-              }
-              if (epoch == prev_epoch) {
-                if (++stalled_waits >= 4U) {
-                  break;
-                }
-              } else {
-                stalled_waits = 0;
-              }
-            }
-          } else {
-            reserved = grant_cache->Reserve(d);
-          }
-          if (!reserved && side != nullptr && side->cached_bytes > 0) {
-            // The payload chunk cache is re-readable; the slice is not.
-            side->DropCache();
-            reserved = grant_cache->Reserve(d);
-          }
-          if (!reserved) {
-            if (!slice_build_rows.empty()) {
+          const Status res_st = ReserveSliceDelta(d, slice_build_rows.empty());
+          if (!res_st.ok()) {
+            if (res_st.GetCode() == Sc::kMemoryLimitExceeded &&
+                !slice_build_rows.empty()) {
               if (chunked_skew_mode) {
                 full = true;
                 break;
@@ -16851,12 +17378,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
                 break;
               }
             }
-            return StatusError(Sc::kMemoryLimitExceeded,
-                               "slice index grant exhausted");
-          }
-          if (!slice_active && reload_gate != nullptr) {
-            slice_active = true;
-            reload_gate->Acquire();
+            return res_st;
           }
           res_b += d;
         }
@@ -17025,6 +17547,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         continue;
       }
       probe_row_in_chunk = 0;
+      batch_chain_cursor = kNil;
+      tuple_probe_hashes_valid = false;
     }
     if (probe_global_idx >= probe_row_count) {
       return StatusError(Sc::kCorrupt, "spill join probe row count mismatch");
@@ -17056,6 +17580,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     bool draining_unmatched_build{false};
     bool finished{false};
     size_t probe_row_in_chunk{0};
+    size_t batch_chain_cursor{kNil};
     uint64_t probe_global_idx{0};
     size_t unmatched_build_cursor{0};
     bool state_active{false};
@@ -17090,6 +17615,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     s.draining_unmatched_build = draining_unmatched_build;
     s.finished = finished;
     s.probe_row_in_chunk = probe_row_in_chunk;
+    s.batch_chain_cursor = batch_chain_cursor;
     s.probe_global_idx = probe_global_idx;
     s.unmatched_build_cursor = unmatched_build_cursor;
     s.state_active = probe_state.active;
@@ -17123,6 +17649,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     draining_unmatched_build = s.draining_unmatched_build;
     finished = s.finished;
     probe_row_in_chunk = s.probe_row_in_chunk;
+    batch_chain_cursor = s.batch_chain_cursor;
+    tuple_probe_hashes_valid = false;
     probe_global_idx = s.probe_global_idx;
     unmatched_build_cursor = s.unmatched_build_cursor;
     if (s.state_active) {
@@ -17183,6 +17711,25 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
             return Status::kSuccess;
           }
           capture();
+          if (!chunked_skew_mode && !spec->preserve_probe_order &&
+              side == nullptr && spec->kind != JoinKind::kNullAwareAnti &&
+              !spec->mark_null_aware) {
+            if (slice_ctx == nullptr) {
+              RETURN_IF_FAIL(MakeSliceContext(&slice_ctx));
+              slice_ctx->build_total_rows = 0;
+              slice_ctx->build_has_null_key = false;
+            }
+            const size_t before_row = probe_row_in_chunk;
+            ASSIGN_OR_RETURN(bool, emitted_empty,
+                             TryEmitEmptyBuildProbeBatch(
+                                 *slice_ctx, active_probe_tile, max_rows,
+                                 &probe_row_in_chunk, &probe_match_indices, out,
+                                 Stats(), side_ids, pipe_ctx));
+            if (emitted_empty) {
+              probe_global_idx += (probe_row_in_chunk - before_row);
+              continue;
+            }
+          }
           const auto ri = static_cast<uint32_t>(probe_row_in_chunk++);
           Row prow = active_probe_tile.RowAt(ri);
           const RowPosition ppos = active_probe_tile.PositionAt(ri);
@@ -17224,12 +17771,28 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       if (draining_unmatched_build) {
         capture();
         const size_t ids_before = emit_ids.size();
-        RETURN_IF_FAIL(DrainUnmatchedBuildRows(
-            nullptr, *spec, slice_build_rows, slice_build_positions,
-            slice_build_matched, &unmatched_build_cursor, out, max_rows,
-            side_ids));
+        size_t build_count = slice_build_rows.size();
+        if (slice_mode == SliceMode::kInt64Tile && slice_ctx != nullptr &&
+            slice_ctx->build_tile.has_value()) {
+          build_count = slice_ctx->build_tile->Size();
+          RETURN_IF_FAIL(DrainUnmatchedBuildTile(
+              pipe_ctx, *spec, *slice_ctx->build_tile, slice_build_matched,
+              &unmatched_build_cursor, out, max_rows, side_ids));
+        } else if (slice_mode == SliceMode::kTuple && slice_ctx != nullptr &&
+                   slice_ctx->build_tuples.has_value()) {
+          build_count = slice_ctx->build_tuple_ptrs.size();
+          RETURN_IF_FAIL(DrainUnmatchedBuildTuples(
+              pipe_ctx, *spec, *slice_ctx->build_tuples,
+              slice_ctx->build_tuple_ptrs, slice_build_matched,
+              &unmatched_build_cursor, out, max_rows, side_ids));
+        } else {
+          RETURN_IF_FAIL(DrainUnmatchedBuildRows(
+              pipe_ctx, *spec, slice_build_rows, slice_build_positions,
+              slice_build_matched, &unmatched_build_cursor, out, max_rows,
+              side_ids));
+        }
         RETURN_IF_FAIL(TranslateSideIds(ids_before));
-        if (unmatched_build_cursor < slice_build_rows.size()) {
+        if (unmatched_build_cursor < build_count) {
           return Status::kSuccess;
         }
         ASSIGN_OR_RETURN(bool, stop, FinishBuildSlice(!out->Empty()));
@@ -17263,6 +17826,51 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
             break;
           }
           capture();
+          if (slice_mode != SliceMode::kRow && slice_ctx != nullptr) {
+            const size_t before_row = probe_row_in_chunk;
+            std::vector<uint8_t>* matched_ptr =
+                KeepBuildUnmatched(*spec) ? &slice_build_matched : nullptr;
+            if (slice_mode == SliceMode::kInt64Tile) {
+              ASSIGN_OR_RETURN(
+                  bool, probed,
+                  TryProbeInt64Batch(*slice_ctx, active_probe_tile, probe_cols,
+                                     max_rows,
+                                     /*check_rf=*/false, &probe_row_in_chunk,
+                                     &batch_chain_cursor, &probe_match_indices,
+                                     &build_match_indices, out, Stats(),
+                                     matched_ptr, {}, nullptr, side_ids,
+                                     /*probe_in_out_arena=*/false, pipe_ctx));
+              if (probed) {
+                probe_global_idx += (probe_row_in_chunk - before_row);
+                continue;
+              }
+              if (!out->Empty()) {
+                return Status::kSuccess;
+              }
+              RETURN_IF_FAIL(DemoteSliceToRows());
+              continue;
+            }
+            if (CanProbeTupleBatch(*slice_ctx, active_probe_tile)) {
+              RETURN_IF_FAIL(ProbeTupleBatch(
+                  pipe_ctx, *slice_ctx, active_probe_tile, max_rows,
+                  &probe_row_in_chunk, &batch_chain_cursor,
+                  &probe_match_indices, &tuple_probe_bptrs, out, Stats(),
+                  matched_ptr, nullptr, nullptr,
+                  side_ids.Active() ? &build_match_indices : nullptr, side_ids,
+                  &tuple_probe_hashes, &tuple_probe_has_null,
+                  &tuple_probe_hashes_valid, allow_slice_jit));
+              probe_global_idx += (probe_row_in_chunk - before_row);
+              if (slice_ctx->tuple_residual != nullptr && !out->Empty()) {
+                return Status::kSuccess;
+              }
+              continue;
+            }
+            if (!out->Empty()) {
+              return Status::kSuccess;
+            }
+            RETURN_IF_FAIL(DemoteSliceToRows());
+            continue;
+          }
           const auto ri = static_cast<uint32_t>(probe_row_in_chunk++);
           probe_state.row = active_probe_tile.RowAt(ri);
           probe_state.pos = active_probe_tile.PositionAt(ri);
@@ -18730,7 +19338,6 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullGrace(
 Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(
     PipelineContext* ctx, GraceWork& work, PendingJoinPair pair,
     OocHashProbeStats* probe_stats) {
-  (void)probe_stats;
   BatchCache* cache = CachePtr(work.cache);
   ReleaseCache(cache);
   const OocHashJoinSpec& spec = join_ctx_->spec;
@@ -18775,6 +19382,11 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(
     cur->grant_cache = cache;
     cur->reload_gate = work.shares > 1 ? &grace_reload_gate_ : nullptr;
     cur->query_grant = &ctx->grant;
+    cur->pipe_ctx = ctx;
+    cur->probe_stats = probe_stats;
+    cur->tuple_residual = join_ctx_->tuple_residual;
+    cur->probe_may_promote_ci = join_ctx_->probe_may_promote_ci;
+    cur->allow_slice_jit = tuple_slice_jit_;
     if (pair.side != nullptr) {
       cur->side = pair.side;
       cur->side_stats = &join_ctx_->grace_payload;
