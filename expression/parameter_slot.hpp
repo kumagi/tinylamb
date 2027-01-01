@@ -130,7 +130,7 @@ class ParameterSlot final : public ConstantValue {
   [[nodiscard]] Value Evaluate(const Row& row,
                                const Schema& schema) const override {
     if (use_prepared_values_ && values_) {
-      return values_->at(slot_index_);
+      return PreparedValue();
     }
     return ConstantValue::Evaluate(row, schema);
   }
@@ -138,7 +138,7 @@ class ParameterSlot final : public ConstantValue {
                                const Row* right,
                                const Schema& right_schema) const override {
     if (use_prepared_values_ && values_) {
-      return values_->at(slot_index_);
+      return PreparedValue();
     }
     return ConstantValue::Evaluate(left, left_schema, right, right_schema);
   }
@@ -162,6 +162,16 @@ class ParameterSlot final : public ConstantValue {
   void Dump(std::ostream& o) const override { o << ToString(); }
 
  private:
+  // An unbound INSERT slot can reach evaluation before Rebind() supplies its
+  // per-execution values. Return SQL NULL instead of letting vector::at throw
+  // across the Value-returning status boundary.
+  [[nodiscard]] Value PreparedValue() const {
+    if (slot_index_ >= values_->size()) {
+      return Value();
+    }
+    return values_->at(slot_index_);
+  }
+
   static tinylamb::Type TypeFor(ValueType value_type) {
     switch (value_type) {
       case ValueType::kInt64:
