@@ -83,6 +83,8 @@ using ExtF = platform::ExtendedFloat;
 
 constexpr size_t kWindowBlockTargetBytes = 32768;
 constexpr size_t kMinWindowMemBudget = 16384;
+// Avoid 64 KiB TupleDataCollection block allocation for tiny streamed runs.
+constexpr size_t kStreamTupleMinRows = 64;
 // Planned sinks are depth 0; a partition child is one deeper.
 constexpr uint32_t kMaxWindowPartitionDepth = 3;
 
@@ -5568,6 +5570,153 @@ std::unique_ptr<SpillableStore> MakeWindowSpillStore(PipelineContext* ctx,
   return std::make_unique<SpillableStore>(sopts);
 }
 
+[[nodiscard]] bool CanScanStreamPartitionTile(
+    const TileView& input, std::span<const slot_t> part_slots,
+    size_t input_width) noexcept {
+  if (part_slots.empty()) {
+    return false;
+  }
+  const uint32_t phys_rows = input.PhysicalSize();
+  for (const slot_t slot : part_slots) {
+    if (slot >= input_width || slot >= input.ColumnCount()) {
+      return false;
+    }
+    const TileColumnView& col = input.Col(slot);
+    if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef ||
+        col.phys_rows != phys_rows || col.has_mixed_collation || col.is_json) {
+      return false;
+    }
+    if (col.logical_type == VT::kNull ||
+        col.phys_type.kind == PhysTypeKind::kNull) {
+      continue;
+    }
+    switch (col.logical_type) {
+      case VT::kInt64:
+      case VT::kDate:
+      case VT::kTime:
+        if (!tile_detail::IsIntLikePhysKind(col.phys_type.kind)) {
+          return false;
+        }
+        break;
+      case VT::kDouble:
+        if (col.phys_type.kind != PhysTypeKind::kF64) {
+          return false;
+        }
+        break;
+      case VT::kTimestamp:
+      case VT::kDatetime:
+        if (col.phys_type.kind != PhysTypeKind::kTs128) {
+          return false;
+        }
+        break;
+      case VT::kNumeric:
+        if (col.phys_type.kind != PhysTypeKind::kDec64 &&
+            col.phys_type.kind != PhysTypeKind::kDec128) {
+          return false;
+        }
+        break;
+      case VT::kVarChar:
+        if (col.phys_type.kind != PhysTypeKind::kSlice16 ||
+            col.collation == Collation::kCaseInsensitive) {
+          return false;
+        }
+        break;
+      case VT::kBytes:
+        if (col.phys_type.kind != PhysTypeKind::kSlice16) {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool TilePartitionKeyCellEqual(const TileColumnView& col,
+                                             uint32_t pa,
+                                             uint32_t pb) noexcept {
+  const bool an = pa == kNullRowIndex || col.logical_type == VT::kNull ||
+                  col.phys_type.kind == PhysTypeKind::kNull ||
+                  col.IsNullPhysical(pa);
+  const bool bn = pb == kNullRowIndex || col.logical_type == VT::kNull ||
+                  col.phys_type.kind == PhysTypeKind::kNull ||
+                  col.IsNullPhysical(pb);
+  if (an || bn) {
+    return an == bn;
+  }
+  switch (col.logical_type) {
+    case VT::kNull:
+      return true;
+    case VT::kInt64:
+    case VT::kDate:
+    case VT::kTime:
+      return tile_detail::ReadIntPhysical(col, pa) ==
+             tile_detail::ReadIntPhysical(col, pb);
+    case VT::kDouble: {
+      const double da = tile_detail::ReadDoublePhysical(col, pa);
+      const double db = tile_detail::ReadDoublePhysical(col, pb);
+      return (std::isnan(da) && std::isnan(db)) || da == db;
+    }
+    case VT::kTimestamp:
+    case VT::kDatetime: {
+      const TimestampValue ta = tile_detail::ReadTimestampPhysical(col, pa);
+      const TimestampValue tb = tile_detail::ReadTimestampPhysical(col, pb);
+      return ta.seconds == tb.seconds && ta.nanos == tb.nanos;
+    }
+    case VT::kNumeric:
+      return Numeric128::Compare(tile_detail::ReadNumericPhysical(col, pa),
+                                 tile_detail::ReadNumericPhysical(col, pb)) ==
+             0;
+    case VT::kVarChar:
+    case VT::kBytes:
+      return tile_detail::ReadSlicePhysical(col, pa).View() ==
+             tile_detail::ReadSlicePhysical(col, pb).View();
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] size_t EstimateTileRangeRowBytes(const TileView& input,
+                                               uint32_t start,
+                                               uint32_t end) noexcept {
+  if (end <= start) {
+    return 0;
+  }
+  const uint32_t n = end - start;
+  const size_t cols = input.ColumnCount();
+  size_t total =
+      static_cast<size_t>(n) * (sizeof(Row) + (cols * sizeof(Value)));
+  for (size_t c = 0; c < cols; ++c) {
+    const TileColumnView& cv = input.Col(c);
+    if (cv.encoding == TileEncoding::kRowRef ||
+        (cv.logical_type == VT::kNull && !cv.is_heterogeneous) ||
+        cv.phys_type.kind == PhysTypeKind::kNull || cv.IsAllNull()) {
+      continue;
+    }
+    if (cv.phys_type.kind == PhysTypeKind::kBoxedValue) {
+      for (uint32_t r = start; r < end; ++r) {
+        const uint32_t pr = input.MapRow(r);
+        if (pr != kNullRowIndex && !cv.IsNullPhysical(pr)) {
+          const size_t vb =
+              EstimateValueMemoryBytes(tile_detail::ReadBoxedPhysical(cv, pr));
+          if (vb > sizeof(Value)) {
+            total += (vb - sizeof(Value));
+          }
+        }
+      }
+    } else if (cv.phys_type.kind == PhysTypeKind::kSlice16) {
+      for (uint32_t r = start; r < end; ++r) {
+        const uint32_t pr = input.MapRow(r);
+        if (pr != kNullRowIndex && !cv.IsNullPhysical(pr)) {
+          total += tile_detail::ReadSlicePhysical(cv, pr).length;
+        }
+      }
+    }
+  }
+  return total;
+}
+
 StatusOr<std::unique_ptr<ExternalSorter>> MakeWindowGroupSorter(
     PipelineContext* ctx, const Schema& input_schema, size_t base_cols,
     const OocWindowSink::SpecGroup& group, size_t budget_bytes,
@@ -9468,12 +9617,15 @@ bool OocWindowSink::SupportsParallelPartitionConsume() const noexcept {
   // unpartitioned windows leave `partition_spill_ok_` false (spilling to
   // `ExternalSorter` via `CombineWindowWorkers`) and finalize after `Combine`
   // via `TryFinalizeTupleWindow` or the OOC sorter chain. Arrival order across
-  // workers is arbitrary, so a consumer that relies on input order, or input
-  // clustered by partition, stays serial. A worker that leaves the tuple path
-  // evaluates computed PARTITION BY / ORDER BY keys on its own thread, so
-  // those must be pure (no subquery needs the caller's evaluation context).
-  if (preserve_input_order_ || input_partition_ordered_ ||
-      ranking_limit_.has_value() || outputs_.empty() ||
+  // workers is arbitrary, so only a consumer that requires preserving input
+  // order stays serial; when `input_partition_ordered_` is set without
+  // `preserve_input_order_`, `Init()` picks parallel tuple consumption for
+  // `worker_count > 1` (not relying on arrival partition clustering) and keeps
+  // `partition_stream_mode_` for `worker_count == 1`. A worker that leaves the
+  // tuple path evaluates computed PARTITION BY / ORDER BY keys on its own
+  // thread, so those must be pure (no subquery needs the caller's evaluation
+  // context).
+  if (preserve_input_order_ || ranking_limit_.has_value() || outputs_.empty() ||
       !ooc::TupleRowLayout::CanRepresent(input_schema_)) {
     return false;
   }
@@ -10051,8 +10203,10 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
       }
     }
   }
+  const bool want_parallel_window =
+      worker_count_ > 1 && SupportsParallelPartitionConsume();
   partition_stream_mode_ = input_partition_ordered_ && all_share_partition &&
-                           !ranking_limit_.has_value();
+                           !ranking_limit_.has_value() && !want_parallel_window;
   ranking_topk_active_ = false;
   topk_state_.reset();
   auto make_topk_state = [&]() -> std::unique_ptr<RankingTopKState> {
@@ -10221,6 +10375,7 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
   have_cur_part_key_ = false;
   cur_part_key_.clear();
   cur_part_rows_.clear();
+  cur_part_tuples_.reset();
   cur_part_bytes_ = 0;
   cur_part_sorter_.reset();
   streamed_output_store_.reset();
@@ -10240,7 +10395,8 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
   if (stream_flush_failure_ != Status::kSuccess) {
     return stream_flush_failure_;
   }
-  if (cur_part_sorter_ == nullptr && cur_part_rows_.empty()) {
+  if (cur_part_sorter_ == nullptr && cur_part_rows_.empty() &&
+      (!cur_part_tuples_.has_value() || cur_part_tuples_->Empty())) {
     return Status::kSuccess;
   }
   auto fail_stream_flush = [&](const Status& st) -> Status {
@@ -10253,6 +10409,89 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
   if (streamed_output_store_ == nullptr) {
     streamed_output_store_ =
         MakeWindowSpillStore(ctx, budget_bytes_, always_spill);
+  }
+
+  if (cur_part_sorter_ == nullptr && cur_part_tuples_.has_value()) {
+    const uint64_t prev_parts =
+        runtime_partitions_->load(std::memory_order_relaxed);
+    in_mem_tuples_ = std::move(cur_part_tuples_);
+    cur_part_tuples_.reset();
+    buffered_bytes_ = cur_part_bytes_;
+    cur_part_bytes_ = 0;
+    bool handled = false;
+    auto tuple_res = TryFinalizeTupleWindow(ctx, &handled);
+    if (!tuple_res.HasValue()) {
+      if (in_mem_tuples_.has_value()) {
+        cur_part_tuples_ = std::move(in_mem_tuples_);
+        in_mem_tuples_.reset();
+        cur_part_bytes_ = buffered_bytes_;
+        buffered_bytes_ = 0;
+      }
+      if (!consumer_guard_.has_value()) {
+        consumer_guard_.emplace(&ctx->grant);
+      }
+      if (!grant_cache_.has_value()) {
+        grant_cache_.emplace(&ctx->grant,
+                             ComputeOocGrantRefillBytes(budget_bytes_));
+      }
+      runtime_partitions_->store(prev_parts, std::memory_order_relaxed);
+      return tuple_res.GetStatus();
+    }
+    if (handled) {
+      std::shared_ptr<PipelineSource> part_src = tuple_res.MoveValue();
+      Status drain_st = part_src->Open(ctx);
+      if (drain_st.ok()) {
+        TileArena batch_arena = MakePipelineWireArena();
+        TileView batch;
+        while (true) {
+          batch.Reset();
+          if (ctx->grant.SpillRequested()) {
+            batch_arena.ReleaseAll();
+          } else {
+            batch_arena.Reset();
+          }
+          StatusOr<bool> got_res =
+              part_src->NextTile(ctx, batch_arena, &batch, kDefaultVectorSize);
+          if (!got_res.HasValue()) {
+            drain_st = got_res.GetStatus();
+            break;
+          }
+          if (!got_res.Value()) {
+            break;
+          }
+          drain_st = streamed_output_store_->AppendTile(batch);
+          if (!drain_st.ok()) {
+            break;
+          }
+        }
+        batch.Reset();
+        batch_arena.ReleaseAll();
+      }
+      // Restore consumer guard before dropping `part_src` so the grant's
+      // active consumer count never drops to zero, without inflating it during
+      // `TryFinalizeTupleWindow`.
+      consumer_guard_.emplace(&ctx->grant);
+      part_src.reset();
+      buffered_bytes_ = 0;
+      in_mem_tuples_.reset();
+      grant_cache_.emplace(&ctx->grant,
+                           ComputeOocGrantRefillBytes(budget_bytes_));
+      if (!drain_st.ok()) {
+        return fail_stream_flush(drain_st);
+      }
+      runtime_partitions_->store(prev_parts + 1, std::memory_order_relaxed);
+      runtime_streamed_partitions_->fetch_add(1, std::memory_order_relaxed);
+      if (streamed_output_store_->Spilled()) {
+        runtime_spilled_->store(true, std::memory_order_relaxed);
+      }
+      return Status::kSuccess;
+    }
+    cur_part_tuples_ = std::move(in_mem_tuples_);
+    in_mem_tuples_.reset();
+    cur_part_bytes_ = buffered_bytes_;
+    buffered_bytes_ = 0;
+    RETURN_IF_FAIL(TransitionStreamTuplesToSorter(
+        ctx, tuple_finalize_needs_memory_ || always_spill));
   }
 
   if (cur_part_sorter_ == nullptr) {
@@ -10471,6 +10710,41 @@ Status OocWindowSink::StartSorterFromBufferedRows(
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
   }
+  return Status::kSuccess;
+}
+
+Status OocWindowSink::TransitionStreamTuplesToSorter(PipelineContext* ctx,
+                                                     bool force_spill) {
+  if (cur_part_sorter_ != nullptr) {
+    return Status::kSuccess;
+  }
+  const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
+  const bool follow_grant =
+      !force_spill && plan_memory_budget_bytes_ == 0 &&
+      !ctx->grant.Unlimited() &&
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
+      !ctx->HasWaveMemoryOverride();
+  ASSIGN_OR_RETURN(
+      std::unique_ptr<ExternalSorter>, local_sorter,
+      MakeWindowGroupSorter(ctx, input_schema_, base_cols, groups_[0],
+                            budget_bytes_, force_spill, follow_grant));
+  if (cur_part_tuples_.has_value()) {
+    if (!cur_part_tuples_->Empty()) {
+      runtime_row_fallbacks_->fetch_add(1, std::memory_order_relaxed);
+    }
+    RETURN_IF_FAIL(AppendTuplesToSorter(
+        ctx, input_schema_, base_cols, groups_[0], *cur_part_tuples_,
+        &next_seq_, /*seq_step=*/1, local_sorter.get(), *runtime_spilled_));
+    cur_part_tuples_.reset();
+  }
+  cur_part_bytes_ = 0;
+  if (grant_cache_.has_value()) {
+    grant_cache_->ReleaseAll();
+  }
+  if (local_sorter->Spilled()) {
+    runtime_spilled_->store(true, std::memory_order_relaxed);
+  }
+  cur_part_sorter_ = std::move(local_sorter);
   return Status::kSuccess;
 }
 
@@ -15006,6 +15280,14 @@ Status OocWindowSink::OnSpillRequested(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   if (partition_stream_mode_) {
+    if (cur_part_sorter_ == nullptr && cur_part_tuples_.has_value()) {
+      if (cur_part_tuples_->Empty()) {
+        cur_part_tuples_.reset();
+      } else {
+        RETURN_IF_FAIL(
+            TransitionStreamTuplesToSorter(ctx, /*force_spill=*/true));
+      }
+    }
     if (cur_part_sorter_ != nullptr) {
       RETURN_IF_FAIL(cur_part_sorter_->ForceSpillCurrentRun());
     }
@@ -15446,6 +15728,192 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     const size_t input_width = input_schema_.ColumnCount();
     std::vector<Value> row_part_key;
     row_part_key.reserve(grp.partition_by.size());
+    if (CanScanStreamPartitionTile(input, grp.partition_slots, input_width)) {
+      const uint32_t n = input.Size();
+      std::optional<TileArena> slice_arena;
+      auto same_tile_part_row = [&](uint32_t ra, uint32_t rb) noexcept -> bool {
+        const uint32_t pa = input.MapRow(ra);
+        const uint32_t pb = input.MapRow(rb);
+        if (pa == pb) {
+          return true;
+        }
+        for (const slot_t slot : grp.partition_slots) {
+          if (!TilePartitionKeyCellEqual(input.Col(slot), pa, pb)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      auto extract_tile_part_key = [&](uint32_t r) {
+        row_part_key.clear();
+        for (const slot_t slot : grp.partition_slots) {
+          row_part_key.push_back(input.ValueAt(slot, r));
+        }
+      };
+      const bool can_use_tuples =
+          ooc::TupleRowLayout::CanRepresent(input_schema_) &&
+          ooc::TupleRowLayout::CanRepresent(input);
+      uint32_t run_start = 0;
+      while (run_start < n) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+        uint32_t run_end = run_start + 1;
+        while (run_end < n && same_tile_part_row(run_start, run_end)) {
+          ++run_end;
+        }
+        const uint32_t run_len = run_end - run_start;
+        if (run_start == 0) {
+          extract_tile_part_key(0);
+          if (have_cur_part_key_ &&
+              !SamePartitionTuple(cur_part_key_, row_part_key)) {
+            RETURN_IF_FAIL(FlushCurrentStreamPartition(ctx));
+            have_cur_part_key_ = false;
+          }
+          if (!have_cur_part_key_) {
+            cur_part_key_ = row_part_key;
+            have_cur_part_key_ = true;
+          }
+        } else {
+          RETURN_IF_FAIL(FlushCurrentStreamPartition(ctx));
+          extract_tile_part_key(run_start);
+          cur_part_key_ = row_part_key;
+          have_cur_part_key_ = true;
+        }
+        if (cur_part_sorter_ == nullptr && cur_part_tuples_.has_value() &&
+            (always_spill || !can_use_tuples)) {
+          RETURN_IF_FAIL(TransitionStreamTuplesToSorter(ctx, always_spill));
+        }
+        bool try_tuples =
+            cur_part_sorter_ == nullptr && !always_spill && can_use_tuples &&
+            (cur_part_tuples_.has_value() ||
+             (cur_part_rows_.empty() && run_len >= kStreamTupleMinRows));
+        if (try_tuples && !cur_part_tuples_.has_value()) {
+          ooc::TupleRowLayout layout;
+          if (layout.Initialize(input_schema_)) {
+            cur_part_tuples_.emplace(std::move(layout));
+          } else {
+            try_tuples = false;
+          }
+        }
+        if (try_tuples) {
+          const size_t est = static_cast<size_t>(run_len) *
+                             cur_part_tuples_->Layout().RowWidth();
+          if (!try_grow_for(cur_part_bytes_, est, true)) {
+            RETURN_IF_FAIL(TransitionStreamTuplesToSorter(ctx, always_spill));
+          } else {
+            TileView run_tile = input;
+            if (run_start != 0 || run_end != n) {
+              if (!slice_arena.has_value()) {
+                slice_arena.emplace(nullptr,
+                                    TileArenaBilling::kExternallyAccounted,
+                                    size_t{8} << 10);
+              } else {
+                slice_arena->Reset();
+              }
+              RETURN_IF_FAIL(
+                  run_tile.SliceInPlace(run_start, run_len, *slice_arena));
+            }
+            const size_t before_bytes = cur_part_tuples_->MemoryBytes();
+            const StatusOr<bool> appended = RunAllocSafeWithRollback(
+                [&]() -> StatusOr<bool> {
+                  return cur_part_tuples_->AppendTile(run_tile);
+                },
+                [&]() noexcept {
+                  cur_part_tuples_->Clear();
+                  cur_part_bytes_ = 0;
+                  if (grant_cache_.has_value()) {
+                    grant_cache_->ReleaseAll();
+                  }
+                },
+                "window stream partition tuple append allocation failed",
+                SC::kMemoryLimitExceeded);
+            if (!appended.HasValue()) {
+              return appended.GetStatus();
+            }
+            if (appended.Value()) {
+              const size_t after_bytes = cur_part_tuples_->MemoryBytes();
+              const size_t actual = after_bytes >= before_bytes
+                                        ? (after_bytes - before_bytes)
+                                        : 0;
+              if (grant_cache_.has_value()) {
+                if (actual > est) {
+                  const size_t extra = actual - est;
+                  if (!grant_cache_->Reserve(extra) &&
+                      !(ctx->TryGrowOperatorBudget(0, extra) &&
+                        (refresh_budget(), grant_cache_->Reserve(extra)))) {
+                    cur_part_bytes_ += est;
+                    RETURN_IF_FAIL(
+                        TransitionStreamTuplesToSorter(ctx, always_spill));
+                    run_start = run_end;
+                    continue;
+                  }
+                } else if (est > actual) {
+                  grant_cache_->Release(est - actual);
+                }
+              }
+              cur_part_bytes_ += actual;
+              refresh_budget();
+              if (in_mem_budget_ > 0 && cur_part_bytes_ > in_mem_budget_ &&
+                  !try_grow_for(cur_part_bytes_, 0, false)) {
+                RETURN_IF_FAIL(
+                    TransitionStreamTuplesToSorter(ctx, always_spill));
+              }
+              run_start = run_end;
+              continue;
+            }
+            if (grant_cache_.has_value()) {
+              grant_cache_->Release(est);
+            }
+            RETURN_IF_FAIL(TransitionStreamTuplesToSorter(ctx, always_spill));
+          }
+        }
+        if (cur_part_sorter_ == nullptr) {
+          const size_t run_bytes =
+              EstimateTileRangeRowBytes(input, run_start, run_end);
+          if (always_spill || !try_grow_for(cur_part_bytes_, run_bytes, true)) {
+            RETURN_IF_FAIL(StartSorterFromBufferedRows(
+                ctx, budget_bytes_, always_spill, &cur_part_rows_,
+                &cur_part_bytes_, &cur_part_sorter_));
+          } else {
+            const size_t prev_size = cur_part_rows_.size();
+            RETURN_IF_FAIL(RunAllocSafeWithRollback(
+                [&]() -> Status {
+                  ReserveGeometric(cur_part_rows_, run_len);
+                  for (uint32_t r = run_start; r < run_end; ++r) {
+                    cur_part_rows_.push_back(input.RowAt(r));
+                  }
+                  return Status::kSuccess;
+                },
+                [&]() noexcept {
+                  cur_part_rows_.resize(prev_size);
+                  if (grant_cache_.has_value()) {
+                    grant_cache_->Release(run_bytes);
+                  }
+                },
+                "window stream partition row allocation failed",
+                SC::kMemoryLimitExceeded,
+                "window stream partition row buffer is too large"));
+            cur_part_bytes_ += run_bytes;
+            run_start = run_end;
+            continue;
+          }
+        }
+        for (uint32_t r = run_start; r < run_end; ++r) {
+          if (((r - run_start) & 4095U) == 0) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+          }
+          RETURN_IF_FAIL(AppendKeyedRow(ctx, input.RowAt(r), next_seq_++, grp,
+                                        cur_part_sorter_.get()));
+        }
+        if (cur_part_sorter_->Spilled()) {
+          runtime_spilled_->store(true, std::memory_order_relaxed);
+        }
+        run_start = run_end;
+      }
+      return Status::kSuccess;
+    }
+    if (cur_part_sorter_ == nullptr && cur_part_tuples_.has_value()) {
+      RETURN_IF_FAIL(TransitionStreamTuplesToSorter(ctx, always_spill));
+    }
     for (uint32_t r = 0; r < input.Size(); ++r) {
       if ((r & 4095U) == 0) {
         RETURN_IF_FAIL(ctx->CheckCancelled());
@@ -15560,43 +16028,7 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   // are 4-8x larger than packed columnar `TileView` storage; charge the
   // materialized row footprint so tight grants trigger `TransitionToOoc`
   // before over-allocating.
-  const size_t chunk_bytes = [&input]() noexcept -> size_t {
-    const uint32_t n = input.Size();
-    if (n == 0) {
-      return 0;
-    }
-    const size_t cols = input.ColumnCount();
-    size_t total =
-        static_cast<size_t>(n) * (sizeof(Row) + (cols * sizeof(Value)));
-    for (size_t c = 0; c < cols; ++c) {
-      const TileColumnView& cv = input.Col(c);
-      if (cv.encoding == TileEncoding::kRowRef ||
-          (cv.logical_type == VT::kNull && !cv.is_heterogeneous) ||
-          cv.phys_type.kind == PhysTypeKind::kNull || cv.IsAllNull()) {
-        continue;
-      }
-      if (cv.phys_type.kind == PhysTypeKind::kBoxedValue) {
-        for (uint32_t r = 0; r < n; ++r) {
-          const uint32_t pr = input.MapRow(r);
-          if (pr != kNullRowIndex && !cv.IsNullPhysical(pr)) {
-            const size_t vb = EstimateValueMemoryBytes(
-                tile_detail::ReadBoxedPhysical(cv, pr));
-            if (vb > sizeof(Value)) {
-              total += (vb - sizeof(Value));
-            }
-          }
-        }
-      } else if (cv.phys_type.kind == PhysTypeKind::kSlice16) {
-        for (uint32_t r = 0; r < n; ++r) {
-          const uint32_t pr = input.MapRow(r);
-          if (pr != kNullRowIndex && !cv.IsNullPhysical(pr)) {
-            total += tile_detail::ReadSlicePhysical(cv, pr).length;
-          }
-        }
-      }
-    }
-    return total;
-  }();
+  const size_t chunk_bytes = EstimateTileRangeRowBytes(input, 0, input.Size());
   if (!ooc_mode_ &&
       (always_spill || !try_grow_for(buffered_bytes_, chunk_bytes, true))) {
     RETURN_IF_FAIL(TransitionToOoc(ctx));

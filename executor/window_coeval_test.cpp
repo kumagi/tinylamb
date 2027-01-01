@@ -2895,7 +2895,8 @@ TEST_F(ParallelPartitionWindowTest, OrderDependentOrImpureWindowsStaySerial) {
 
   EXPECT_TRUE(make_sink(plain, false, false)->SupportsParallelConsume());
   EXPECT_FALSE(make_sink(plain, true, false)->SupportsParallelConsume());
-  EXPECT_FALSE(make_sink(plain, false, true)->SupportsParallelConsume());
+  EXPECT_TRUE(make_sink(plain, false, true)->SupportsParallelConsume());
+  EXPECT_FALSE(make_sink(plain, true, true)->SupportsParallelConsume());
   EXPECT_TRUE(
       make_sink(unpartitioned, false, false)->SupportsParallelConsume());
   EXPECT_FALSE(
@@ -3266,6 +3267,174 @@ TEST_F(ParallelPartitionWindowTest,
       EXPECT_EQ(parallel.used_after, 0U);
       EXPECT_EQ(parallel.consumers_after, 0U);
     }
+  }
+}
+
+TEST_F(ParallelPartitionWindowTest,
+       PartitionOrderedWindowParallelAndColumnarStreamParity) {
+  const Schema schema(
+      "po", {Column("id", ValueType::kInt64), Column("p", ValueType::kDouble),
+             Column("ts", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema =
+      schema + Schema("", {Column("sum_p", ValueType::kInt64),
+                           Column("rk", ValueType::kInt64)});
+  auto sum_p = MakePartitionWindow("SUM", "v", "p", false, std::nullopt);
+  auto rk = MakePartitionWindow("RANK", "", "p", true, std::nullopt);
+  rk->order_by[0].nulls_first = true;
+  const std::vector<NamedExpression> outs{{"sum_p", sum_p}, {"rk", rk}};
+
+  // Ordered partitions: NULL (tiny), -0.0 / +0.0 (folded into one large
+  // partition spanning multiple tiles), NaN / NaN (tiny), 1.5 (large), 2.5
+  // (tiny), with ORDER BY ties and NULLs.
+  std::vector<Row> ordered_rows;
+  int64_t next_id = 0;
+  auto push_part = [&](Value key, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      const Value ts =
+          i % 11 == 0 ? Value() : Value(static_cast<int64_t>(i / 3));
+      const Value v = Value(static_cast<int64_t>((i * 5) % 19) - 9);
+      ordered_rows.emplace_back(Row({Value(next_id++), key, ts, v}));
+    }
+  };
+  push_part(Value(), 3);
+  push_part(Value(-0.0), 100);
+  push_part(Value(0.0), 100);
+  push_part(Value(std::numeric_limits<double>::quiet_NaN()), 4);
+  push_part(Value(1.5), 140);
+  push_part(Value(2.5), 5);
+
+  auto run_ordered = [&](size_t workers, bool preserve_order, size_t budget,
+                         bool trigger_spill, uint64_t* streamed_out,
+                         bool* parallel_out) -> StatusOr<std::vector<Row>> {
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_RETURN(QueryMemoryGrant, grant,
+                     coord.AcquireGrant(size_t{64} << 20));
+    OocQueryMetrics metrics;
+    PipelineContext ctx(context_.get(), std::move(grant), workers);
+    OocQueryScope scope(&metrics, &ctx.grant);
+    ctx.permitted_dop = workers;
+    std::vector<Row> out;
+    {
+      OocWindowSink sink(schema, out_schema, outs, preserve_order,
+                         /*spill_capable_plan=*/true, budget,
+                         /*input_partition_ordered=*/true);
+      if (parallel_out != nullptr) {
+        *parallel_out = sink.SupportsParallelConsume();
+      }
+      RETURN_IF_FAIL(sink.Init(&ctx, workers));
+      constexpr size_t kChunk = 80;
+      const size_t chunks = (ordered_rows.size() + kChunk - 1) / kChunk;
+      if (workers > 1 && !preserve_order) {
+        std::vector<Status> statuses(workers, Status::kSuccess);
+        RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+          TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+          for (size_t c = w; c < chunks; c += workers) {
+            const size_t off = c * kChunk;
+            const size_t cnt = std::min(kChunk, ordered_rows.size() - off);
+            DataChunk chunk(schema, cnt);
+            for (size_t i = 0; i < cnt; ++i)
+              chunk.Append(ordered_rows[off + i]);
+            arena.Reset();
+            TileView tile;
+            Status st = TileViewFromDataChunk(chunk, arena, &tile);
+            if (st.ok()) st = sink.ConsumeTile(&ctx, w, tile);
+            if (st.ok() && trigger_spill && w == 0 && c == 0) {
+              st = sink.OnSpillRequested(&ctx, 0);
+            }
+            if (!st.ok()) {
+              statuses[w] = st;
+              return;
+            }
+          }
+        }));
+        for (const Status& st : statuses) RETURN_IF_FAIL(st);
+      } else {
+        TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+        for (size_t c = 0; c < chunks; ++c) {
+          const size_t off = c * kChunk;
+          const size_t cnt = std::min(kChunk, ordered_rows.size() - off);
+          DataChunk chunk(schema, cnt);
+          for (size_t i = 0; i < cnt; ++i) chunk.Append(ordered_rows[off + i]);
+          arena.Reset();
+          TileView tile;
+          RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+          RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, tile));
+          if (trigger_spill && c == 1) {
+            RETURN_IF_FAIL(sink.OnSpillRequested(&ctx));
+          }
+        }
+      }
+      RETURN_IF_FAIL(sink.Combine(&ctx));
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                       sink.Finalize(&ctx));
+      RETURN_IF_FAIL(src->Open(&ctx));
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView batch;
+      while (true) {
+        batch.Reset();
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got, src->NextTile(&ctx, arena, &batch, 64));
+        if (!got) break;
+        for (uint32_t r = 0; r < batch.Size(); ++r) {
+          out.push_back(batch.RowAt(r));
+        }
+      }
+      if (streamed_out != nullptr) {
+        *streamed_out = sink.StreamedPartitionCount();
+      }
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 0U);
+    return out;
+  };
+
+  auto extract_key_results = [](const std::vector<Row>& rows) {
+    std::vector<std::array<int64_t, 3>> res;
+    res.reserve(rows.size());
+    for (const Row& r : rows) {
+      res.push_back({r[0].AsInt64(), r[4].AsInt64(), r[5].AsInt64()});
+    }
+    std::sort(res.begin(), res.end());
+    return res;
+  };
+
+  uint64_t streamed_preserve = 0;
+  bool parallel_preserve = true;
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_rows,
+                        run_ordered(1, true, size_t{64} << 20, false,
+                                    &streamed_preserve, &parallel_preserve));
+  ASSERT_EQ(ref_rows.size(), ordered_rows.size());
+  EXPECT_FALSE(parallel_preserve);
+  EXPECT_EQ(streamed_preserve, 5U);
+  for (size_t i = 0; i < ref_rows.size(); ++i) {
+    EXPECT_EQ(ref_rows[i][0].AsInt64(), static_cast<int64_t>(i));
+  }
+  const auto expected = extract_key_results(ref_rows);
+
+  uint64_t streamed_spill = 0;
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, preserve_spill,
+      run_ordered(1, true, size_t{64} << 10, true, &streamed_spill, nullptr));
+  EXPECT_EQ(streamed_spill, 5U);
+  EXPECT_EQ(extract_key_results(preserve_spill), expected);
+
+  uint64_t streamed_serial_unord = 0;
+  bool parallel_unord = false;
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, serial_unord,
+                        run_ordered(1, false, size_t{64} << 20, false,
+                                    &streamed_serial_unord, &parallel_unord));
+  EXPECT_TRUE(parallel_unord);
+  EXPECT_EQ(streamed_serial_unord, 5U);
+  EXPECT_EQ(extract_key_results(serial_unord), expected);
+
+  for (const bool spill : {false, true}) {
+    uint64_t streamed_par = 99;
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, par_rows,
+        run_ordered(4, false, spill ? (size_t{64} << 10) : (size_t{64} << 20),
+                    spill, &streamed_par, nullptr));
+    EXPECT_EQ(streamed_par, 0U);
+    EXPECT_EQ(extract_key_results(par_rows), expected);
   }
 }
 

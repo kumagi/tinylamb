@@ -2687,6 +2687,7 @@ class OocWindowSink final : public PipelineSink {
       PipelineContext* ctx, size_t budget_bytes, bool force_spill,
       std::vector<Row>* rows, size_t* bytes_counter,
       std::unique_ptr<ExternalSorter>* sorter_out);
+  Status TransitionStreamTuplesToSorter(PipelineContext* ctx, bool force_spill);
   Status TransitionTopKToOoc(PipelineContext* ctx);
   static Status TransitionTopKWorkerToOoc(
       PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
@@ -2739,6 +2740,7 @@ class OocWindowSink final : public PipelineSink {
   bool have_cur_part_key_{false};
   std::vector<Value> cur_part_key_;
   std::vector<Row> cur_part_rows_;
+  std::optional<ooc::TupleDataCollection> cur_part_tuples_;
   size_t cur_part_bytes_{0};
   std::unique_ptr<ExternalSorter> cur_part_sorter_;
   std::unique_ptr<SpillableStore> streamed_output_store_;
