@@ -3745,3 +3745,50 @@ TEST_F(SelectRewritesTest,
 
 }  // namespace
 }  // namespace tinylamb
+
+namespace tinylamb {
+namespace {
+
+TEST_F(SelectRewritesTest, FlattenGroupedDerivedKeepsRaisingInnerPredicates) {
+  for (const char* sql : {
+           "SELECT id FROM (SELECT id FROM items WHERE 1 / (id - 1) = 2) q "
+           "WHERE FALSE",
+           "SELECT id FROM (SELECT id FROM items WHERE 1 / (id - 1) = 2) q "
+           "WHERE id = 2",
+           "SELECT id, COUNT(*) FROM (SELECT id FROM items "
+           "WHERE 1 / (id - 1) = 2) q WHERE id = 2 GROUP BY id",
+           "SELECT q.id FROM (SELECT i.id FROM items i JOIN items j "
+           "ON i.id = j.id AND 1 / (j.id - 1) = 2) q WHERE q.id = 2",
+       }) {
+    SCOPED_TRACE(sql);
+    auto stmt = ParseSelect(sql);
+    ASSERT_NE(stmt, nullptr);
+
+    const bool flattened = FlattenDerivedSources(stmt.get(), *ctx_);
+
+    EXPECT_FALSE(flattened);
+    ASSERT_EQ(stmt->Sources().size(), 1U);
+    EXPECT_NE(stmt->Sources()[0].query, nullptr);
+  }
+
+  auto safe = ParseSelect(
+      "SELECT id FROM (SELECT id FROM items WHERE id > 1) q "
+      "WHERE id < 100");
+  ASSERT_NE(safe, nullptr);
+
+  const bool flattened = FlattenDerivedSources(safe.get(), *ctx_);
+
+  EXPECT_TRUE(flattened);
+  EXPECT_EQ(safe->Sources()[0].query, nullptr);
+  const Expression& where = safe->WhereClause();
+  ASSERT_NE(where, nullptr);
+  ASSERT_EQ(where->Type(), TypeTag::kBinaryExp);
+  const auto& conj = where->AsBinaryExpression();
+  ASSERT_EQ(conj.Op(), BinaryOperation::kAnd);
+  ASSERT_EQ(conj.Left()->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(conj.Left()->AsBinaryExpression().Op(),
+            BinaryOperation::kGreaterThan);
+}
+
+}  // namespace
+}  // namespace tinylamb

@@ -712,7 +712,7 @@ Expr SubstituteSelectAliases(const Expr& expr, const ExprMap& aliases,
         return e;
       });
 }
-bool FlattenGroupedDerivedJoinCore(Stmt* outer) {
+bool FlattenGroupedDerivedJoinCore(Stmt* outer, Txn& ctx) {
   const auto& d = outer->Sources()[0];
   const auto& inner = d.query;
   if (!inner || d.alias.empty() || !IsPlainDerivedSlot(d) ||
@@ -781,6 +781,36 @@ bool FlattenGroupedDerivedJoinCore(Stmt* outer) {
   auto m = MapClauses(*outer, sub, true, false);
   if (!m.ok) {
     return false;
+  }
+  // The outer WHERE joins the inner WHERE and ON conditions in one tolerant
+  // conjunction, where a FALSE or NULL outer conjunct suppresses an inner error
+  // that the derived table raises on its own. Refuse unless every inner
+  // predicate is proven total under the inner schema.
+  if (m.where) {
+    vector<Column> icols;
+    for (const auto& s : inner->Sources()) {
+      auto t = ctx.GetTable(s.table);
+      if (!t.HasValue() || !t.Value()) {
+        // A partial schema could resolve a bare name to the wrong table.
+        icols.clear();
+        break;
+      }
+      const Str qual = SourceEffectiveName(s);
+      const auto& tsc = t.Value()->GetSchema();
+      for (slot_t c = 0; c < tsc.ColumnCount(); ++c) {
+        icols.push_back(
+            tsc.GetColumn(c).Projected(CN(qual, tsc.GetColumn(c).Name().name)));
+      }
+    }
+    const Schema isc("", std::move(icols));
+    const auto unsafe = [&](const Expr& e) {
+      return e && !SafeToReduceEvaluationCountWithSchema(e, isc);
+    };
+    if (unsafe(inner->WhereClause()) ||
+        rg::any_of(inner->Sources(),
+                   [&](const Src& s) { return unsafe(s.join_condition); })) {
+      return false;
+    }
   }
   // Refuse flattening when substituting a derived-table column into a clause
   // that resolves SELECT-list aliases (GROUP BY, HAVING, QUALIFY, DISTINCT ON,
@@ -852,7 +882,8 @@ bool FlattenGroupedDerivedJoinCore(Stmt* outer) {
     }
     term.expression = std::move(*mapped);
   }
-  m.where = AndExpr(std::move(m.where), inner->WhereClause());
+  // Inner WHERE first, so an outer conjunct never runs on rows it rejects.
+  m.where = AndExpr(inner->WhereClause(), std::move(m.where));
   outer->SetSources(inner->Sources());
   ApplyClauses(outer, std::move(m), true, false);
   outer->SetOrderBy(std::move(no));
@@ -3906,7 +3937,7 @@ bool FlattenDerivedSources(Stmt* outer, Txn& ctx, const LiftedCtes* lifted) {
     return changed;
   }
   if (outer->Sources().size() == 1 && outer->Sources()[0].query &&
-      FlattenGroupedDerivedJoinCore(outer)) {
+      FlattenGroupedDerivedJoinCore(outer, ctx)) {
     return true;
   }
   for (size_t i = 0; i < outer->Sources().size(); ++i) {

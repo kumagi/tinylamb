@@ -79,7 +79,8 @@ namespace select_rewrite_detail {
 
 bool ExprAstEquals(const Expression& a, const Expression& b);
 bool SelectListHasStarOrModifiers(const SelectStatement& stmt);
-bool FlattenGroupedDerivedJoinCore(SelectStatement* outer);
+bool FlattenGroupedDerivedJoinCore(SelectStatement* outer,
+                                   TransactionContext& ctx);
 bool ExprUsesPreparedValues(const Expression& expr);
 bool StmtUsesPreparedValues(const SelectStatement& stmt);
 std::string ExplicitOrColumnOutputName(const NamedExpression& item);
