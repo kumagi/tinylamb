@@ -2403,7 +2403,7 @@ struct CompactLeafMerger {
   virtual ~CompactLeafMerger() = default;
   virtual Status MergeTile(TileView&& tile,
                            QueryMemoryGrant::LocalBatchCache* grant_cache,
-                           bool* fallback) = 0;
+                           bool* fallback, bool* oom_fallback = nullptr) = 0;
   [[nodiscard]] virtual bool Empty() const noexcept = 0;
   [[nodiscard]] virtual size_t Size() const noexcept = 0;
   virtual Status CheckAllSumOverflows(PipelineContext* ctx) const = 0;
@@ -2411,6 +2411,11 @@ struct CompactLeafMerger {
                                                      TileArena& arena,
                                                      size_t base,
                                                      size_t count) const = 0;
+  [[nodiscard]] virtual StatusOr<TileView> EmitChunkForGids(
+      PipelineContext* ctx, TileArena& arena,
+      std::span<const uint32_t> gids) const = 0;
+  virtual Status SelectTopKGids(PipelineContext* ctx, const HighTopKHint& topk,
+                                std::vector<uint32_t>* out_gids) const = 0;
   [[nodiscard]] virtual StatusOr<Row> BuildRow(size_t g) const = 0;
   virtual void Reset() noexcept = 0;
 };
@@ -2454,6 +2459,62 @@ struct CompactLeafAccess {
 };
 
 namespace {
+
+Status MergeTopKFromTiles(PipelineContext* ctx,
+                          std::span<const TileView> chunks,
+                          const Schema& output_schema, const HighTopKHint& hint,
+                          size_t offset, std::vector<TileView>* out_chunks,
+                          size_t* out_count, bool* handled);
+
+[[nodiscard]] bool CanUseCompactLeafTopK(
+    const HighTopKHint& hint, size_t ng,
+    const std::vector<const AggregateExpression*>& aggs,
+    const Schema& output_schema) noexcept {
+  if (hint.keys.empty() || output_schema.ColumnCount() != ng + aggs.size()) {
+    return false;
+  }
+  for (const HighTopKHint::Key& tk : hint.keys) {
+    if (tk.collation != Collation::kNone ||
+        tk.agg_output_slot >= output_schema.ColumnCount()) {
+      return false;
+    }
+    const Column& sc = output_schema.GetColumn(tk.agg_output_slot);
+    if (sc.GetCollation() != 0 || sc.IsVector() || sc.IsBool()) {
+      return false;
+    }
+    const VT vt = sc.Type();
+    if (vt == VT::kVarChar && UNLIKELY(HasComplianceEnumRanks())) {
+      return false;
+    }
+    if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime &&
+        vt != VT::kDouble && vt != VT::kNumeric && vt != VT::kVarChar &&
+        vt != VT::kNull) {
+      return false;
+    }
+    if (tk.agg_output_slot < ng) {
+      if (vt == VT::kInt64 && sc.IsUnsigned()) {
+        return false;
+      }
+    } else {
+      const AggregateExpression* agg = aggs[tk.agg_output_slot - ng];
+      if (agg == nullptr) {
+        return false;
+      }
+      const PartialAggMode pm = agg->GetPartialMode();
+      if (pm == PartialAggMode::kPartial || pm == PartialAggMode::kCombine) {
+        return false;
+      }
+      const AT at = agg->GetType();
+      if (at != AT::kCount && at != AT::kSum && at != AT::kAvg &&
+          at != AT::kMin && at != AT::kMax && at != AT::kVarPop &&
+          at != AT::kVarSamp && at != AT::kStddevPop && at != AT::kStddevSamp &&
+          at != AT::kAnyValue) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 // Streams finished aggregate rows lazily from PartitionLeafSet one leaf at a
 // time so working memory stays <= B_op throughout Finalize -> NextBatch.
@@ -2568,6 +2629,84 @@ class
     if (max_rows == 0) {
       return false;
     }
+    if (pending_tile_idx_ >= pending_tiles_.size() && topk_tiles_.empty() &&
+        topk_heap_.empty() && topk_bytes_ > 0) {
+      topk_bytes_ = 0;
+      if (topk_grant_cache_.has_value()) {
+        topk_grant_cache_->ReleaseAll();
+      }
+    }
+    auto flush_pending_tiles = [&]() -> StatusOr<bool> {
+      while (pending_tile_idx_ < pending_tiles_.size()) {
+        TileView& src_tile = pending_tiles_[pending_tile_idx_];
+        const uint32_t total = src_tile.Size();
+        if (pending_tile_row_ >= total) {
+          src_tile.Reset();
+          ++pending_tile_idx_;
+          pending_tile_row_ = 0;
+          continue;
+        }
+        const uint32_t remain = total - pending_tile_row_;
+        const uint32_t take = static_cast<uint32_t>(
+            std::min<size_t>({max_rows, kDefaultVectorSize, remain}));
+        if (pending_tile_row_ == 0 && take == total) {
+          *out = std::move(src_tile);
+          ++pending_tile_idx_;
+          pending_tile_row_ = 0;
+        } else {
+          TileView slice = src_tile;
+          const auto mark = arena.Mark();
+          auto sel_or = arena.AllocTypedPadded<uint32_t>(take, false);
+          if (!sel_or.HasValue()) {
+            arena.Rewind(mark);
+            return sel_or.GetStatus();
+          }
+          uint32_t* dst_sel = sel_or.Value();
+          if (slice.HasSelection()) {
+            const uint32_t* base_sel = slice.SelectionData();
+            for (uint32_t i = 0; i < take; ++i) {
+              dst_sel[i] = base_sel[pending_tile_row_ + i];
+            }
+          } else {
+            for (uint32_t i = 0; i < take; ++i) {
+              dst_sel[i] = pending_tile_row_ + i;
+            }
+          }
+          slice.SetSelection(dst_sel, take);
+          *out = std::move(slice);
+          pending_tile_row_ += take;
+          if (pending_tile_row_ >= total) {
+            src_tile.Reset();
+            ++pending_tile_idx_;
+            pending_tile_row_ = 0;
+          }
+        }
+        if (pending_tile_idx_ >= pending_tiles_.size()) {
+          std::vector<TileView>().swap(pending_tiles_);
+          pending_tile_idx_ = 0;
+          pending_tile_row_ = 0;
+        }
+        emitted_groups_ += take;
+        if (output_groups_ != nullptr) {
+          output_groups_->store(emitted_groups_, std::memory_order_relaxed);
+        }
+        return true;
+      }
+      std::vector<TileView>().swap(pending_tiles_);
+      pending_tile_idx_ = 0;
+      pending_tile_row_ = 0;
+      return false;
+    };
+    if (pending_tile_idx_ < pending_tiles_.size()) {
+      ASSIGN_OR_RETURN(bool, got_tile, flush_pending_tiles());
+      if (got_tile) return true;
+      if (topk_tiles_.empty() && topk_heap_.empty() && topk_bytes_ > 0) {
+        topk_bytes_ = 0;
+        if (topk_grant_cache_.has_value()) {
+          topk_grant_cache_->ReleaseAll();
+        }
+      }
+    }
     auto flush_pending = [&]() -> StatusOr<bool> {
       ASSIGN_OR_RETURN(
           size_t, committed,
@@ -2608,16 +2747,221 @@ class
       }
       if (active_compact_ != nullptr) {
         const size_t total_groups = active_compact_->Size();
-        const size_t out_agg_count =
-            outputs_.empty() ? aggregates_.size() : outputs_.size();
-        const bool direct_chunks =
-            !having_predicate_ && !use_leaf_topk_ &&
-            !output_limit_.has_value() &&
-            group_keys_.size() + out_agg_count == output_schema_.ColumnCount();
-        if (direct_chunks && active_compact_cursor_ < total_groups) {
+        const auto& out_aggs = outputs_.empty() ? aggregates_ : outputs_;
+        const bool schema_matches = group_keys_.size() + out_aggs.size() ==
+                                    output_schema_.ColumnCount();
+        auto drop_active_compact = [&]() noexcept {
+          active_compact_.reset();
+          leaf_state_.PublishSpill();
+          active_compact_cursor_ = 0;
+          active_compact_overflow_checked_ = false;
+          active_compact_topk_gids_.clear();
+          active_compact_topk_ready_ = false;
+          if (leaf_grant_cache_.has_value()) {
+            leaf_grant_cache_->ReleaseAll();
+          }
+        };
+        const bool can_tile_topk =
+            use_leaf_topk_ && schema_matches && topk_heap_.empty() &&
+            CanUseCompactLeafTopK(*topk_hint_, group_keys_.size(), out_aggs,
+                                  output_schema_);
+        auto merge_compact_topk_tile = [&](TileView&& leaf_tile,
+                                           TileArena::Watermark mark,
+                                           bool* disabled_out) -> Status {
+          *disabled_out = false;
+          const size_t prev_count = topk_tiles_.size();
+          std::vector<TileView> combined;
+          const Status prep_st = RunAllocSafe(
+              [&]() -> Status {
+                combined.reserve(prev_count + 1);
+                for (TileView& prev : topk_tiles_) {
+                  combined.push_back(std::move(prev));
+                }
+                topk_tiles_.clear();
+                combined.push_back(std::move(leaf_tile));
+                return Status::kSuccess;
+              },
+              "compact leaf top-K merge out of memory",
+              SC::kMemoryLimitExceeded);
+          if (!prep_st.ok()) {
+            if (topk_tiles_.empty() && combined.size() >= prev_count) {
+              topk_tiles_.assign(
+                  std::make_move_iterator(combined.begin()),
+                  std::make_move_iterator(combined.begin() + prev_count));
+            }
+            combined.clear();
+            arena.Rewind(mark);
+            return prep_st;
+          }
+          auto restore_prev = [&]() noexcept {
+            topk_tiles_.clear();
+            for (size_t i = 0; i < prev_count; ++i) {
+              topk_tiles_.push_back(std::move(combined[i]));
+            }
+            combined.clear();
+            arena.Rewind(mark);
+          };
+          std::vector<TileView> merged;
+          size_t merged_count = 0;
+          bool handled = false;
+          const Status mst = MergeTopKFromTiles(
+              ctx, combined, output_schema_, *topk_hint_, /*offset=*/0, &merged,
+              &merged_count, &handled);
+          if (!mst.ok()) {
+            merged.clear();
+            restore_prev();
+            return mst;
+          }
+          if (!handled) {
+            merged.clear();
+            restore_prev();
+            RETURN_IF_FAIL(DisableTopKTilesAndEmit());
+            *disabled_out = true;
+            return Status::kSuccess;
+          }
+          size_t merged_bytes = 0;
+          for (const TileView& mt : merged) {
+            merged_bytes =
+                SaturatingAddBytes(merged_bytes, EstimateTileMemoryBytes(mt));
+          }
+          const size_t op_budget = EffectiveLeafBudgetBytes();
+          const size_t grow =
+              merged_bytes > topk_bytes_ ? merged_bytes - topk_bytes_ : 0;
+          const bool can_keep =
+              grow == 0 || ((op_budget == 0 ||
+                             !WillAddExceed(topk_bytes_, grow, op_budget)) &&
+                            (!topk_grant_cache_.has_value() ||
+                             topk_grant_cache_->Reserve(grow)));
+          if (!can_keep) {
+            merged.clear();
+            restore_prev();
+            RETURN_IF_FAIL(DisableTopKTilesAndEmit());
+            *disabled_out = true;
+            return Status::kSuccess;
+          }
+          // Free prior top-K tiles before releasing any grant shrinkage.
+          combined.clear();
+          arena.Rewind(mark);
+          topk_tiles_ = std::move(merged);
+          if (merged_bytes < topk_bytes_ && topk_grant_cache_.has_value()) {
+            topk_grant_cache_->Release(topk_bytes_ - merged_bytes);
+          }
+          topk_bytes_ = merged_bytes;
+          return Status::kSuccess;
+        };
+
+        if (schema_matches && use_leaf_topk_ && !having_predicate_ &&
+            topk_hint_->keep_count == 0) {
+          RETURN_IF_FAIL(active_compact_->CheckAllSumOverflows(ctx));
+          drop_active_compact();
+          continue;
+        }
+        if (schema_matches && can_tile_topk && !having_predicate_) {
+          if (!active_compact_topk_ready_ &&
+              total_groups > topk_hint_->keep_count) {
+            RETURN_IF_FAIL(active_compact_->SelectTopKGids(
+                ctx, *topk_hint_, &active_compact_topk_gids_));
+            active_compact_topk_ready_ = true;
+            active_compact_cursor_ = 0;
+          }
+          const size_t target_len = active_compact_topk_ready_
+                                        ? active_compact_topk_gids_.size()
+                                        : total_groups;
+          bool disabled = false;
+          while (active_compact_cursor_ < target_len) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+            const size_t take = std::min<size_t>(
+                kDefaultVectorSize, target_len - active_compact_cursor_);
+            const auto mark = arena.Mark();
+            auto chunk_or = active_compact_topk_ready_
+                                ? active_compact_->EmitChunkForGids(
+                                      ctx, arena,
+                                      std::span<const uint32_t>(
+                                          active_compact_topk_gids_.data() +
+                                              active_compact_cursor_,
+                                          take))
+                                : active_compact_->EmitChunk(
+                                      ctx, arena, active_compact_cursor_, take);
+            if (!chunk_or.HasValue()) {
+              arena.Rewind(mark);
+              return chunk_or.GetStatus();
+            }
+            TileView chunk = chunk_or.MoveValue();
+            const size_t emitted = chunk.Size();
+            if (emitted == 0) {
+              arena.Rewind(mark);
+              return StatusError(SC::kCorrupt,
+                                 "compact leaf emitted empty chunk");
+            }
+            RETURN_IF_FAIL(
+                merge_compact_topk_tile(std::move(chunk), mark, &disabled));
+            if (disabled) {
+              break;
+            }
+            active_compact_cursor_ += emitted;
+          }
+          if (disabled) {
+            if (pending_tile_idx_ < pending_tiles_.size()) {
+              ASSIGN_OR_RETURN(bool, got_tile, flush_pending_tiles());
+              if (got_tile) return true;
+            }
+            continue;
+          }
+          drop_active_compact();
+          continue;
+        }
+        if (schema_matches && active_compact_topk_ready_) {
+          // `use_leaf_topk_` was disabled after `SelectTopKGids` selected this
+          // leaf's top-K winners; emit the remaining winners as direct tiles.
+          if (active_compact_cursor_ < active_compact_topk_gids_.size()) {
+            const size_t take = std::min<size_t>(
+                {static_cast<size_t>(max_cap), kDefaultVectorSize,
+                 active_compact_topk_gids_.size() - active_compact_cursor_});
+            const auto mark = arena.Mark();
+            auto chunk_or = active_compact_->EmitChunkForGids(
+                ctx, arena,
+                std::span<const uint32_t>(
+                    active_compact_topk_gids_.data() + active_compact_cursor_,
+                    take));
+            if (!chunk_or.HasValue()) {
+              arena.Rewind(mark);
+              return chunk_or.GetStatus();
+            }
+            TileView chunk = chunk_or.MoveValue();
+            const size_t emitted = chunk.Size();
+            if (emitted == 0) {
+              arena.Rewind(mark);
+              return StatusError(SC::kCorrupt,
+                                 "compact leaf emitted empty chunk");
+            }
+            active_compact_cursor_ += emitted;
+            emitted_groups_ += emitted;
+            if (output_groups_ != nullptr) {
+              output_groups_->store(emitted_groups_, std::memory_order_relaxed);
+            }
+            if (active_compact_cursor_ >= active_compact_topk_gids_.size()) {
+              drop_active_compact();
+            }
+            *out = std::move(chunk);
+            return true;
+          }
+          drop_active_compact();
+          continue;
+        }
+        if (schema_matches && !having_predicate_ && !use_leaf_topk_) {
+          const size_t remaining_limit = RemainingLimit();
+          if (output_limit_.has_value() && !active_compact_overflow_checked_ &&
+              remaining_limit < total_groups - active_compact_cursor_) {
+            RETURN_IF_FAIL(active_compact_->CheckAllSumOverflows(ctx));
+            active_compact_overflow_checked_ = true;
+          }
           const size_t take = std::min<size_t>(
               {static_cast<size_t>(max_cap), kDefaultVectorSize,
-               total_groups - active_compact_cursor_});
+               total_groups - active_compact_cursor_, remaining_limit});
+          if (take == 0) {
+            drop_active_compact();
+            continue;
+          }
           const auto mark = arena.Mark();
           auto chunk_or = active_compact_->EmitChunk(
               ctx, arena, active_compact_cursor_, take);
@@ -2628,6 +2972,7 @@ class
           TileView chunk = chunk_or.MoveValue();
           const size_t emitted = chunk.Size();
           if (emitted == 0) {
+            arena.Rewind(mark);
             return StatusError(SC::kCorrupt,
                                "compact leaf emitted empty chunk");
           }
@@ -2636,17 +2981,101 @@ class
           if (output_groups_ != nullptr) {
             output_groups_->store(emitted_groups_, std::memory_order_relaxed);
           }
-          if (active_compact_cursor_ >= total_groups) {
-            active_compact_.reset();
-            leaf_state_.PublishSpill();
-            active_compact_cursor_ = 0;
-            active_compact_overflow_checked_ = false;
-            if (leaf_grant_cache_.has_value()) {
-              leaf_grant_cache_->ReleaseAll();
-            }
+          if (active_compact_cursor_ >= total_groups || LimitReached()) {
+            drop_active_compact();
           }
           *out = std::move(chunk);
           return true;
+        }
+        if (schema_matches && having_predicate_ &&
+            (!use_leaf_topk_ || can_tile_topk || topk_hint_->keep_count == 0)) {
+          const size_t remaining_limit = RemainingLimit();
+          if (output_limit_.has_value() && !active_compact_overflow_checked_ &&
+              remaining_limit < total_groups - active_compact_cursor_) {
+            RETURN_IF_FAIL(active_compact_->CheckAllSumOverflows(ctx));
+            active_compact_overflow_checked_ = true;
+          }
+          bool emitted_tile = false;
+          while (active_compact_cursor_ < total_groups && !LimitReached()) {
+            const size_t cur_limit = RemainingLimit();
+            if (cur_limit == 0) break;
+            const size_t take = std::min<size_t>(
+                {static_cast<size_t>(max_cap), kDefaultVectorSize,
+                 total_groups - active_compact_cursor_});
+            const auto mark = arena.Mark();
+            auto chunk_or = active_compact_->EmitChunk(
+                ctx, arena, active_compact_cursor_, take);
+            if (!chunk_or.HasValue()) {
+              arena.Rewind(mark);
+              return chunk_or.GetStatus();
+            }
+            TileView chunk = chunk_or.MoveValue();
+            const size_t raw_emitted = chunk.Size();
+            if (raw_emitted == 0) {
+              arena.Rewind(mark);
+              return StatusError(SC::kCorrupt,
+                                 "compact leaf emitted empty chunk");
+            }
+            std::vector<TileView> batch;
+            batch.reserve(1);
+            batch.push_back(std::move(chunk));
+            size_t kept = 0;
+            const Status fst = FilterChunksByHaving(
+                ctx, having_predicate_, having_conjuncts_, output_schema_,
+                output_limit_.has_value() ? std::optional<size_t>(cur_limit)
+                                          : std::nullopt,
+                &batch, &kept);
+            if (!fst.ok()) {
+              batch.clear();
+              arena.Rewind(mark);
+              return fst;
+            }
+            if (batch.empty() || kept == 0) {
+              batch.clear();
+              arena.Rewind(mark);
+              active_compact_cursor_ += raw_emitted;
+              continue;
+            }
+            if (use_leaf_topk_) {
+              if (topk_hint_->keep_count == 0) {
+                batch.clear();
+                arena.Rewind(mark);
+                active_compact_cursor_ += raw_emitted;
+                continue;
+              }
+              bool disabled = false;
+              RETURN_IF_FAIL(merge_compact_topk_tile(std::move(batch[0]), mark,
+                                                     &disabled));
+              if (disabled) {
+                if (pending_tile_idx_ < pending_tiles_.size()) {
+                  ASSIGN_OR_RETURN(bool, got_tile, flush_pending_tiles());
+                  if (got_tile) return true;
+                }
+                break;
+              }
+              active_compact_cursor_ += raw_emitted;
+              continue;
+            }
+            active_compact_cursor_ += raw_emitted;
+            emitted_groups_ += kept;
+            if (output_groups_ != nullptr) {
+              output_groups_->store(emitted_groups_, std::memory_order_relaxed);
+            }
+            if (active_compact_cursor_ >= total_groups || LimitReached()) {
+              drop_active_compact();
+            }
+            *out = std::move(batch[0]);
+            emitted_tile = true;
+            break;
+          }
+          if (emitted_tile) {
+            return true;
+          }
+          if (active_compact_ != nullptr &&
+              (active_compact_cursor_ >= total_groups || LimitReached())) {
+            drop_active_compact();
+          }
+          continue;
         }
         const size_t remaining_limit = RemainingLimit();
         if (output_limit_.has_value() && !active_compact_overflow_checked_ &&
@@ -2667,13 +3096,11 @@ class
           RETURN_IF_FAIL(TryEmitGroupRow(std::move(finished)).GetStatus());
         }
         if (active_compact_cursor_ >= total_groups || LimitReached()) {
-          active_compact_.reset();
-          leaf_state_.PublishSpill();
-          active_compact_cursor_ = 0;
-          active_compact_overflow_checked_ = false;
-          if (leaf_grant_cache_.has_value()) {
-            leaf_grant_cache_->ReleaseAll();
-          }
+          drop_active_compact();
+        }
+        if (pending_tile_idx_ < pending_tiles_.size()) {
+          ASSIGN_OR_RETURN(bool, got_tile, flush_pending_tiles());
+          if (got_tile) return true;
         }
         if (!pending_out_.Empty()) {
           return flush_pending();
@@ -2738,6 +3165,12 @@ class
         }
         if (use_leaf_topk_ && !topk_emitted_) {
           topk_emitted_ = true;
+          if (!topk_tiles_.empty()) {
+            pending_tiles_ = std::move(topk_tiles_);
+            topk_tiles_.clear();
+            pending_tile_idx_ = 0;
+            pending_tile_row_ = 0;
+          }
           if (!topk_heap_.empty()) {
             std::sort(topk_heap_.begin(), topk_heap_.end(),
                       [&](const Row& a, const Row& b) {
@@ -2747,10 +3180,18 @@ class
               RETURN_IF_FAIL(pending_out_.Push(std::move(r)));
             }
             std::vector<Row>().swap(topk_heap_);
-            topk_bytes_ = 0;
-            if (topk_grant_cache_.has_value()) {
-              topk_grant_cache_->ReleaseAll();
+            if (pending_tiles_.empty()) {
+              topk_bytes_ = 0;
+              if (topk_grant_cache_.has_value()) {
+                topk_grant_cache_->ReleaseAll();
+              }
             }
+          }
+          if (pending_tile_idx_ < pending_tiles_.size()) {
+            ASSIGN_OR_RETURN(bool, got_tile, flush_pending_tiles());
+            if (got_tile) return true;
+          }
+          if (!pending_out_.Empty()) {
             return flush_pending();
           }
         }
@@ -2766,12 +3207,14 @@ class
       const bool any_skew = group_size.any_skew;
       const uint64_t admission_bytes = group_size.admission_bytes;
       const size_t op_budget = EffectiveLeafBudgetBytes();
-      // When a multi-producer root-bucket union exceeds op_budget without a
-      // genuine skew fallback, recursively re-partition past the root bits so
-      // sub-buckets stay on hash/compact merge instead of external sort (R-1).
-      if (partial_mode_ && group_end - current_leaf > 1 && !any_skew &&
-          op_budget > 0 && admission_bytes > op_budget &&
-          PipelineGroupTable::FitsGroupIds(0, group_rows)) {
+      bool all_columnar = true;
+      for (size_t li = current_leaf; li < group_end; ++li) {
+        if (!leaves_.leaves[li].columnar) {
+          all_columnar = false;
+          break;
+        }
+      }
+      auto repartition_leaf_group = [&]() -> Status {
         RecursivePartitioner::Options ropts;
         ropts.spill_store = store_;
         ropts.memory_budget_bytes = op_budget;
@@ -2779,20 +3222,46 @@ class
         ropts.initial_bit_offset =
             leaves_.leaves[current_leaf].root_fanout_bits;
         ropts.fixed_root_fanout_bits = 0;
-        RecursivePartitioner repart(
-            ropts, MakePackedPartitionHash(group_keys_.size()));
-        for (size_t li = current_leaf; li < group_end; ++li) {
-          RETURN_IF_FAIL(ForEachLeafRow(
-              store_, leaves_.leaves[li], ctx,
-              [&](Row&& r) -> Status { return repart.AddRow(std::move(r)); }));
-        }
+        ropts.force_spill = true;
         PartitionLeafSet repart_leaves(store_);
-        RETURN_IF_FAIL(repart.Finalize(&repart_leaves));
+        if (all_columnar && CanUseTileSpill(op_budget)) {
+          RecursivePartitioner repart(
+              ropts, MakePackedTilePartitionHash(group_keys_.size()));
+          for (size_t li = current_leaf; li < group_end; ++li) {
+            RETURN_IF_FAIL(RecursivePartitioner::ReadLeafTiles(
+                store_, leaves_.leaves[li],
+                [&](TileView&& tile) -> Status {
+                  RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  return repart.AddTile(tile);
+                },
+                SpillStore::kBlockSize, grant_));
+          }
+          RETURN_IF_FAIL(repart.Finalize(&repart_leaves));
+        } else {
+          RecursivePartitioner repart(
+              ropts, MakePackedPartitionHash(group_keys_.size()));
+          for (size_t li = current_leaf; li < group_end; ++li) {
+            RETURN_IF_FAIL(ForEachLeafRow(store_, leaves_.leaves[li], ctx,
+                                          [&](Row&& r) -> Status {
+                                            return repart.AddRow(std::move(r));
+                                          }));
+          }
+          RETURN_IF_FAIL(repart.Finalize(&repart_leaves));
+        }
         for (size_t li = current_leaf; li < group_end; ++li) {
           leaves_.DropLeaf(li);
         }
         RETURN_IF_FAIL(leaves_.AdoptFrom(std::move(repart_leaves)));
         leaf_idx_ = group_end;
+        return Status::kSuccess;
+      };
+      // When a multi-producer root-bucket union exceeds op_budget without a
+      // genuine skew fallback, recursively re-partition past the root bits so
+      // sub-buckets stay on hash/compact merge instead of external sort (R-1).
+      if (partial_mode_ && group_end - current_leaf > 1 && !any_skew &&
+          op_budget > 0 && admission_bytes > op_budget &&
+          PipelineGroupTable::FitsGroupIds(0, group_rows)) {
+        RETURN_IF_FAIL(repartition_leaf_group());
         continue;
       }
       if (any_skew || !PipelineGroupTable::FitsGroupIds(0, group_rows) ||
@@ -2807,13 +3276,6 @@ class
       }
 
       EnsureConsumerGuard();
-      bool all_columnar = true;
-      for (size_t li = current_leaf; li < group_end; ++li) {
-        if (!leaves_.leaves[li].columnar) {
-          all_columnar = false;
-          break;
-        }
-      }
       if (all_columnar) {
         std::unique_ptr<CompactLeafMerger> merger = CompactLeafAccess::TryMake(
             group_keys_.size(), output_schema_, aggregates_, outputs_, layout_,
@@ -2825,6 +3287,7 @@ class
             if (leaf_grant_cache_) leaf_grant_cache_->ReleaseAll();
           });
           bool fallback_to_skew = false;
+          bool fallback_oom = false;
           Status read_st = Status::kSuccess;
           for (size_t li = current_leaf;
                li < group_end && read_st.ok() && !fallback_to_skew; ++li) {
@@ -2838,12 +3301,22 @@ class
                                            leaf_grant_cache_.has_value()
                                                ? &*leaf_grant_cache_
                                                : nullptr,
-                                           &fallback_to_skew);
+                                           &fallback_to_skew, &fallback_oom);
                 },
                 SpillStore::kBlockSize, grant_);
           }
           if (fallback_to_skew) {
             reload.Rollback();
+            // A multi-producer root bucket whose serialized tiles fit in
+            // op_budget can expand past op_budget once hashed; re-partition
+            // it once columnarly (resulting leaves have has_root_bucket=false,
+            // so this triggers at most once per root bucket).
+            if (fallback_oom && partial_mode_ && group_end - current_leaf > 1 &&
+                !any_skew && op_budget > 0 && CanUseTileSpill(op_budget) &&
+                PipelineGroupTable::FitsGroupIds(0, group_rows)) {
+              RETURN_IF_FAIL(repartition_leaf_group());
+              continue;
+            }
             if (group_end - current_leaf == 1) {
               RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
             } else {
@@ -3284,6 +3757,30 @@ class
     const size_t total = emitted_groups_ + pending_out_.Size();
     return *output_limit_ > total ? *output_limit_ - total : 0;
   }
+  Status DisableTopKTilesAndEmit() {
+    if (!topk_tiles_.empty()) {
+      if (pending_tile_idx_ >= pending_tiles_.size()) {
+        pending_tiles_ = std::move(topk_tiles_);
+        pending_tile_idx_ = 0;
+        pending_tile_row_ = 0;
+      } else {
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() -> Status {
+              ReserveGeometric(pending_tiles_, topk_tiles_.size());
+              for (TileView& t : topk_tiles_) {
+                pending_tiles_.push_back(std::move(t));
+              }
+              return Status::kSuccess;
+            },
+            "group agg top-K tile drain out of memory",
+            SC::kMemoryLimitExceeded));
+      }
+      topk_tiles_.clear();
+    }
+    use_leaf_topk_ = false;
+    topk_emitted_ = true;
+    return Status::kSuccess;
+  }
   StatusOr<bool> DisableTopKAndEmit(Row&& incoming) {
     use_leaf_topk_ = false;
     topk_emitted_ = true;
@@ -3311,6 +3808,11 @@ class
       }
     }
     if (use_leaf_topk_) {
+      if (!topk_tiles_.empty()) {
+        RETURN_IF_FAIL(DisableTopKTilesAndEmit());
+        RETURN_IF_FAIL(pending_out_.Push(std::move(row)));
+        return true;
+      }
       const size_t keep = topk_hint_->keep_count;
       if (keep == 0) {
         return false;
@@ -3479,12 +3981,18 @@ class
     active_compact_.reset();
     active_compact_cursor_ = 0;
     active_compact_overflow_checked_ = false;
+    std::vector<uint32_t>().swap(active_compact_topk_gids_);
+    active_compact_topk_ready_ = false;
     active_table_.reset();
     active_table_cursor_ = 0;
     multi_distinct_ready_row_.reset();
     multi_distinct_grouped_.reset();
     skew_table_.reset();
     skew_sorter_.reset();
+    std::vector<TileView>().swap(pending_tiles_);
+    pending_tile_idx_ = 0;
+    pending_tile_row_ = 0;
+    std::vector<TileView>().swap(topk_tiles_);
     std::vector<Row>().swap(topk_heap_);
     topk_bytes_ = 0;
     if (topk_grant_cache_.has_value()) {
@@ -4513,6 +5021,10 @@ class
   bool use_leaf_topk_{false};
   bool topk_emitted_{false};
   std::vector<Row> topk_heap_;
+  std::vector<TileView> topk_tiles_;
+  std::vector<TileView> pending_tiles_;
+  size_t pending_tile_idx_{0};
+  uint32_t pending_tile_row_{0};
   size_t topk_bytes_{0};
   std::optional<QueryMemoryGrant::LocalBatchCache> topk_grant_cache_;
   size_t emitted_groups_{0};
@@ -4525,6 +5037,8 @@ class
   std::unique_ptr<CompactLeafMerger> active_compact_;
   size_t active_compact_cursor_{0};
   bool active_compact_overflow_checked_{false};
+  std::vector<uint32_t> active_compact_topk_gids_;
+  bool active_compact_topk_ready_{false};
   std::shared_ptr<const StateBindings> layout_;
   bool has_collection_agg_{false};
   std::optional<slot_t> single_distinct_child_slot_;
@@ -12175,29 +12689,17 @@ struct OocGroupAggSink::CompactState {
     *all_exact = !out->empty() && out->size() == list->size();
   }
 
-  Status FinishTopKToChunks(PipelineContext* ctx,
-                            const std::vector<const AggregateExpression*>& aggs,
-                            const Schema& output_schema, const TopKHint& topk,
-                            std::vector<TileView>* out_chunks,
-                            size_t* out_group_count, bool sort_all = false,
-                            size_t offset = 0,
-                            SharedLeadFence* shared_fence = nullptr,
-                            uint64_t* pruned_out = nullptr) const {
-    if (topk.keys.empty()) {
-      return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
-                            out_group_count);
-    }
-    for (const TopKHintKey& tk : topk.keys) {
-      if (tk.agg_output_slot >= ng + na) {
-        return FinishToChunks(ctx, aggs, output_schema, std::nullopt,
-                              out_chunks, out_group_count);
-      }
-    }
+  Status SelectTopKGids(PipelineContext* ctx,
+                        const std::vector<const AggregateExpression*>& aggs,
+                        const Schema& output_schema, const TopKHint& topk,
+                        std::vector<uint32_t>* out_gids, bool sort_all = false,
+                        size_t offset = 0,
+                        SharedLeadFence* shared_fence = nullptr,
+                        uint64_t* pruned_out = nullptr) const {
+    out_gids->clear();
     const size_t k = topk.keep_count;
     if (k == 0 || offset >= num_groups || offset >= k) {
-      RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
-      *out_group_count = 0;
-      return Status::kSuccess;
+      return CheckAllGroupSumOverflows(ctx, aggs);
     }
     // L-P1-7: fuse SUM overflow checks into the TopK scan pass so discarded
     // groups still report overflow without scanning all groups twice.
@@ -12260,40 +12762,19 @@ struct OocGroupAggSink::CompactState {
                                  output_schema, &gb) &&
              CompareLeadKeyBound(gb, snap, shared_fence->KeySpec()) > 0;
     };
-    if (num_groups <= k && !sort_all && offset == 0 && !snap.valid) {
-      if (use_fence && num_groups == k && num_groups > 0) {
-        auto heap_cmp = [this, &topk, &aggs](uint32_t lhs, uint32_t rhs) {
-          const int c = CompareGroupSlots(lhs, rhs, topk, aggs);
-          return c != 0 ? (c < 0) : (lhs < rhs);
-        };
-        if (num_sum_fields > 0 && may_overflow(0)) [[unlikely]] {
-          RETURN_IF_FAIL(verify_group_overflow(0));
-        }
-        uint32_t worst = 0;
-        for (uint32_t g = 1; g < static_cast<uint32_t>(num_groups); ++g) {
-          if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
-            RETURN_IF_FAIL(verify_group_overflow(g));
-          }
-          if (heap_cmp(worst, g)) worst = g;
-        }
-        LeadKeyBound wb;
-        if (ExtractLeadKeyBound(worst, shared_fence->KeySpec(), aggs,
-                                output_schema, &wb)) {
-          shared_fence->Tighten(wb);
-        }
-      }
-      return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
-                            out_group_count);
-    }
-
     auto heap_cmp = [this, &topk, &aggs](uint32_t lhs, uint32_t rhs) {
       const int c = CompareGroupSlots(lhs, rhs, topk, aggs);
       return c != 0 ? (c < 0) : (lhs < rhs);
     };
-    std::vector<uint32_t> heap;
+    std::vector<uint32_t>& heap = *out_gids;
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          heap.reserve(std::min(num_groups, k));
+          return Status::kSuccess;
+        },
+        "compact top-K gid buffer out of memory", SC::kMemoryLimitExceeded));
     uint64_t pruned = 0;
     if (snap.valid) {
-      heap.reserve(std::min(num_groups, k));
       for (uint32_t g = 0; g < static_cast<uint32_t>(num_groups); ++g) {
         if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
         if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
@@ -12334,16 +12815,27 @@ struct OocGroupAggSink::CompactState {
         }
         heap[g] = g;
       }
-      std::sort(heap.begin(), heap.end(), heap_cmp);
-      if (use_fence && heap.size() == k) {
+      if (sort_all || offset > 0) {
+        std::sort(heap.begin(), heap.end(), heap_cmp);
+        if (use_fence && heap.size() == k) {
+          LeadKeyBound wb;
+          if (ExtractLeadKeyBound(heap.back(), shared_fence->KeySpec(), aggs,
+                                  output_schema, &wb)) {
+            shared_fence->Tighten(wb);
+          }
+        }
+      } else if (use_fence && heap.size() == k) {
+        uint32_t worst = 0;
+        for (uint32_t g = 1; g < static_cast<uint32_t>(num_groups); ++g) {
+          if (heap_cmp(worst, g)) worst = g;
+        }
         LeadKeyBound wb;
-        if (ExtractLeadKeyBound(heap.back(), shared_fence->KeySpec(), aggs,
+        if (ExtractLeadKeyBound(worst, shared_fence->KeySpec(), aggs,
                                 output_schema, &wb)) {
           shared_fence->Tighten(wb);
         }
       }
     } else {
-      heap.reserve(k);
       for (uint32_t g = 0; g < static_cast<uint32_t>(k); ++g) {
         if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
         if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
@@ -12375,6 +12867,43 @@ struct OocGroupAggSink::CompactState {
       }
       std::sort_heap(heap.begin(), heap.end(), heap_cmp);
     }
+    return Status::kSuccess;
+  }
+
+  Status FinishTopKToChunks(PipelineContext* ctx,
+                            const std::vector<const AggregateExpression*>& aggs,
+                            const Schema& output_schema, const TopKHint& topk,
+                            std::vector<TileView>* out_chunks,
+                            size_t* out_group_count, bool sort_all = false,
+                            size_t offset = 0,
+                            SharedLeadFence* shared_fence = nullptr,
+                            uint64_t* pruned_out = nullptr) const {
+    if (topk.keys.empty()) {
+      return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
+                            out_group_count);
+    }
+    for (const TopKHintKey& tk : topk.keys) {
+      if (tk.agg_output_slot >= ng + na) {
+        return FinishToChunks(ctx, aggs, output_schema, std::nullopt,
+                              out_chunks, out_group_count);
+      }
+    }
+    const size_t k = topk.keep_count;
+    if (k == 0 || offset >= num_groups || offset >= k) {
+      RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
+      *out_group_count = 0;
+      return Status::kSuccess;
+    }
+    const bool use_fence =
+        shared_fence != nullptr &&
+        SupportsLeadKeyFence(shared_fence->KeySpec(), ng, aggs, output_schema);
+    if (num_groups <= k && !sort_all && offset == 0 && !use_fence) {
+      return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
+                            out_group_count);
+    }
+    std::vector<uint32_t> heap;
+    RETURN_IF_FAIL(SelectTopKGids(ctx, aggs, output_schema, topk, &heap,
+                                  sort_all, offset, shared_fence, pruned_out));
     if (offset >= heap.size()) {
       *out_group_count = 0;
       return Status::kSuccess;
@@ -12958,7 +13487,8 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
 
   Status MergeTile(TileView&& tile,
                    QueryMemoryGrant::LocalBatchCache* grant_cache,
-                   bool* fallback) override {
+                   bool* fallback, bool* oom_fallback = nullptr) override {
+    if (oom_fallback != nullptr) *oom_fallback = false;
     const size_t ng = state_.ng;
     const size_t nphys = phys_aggs_.size();
     if (!tile.Valid() || tile.ColumnCount() != ng + nphys ||
@@ -13113,6 +13643,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
         }
         if (!reserved) {
           *fallback = true;
+          if (oom_fallback != nullptr) *oom_fallback = true;
           return Status::kSuccess;
         }
         const Status ins_st = RunAllocSafeWithRollback(
@@ -13166,6 +13697,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
                WillAddExceed(mem_bytes_, extra, budget_bytes_)) ||
               (grant_cache != nullptr && !grant_cache->Reserve(extra))) {
             *fallback = true;
+            if (oom_fallback != nullptr) *oom_fallback = true;
             return Status::kSuccess;
           }
           mem_bytes_ = SaturatingAddBytes(mem_bytes_, extra);
@@ -13202,6 +13734,25 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
       return StatusError(SC::kCorrupt, "compact leaf emitted empty chunk");
     }
     return std::move(chunks[0]);
+  }
+
+  [[nodiscard]] StatusOr<TileView> EmitChunkForGids(
+      PipelineContext* ctx, TileArena& arena,
+      std::span<const uint32_t> gids) const override {
+    const size_t n = std::min(gids.size(), kDefaultVectorSize);
+    std::vector<TileView> chunks;
+    RETURN_IF_FAIL(state_.EmitChunkForGids(
+        ctx, out_aggs_, output_schema_, gids.subspan(0, n), &chunks, &arena));
+    if (chunks.empty()) {
+      return StatusError(SC::kCorrupt, "compact leaf emitted empty chunk");
+    }
+    return std::move(chunks[0]);
+  }
+
+  Status SelectTopKGids(PipelineContext* ctx, const HighTopKHint& topk,
+                        std::vector<uint32_t>* out_gids) const override {
+    return state_.SelectTopKGids(ctx, out_aggs_, output_schema_, topk,
+                                 out_gids);
   }
 
   [[nodiscard]] StatusOr<Row> BuildRow(size_t g) const override {
