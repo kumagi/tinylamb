@@ -14282,15 +14282,24 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
         const auto mark = arena.Mark();
         TileView raw;
         RETURN_IF_FAIL(EmitSlice(ctx, arena, slice, row_in_chunk_, take, &raw));
-        row_in_chunk_ += take;
-        if (row_in_chunk_ >= slice.count) {
-          ++chunk_idx_;
-          row_in_chunk_ = 0;
+        size_t next_chunk_idx = chunk_idx_;
+        uint32_t next_row_in_chunk = row_in_chunk_ + take;
+        if (next_row_in_chunk >= slice.count) {
+          ++next_chunk_idx;
+          next_row_in_chunk = 0;
         }
         if (having_predicate_) {
           std::vector<TileView> batch;
-          batch.reserve(1);
-          batch.push_back(std::move(raw));
+          const Status alloc_st = RunAllocSafe([&]() -> Status {
+            batch.reserve(1);
+            batch.push_back(std::move(raw));
+            return Status::kSuccess;
+          });
+          if (!alloc_st.ok()) {
+            batch.clear();
+            arena.Rewind(mark);
+            return alloc_st;
+          }
           size_t kept = 0;
           const std::optional<size_t> rem =
               output_limit_.has_value()
@@ -14304,6 +14313,8 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
             arena.Rewind(mark);
             return fst;
           }
+          chunk_idx_ = next_chunk_idx;
+          row_in_chunk_ = next_row_in_chunk;
           if (batch.empty() || kept == 0) {
             batch.clear();
             arena.Rewind(mark);
@@ -14319,6 +14330,8 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
           *out = std::move(batch[0]);
           return true;
         }
+        chunk_idx_ = next_chunk_idx;
+        row_in_chunk_ = next_row_in_chunk;
         const size_t next_emitted = emitted_so_far + raw.Size();
         emitted_groups_.store(next_emitted, std::memory_order_relaxed);
         if (chunk_idx_ >= chunks_.size() ||
@@ -14405,18 +14418,29 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
         const Status est =
             EmitSlice(ctx, arena, slice, wc.row_in_chunk, take, &raw);
         if (!est.ok()) {
-          failed_.store(true, std::memory_order_release);
+          if (est.GetCode() != SC::kMemoryLimitExceeded) {
+            failed_.store(true, std::memory_order_release);
+          }
           return est;
         }
-        wc.row_in_chunk += take;
-        if (wc.row_in_chunk >= slice.count) {
-          wc.chunk_idx = std::numeric_limits<size_t>::max();
-          wc.row_in_chunk = 0;
+        size_t next_chunk_idx = wc.chunk_idx;
+        uint32_t next_row_in_chunk = wc.row_in_chunk + take;
+        if (next_row_in_chunk >= slice.count) {
+          next_chunk_idx = std::numeric_limits<size_t>::max();
+          next_row_in_chunk = 0;
         }
         if (having_predicate_) {
           std::vector<TileView> batch;
-          batch.reserve(1);
-          batch.push_back(std::move(raw));
+          const Status alloc_st = RunAllocSafe([&]() -> Status {
+            batch.reserve(1);
+            batch.push_back(std::move(raw));
+            return Status::kSuccess;
+          });
+          if (!alloc_st.ok()) {
+            batch.clear();
+            arena.Rewind(mark);
+            return alloc_st;
+          }
           size_t kept = 0;
           const Status fst =
               FilterChunksByHaving(ctx, having_predicate_, having_conjuncts_,
@@ -14424,9 +14448,13 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
           if (!fst.ok()) {
             batch.clear();
             arena.Rewind(mark);
-            failed_.store(true, std::memory_order_release);
+            if (fst.GetCode() != SC::kMemoryLimitExceeded) {
+              failed_.store(true, std::memory_order_release);
+            }
             return fst;
           }
+          wc.chunk_idx = next_chunk_idx;
+          wc.row_in_chunk = next_row_in_chunk;
           if (batch.empty() || kept == 0) {
             batch.clear();
             arena.Rewind(mark);
@@ -14436,6 +14464,8 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
           *out = std::move(batch[0]);
           return true;
         }
+        wc.chunk_idx = next_chunk_idx;
+        wc.row_in_chunk = next_row_in_chunk;
         *out = std::move(raw);
         return true;
       }
