@@ -296,10 +296,25 @@ Alts One(Plan p, double cost, double rows, std::optional<double> cc = {}) {
 }
 constexpr size_t kMaxEquiDsuCols = 512;
 
+bool ColumnMayHoldRuntimeCollation(const PlanBase* root, size_t slot,
+                                   uint8_t declared_collation);
+
+// True when `col` at `slot` of `plan` cannot carry an unexpected runtime
+// collation tag (`und:ci` or `binary` hiding under static `kNone`, or the
+// opposite collation under a declared collation). Non-VARCHAR columns are
+// always safe; null/unknown plans fail closed for VARCHAR.
+bool ColumnSafeForEcCollation(const PlanBase* plan, const Column& col,
+                              size_t slot) {
+  return col.Type() != VT::kVarChar ||
+         !ColumnMayHoldRuntimeCollation(plan, slot, col.GetCollation());
+}
+
 // Exact equivalence-domain compatibility for sound non-null-safe `=`
 // transitivity. Rejects NULL/ARRAY/STRUCT, cross-type/signedness/bool/vector
 // pairs, mixed VARCHAR collations, and mismatched DOUBLE/NUMERIC declared
-// kinds or NUMERIC scales.
+// kinds or NUMERIC scales. Callers unifying VARCHAR columns must also check
+// `ColumnSafeForEcCollation` so runtime-collated values under static `kNone`
+// never break transitivity or suppress collation-conflict errors.
 bool SameEquivJoinColumn(const Column& a, const Column& b) {
   if (a.Type() == VT::kNull || a.Type() == VT::kArray ||
       a.Type() == VT::kStruct || a.Type() != b.Type() ||
@@ -318,6 +333,32 @@ bool SameEquivJoinColumn(const Column& a, const Column& b) {
     return false;
   }
   return true;
+}
+
+bool SameEquivJoinColumnsOnPlans(const Plan& lplan, const Schema& lsc, int lo,
+                                 const Plan& rplan, const Schema& rsc, int ro) {
+  if (lo < 0 || ro < 0 || ToSz(lo) >= lsc.ColumnCount() ||
+      ToSz(ro) >= rsc.ColumnCount()) {
+    return false;
+  }
+  const Column& lcol = lsc.GetColumn(ToSz(lo));
+  const Column& rcol = rsc.GetColumn(ToSz(ro));
+  if (!SameEquivJoinColumn(lcol, rcol)) {
+    return false;
+  }
+  if (lcol.Type() != VT::kVarChar) {
+    return true;
+  }
+  const PlanBase* lp =
+      (lplan && lplan->GetSchema().ColumnCount() == lsc.ColumnCount())
+          ? lplan.get()
+          : nullptr;
+  const PlanBase* rp =
+      (rplan && rplan->GetSchema().ColumnCount() == rsc.ColumnCount())
+          ? rplan.get()
+          : nullptr;
+  return ColumnSafeForEcCollation(lp, lcol, ToSz(lo)) &&
+         ColumnSafeForEcCollation(rp, rcol, ToSz(ro));
 }
 
 int FindUniqueSchemaOffset(const Schema& sc, const CN& cn) {
@@ -386,7 +427,9 @@ EquiDsu CollectPlanEquiClasses(const Plan& plan,  // NOLINT(misc-no-recursion)
   EquiDsu dsu(n);
   const auto unite_checked = [&](size_t a, size_t b) {
     if (a != b && a < n && b < n &&
-        SameEquivJoinColumn(sc.GetColumn(a), sc.GetColumn(b))) {
+        SameEquivJoinColumn(sc.GetColumn(a), sc.GetColumn(b)) &&
+        ColumnSafeForEcCollation(plan.get(), sc.GetColumn(a), a) &&
+        ColumnSafeForEcCollation(plan.get(), sc.GetColumn(b), b)) {
       dsu.Unite(a, b);
     }
   };
@@ -750,10 +793,16 @@ EquiDsu CollectPlanEquiClasses(const Plan& plan,  // NOLINT(misc-no-recursion)
       }
       EquiDsu adsu(total);
       std::vector<const Column*> acols(total, nullptr);
+      std::vector<uint8_t> atom_col_safe(total, 1);
       for (size_t ai = 0; ai < atoms.size(); ++ai) {
         const Schema& asc = atoms[ai].input->GetSchema();
         for (size_t ci = 0; ci < asc.ColumnCount(); ++ci) {
-          acols[base[ai] + ci] = &asc.GetColumn(ci);
+          const size_t gid = base[ai] + ci;
+          acols[gid] = &asc.GetColumn(ci);
+          if (!ColumnSafeForEcCollation(atoms[ai].input.get(), *acols[gid],
+                                        ci)) {
+            atom_col_safe[gid] = 0;
+          }
         }
         EquiDsu cd = CollectPlanEquiClasses(atoms[ai].input, depth + 1);
         if (cd.parent.size() == asc.ColumnCount()) {
@@ -767,6 +816,8 @@ EquiDsu CollectPlanEquiClasses(const Plan& plan,  // NOLINT(misc-no-recursion)
       }
       constexpr size_t kUnset = std::numeric_limits<size_t>::max();
       std::vector<size_t> var_rep(fj->NumVars(), kUnset);
+      std::vector<uint8_t> var_bad(fj->NumVars(), 0);
+      std::vector<std::pair<size_t, size_t>> var_edges;
       for (size_t ai = 0; ai < atoms.size(); ++ai) {
         const auto& atom = atoms[ai];
         const Schema& asc = atom.input->GetSchema();
@@ -780,15 +831,26 @@ EquiDsu CollectPlanEquiClasses(const Plan& plan,  // NOLINT(misc-no-recursion)
           }
           const int co = FindUniqueSchemaOffset(asc, atom.key_cols[ki]);
           if (co < 0 || ToSz(co) >= asc.ColumnCount()) {
+            var_bad[v] = 1;
             continue;
           }
           const size_t gid = base[ai] + ToSz(co);
+          if (acols[gid] == nullptr || atom_col_safe[gid] == 0) {
+            var_bad[v] = 1;
+            continue;
+          }
           if (var_rep[v] == kUnset) {
             var_rep[v] = gid;
-          } else if (acols[var_rep[v]] != nullptr && acols[gid] != nullptr &&
-                     SameEquivJoinColumn(*acols[var_rep[v]], *acols[gid])) {
-            adsu.Unite(var_rep[v], gid);
+          } else if (SameEquivJoinColumn(*acols[var_rep[v]], *acols[gid])) {
+            var_edges.emplace_back(v, gid);
+          } else {
+            var_bad[v] = 1;
           }
+        }
+      }
+      for (const auto& [v, gid] : var_edges) {
+        if (var_bad[v] == 0 && var_rep[v] != kUnset) {
+          adsu.Unite(var_rep[v], gid);
         }
       }
       std::vector<size_t> first_out(total, kUnset);
@@ -3800,22 +3862,102 @@ bool DeclaresCiText(const Column& col) {  // NOLINT(misc-no-recursion)
                        rg::any_of(col.NestedColumns(), DeclaresCiText));
 }
 
-// True when `col` of `root` can hold und:ci values, including where a
-// conditional over an und:ci branch declares no collation. Plans that hide the
-// expression behind an undeclared text column count as able to; only columns
-// traced to a plain base table, row or expression do not.
-bool ColumnMayHoldCiText(  // NOLINT(misc-no-recursion)
-    const PlanBase* root, const CN& col) {
-  if (root == nullptr) {
-    return false;
+constexpr uint8_t kCollMaskBinary = 1U << 0;
+constexpr uint8_t kCollMaskCi = 1U << 1;
+constexpr uint8_t kCollMaskAnyRuntime = kCollMaskBinary | kCollMaskCi;
+
+uint8_t CollationMaskOf(Collation coll) noexcept {
+  switch (coll) {
+    case Collation::kBinary:
+      return kCollMaskBinary;
+    case Collation::kCaseInsensitive:
+      return kCollMaskCi;
+    case Collation::kNone:
+    default:
+      return 0;
   }
-  const int off = ResolveResidualCol(root->GetSchema(), col);
-  if (off < 0) {
-    return false;
+}
+
+bool DeclaresCollationInMask(const Column& col,  // NOLINT(misc-no-recursion)
+                             uint8_t mask) {
+  if (col.Type() == VT::kVarChar &&
+      (CollationMaskOf(CollationOf(col.GetCollation())) & mask) != 0) {
+    return true;
   }
-  size_t slot = ToSz(off);
-  const Column& out = root->GetSchema().GetColumn(slot);
-  if (DeclaresCiText(out)) {
+  return col.HasNestedType() &&
+         rg::any_of(col.NestedColumns(), [&](const Column& nc) {
+           return DeclaresCollationInMask(nc, mask);
+         });
+}
+
+bool ValueHoldsCollationInMask(const Value& value,  // NOLINT(misc-no-recursion)
+                               uint8_t mask) noexcept {
+  if (value.type == VT::kArray) {
+    return rg::any_of(value.ArrayElements(), [&](const Value& elem) {
+      return ValueHoldsCollationInMask(elem, mask);
+    });
+  }
+  if (value.type == VT::kStruct) {
+    return rg::any_of(value.StructFields(), [&](const auto& field) {
+      return ValueHoldsCollationInMask(field.second, mask);
+    });
+  }
+  return value.type == VT::kVarChar &&
+         (CollationMaskOf(CollationOf(value)) & mask) != 0;
+}
+
+bool ExprHasPartialAggregate(const Expr& expr,  // NOLINT(misc-no-recursion)
+                             int depth = 0) {
+  if (!expr || depth > 32) {
+    return true;
+  }
+  if (expr->Type() == TT::kAggregateExp) {
+    return expr->AsAggregateExpression().GetPartialMode() !=
+           PartialAggMode::kNone;
+  }
+  return rg::any_of(ExpressionChildren(expr), [&](const Expr& child) {
+    return ExprHasPartialAggregate(child, depth + 1);
+  });
+}
+
+bool ExprMayProduceCollationMask(
+    const Expr& expr, uint8_t mask, bool fail_closed,
+    const std::function<bool(const CN&)>& col_may_carry) {
+  if (!expr) {
+    return fail_closed;
+  }
+  if (fail_closed && ContainsParameterSlot(expr)) {
+    return true;
+  }
+  if ((mask & kCollMaskCi) != 0 &&
+      ExpressionMayProduceCollation(expr, Collation::kCaseInsensitive,
+                                    col_may_carry)) {
+    return true;
+  }
+  if ((mask & kCollMaskBinary) != 0 &&
+      ExpressionMayProduceCollation(expr, Collation::kBinary, col_may_carry)) {
+    return true;
+  }
+  return false;
+}
+
+// True when output column `slot` of `root` may produce a value (or nested text
+// inside ARRAY/STRUCT) carrying a collation in `want_mask`.
+// When `fail_closed == true` (EC transitivity), null/unknown/opaque plans,
+// ambiguous column lookups, parameter slots, depth overflow, and base-scan
+// container/untyped columns conservatively return true.
+bool ColumnSlotMayHoldCollation(  // NOLINT(misc-no-recursion)
+    const PlanBase* root, size_t slot, uint8_t want_mask, bool fail_closed,
+    int depth) {
+  if (root == nullptr || depth > 32) {
+    return fail_closed;
+  }
+  const Schema& sc = root->GetSchema();
+  if (slot >= sc.ColumnCount()) {
+    return fail_closed;
+  }
+  const Column& out = sc.GetColumn(slot);
+  if (DeclaresCollationInMask(out, want_mask)) {
     return true;
   }
   // kNull is a column whose type only its values know.
@@ -3823,85 +3965,173 @@ bool ColumnMayHoldCiText(  // NOLINT(misc-no-recursion)
       out.Type() != VT::kArray && out.Type() != VT::kNull) {
     return false;
   }
-  if (out.Type() == VT::kVarChar && out.GetCollation() == kBinByte) {
+  if (!fail_closed && out.Type() == VT::kVarChar &&
+      out.GetCollation() == kBinByte && (want_mask & kCollMaskBinary) == 0) {
     return false;
   }
-  const auto traces_to = [](const Expr& expr, const PlanBase* child) {
-    return ExpressionMayProduceCollation(
-        expr, Collation::kCaseInsensitive,
-        [&](const CN& in) { return ColumnMayHoldCiText(child, in); });
+  const auto col_in_child = [&](const PlanBase* child, const CN& in) -> bool {
+    if (child == nullptr) {
+      return fail_closed;
+    }
+    const int child_off = fail_closed
+                              ? FindUniqueSchemaOffset(child->GetSchema(), in)
+                              : ResolveResidualCol(child->GetSchema(), in);
+    if (child_off < 0) {
+      return fail_closed;
+    }
+    return ColumnSlotMayHoldCollation(child, ToSz(child_off), want_mask,
+                                      fail_closed, depth + 1);
   };
-  const auto item_traces_to = [&](const NEs& items, const PlanBase* child) {
-    return slot >= items.size() || traces_to(items[slot].expression, child);
+  const auto traces_to = [&](const Expr& expr, const PlanBase* child) {
+    return ExprMayProduceCollationMask(
+        expr, want_mask, fail_closed,
+        [&](const CN& in) { return col_in_child(child, in); });
   };
-  const auto same_slot = [&](const PlanBase* child) {
+  const auto item_traces_to = [&](const NEs& items, const PlanBase* child,
+                                  size_t item_slot) {
+    return item_slot >= items.size() ||
+           traces_to(items[item_slot].expression, child);
+  };
+  const auto same_slot = [&](const PlanBase* child, size_t child_slot) {
+    if (child == nullptr) {
+      return true;
+    }
     const Schema& in = child->GetSchema();
-    return slot >= in.ColumnCount() ||
-           ColumnMayHoldCiText(child, in.GetColumn(slot).Name());
+    return child_slot >= in.ColumnCount() ||
+           ColumnSlotMayHoldCollation(child, child_slot, want_mask, fail_closed,
+                                      depth + 1);
+  };
+  const auto binary_join_slot = [&](const Plan& left, const Plan& right,
+                                    JK kind) -> bool {
+    if (!left) {
+      return true;
+    }
+    const size_t ln = left->GetSchema().ColumnCount();
+    if (slot < ln) {
+      return same_slot(left.get(), slot);
+    }
+    if (kind == JK::kSemi || kind == JK::kAnti || kind == JK::kNullAwareAnti ||
+        kind == JK::kMark || !right ||
+        right->GetSchema().ColumnCount() != sc.ColumnCount() - ln) {
+      return fail_closed;
+    }
+    return same_slot(right.get(), slot - ln);
   };
   const std::vector<const PlanBase*> children = root->PlanChildren();
   switch (root->NodeKind()) {
+    case PlanKind::kDummyScan:
+    case PlanKind::kEmpty:
+      return false;
     case PlanKind::kFullScan:
     case PlanKind::kIndexScan:
     case PlanKind::kIndexOnlyScan:
     case PlanKind::kBitmapScan:
     case PlanKind::kMultiIndexCoveringScan:
     case PlanKind::kVectorSearch:
-    case PlanKind::kDummyScan:
-    case PlanKind::kEmpty:
-      return false;
+      // Base-table VARCHAR rows always decode with the column's declared
+      // collation; ARRAY/STRUCT elements serialize per-Value collation tags.
+      return fail_closed && out.Type() != VT::kVarChar;
     case PlanKind::kSkipScanDistinct: {
       const auto& skip = static_cast<const SkipScanDistinctPlan&>(*root);
+      if (skip.ScanSource() == nullptr || slot >= skip.SelectItems().size()) {
+        return true;
+      }
       const Schema& table = skip.ScanSource()->GetSchema();
-      return slot >= skip.SelectItems().size() ||
-             ExpressionMayProduceCollation(
-                 skip.SelectItems()[slot].expression,
-                 Collation::kCaseInsensitive, [&](const CN& in) {
-                   const int at = ResolveResidualCol(table, in);
-                   return at < 0 || DeclaresCiText(table.GetColumn(ToSz(at)));
-                 });
+      return ExprMayProduceCollationMask(
+          skip.SelectItems()[slot].expression, want_mask, fail_closed,
+          [&](const CN& in) {
+            const int at = fail_closed ? FindUniqueSchemaOffset(table, in)
+                                       : ResolveResidualCol(table, in);
+            if (at < 0) {
+              return true;
+            }
+            const Column& tc = table.GetColumn(ToSz(at));
+            return DeclaresCollationInMask(tc, want_mask) ||
+                   (fail_closed &&
+                    (tc.Type() == VT::kArray || tc.Type() == VT::kStruct ||
+                     tc.Type() == VT::kNull));
+          });
     }
-    case PlanKind::kMinMaxIndex:
-      return traces_to(
-          static_cast<const MinMaxIndexPlan&>(*root).Aggregate().expression,
-          static_cast<const MinMaxIndexPlan&>(*root).Child().get());
+    case PlanKind::kMinMaxIndex: {
+      const auto& mm = static_cast<const MinMaxIndexPlan&>(*root);
+      return (fail_closed && slot != 0) ||
+             traces_to(mm.Aggregate().expression, mm.Child().get());
+    }
     case PlanKind::kValues:
+      if (fail_closed && out.Type() != VT::kVarChar &&
+          want_mask != kCollMaskAnyRuntime) {
+        return true;
+      }
       return rg::any_of(
           static_cast<const ValuesPlan&>(*root).Rows(), [&](const Row& row) {
-            return slot >= row.Count() || HoldsCaseInsensitiveText(row[slot]);
+            if (slot >= row.Count()) {
+              return true;
+            }
+            const Value& v = row[slot];
+            if (ValueHoldsCollationInMask(v, want_mask)) {
+              return true;
+            }
+            if (!fail_closed || out.Type() != VT::kVarChar || v.IsNull()) {
+              return false;
+            }
+            if (v.type != VT::kVarChar) {
+              return true;
+            }
+            return out.GetCollation() == kCiByte &&
+                   CollationOf(v) != Collation::kCaseInsensitive;
           });
     case PlanKind::kProjection: {
       const auto& proj = static_cast<const ProjectionPlan&>(*root);
-      return item_traces_to(proj.Columns(), proj.GetSource().get());
+      return item_traces_to(proj.Columns(), proj.GetSource().get(), slot);
     }
     case PlanKind::kAggregation: {
       const auto& agg = static_cast<const AggregationPlan&>(*root);
       if (slot < agg.GroupKeys().size()) {
-        return item_traces_to(agg.GroupKeys(), agg.Child().get());
+        return item_traces_to(agg.GroupKeys(), agg.Child().get(), slot);
       }
-      slot -= agg.GroupKeys().size();
-      return item_traces_to(agg.Aggregates(), agg.Child().get());
+      const size_t agg_slot = slot - agg.GroupKeys().size();
+      if (agg_slot >= agg.Aggregates().size()) {
+        return true;
+      }
+      const Expr& ae = agg.Aggregates()[agg_slot].expression;
+      if (fail_closed && ExprHasPartialAggregate(ae)) {
+        return true;
+      }
+      return traces_to(ae, agg.Child().get());
     }
     case PlanKind::kWindow: {
       const auto& window = static_cast<const WindowPlan&>(*root);
       const PlanBase* child = window.GetSource().get();
-      const size_t width = child ? child->GetSchema().ColumnCount() : 0;
-      if (slot < width) {
-        return same_slot(child);
+      if (child == nullptr) {
+        return true;
       }
-      slot -= width;
-      return item_traces_to(window.WindowOutputs(), child);
+      const size_t width = child->GetSchema().ColumnCount();
+      if (slot < width) {
+        return same_slot(child, slot);
+      }
+      return item_traces_to(window.WindowOutputs(), child, slot - width);
     }
     case PlanKind::kUnnest: {
       const auto& unnest = static_cast<const UnnestPlan&>(*root);
       const PlanBase* child = unnest.Child().get();
-      return child && slot < child->GetSchema().ColumnCount()
-                 ? same_slot(child)
+      return child != nullptr && slot < child->GetSchema().ColumnCount()
+                 ? same_slot(child, slot)
                  : traces_to(unnest.UnnestExpr(), child);
     }
-    case PlanKind::kRelationRename:
+    case PlanKind::kRelationRename: {
+      const auto& ren = static_cast<const RelationRenamePlan&>(*root);
+      const PlanBase* child = ren.GetSource().get();
+      return child == nullptr ||
+             child->GetSchema().ColumnCount() != sc.ColumnCount() ||
+             same_slot(child, slot);
+    }
     case PlanKind::kSetOperation:
-      return children.empty() || rg::any_of(children, same_slot);
+      return children.empty() ||
+             rg::any_of(children, [&](const PlanBase* child) {
+               return child == nullptr ||
+                      child->GetSchema().ColumnCount() != sc.ColumnCount() ||
+                      same_slot(child, slot);
+             });
     case PlanKind::kSelection:
     case PlanKind::kLimit:
     case PlanKind::kSort:
@@ -3910,15 +4140,73 @@ bool ColumnMayHoldCiText(  // NOLINT(misc-no-recursion)
     case PlanKind::kDistinct:
     case PlanKind::kSortDistinct:
     case PlanKind::kSample:
-    // A join side read straight from its table is no child: `out` declared it.
-    case PlanKind::kProduct:
-    case PlanKind::kMergeJoin:
-    case PlanKind::kBandJoin:
-    case PlanKind::kLateMaterializationJoin:
-    case PlanKind::kFreeJoin:
-      return rg::any_of(children, [&](const PlanBase* child) {
-        return ColumnMayHoldCiText(child, col);
-      });
+      return children.size() != 1 || same_slot(children[0], slot);
+    case PlanKind::kProduct: {
+      const auto& prod = static_cast<const ProductPlan&>(*root);
+      if (prod.RightIndex() == nullptr) {
+        return binary_join_slot(prod.Left(), prod.Right(), prod.Kind());
+      }
+      if (!prod.Left()) {
+        return true;
+      }
+      const size_t ln = prod.Left()->GetSchema().ColumnCount();
+      if (slot < ln) {
+        return same_slot(prod.Left().get(), slot);
+      }
+      if (prod.RightTable() == nullptr) {
+        return fail_closed;
+      }
+      const Schema& rphys = prod.RightTable()->GetSchema();
+      if (rphys.ColumnCount() != sc.ColumnCount() - ln) {
+        return fail_closed;
+      }
+      const Column& rc = rphys.GetColumn(slot - ln);
+      return DeclaresCollationInMask(rc, want_mask) ||
+             (fail_closed && rc.Type() != VT::kVarChar);
+    }
+    case PlanKind::kMergeJoin: {
+      const auto& mj = static_cast<const MergeJoinPlan&>(*root);
+      return binary_join_slot(mj.Left(), mj.Right(), mj.Kind());
+    }
+    case PlanKind::kBandJoin: {
+      const auto& bj = static_cast<const BandJoinPlan&>(*root);
+      return binary_join_slot(bj.Left(), bj.Right(), bj.Kind());
+    }
+    case PlanKind::kLateMaterializationJoin: {
+      const auto& lm = static_cast<const LateMaterializationJoinPlan&>(*root);
+      if (!lm.Left()) {
+        return true;
+      }
+      const size_t ln = lm.Left()->GetSchema().ColumnCount();
+      if (slot < ln) {
+        return same_slot(lm.Left().get(), slot);
+      }
+      const auto& rproj = lm.RightProjection();
+      const size_t ridx = slot - ln;
+      if (lm.RightTable() == nullptr || ridx >= rproj.size()) {
+        return fail_closed;
+      }
+      const Schema& rphys = lm.RightTable()->GetSchema();
+      if (rproj[ridx] >= rphys.ColumnCount()) {
+        return fail_closed;
+      }
+      const Column& rc = rphys.GetColumn(rproj[ridx]);
+      return DeclaresCollationInMask(rc, want_mask) ||
+             (fail_closed && rc.Type() != VT::kVarChar);
+    }
+    case PlanKind::kFreeJoin: {
+      const auto& fj = static_cast<const FreeJoinPlan&>(*root);
+      const auto& atoms = fj.Atoms();
+      const auto& omap = fj.OutputMap();
+      if (slot >= omap.size()) {
+        return fail_closed;
+      }
+      const FreeJoinOutputRef ref = omap[slot];
+      if (ref.atom >= atoms.size() || !atoms[ref.atom].input) {
+        return fail_closed;
+      }
+      return same_slot(atoms[ref.atom].input.get(), ref.col);
+    }
     case PlanKind::kApply:
     case PlanKind::kRecursiveCte:
     case PlanKind::kGroupBy:
@@ -3927,6 +4215,39 @@ bool ColumnMayHoldCiText(  // NOLINT(misc-no-recursion)
       return true;
   }
   return true;
+}
+
+bool ColumnMayHoldRuntimeCollation(const PlanBase* root, size_t slot,
+                                   uint8_t declared_collation) {
+  if (root == nullptr) {
+    return true;
+  }
+  uint8_t want_mask = kCollMaskAnyRuntime;
+  if (declared_collation == kCiByte) {
+    want_mask = kCollMaskBinary;
+  } else if (declared_collation == kBinByte) {
+    want_mask = kCollMaskCi;
+  } else if (declared_collation != 0) {
+    return true;
+  }
+  return ColumnSlotMayHoldCollation(root, slot, want_mask, /*fail_closed=*/true,
+                                    0);
+}
+
+// True when `col` of `root` can hold und:ci values, including where a
+// conditional over an und:ci branch declares no collation. Plans that hide the
+// expression behind an undeclared text column count as able to; only columns
+// traced to a plain base table, row or expression do not.
+bool ColumnMayHoldCiText(const PlanBase* root, const CN& col) {
+  if (root == nullptr) {
+    return false;
+  }
+  const int off = ResolveResidualCol(root->GetSchema(), col);
+  if (off < 0) {
+    return false;
+  }
+  return ColumnSlotMayHoldCollation(root, ToSz(off), kCollMaskCi,
+                                    /*fail_closed=*/false, 0);
 }
 
 // True when `root` deduplicates to at most one row per value of `col`
@@ -8172,9 +8493,7 @@ EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
         }
         const int jlo = lsc.Offset(out.lcols[j]);
         const int jro = rsc.Offset(out.rcols[j]);
-        if (jlo >= 0 && jro >= 0 &&
-            SameEquivJoinColumn(lsc.GetColumn(ToSz(jlo)),
-                                rsc.GetColumn(ToSz(jro)))) {
+        if (SameEquivJoinColumnsOnPlans(lplan, lsc, jlo, rplan, rsc, jro)) {
           cross_dsu.Unite(ToSz(jlo), ln + ToSz(jro));
         }
       }
@@ -8195,10 +8514,8 @@ EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
     bool dup = false;
     const int lo = !ns ? lsc.Offset(lc) : -1;
     const int ro = !ns ? rsc.Offset(rc) : -1;
-    const bool same_ec_col =
-        !ns && lo >= 0 && ro >= 0 &&
-        SameEquivJoinColumn(lsc.GetColumn(ToSz(lo)), rsc.GetColumn(ToSz(ro)));
-    if (!ns && has_non_ns) {
+    bool same_ec_col = false;
+    if (!ns && has_non_ns && lo >= 0 && ro >= 0) {
       for (size_t j = 0; j < out.lcols.size(); ++j) {
         if (out.null_safe[j]) {
           continue;
@@ -8207,6 +8524,10 @@ EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
           dup = true;
           break;
         }
+      }
+      if (!dup) {
+        same_ec_col =
+            SameEquivJoinColumnsOnPlans(lplan, lsc, lo, rplan, rsc, ro);
       }
       if (!dup && same_ec_col) {
         if (!dsu_ready) {
@@ -8227,8 +8548,7 @@ EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
             const bool l_same = lo == jlo || ldsu.Same(ToSz(lo), ToSz(jlo));
             const bool r_same = ro == jro || rdsu.Same(ToSz(ro), ToSz(jro));
             if (l_same && r_same &&
-                SameEquivJoinColumn(lsc.GetColumn(ToSz(jlo)),
-                                    rsc.GetColumn(ToSz(jro)))) {
+                SameEquivJoinColumnsOnPlans(lplan, lsc, jlo, rplan, rsc, jro)) {
               dup = true;
               break;
             }

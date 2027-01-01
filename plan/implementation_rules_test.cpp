@@ -17201,5 +17201,387 @@ TEST_F(ImplementationRulesTest,
   EXPECT_NE(q83_plan->find("FINAL"), std::string::npos) << *q83_plan;
 }
 
+TEST_F(ImplementationRulesTest,
+       HashJoinPreservesKeysWhenVarCharMayCarryRuntimeCollation) {
+  const std::string sfx = RandomString();
+  const std::string t_a = "rt_a_" + sfx;
+  const std::string t_b = "rt_b_" + sfx;
+  const std::string t_c = "rt_c_" + sfx;
+  const std::string t_r = "rt_r_" + sfx;
+  const std::string t_ci = "rt_ci_" + sfx;
+  Column ci_s("s", ValueType::kVarChar);
+  ci_s.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  {
+    TransactionContext wtx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx, Schema(t_a, {Column("flag", ValueType::kInt64),
+                                           Column("s", ValueType::kVarChar),
+                                           Column("s2", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx, Schema(t_b, {Column("s", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx, Schema(t_c, {Column("s", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx, Schema(t_r, {Column("c1", ValueType::kVarChar),
+                                           Column("c2", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(wtx, Schema(t_ci, {ci_s})).GetStatus());
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  TransactionContext rtx = db_->BeginContext();
+  auto make_scan = [&](const std::string& tbl_name, const std::string& alias) {
+    auto tbl = rtx.GetTable(tbl_name);
+    EXPECT_SUCCESS(tbl.GetStatus());
+    auto stats = rtx.GetStats(tbl_name);
+    EXPECT_SUCCESS(stats.GetStatus());
+    const Plan raw =
+        std::make_shared<FullScanPlan>(*tbl.Value(), *stats.Value());
+    return Plan(std::make_shared<RelationRenamePlan>(raw, alias, tbl_name));
+  };
+  auto and_all = [](std::vector<Expression> parts) {
+    Expression acc = std::move(parts.front());
+    for (size_t i = 1; i < parts.size(); ++i) {
+      acc = BinaryExpressionExp(std::move(acc), BinaryOperation::kAnd,
+                                std::move(parts[i]));
+    }
+    return acc;
+  };
+  auto collate_exp = [](Expression expr, std::string_view spec) {
+    return FunctionCallExp(
+        "collate",
+        {std::move(expr), ConstantValueExp(Value(std::string(spec)))});
+  };
+  auto join_keys = [](std::string_view rule_name, const Plan& lp,
+                      const Plan& rp, Expression pred) -> size_t {
+    Memo memo;
+    const GroupId root = memo.Build({"l", "r"});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.predicate = std::move(pred);
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = lp, .estimated_rows = 100.0, .group = gl},
+        BestPlan{.plan = rp, .estimated_rows = 100.0, .group = gr}};
+    const auto alts = FindRule(rule_name).Apply(
+        memo, root, le, ch, PhysicalProperties{}, RuleContext::Empty());
+    if (alts.empty()) {
+      return 0;
+    }
+    if (const auto* prod = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
+        prod != nullptr) {
+      return prod->LeftKeys().size();
+    }
+    if (const auto* mj = dynamic_cast<const MergeJoinPlan*>(alts[0].plan.get());
+        mj != nullptr) {
+      return mj->LeftKeys().size();
+    }
+    return 0;
+  };
+
+  const Plan scan_a = make_scan(t_a, "a");
+  const Plan scan_b = make_scan(t_b, "b");
+  const Plan scan_c = make_scan(t_c, "c");
+  const Plan scan_r = make_scan(t_r, "r");
+  const Plan scan_ci_a = make_scan(t_ci, "a");
+  const Plan scan_ci_b = make_scan(t_ci, "b");
+  const Plan scan_ci_c = make_scan(t_ci, "c");
+  const Expression flag_eq_1 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "flag")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+  const Expression a_s = ColumnValueExp(ColumnName("a", "s"));
+  const Expression ac_bc =
+      and_all({MakeEq("a", "s", "c", "s"), MakeEq("b", "s", "c", "s")});
+  const Expression bc_ac =
+      and_all({MakeEq("b", "s", "c", "s"), MakeEq("a", "s", "c", "s")});
+
+  // Counterexample 1: runtime und:ci hiding under static Collation::kNone via
+  // IF, COALESCE, NULLIF, CAST, ValuesPlan, HashAggregate, and partial/final
+  // aggregate state.
+  const Plan proj_rt_ci = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a,
+          std::vector<NamedExpression>{NamedExpression(
+              "s", FunctionCallExp(
+                       "if", {flag_eq_1, collate_exp(a_s, "und:ci"), a_s}))}),
+      "a", "");
+  ASSERT_EQ(proj_rt_ci->GetSchema().GetColumn(0).GetCollation(), 0U);
+  const Plan join_rt_ci_b = std::make_shared<ProductPlan>(
+      proj_rt_ci, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  AggregatePayload rt_agg_pl;
+  rt_agg_pl.group_keys = {
+      NamedExpression("as", ColumnValueExp(ColumnName("a", "s"))),
+      NamedExpression("bs", ColumnValueExp(ColumnName("b", "s")))};
+  rt_agg_pl.estimated_groups = 10.0;
+  const Plan agg_rt_ci =
+      std::make_shared<HashAggregatePlan>(join_rt_ci_b, std::move(rt_agg_pl));
+  const Plan proj_coalesce_ci = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a, std::vector<NamedExpression>{NamedExpression(
+                      "s", FunctionCallExp(
+                               "coalesce",
+                               {a_s, collate_exp(ConstantValueExp(Value("x")),
+                                                 "und:ci")}))}),
+      "a", "");
+  ASSERT_EQ(proj_coalesce_ci->GetSchema().GetColumn(0).GetCollation(), 0U);
+  const Plan proj_nullif_ci = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a,
+          std::vector<NamedExpression>{NamedExpression(
+              "s",
+              FunctionCallExp(
+                  "nullif", {FunctionCallExp(
+                                 "coalesce",
+                                 {a_s, collate_exp(ConstantValueExp(Value("x")),
+                                                   "und:ci")}),
+                             ConstantValueExp(Value("z"))}))}),
+      "a", "");
+  ASSERT_EQ(proj_nullif_ci->GetSchema().GetColumn(0).GetCollation(), 0U);
+  const Plan proj_cast_ci = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a, std::vector<NamedExpression>{NamedExpression(
+                      "s", std::make_shared<CastExpression>(
+                               collate_exp(a_s, "und:ci"), "VARCHAR"))}),
+      "a", "");
+  ASSERT_EQ(proj_cast_ci->GetSchema().GetColumn(0).GetCollation(), 0U);
+  const Plan vals_rt_ci = std::make_shared<ValuesPlan>(
+      Schema("a", {Column("s", ValueType::kVarChar)}),
+      std::vector<Row>{Row({Value("A").WithCollation(2)})});
+  const Plan join_coalesce = std::make_shared<ProductPlan>(
+      proj_coalesce_ci, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan join_nullif = std::make_shared<ProductPlan>(
+      proj_nullif_ci, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan join_cast = std::make_shared<ProductPlan>(
+      proj_cast_ci, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan join_vals_ci = std::make_shared<ProductPlan>(
+      vals_rt_ci, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  auto partial_sa = std::make_shared<AggregateExpression>(
+      AggregationType::kStringAgg, a_s, false);
+  partial_sa->SetPartialMode(PartialAggMode::kPartial);
+  const Plan partial_agg = std::make_shared<HashAggregatePlan>(
+      scan_a,
+      AggregatePayload{.group_keys = {},
+                       .aggregates = {NamedExpression("st", partial_sa)},
+                       .estimated_groups = 1.0});
+  auto final_sa = std::make_shared<AggregateExpression>(
+      AggregationType::kStringAgg, ColumnValueExp(ColumnName("", "st")), false);
+  final_sa->SetPartialMode(PartialAggMode::kFinal);
+  const Plan final_agg = std::make_shared<RelationRenamePlan>(
+      std::make_shared<HashAggregatePlan>(
+          partial_agg,
+          AggregatePayload{.group_keys = {},
+                           .aggregates = {NamedExpression("s", final_sa)},
+                           .estimated_groups = 1.0}),
+      "a", "");
+  ASSERT_EQ(final_agg->GetSchema().GetColumn(0).Type(), ValueType::kVarChar);
+  ASSERT_EQ(final_agg->GetSchema().GetColumn(0).GetCollation(), 0U);
+  const Plan join_final_agg = std::make_shared<ProductPlan>(
+      final_agg, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+
+  // Counterexample 2: runtime binary under static kNone (could suppress
+  // und:ci vs binary collation conflict), mixed UNION ALL under static und:ci,
+  // and declared und:ci ValuesPlan carrying an untagged kNone cell.
+  const Plan proj_rt_bin = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a,
+          std::vector<NamedExpression>{NamedExpression(
+              "s", FunctionCallExp(
+                       "if", {flag_eq_1, collate_exp(a_s, "binary"), a_s}))}),
+      "a", "");
+  ASSERT_EQ(proj_rt_bin->GetSchema().GetColumn(0).GetCollation(), 0U);
+  const Plan proj_rt_ci_c =
+      std::make_shared<RelationRenamePlan>(proj_rt_ci, "c", "a");
+  const Plan join_rt_bin_b = std::make_shared<ProductPlan>(
+      proj_rt_bin, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan vals_rt_bin = std::make_shared<ValuesPlan>(
+      Schema("a", {Column("s", ValueType::kVarChar)}),
+      std::vector<Row>{Row({Value("a").WithCollation(1)})});
+  const Plan join_vals_bin = std::make_shared<ProductPlan>(
+      vals_rt_bin, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan union_ci_rt_bin = std::make_shared<RelationRenamePlan>(
+      std::make_shared<SetOperationPlan>(
+          std::vector<Plan>{scan_ci_a, proj_rt_bin},
+          SetOperationKind::kUnionAll),
+      "a", "");
+  ASSERT_EQ(union_ci_rt_bin->GetSchema().GetColumn(0).GetCollation(),
+            static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Plan join_union_ci_bin = std::make_shared<ProductPlan>(
+      union_ci_rt_bin, std::vector<ColumnName>{ColumnName("a", "s")}, scan_ci_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan vals_ci_untagged = std::make_shared<ValuesPlan>(
+      Schema("a", {ci_s}), std::vector<Row>{Row({Value("A")})});
+  const Plan join_vals_ci_untagged = std::make_shared<ProductPlan>(
+      vals_ci_untagged, std::vector<ColumnName>{ColumnName("a", "s")},
+      scan_ci_b, std::vector<ColumnName>{ColumnName("b", "s")});
+
+  // Counterexample 3: same-join cross_dsu 2x2 cycle with one runtime und:ci
+  // column (`lp.a`) and one plain column (`lp.b`) must keep all 4 keys.
+  const Plan lp_mixed = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a,
+          std::vector<NamedExpression>{
+              NamedExpression(
+                  "a", FunctionCallExp(
+                           "if", {flag_eq_1, collate_exp(a_s, "und:ci"), a_s})),
+              NamedExpression("b", ColumnValueExp(ColumnName("a", "s2")))}),
+      "lp", "");
+  const Expression cycle_ab_first =
+      and_all({MakeEq("lp", "a", "r", "c1"), MakeEq("lp", "a", "r", "c2"),
+               MakeEq("lp", "b", "r", "c2"), MakeEq("lp", "b", "r", "c1")});
+  const Expression cycle_b_first =
+      and_all({MakeEq("lp", "b", "r", "c1"), MakeEq("lp", "b", "r", "c2"),
+               MakeEq("lp", "a", "r", "c1"), MakeEq("lp", "a", "r", "c2")});
+
+  // Opaque / fail-closed plans: DerivedInputPlan, ParameterSlot, and 3-atom
+  // FreeJoin with a runtime-collated middle atom bridging two plain atoms.
+  auto make_derived = [](const Schema& sc) {
+    return Plan(std::make_shared<DerivedInputPlan>(
+        nullptr,
+        DerivedInputPlan::Properties{
+            sc, TableStatistics(sc), 0, false, false, std::nullopt, {}, {}}));
+  };
+  const Plan derived_lp =
+      make_derived(Schema("lp", {Column("a", ValueType::kVarChar),
+                                 Column("b", ValueType::kVarChar)}));
+  const Plan derived_a =
+      make_derived(Schema("a", {Column("s", ValueType::kVarChar)}));
+  const Plan join_derived = std::make_shared<ProductPlan>(
+      derived_a, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan proj_param = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a,
+          std::vector<NamedExpression>{NamedExpression(
+              "s",
+              FunctionCallExp("coalesce", {a_s, std::make_shared<ParameterSlot>(
+                                                    0, Value("x"))}))}),
+      "a", "");
+  const Plan join_param = std::make_shared<ProductPlan>(
+      proj_param, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan fj_mid_ci = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a,
+          std::vector<NamedExpression>{NamedExpression(
+              "s", FunctionCallExp(
+                       "if", {flag_eq_1, collate_exp(a_s, "und:ci"), a_s}))}),
+      "m", "");
+  const Schema fj_out_sc = scan_a->GetSchema() + scan_b->GetSchema();
+  const Plan fj_bridge_ci = std::make_shared<FreeJoinPlan>(
+      std::vector<FreeJoinAtom>{FreeJoinAtom{.input = scan_a,
+                                             .key_vars = {0},
+                                             .key_cols = {ColumnName("a", "s")},
+                                             .key_types = {ValueType::kVarChar},
+                                             .key_is_unsigned = {0}},
+                                FreeJoinAtom{.input = fj_mid_ci,
+                                             .key_vars = {0},
+                                             .key_cols = {ColumnName("m", "s")},
+                                             .key_types = {ValueType::kVarChar},
+                                             .key_is_unsigned = {0}},
+                                FreeJoinAtom{.input = scan_b,
+                                             .key_vars = {0},
+                                             .key_cols = {ColumnName("b", "s")},
+                                             .key_types = {ValueType::kVarChar},
+                                             .key_is_unsigned = {0}}},
+      std::vector<FreeJoinLevel>{
+          FreeJoinLevel{.vars = {0}, .cover_atom = 0, .probe_atoms = {1, 2}}},
+      std::vector<FreeJoinOutputRef>{FreeJoinOutputRef{.atom = 0, .col = 0},
+                                     FreeJoinOutputRef{.atom = 0, .col = 1},
+                                     FreeJoinOutputRef{.atom = 0, .col = 2},
+                                     FreeJoinOutputRef{.atom = 2, .col = 0}},
+      1, nullptr, fj_out_sc, TableStatistics(fj_out_sc));
+
+  // Positive controls: plain uncollated VARCHAR base tables (including through
+  // RelationRename, Projection, HashAggregate, UNION ALL, untagged ValuesPlan,
+  // and pure base-table und:ci scans) still prune redundant keys.
+  const Plan plain_proj_a = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a, std::vector<NamedExpression>{NamedExpression("s", a_s)}),
+      "a", "");
+  const Plan plain_ab = std::make_shared<ProductPlan>(
+      plain_proj_a, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  AggregatePayload plain_agg_pl;
+  plain_agg_pl.group_keys = {
+      NamedExpression("as", ColumnValueExp(ColumnName("a", "s"))),
+      NamedExpression("bs", ColumnValueExp(ColumnName("b", "s")))};
+  plain_agg_pl.estimated_groups = 10.0;
+  const Plan plain_agg_ab =
+      std::make_shared<HashAggregatePlan>(plain_ab, std::move(plain_agg_pl));
+  const Plan plain_lp = std::make_shared<RelationRenamePlan>(
+      std::make_shared<ProjectionPlan>(
+          scan_a,
+          std::vector<NamedExpression>{
+              NamedExpression("a", a_s),
+              NamedExpression("b", ColumnValueExp(ColumnName("a", "s2")))}),
+      "lp", "");
+  const Plan plain_vals_a = std::make_shared<ValuesPlan>(
+      Schema("a", {Column("s", ValueType::kVarChar)}),
+      std::vector<Row>{Row({Value("abc")})});
+  const Plan plain_vals_ab = std::make_shared<ProductPlan>(
+      plain_vals_a, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan plain_union_a = std::make_shared<RelationRenamePlan>(
+      std::make_shared<SetOperationPlan>(
+          std::vector<Plan>{plain_proj_a, scan_b}, SetOperationKind::kUnionAll),
+      "a", "");
+  const Plan plain_union_ab = std::make_shared<ProductPlan>(
+      plain_union_a, std::vector<ColumnName>{ColumnName("a", "s")}, scan_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+  const Plan base_ci_ab = std::make_shared<ProductPlan>(
+      scan_ci_a, std::vector<ColumnName>{ColumnName("a", "s")}, scan_ci_b,
+      std::vector<ColumnName>{ColumnName("b", "s")});
+
+  EXPECT_EQ(join_keys("hash_join", join_rt_ci_b, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_rt_ci_b, scan_c, bc_ac), 2U);
+  EXPECT_EQ(join_keys("merge_join", join_rt_ci_b, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", agg_rt_ci, scan_c,
+                      and_all({MakeEq("", "as", "c", "s"),
+                               MakeEq("", "bs", "c", "s")})),
+            2U);
+  EXPECT_EQ(join_keys("hash_join", join_coalesce, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_nullif, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_cast, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_vals_ci, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_final_agg, scan_c, ac_bc), 2U);
+
+  EXPECT_EQ(join_keys("hash_join", join_rt_bin_b, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_rt_bin_b, proj_rt_ci_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_vals_bin, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_union_ci_bin, scan_ci_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_vals_ci_untagged, scan_ci_c, ac_bc),
+            2U);
+
+  EXPECT_EQ(join_keys("hash_join", lp_mixed, scan_r, cycle_ab_first), 4U);
+  EXPECT_EQ(join_keys("hash_join", lp_mixed, scan_r, cycle_b_first), 4U);
+  EXPECT_EQ(join_keys("hash_join", derived_lp, scan_r, cycle_ab_first), 4U);
+  EXPECT_EQ(join_keys("hash_join", join_derived, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", join_param, scan_c, ac_bc), 2U);
+  EXPECT_EQ(join_keys("hash_join", fj_bridge_ci, scan_c, ac_bc), 2U);
+
+  EXPECT_EQ(join_keys("hash_join", plain_ab, scan_c, ac_bc), 1U);
+  EXPECT_EQ(join_keys("merge_join", plain_ab, scan_c, ac_bc), 1U);
+  EXPECT_EQ(join_keys("hash_join", plain_agg_ab, scan_c,
+                      and_all({MakeEq("", "as", "c", "s"),
+                               MakeEq("", "bs", "c", "s")})),
+            1U);
+  EXPECT_EQ(join_keys("hash_join", plain_lp, scan_r, cycle_ab_first), 3U);
+  EXPECT_EQ(join_keys("hash_join", plain_vals_ab, scan_c, ac_bc), 1U);
+  EXPECT_EQ(join_keys("hash_join", plain_union_ab, scan_c, ac_bc), 1U);
+  EXPECT_EQ(join_keys("hash_join", base_ci_ab, scan_ci_c, ac_bc), 1U);
+  rtx.Abort();
+}
+
 }  // namespace
 }  // namespace tinylamb
