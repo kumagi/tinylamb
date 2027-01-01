@@ -16115,5 +16115,69 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(rctx_tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       PermutedStreamAggregateGuardsHavingColumnBinding) {
+  const ImplementationRule& rule = FindRule("aggregation");
+  const Schema in_sc("", {Column(ColumnName("a", "x"), ValueType::kInt64),
+                          Column(ColumnName("b", "x"), ValueType::kInt64),
+                          Column(ColumnName("b", "y"), ValueType::kInt64),
+                          Column(ColumnName("a", "v"), ValueType::kInt64)});
+  const Expression ax = ColumnValueExp(ColumnName("a", "x"));
+  const Expression bx = ColumnValueExp(ColumnName("b", "x"));
+  const Expression by = ColumnValueExp(ColumnName("b", "y"));
+  const Expression av = ColumnValueExp(ColumnName("a", "v"));
+  auto run_agg = [&](const Expression& second_key, const std::string& agg_alias,
+                     const Expression& having_pred) {
+    const Plan ordered = std::make_shared<BufferedSortPlan>(
+        std::make_shared<ValuesPlan>(in_sc, std::vector<Row>{}),
+        std::vector<SortKey>{
+            SortKey{.expression = second_key,
+                    .ascending = true,
+                    .nulls_first = true},
+            SortKey{.expression = ax, .ascending = true, .nulls_first = true}});
+    Memo memo;
+    const GroupId leaf = memo.Build({"a", "b"});
+    const GroupId agg_g = memo.EnsureDerivedGroup({"a", "b"}, "agg_perm_hav");
+    const std::vector<BestPlan> children{
+        BestPlan{.plan = ordered, .estimated_rows = 200.0}};
+    LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {leaf},
+        .predicate = having_pred,
+        .target_list = {NamedExpression(
+            agg_alias, AggregateExpressionExp(AggregationType::kSum, av))},
+        .grouping_sets = {ax, second_key}};
+    return rule.Apply(memo, agg_g, le, children, PhysicalProperties{},
+                      RuleContext::Empty());
+  };
+  auto has_stream = [](const std::vector<PlanAlternative>& alts) {
+    return std::ranges::any_of(alts, [](const PlanAlternative& alt) {
+      if (!alt.plan || alt.plan->NodeKind() != PlanKind::kProjection) {
+        return false;
+      }
+      const Plan& inner =
+          static_cast<const ProjectionPlan*>(alt.plan.get())->GetSource();
+      return inner != nullptr &&
+             inner->ToString().find("StreamAggregate") != std::string::npos;
+    });
+  };
+  const Expression bare_having = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("", "x")), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(int64_t{5})));
+  const Expression qual_having = BinaryExpressionExp(
+      ax, BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{5})));
+  const Expression outer_having = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("outer_t", "z")), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(int64_t{0})));
+  const Expression subq_having = MakeExistsSubquery("", "x");
+
+  EXPECT_FALSE(has_stream(run_agg(bx, "cnt", bare_having)));
+  EXPECT_TRUE(has_stream(run_agg(bx, "cnt", qual_having)));
+  EXPECT_TRUE(has_stream(run_agg(bx, "cnt", outer_having)));
+  EXPECT_FALSE(has_stream(run_agg(bx, "cnt", subq_having)));
+  EXPECT_FALSE(has_stream(run_agg(by, "X", subq_having)));
+  EXPECT_TRUE(has_stream(run_agg(by, "cnt", subq_having)));
+}
+
 }  // namespace
 }  // namespace tinylamb

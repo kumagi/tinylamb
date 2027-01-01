@@ -13005,6 +13005,46 @@ Alts ImplAggregation(const RuleArgs& a) {
           }
           restore.emplace_back("", ColumnValueExp(want));
         }
+        // `OocStreamGroupAggSource` evaluates HAVING against the permuted
+        // stream schema `ssc` before `restore` runs. Reject when any HAVING
+        // column reference changes binding (or an outer column is captured),
+        // and when a subquery in HAVING could rebind a bare reference across
+        // a permuted key that shares its bare name with another output column.
+        if (map_ok && pl.having != nullptr) {
+          for (const CN& hc : pl.having->TouchedColumns()) {
+            const int ooff = orig_sc.Offset(hc);
+            if (ooff < 0) {
+              if (ssc.Offset(hc) >= 0) {
+                map_ok = false;
+                break;
+              }
+              continue;
+            }
+            const size_t expected =
+                ToSz(ooff) < perm.size() ? inv_perm[ToSz(ooff)] : ToSz(ooff);
+            if (expected >= ssc.ColumnCount() ||
+                ssc.Offset(hc) != static_cast<int>(expected)) {
+              map_ok = false;
+              break;
+            }
+          }
+          if (map_ok && ExpressionContainsQuery(pl.having)) {
+            for (size_t ci = 0; map_ok && ci < perm.size(); ++ci) {
+              if (perm[ci] == ci) {
+                continue;
+              }
+              const CN& moved = orig_sc.GetColumn(ci).Name();
+              for (size_t oi = 0; oi < orig_sc.ColumnCount(); ++oi) {
+                if (oi != ci &&
+                    IdentifierEquals(orig_sc.GetColumn(oi).Name().name,
+                                     moved.name)) {
+                  map_ok = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
         if (map_ok) {
           double proj_cost = 0.0;
           for (const auto& t : restore) {
