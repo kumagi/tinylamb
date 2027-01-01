@@ -877,6 +877,9 @@ bool ProcessMemoryBudget::IsQueryRequestTight(size_t bytes) const noexcept {
                     SumOtherPoolFloors(MemoryPoolKind::kQuery, true))) {
     return true;
   }
+  if (check_rss_pressure_.load(kAcq) && bytes > RssHeadroom(true)) {
+    return true;
+  }
   const size_t qcap = PoolLimitFor(MemoryPoolKind::kQuery);
   return qcap > 0 &&
          ExceedsBudget(PoolUsed(MemoryPoolKind::kQuery), bytes, qcap);
@@ -1640,7 +1643,6 @@ bool ProcessMemoryBudget::ReserveReclaiming(MemoryPoolKind pool, size_t bytes,
     for (size_t i = 0; i < n && p_need > 0; ++i) {
       const bool stage_from_rss = from_rss && rss_deficit(CachedRssBytes()) > 0;
       tl_reclaim_ctx.from_rss_pressure = stage_from_rss;
-      tl_reclaim_ctx.request_bytes = p_need;
       if (run_stage(stages[i], p_need, stage_from_rss)) {
         return true;
       }
@@ -1715,7 +1717,6 @@ bool ProcessMemoryBudget::ReserveReclaiming(MemoryPoolKind pool, size_t bytes,
             ? SpillReclaimMode::kSpillOnly
             : SpillReclaimMode::kBoth;
     tl_reclaim_ctx.from_rss_pressure = stage_from_rss;
-    tl_reclaim_ctx.request_bytes = stage_target;
     if (run_stage(stages[i], stage_target, stage_from_rss, spill_mode)) {
       return true;
     }

@@ -2649,4 +2649,66 @@ TEST(MemoryBudgetTest, PureRssReclaimRunsSpillPhaseOnlyAndSparesIdleGrants) {
   idle_grant.ReleaseGrant();
 }
 
+TEST(MemoryBudgetTest, PureRssCrossingWarnLineKeepsRequestTightAndSpillSet) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  (void)platform::ReleaseFreeHeapToOs();
+  const uint64_t rss0 = platform::CurrentProcessRssBytes();
+  constexpr size_t kMiB = size_t{1} << 20;
+  if (rss0 < 16 * kMiB) {
+    GTEST_SKIP() << "RSS reporting unavailable: " << rss0;
+  }
+  const size_t gap = std::clamp<size_t>(rss0 / 8U, 2 * kMiB, 16 * kMiB);
+  const size_t request = gap * 2U;
+  const size_t limit = ((static_cast<size_t>(rss0) + gap) / 7U + 1U) * 8U;
+  b.ResetForTest(limit, 0, 0, /*check_rss_pressure=*/true);
+  QueryMemoryCoordinator coord(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, idle_grant,
+                        coord.AcquireGrant(kMiB, kMiB, 0));
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, active_grant,
+                        coord.AcquireGrant(kMiB, kMiB, 0));
+  ASSERT_TRUE(active_grant.TryConsume(kMiB / 2U));
+  const uint64_t rss_now = b.SampledRssBytes(/*force_refresh=*/true);
+  if (rss_now >= b.RssWarnLimit() || rss_now + request <= b.RssWarnLimit() ||
+      b.TotalUsed() + request >= b.SoftLimit()) {
+    active_grant.ReleaseConsumed(kMiB / 2U);
+    active_grant.ReleaseGrant();
+    idle_grant.ReleaseGrant();
+    GTEST_SKIP() << "RSS did not land inside warn-line crossing band: rss="
+                 << rss_now << " warn=" << b.RssWarnLimit()
+                 << " soft=" << b.SoftLimit() << " req=" << request;
+  }
+  const size_t rss_headroom = b.RssWarnLimit() - static_cast<size_t>(rss_now);
+  const size_t rss_deficit = request - rss_headroom;
+  EXPECT_LT(rss_deficit, request);
+  EXPECT_FALSE(b.UnderMemoryPressure());
+  EXPECT_TRUE(b.IsQueryRequestTight(request));
+  EXPECT_FALSE(b.IsQueryRequestTight(rss_headroom));
+  EXPECT_TRUE(b.IsQueryRequestTight(rss_headroom + 1U));
+  size_t observed_request_bytes = 0;
+  std::vector<ProcessMemoryBudget::ReclaimPhase> observed_phases;
+  const ScopedReclaimHook spy(ReclaimStage::kSpillableQuery, [&](size_t) {
+    const auto ctx = ProcessMemoryBudget::CurrentReclaimContext();
+    observed_phases.push_back(ctx.phase);
+    observed_request_bytes = ctx.request_bytes;
+    return size_t{0};
+  });
+
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, request));
+
+  EXPECT_EQ(observed_phases,
+            std::vector<ProcessMemoryBudget::ReclaimPhase>{
+                ProcessMemoryBudget::ReclaimPhase::kRequestSpill});
+  EXPECT_EQ(observed_request_bytes, request);
+  EXPECT_EQ(idle_grant.GrantedBytes(), kMiB);
+  EXPECT_FALSE(idle_grant.SpillRequested());
+  EXPECT_EQ(active_grant.GrantedBytes(), kMiB);
+  EXPECT_TRUE(active_grant.SpillRequested());
+  EXPECT_TRUE(active_grant.SpillRequested());
+
+  active_grant.ReleaseConsumed(kMiB / 2U);
+  active_grant.ReleaseGrant();
+  idle_grant.ReleaseGrant();
+}
+
 }  // namespace tinylamb
